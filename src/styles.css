@@ -436,3 +436,11 @@ kbd { display: inline-block; min-width: 18px; padding: 0 4px; margin-right: 2px;
 .reconnect .link { font-weight: 600; }
 .reconnect-note { color: var(--done); }
 .reconnect-note.failed { color: var(--blocked); }
+
+/* Unread sessions: bold, with a blue dot; a group shows how many. */
+.row.unread .label { font-weight: 650; color: var(--fg); }
+.unread-dot { flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--accent); }
+.row:hover .unread-dot { display: none; }
+.row-mark { display: none; align-items: center; justify-content: center; color: var(--accent); }
+.row:hover .row-mark { display: flex; }
+.count.unread-count { color: #fff; background: var(--accent); border-radius: 8px; padding: 0 6px; font-weight: 600; }

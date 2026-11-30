@@ -9,6 +9,7 @@ import { CommandPalette } from "./components/CommandPalette";
 import { useView } from "./components/ViewMenu";
 import { useModels } from "./components/ModelMenu";
 import { modelLabel } from "./lib/models.js";
+import { isUnread, markRead, markUnread, noticeNew, parseSeen } from "./lib/unread.js";
 import type { Machine } from "./lib/core";
 
 export default function App() {
@@ -90,6 +91,30 @@ export default function App() {
   const models = useModels(facts?.terminals ?? []);
   const terminal = target ? (facts?.terminals ?? []).find((t) => t.address === target.address) ?? null : null;
 
+  // Read and unread: which sessions changed since the person last looked.
+  const [seen, setSeen] = useState(() => parseSeen(localStorage.getItem("seen")));
+  useEffect(() => { localStorage.setItem("seen", JSON.stringify(seen)); }, [seen]);
+  useEffect(() => { setSeen((s) => noticeNew(s, facts?.terminals ?? [])); }, [facts]);
+  // The open session is being read: when it's opened, and as it changes
+  // while the window has the person's attention.
+  useEffect(() => {
+    if (!target || (typeof document.hasFocus === "function" && !document.hasFocus())) return;
+    setSeen((s) => markRead(s, target.address));
+  }, [target?.address, terminal?.status_ms]);
+  useEffect(() => {
+    const focus = () => { if (target) setSeen((s) => markRead(s, target.address)); };
+    window.addEventListener("focus", focus);
+    return () => window.removeEventListener("focus", focus);
+  }, [target?.address]);
+  // ⌘K: this session unread, or every session read.
+  useEffect(() => {
+    const unread = () => { if (target) setSeen((s) => markUnread(s, target.address)); };
+    const allRead = () => setSeen((s) => markRead(s, (facts?.terminals ?? []).map((t) => t.address)));
+    window.addEventListener("sheepy:mark-unread", unread);
+    window.addEventListener("sheepy:mark-all-read", allRead);
+    return () => { window.removeEventListener("sheepy:mark-unread", unread); window.removeEventListener("sheepy:mark-all-read", allRead); };
+  }, [target?.address, facts]);
+
   return (
     <div className={`app ${view.sidebar ? "" : "no-sidebar"}`}>
       {/* The sidebar hidden (⌃⌘S): a button to bring it back, past the window's buttons. */}
@@ -116,6 +141,9 @@ export default function App() {
         onSelect={setTarget}
         onRegroup={regroup}
         modelOf={(address) => modelLabel(models.shown(address))}
+        unread={(t) => isUnread(t, seen)}
+        onMarkRead={(addresses) => setSeen((s) => markRead(s, addresses))}
+        onMarkUnread={(address) => setSeen((s) => markUnread(s, address))}
         onClosed={(addresses) => setTarget((t) => (t && addresses.includes(t.address) ? null : t))}
         error={coreError}
         machines={machines}

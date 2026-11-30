@@ -11,7 +11,7 @@ export type Target =
   | { kind: "session"; address: string; title: string; jump?: { offset: number; words: string } }
   | { kind: "subagent"; address: string; id: string; file: string; title: string; parentTitle: string };
 
-interface Session { address: string; title: string; status: string; activity: string | null; machine: string | null; cwd?: string | null }
+interface Session { address: string; title: string; status: string; activity: string | null; machine: string | null; cwd?: string | null; terminal?: any }
 interface Win { id: string; name: string; space: string; machine: string | null; status: string; sessions: Session[] }
 
 export function StatusDot({ status }: { status: string }) {
@@ -74,11 +74,12 @@ function SubAgents({ session, file, target, onSelect }: { session: Session; file
 
 interface Host { id: string; name: string; machine: string | null; status: string; groups: Win[] }
 
-export function Sidebar({ hosts, target, logs, onSelect, onRegroup, modelOf, onClosed, error, machines, hidden = false, onHide }: {
+export function Sidebar({ hosts, target, logs, onSelect, onRegroup, modelOf, unread = () => false, onMarkRead, onMarkUnread, onClosed, error, machines, hidden = false, onHide }: {
   hosts: Host[]; target: Target | null; logs: Record<string, string>; onSelect: (t: Target) => void;
   onRegroup: (addresses: string[], group: string) => Promise<void>;
   modelOf: (address: string) => string | null;
   hidden?: boolean; onHide?: () => void;
+  unread?: (t: any) => boolean; onMarkRead?: (addresses: string[]) => void; onMarkUnread?: (address: string) => void;
   onClosed: (addresses: string[]) => void; error: string | null; machines: { name: string; state: string }[];
 }) {
   const [folded, toggle] = useFolded();
@@ -195,7 +196,7 @@ export function Sidebar({ hosts, target, logs, onSelect, onRegroup, modelOf, onC
               onDragEnd={() => { setDraggingGroup(null); setOver(null); }}>
               <span className={`chev ${open ? "open" : ""}`}>›</span>
               <span className="label">{w.name}</span>
-              <span className="count">{sessions.length}</span>
+              {(() => { const n = sessions.filter((x) => !(target?.address === x.address) && unread(x.terminal)).length; return n ? <span className="count unread-count" title={`${n} unread`}>{n}</span> : <span className="count">{sessions.length}</span>; })()}
               {!open && w.status !== "idle" && <StatusDot status={w.status} />}
             </button>
           )}
@@ -207,9 +208,10 @@ export function Sidebar({ hosts, target, logs, onSelect, onRegroup, modelOf, onC
         {open && sessions.map((s) => {
           const on = target?.address === s.address;
           const isClosing = closing.has(s.address);
+          const isNew = !on && unread(s.terminal);
           return (
             <div key={s.address}>
-              <button className={`row ${on && target?.kind === "session" ? "on" : ""} ${isClosing ? "closing" : ""}`} title={s.activity ?? s.title}
+              <button className={`row ${on && target?.kind === "session" ? "on" : ""} ${isClosing ? "closing" : ""} ${isNew ? "unread" : ""}`} title={s.activity ?? s.title}
                 draggable
                 onDragStart={(e) => { e.dataTransfer.setData("text/plain", s.address); e.dataTransfer.effectAllowed = "move"; setDragging(s); }}
                 onDragEnd={() => { setDragging(null); setOver(null); }}
@@ -217,6 +219,13 @@ export function Sidebar({ hosts, target, logs, onSelect, onRegroup, modelOf, onC
                 <StatusDot status={s.status} />
                 <span className="label">{isClosing ? `Closing ${s.title}…` : s.title}</span>
                 {!isClosing && modelOf(s.address) && <span className="row-model" title="Model · effort">{modelOf(s.address)}</span>}
+                {isNew && <span className="unread-dot" aria-label="Unread" />}
+                {!isClosing && (onMarkRead || onMarkUnread) && (
+                  <span className="row-x row-mark" role="button" title={isNew ? "Mark as read" : "Mark as unread"} aria-label={isNew ? "Mark as read" : "Mark as unread"}
+                    onClick={(e) => { e.stopPropagation(); if (isNew) onMarkRead?.([s.address]); else onMarkUnread?.(s.address); }}>
+                    <svg width="10" height="10" viewBox="0 0 10 10"><circle cx="5" cy="5" r={isNew ? 3.2 : 3} fill={isNew ? "none" : "currentColor"} stroke="currentColor" strokeWidth="1.4" /></svg>
+                  </span>
+                )}
                 <span className="row-x" role="button" title="Close this session…"
                   onClick={(e) => { e.stopPropagation(); closeSessions([s], `“${s.title}”`); }}>×</span>
               </button>

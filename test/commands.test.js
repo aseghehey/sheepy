@@ -39,3 +39,10 @@ test("the palette hides the sidebar when it's shown, and shows it when it's hidd
   assert.equal(hidden.title, "Show sidebar");
   assert.deepEqual(hidden.run, { kind: "view", change: { sidebar: true } });
 });
+
+test("⌘K marks this session unread, or every session read", () => {
+  const list = commandList([], { zoom: 1 });
+  assert.deepEqual(list.find((c) => c.id === "mark-unread").run, { kind: "event", name: "sheepy:mark-unread" });
+  assert.deepEqual(list.find((c) => c.id === "mark-all-read").run, { kind: "event", name: "sheepy:mark-all-read" });
+  assert.equal(filterCommands(list, "unread")[0].id, "mark-unread");
+});
