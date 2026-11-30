@@ -83,16 +83,16 @@ import { searchNotes } from "../src/lib/palette.js";
 test("search says which machines it couldn't include, and why", () => {
   const known = [{ name: "devdesk", state: "needs_login" }, { name: "build", state: "unreachable" }, { name: "ok", state: "connected" }, { name: "new", state: "connecting" }];
   assert.deepEqual(searchNotes(known), [
-    "devdesk needs a login: refresh your credentials, or run herdr-core machine login devdesk. Its sessions aren't included.",
-    "build can't be reached. Its sessions aren't included.",
-    "new is still connecting. Its sessions aren't included.",
+    { text: "devdesk needs a login: refresh your credentials, or run herdr-core machine login devdesk. Its sessions aren't included.", reconnect: "devdesk" },
+    { text: "build can't be reached. Its sessions aren't included.", reconnect: null },
+    { text: "new is still connecting. Its sessions aren't included.", reconnect: null },
   ]);
   assert.deepEqual(searchNotes([{ name: "ok", state: "connected" }]), []);
   assert.deepEqual(searchNotes(null), []);
 });
 
 test("search says which machines' answers failed, once per machine", () => {
-  assert.deepEqual(searchNotes([], { "": "encontra isn't installed on that machine", vps: "Error: sh took longer than 60s" }), [
+  assert.deepEqual(searchNotes([], { "": "encontra isn't installed on that machine", vps: "Error: sh took longer than 60s" }).map((n) => n.text), [
     "This computer: encontra isn't installed on that machine. Its sessions aren't included.",
     "vps: sh took longer than 60s. Its sessions aren't included.",
   ]);

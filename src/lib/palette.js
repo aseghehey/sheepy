@@ -98,7 +98,9 @@ export function archivedMatching(lists, filter, results) {
  * What the search palette has to say about machines it couldn't include:
  * those herdr-core doesn't reach right now (`known`: [{ name, state }]), and
  * those whose answer failed (`failed`: { machine: error }). One line each,
- * so a result list missing a machine never looks complete.
+ * so a result list missing a machine never looks complete: [{ text,
+ * reconnect }], `reconnect` naming a machine that needs a login (the window
+ * offers to reconnect it).
  */
 export function searchNotes(known, failed = {}) {
   const out = [];
@@ -110,12 +112,12 @@ export function searchNotes(known, failed = {}) {
       ? `needs a login: refresh your credentials, or run herdr-core machine login ${m.name}`
       : m.state === "connecting" ? "is still connecting"
       : "can't be reached";
-    out.push(`${m.name} ${why}. Its sessions aren't included.`);
+    out.push({ text: `${m.name} ${why}. Its sessions aren't included.`, reconnect: m.state === "needs_login" ? m.name : null });
   }
   for (const [machine, error] of Object.entries(failed ?? {})) {
     const name = machine || "This computer";
     if (seen.has(name)) continue;
-    out.push(`${name}: ${String(error).replace(/^Error: /, "")}. Its sessions aren't included.`);
+    out.push({ text: `${name}: ${String(error).replace(/^Error: /, "")}. Its sessions aren't included.`, reconnect: null });
   }
   return out;
 }

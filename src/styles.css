@@ -431,3 +431,8 @@ kbd { display: inline-block; min-width: 18px; padding: 0 4px; margin-right: 2px;
 .sidebar.hidden { width: 0; border-right: 0; }
 .sidebar-show { position: fixed; top: 13px; left: 78px; z-index: 40; }
 .app.no-sidebar .chat-head { padding-left: 116px; }
+
+.reconnect { display: inline-flex; gap: 8px; align-items: baseline; flex-wrap: wrap; }
+.reconnect .link { font-weight: 600; }
+.reconnect-note { color: var(--done); }
+.reconnect-note.failed { color: var(--blocked); }

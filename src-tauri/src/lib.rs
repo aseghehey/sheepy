@@ -828,6 +828,69 @@ async fn new_session(
     Ok(address)
 }
 
+/// Reconnects a machine herdr-core marked as needing a login, once the
+/// person's credentials work again. `herdr-core machine login` wants a
+/// terminal (it can ask for a password or code), so it runs under `script`,
+/// which gives it one; with working keys it asks nothing and connects. If
+/// it still wants something typed, that's said, and the person runs it in a
+/// terminal.
+#[tauri::command]
+async fn machine_login(machine: String) -> Result<String, String> {
+    if !valid_machine_name(&machine) {
+        return Err("not a machine name".into());
+    }
+    let bin = hc::bin();
+    let run = tokio::process::Command::new("script")
+        .args(["-q", "/dev/null"])
+        .arg(&bin)
+        .args(["machine", "login", &machine])
+        .stdin(std::process::Stdio::null())
+        .output();
+    let out = tokio::time::timeout(std::time::Duration::from_secs(45), run)
+        .await
+        .map_err(|_| format!("{machine} is still asking for a login: run `herdr-core machine login {machine}` in a terminal"))?
+        .map_err(|e| format!("couldn't run herdr-core: {e}"))?;
+    let text = String::from_utf8_lossy(&out.stdout).replace('\r', "");
+    let answer = login_answer(&text, &machine);
+    log::info!(
+        "reconnecting {machine}: {}",
+        answer.as_ref().map_or_else(|e| e.as_str(), |o| o.as_str())
+    );
+    answer
+}
+
+/// A machine's name as herdr-core takes it: letters, digits, `.`, `-`, `_`.
+fn valid_machine_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 100
+        && !name.starts_with('-')
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || ".-_".contains(c))
+}
+
+/// What `herdr-core machine login` printed: connected, or why not.
+fn login_answer(text: &str, machine: &str) -> Result<String, String> {
+    if let Some(line) = text.lines().rev().find(|l| l.contains("logged in to")) {
+        if line.trim_end().ends_with("connected") {
+            return Ok(format!("{machine} is connected again"));
+        }
+        return Err(line.trim().to_string());
+    }
+    let error = text.lines().rev().find_map(|l| {
+        let v: Value = serde_json::from_str(l.trim()).ok()?;
+        v.pointer("/error/message")
+            .and_then(Value::as_str)
+            .map(String::from)
+    });
+    Err(match error {
+        Some(e) => format!("{machine}: {e}"),
+        None => format!(
+            "{machine} didn't reconnect: run `herdr-core machine login {machine}` in a terminal"
+        ),
+    })
+}
+
 /// What new_session answers when the folder isn't there yet (then the path):
 /// the window offers to create it.
 const MISSING_FOLDER: &str = "missing-folder:";
@@ -1079,6 +1142,7 @@ pub fn run() {
             unfollow,
             machines,
             machine_add,
+            machine_login,
             models,
             list_dirs,
             save_snapshot,
@@ -1101,6 +1165,40 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn machine_names_herdr_core_takes() {
+        assert!(valid_machine_name("devdesk"));
+        assert!(valid_machine_name("build-box_2.lan"));
+        assert!(!valid_machine_name(""));
+        assert!(!valid_machine_name("--help"));
+        assert!(!valid_machine_name("a b"));
+        assert!(!valid_machine_name("x;rm"));
+    }
+
+    #[test]
+    fn login_answers_read() {
+        assert_eq!(
+            login_answer("noise\nlogged in to devdesk: connected\n", "devdesk").unwrap(),
+            "devdesk is connected again"
+        );
+        assert!(
+            login_answer("logged in to devdesk: needs_login\n", "devdesk")
+                .unwrap_err()
+                .contains("needs_login")
+        );
+        let e = login_answer(
+            r#"{"error":{"kind":"usage","message":"logging in needs a terminal"}}"#,
+            "devdesk",
+        )
+        .unwrap_err();
+        assert_eq!(e, "devdesk: logging in needs a terminal");
+        assert!(
+            login_answer("", "devdesk")
+                .unwrap_err()
+                .contains("herdr-core machine login devdesk")
+        );
+    }
 
     #[test]
     fn git_servers_are_not_hosts_to_work_on() {

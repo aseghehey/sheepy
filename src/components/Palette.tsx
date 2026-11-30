@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { Reconnect } from "./Reconnect";
 import { core, type Terminal } from "../lib/core";
 import { mergeResults, sessionLabel, snippetParts, archivedMatching, ago, terminalOfLive, searchNotes } from "../lib/palette.js";
 import type { Target } from "./Sidebar";
@@ -125,7 +126,9 @@ export function Palette({ open, tab: initialTab = "search", onClose, machines, k
           placeholder={tab === "search" ? "Search what was said in every session (words, \"a phrase\", -not, in:folder, after:7d)" : "Filter by name, folder, or what was said"}
           onChange={(e) => setQ(e.target.value)} />
         {error && <div className="banner">{error}</div>}
-        {searchNotes(known, failed).map((n) => <div key={n} className="banner info">{n}</div>)}
+        {searchNotes(known, failed).map((n: any) => (
+          <div key={n.text} className="banner info">{n.text}{n.reconnect && <> <Reconnect machine={n.reconnect} /></>}</div>
+        ))}
         <div className="palette-list">
           {tab === "search" && !q.trim() && <div className="hint">Type to search what was said in every session, on every machine.</div>}
           {tab === "search" && q.trim() && !busy && !results.length && <div className="hint">Nothing found.</div>}

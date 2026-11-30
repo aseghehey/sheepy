@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { Reconnect } from "./Reconnect";
 import { NewSessionPalette } from "./NewSessionPalette";
 import { ErrorBoundary } from "./ErrorBoundary";
 import { core, machineOf } from "../lib/core";
@@ -245,7 +246,11 @@ export function Sidebar({ hosts, target, logs, onSelect, onRegroup, modelOf, onC
       </div>
       {error && <div className="banner">herdr-core: {error}</div>}
       {moveError && <div className="banner">{moveError}</div>}
-      {down.map((m) => <div key={m.name} className="banner">{m.name} is {m.state}</div>)}
+      {down.map((m) => (
+        <div key={m.name} className="banner">
+          {m.state === "needs_login" ? <>{m.name} needs a login. Refresh your credentials, then <Reconnect machine={m.name} onConnected={() => core.refreshNow().catch(() => {})} /></> : <>{m.name} is {m.state}</>}
+        </div>
+      ))}
       {starting && (
         <ErrorBoundary label="new session form">
         <NewSessionPalette hosts={choices} initial={starting} folders={folders}

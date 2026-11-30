@@ -53,3 +53,38 @@ describe("searching sessions", () => {
     await waitFor(() => expect(screen.queryByText(/vps: lost the line/)).toBeNull());
   });
 });
+
+describe("reconnecting a machine that needs a login", () => {
+  it("reconnects from the search note and says so", async () => {
+    serve({ "": () => ({ sessions: [], total: 0 }) });
+    handlers.machine_login = ({ machine }: any) => `${machine} is connected again`;
+    render(<Palette open tab="archived" onClose={() => {}} machines={[null]}
+      known={[{ name: "devdesk", state: "needs_login" }]} terminals={[]} onOpen={() => {}} />);
+    fireEvent.click(await screen.findByText("Reconnect"));
+    expect(await screen.findByText("devdesk is connected again")).toBeTruthy();
+  });
+
+  it("says what's still needed when it can't", async () => {
+    serve({ "": () => ({ sessions: [], total: 0 }) });
+    handlers.machine_login = () => { throw "devdesk is still asking for a login: run `herdr-core machine login devdesk` in a terminal"; };
+    render(<Palette open tab="archived" onClose={() => {}} machines={[null]}
+      known={[{ name: "devdesk", state: "needs_login" }]} terminals={[]} onOpen={() => {}} />);
+    fireEvent.click(await screen.findByText("Reconnect"));
+    expect(await screen.findByText(/still asking for a login/)).toBeTruthy();
+  });
+
+  it("is offered in the sidebar too, only for a machine that needs a login", async () => {
+    const { default: App } = await import("../src/App");
+    handlers.terminals = () => ({ terminals: [] });
+    handlers.machines = () => ({ machines: [{ name: "devdesk", state: "needs_login" }, { name: "vps", state: "unreachable" }] });
+    handlers.ssh_hosts = () => [];
+    handlers.models = () => [];
+    handlers.machine_login = () => "devdesk is connected again";
+    render(<App />);
+    expect(await screen.findByText(/devdesk needs a login/)).toBeTruthy();
+    expect(screen.getByText("vps is unreachable")).toBeTruthy();
+    expect(screen.getAllByText("Reconnect").length).toBe(1);
+    fireEvent.click(screen.getByText("Reconnect"));
+    expect(await screen.findByText("devdesk is connected again")).toBeTruthy();
+  });
+});

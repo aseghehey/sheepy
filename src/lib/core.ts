@@ -50,6 +50,7 @@ export const core = {
   follow: (id: string, machine: string | null, file: string, plain = false) => invoke<void>("follow", { id, machine, file, plain }),
   unfollow: (id: string) => invoke<void>("unfollow", { id }),
   machines: () => invoke<{ machines: Machine[] }>("machines"),
+  machineLogin: (machine: string) => invoke<string>("machine_login", { machine }),
   machineAdd: (target: string, name?: string) => invoke<unknown>("machine_add", { target, name: name ?? null }),
   resume: (machine: string | null, project: string, session: string, title?: string) =>
     invoke<string>("resume", { machine, project, session, title: title ?? null }),
