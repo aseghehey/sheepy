@@ -105,7 +105,7 @@ export default function App() {
           <button className="link" onClick={() => setNewer(false)}>Later</button>
         </div>
       )}
-      <Palette open={search !== null} tab={search ?? "search"} onClose={() => setSearch(null)} machines={reachable} terminals={facts?.terminals ?? []} onOpen={setTarget} />
+      <Palette open={search !== null} tab={search ?? "search"} onClose={() => setSearch(null)} machines={reachable} known={machines} terminals={facts?.terminals ?? []} onOpen={setTarget} />
       <CommandPalette open={commands} onClose={() => setCommands(false)} hosts={list} view={view} setView={setView}
         onOpen={setTarget} onSearch={(tab) => { setCommands(false); setSearch(tab); }} />
       <ErrorBoundary label="sidebar">

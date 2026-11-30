@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { core, type Terminal } from "../lib/core";
-import { mergeResults, sessionLabel, snippetParts, archivedMatching, ago, terminalOfLive } from "../lib/palette.js";
+import { mergeResults, sessionLabel, snippetParts, archivedMatching, ago, terminalOfLive, searchNotes } from "../lib/palette.js";
 import type { Target } from "./Sidebar";
 
 type Tab = "search" | "archived";
@@ -10,8 +10,9 @@ type Tab = "search" | "archived";
  * or browse recent sessions that aren't running: resume one, or rename it.
  * Opening a running one goes to its conversation.
  */
-export function Palette({ open, tab: initialTab = "search", onClose, machines, terminals, onOpen }: {
+export function Palette({ open, tab: initialTab = "search", onClose, machines, known = [], terminals, onOpen }: {
   open: boolean; tab?: Tab; onClose: () => void; machines: (string | null)[]; terminals: Terminal[];
+  known?: { name: string; state: string }[];
   onOpen: (t: Target) => void;
 }) {
   const [tab, setTab] = useState<Tab>(initialTab);
@@ -29,11 +30,24 @@ export function Palette({ open, tab: initialTab = "search", onClose, machines, t
   useEffect(() => { if (open) setTimeout(() => box.current?.select(), 0); }, [open, tab]);
   useEffect(() => { localStorage.setItem("palette.sort", sort); }, [sort]);
 
+  // Machines whose answer failed (by name, "" for this computer): said, not
+  // left out silently.
+  const [failed, setFailed] = useState<Record<string, string>>({});
+  const fail = (m: string | null, e: unknown) => setFailed((f) => ({ ...f, [m ?? ""]: String(e) }));
+  const ok = (m: string | null) => setFailed((f) => {
+    if (!((m ?? "") in f)) return f;
+    const rest = { ...f };
+    delete rest[m ?? ""];
+    return rest;
+  });
+
   // Every machine's sessions, for names and Archived (once per opening).
   useEffect(() => {
     if (!open) return;
-    Promise.all(machines.map(async (m) => ({ machine: m, answer: await core.search(m, ["sessions", "--update", "--limit", "500"]).catch(() => null) })))
-      .then(setLists);
+    Promise.all(machines.map(async (m) => {
+      try { const answer = await core.search(m, ["sessions", "--update", "--limit", "500"]); ok(m); return { machine: m, answer }; }
+      catch (e) { fail(m, e); return { machine: m, answer: null }; }
+    })).then(setLists);
   }, [open, machines.join(",")]);
 
   // Searching, a quarter second after typing stops; only the latest answer counts.
@@ -48,7 +62,9 @@ export function Palette({ open, tab: initialTab = "search", onClose, machines, t
       const order = sort === "recent" ? ["--recent"] : [];
       const answers = await Promise.all(machines.map(async (m) => ({
         machine: m,
-        answer: await core.search(m, ["query", "--json", "--sessions", tab === "archived" ? "60" : "15", "--hits", "3", ...order, query]).catch((e) => { setError(String(e)); return null; }),
+        answer: await core.search(m, ["query", "--json", "--sessions", tab === "archived" ? "60" : "15", "--hits", "3", ...order, query])
+          .then((a) => { ok(m); return a; })
+          .catch((e) => { fail(m, e); return null; }),
       })));
       if (id !== run.current) return;
       setResults(mergeResults(answers, sort));
@@ -109,6 +125,7 @@ export function Palette({ open, tab: initialTab = "search", onClose, machines, t
           placeholder={tab === "search" ? "Search what was said in every session (words, \"a phrase\", -not, in:folder, after:7d)" : "Filter by name, folder, or what was said"}
           onChange={(e) => setQ(e.target.value)} />
         {error && <div className="banner">{error}</div>}
+        {searchNotes(known, failed).map((n) => <div key={n} className="banner info">{n}</div>)}
         <div className="palette-list">
           {tab === "search" && !q.trim() && <div className="hint">Type to search what was said in every session, on every machine.</div>}
           {tab === "search" && q.trim() && !busy && !results.length && <div className="hint">Nothing found.</div>}
