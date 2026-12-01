@@ -56,7 +56,7 @@ for it. Downloading the zip from the releases page by hand, run
   model and effort, and for Claude Code changes them (`/model`, `/effort`).
 - **Sub-agents** fold under their session to the running ones; unfold for
   the newest, or all.
-- **Elsewhere**: Claude Code and Codex sessions running outside Sheepy (a
+- **Sessions outside Sheepy**: Claude Code and Codex sessions running outside Sheepy (a
   terminal app, an editor, tmux) are listed under their host. Read one, or
   *Continue in Sheepy*: it ends there and resumes here, same conversation.
 - **Search** (⌘⇧F): what was said in every session on every machine, and
