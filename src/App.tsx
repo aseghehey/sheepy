@@ -8,7 +8,6 @@ import { Palette } from "./components/Palette";
 import { CommandPalette } from "./components/CommandPalette";
 import { useView } from "./components/ViewMenu";
 import { useModels } from "./components/ModelMenu";
-import { modelLabel } from "./lib/models.js";
 import { isUnread, markRead, markUnread, noticeNew, parseSeen } from "./lib/unread.js";
 import { elsewhere } from "./lib/elsewhere.js";
 import type { Machine } from "./lib/core";
@@ -163,7 +162,6 @@ export default function App() {
         logs={logs}
         onSelect={setTarget}
         onRegroup={regroup}
-        modelOf={(address) => modelLabel(models.shown(address))}
         unread={(t) => isUnread(t, seen)}
         elsewhere={outside}
         onMarkRead={(addresses) => setSeen((s) => markRead(s, addresses))}

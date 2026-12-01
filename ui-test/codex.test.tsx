@@ -32,7 +32,7 @@ describe("Codex sessions", () => {
     render(<App />);
     const side = within(document.querySelector("aside.sidebar") as HTMLElement);
     expect(await side.findByText("api")).toBeTruthy();
-    await waitFor(() => expect(side.getByText("GPT-5.6 Sol · high")).toBeTruthy());
+    expect(side.queryByText("GPT-5.6 Sol · high")).toBeNull();
     fireEvent.click(side.getByText("api"));
     await waitFor(() => expect(callsOf("follow").length).toBe(1));
     expect(callsOf("follow")[0]).toMatchObject({ file: LOG, plain: true });
@@ -44,7 +44,7 @@ describe("Codex sessions", () => {
     // Codex has no sub-agents or /rename here; its model is shown, not changed.
     expect(callsOf("subagents")).toEqual([]);
     expect(document.querySelector(".chat-title.editable")).toBeNull();
-    expect(document.querySelector(".model-chip.static")?.textContent).toBe("GPT-5.6 Sol · high");
+    await waitFor(() => expect(document.querySelector(".model-chip.static")?.textContent).toBe("GPT-5.6 Sol · high"));
   });
 
   it("start from the palette with one of Codex's own models and efforts", async () => {

@@ -74,3 +74,19 @@ describe("read and unread sessions", () => {
     await waitFor(() => expect(document.querySelectorAll("button.row.unread").length).toBe(0));
   });
 });
+
+describe("the read/unread button", () => {
+  it("is an opened envelope to mark read, a closed one to mark unread", async () => {
+    localStorage.setItem("seen", JSON.stringify({ t1: { at: 1 } }));
+    serve([term("t1", "Fix checkout", "done", 5000), term("t2", "Router work", "idle", 5000)]);
+    render(<App />);
+    await screen.findByText("Fix checkout");
+    const read = within(row("Fix checkout")).getByLabelText("Mark as read");
+    expect(read.querySelector("svg path")).toBeTruthy();
+    expect(read.querySelector("svg rect")).toBeNull();
+    const unread = within(row("Router work")).getByLabelText("Mark as unread");
+    expect(unread.querySelector("svg rect")).toBeTruthy();
+    // No model or effort on the rows.
+    expect(row("Fix checkout").querySelector(".row-model")).toBeNull();
+  });
+});

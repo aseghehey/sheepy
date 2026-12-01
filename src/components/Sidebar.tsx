@@ -88,10 +88,9 @@ function SubAgents({ session, file, target, onSelect }: { session: Session; file
 
 interface Host { id: string; name: string; machine: string | null; status: string; groups: Win[] }
 
-export function Sidebar({ hosts, target, logs, onSelect, onRegroup, modelOf, unread = () => false, onMarkRead, onMarkUnread, onClosed, error, machines, hidden = false, onHide, width = 280, onResize, elsewhere = {} }: {
+export function Sidebar({ hosts, target, logs, onSelect, onRegroup, unread = () => false, onMarkRead, onMarkUnread, onClosed, error, machines, hidden = false, onHide, width = 280, onResize, elsewhere = {} }: {
   hosts: Host[]; target: Target | null; logs: Record<string, string>; onSelect: (t: Target) => void;
   onRegroup: (addresses: string[], group: string) => Promise<void>;
-  modelOf: (address: string) => string | null;
   hidden?: boolean; onHide?: () => void; width?: number; onResize?: (px: number) => void;
   elsewhere?: Record<string, any[]>;
   unread?: (t: any) => boolean; onMarkRead?: (addresses: string[]) => void; onMarkUnread?: (address: string) => void;
@@ -234,12 +233,21 @@ export function Sidebar({ hosts, target, logs, onSelect, onRegroup, modelOf, unr
                 onClick={() => onSelect({ kind: "session", address: s.address, title: s.title })}>
                 <StatusDot status={s.status} />
                 <span className="label">{isClosing ? `Closing ${s.title}…` : s.title}</span>
-                {!isClosing && modelOf(s.address) && <span className="row-model" title="Model · effort">{modelOf(s.address)}</span>}
                 {isNew && <span className="unread-dot" aria-label="Unread" />}
                 {!isClosing && (onMarkRead || onMarkUnread) && (
                   <span className="row-x row-mark" title={isNew ? "Mark as read" : "Mark as unread"} aria-label={isNew ? "Mark as read" : "Mark as unread"}
                     {...pressable(() => { if (isNew) onMarkRead?.([s.address]); else onMarkUnread?.(s.address); })}>
-                    <svg width="10" height="10" viewBox="0 0 10 10"><circle cx="5" cy="5" r={isNew ? 3.2 : 3} fill={isNew ? "none" : "currentColor"} stroke="currentColor" strokeWidth="1.4" /></svg>
+                    {isNew ? (
+                      // Mark as read: an opened envelope.
+                      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                        <path d="M3 10.5 12 4l9 6.5V19a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 19z" /><path d="m3 10.5 9 6 9-6" />
+                      </svg>
+                    ) : (
+                      // Mark as unread: a closed envelope.
+                      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                        <rect x="3" y="5.5" width="18" height="13" rx="1.5" /><path d="m3.5 6.5 8.5 6.5 8.5-6.5" />
+                      </svg>
+                    )}
                   </span>
                 )}
                 <span className="row-x" title="Close this session…" aria-label={`Close ${s.title}`}

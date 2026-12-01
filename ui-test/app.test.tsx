@@ -30,7 +30,11 @@ describe("the window", () => {
     expect(screen.getByText("Router work")).toBeTruthy();
     expect(screen.getByText("Shop")).toBeTruthy();
     expect(screen.getByText("devdesk")).toBeTruthy();
-    await waitFor(() => expect(screen.getAllByText("Opus 5.5 · high").length).toBe(2));
+    // Model and effort aren't in the sidebar; the conversation's header has them.
+    await waitFor(() => expect(callsOf("models").length).toBeGreaterThan(0));
+    expect(screen.queryByText("Opus 5.5 · high")).toBeNull();
+    fireEvent.click(screen.getByText("Fix checkout"));
+    expect(await screen.findByText("Opus 5.5 · high")).toBeTruthy();
   });
 
   it("still draws when a session has only just started (no status yet)", async () => {
