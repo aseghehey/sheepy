@@ -45,7 +45,7 @@ export function statusOf(t) {
 
 /** What the agent says it's doing now, if anything. */
 export function activityOf(t) {
-  return typeof t?.status === "object" ? (t.status.msg ?? null) : null;
+  return typeof t?.status === "object" ? (t.status?.msg ?? null) : null;
 }
 
 /** A session's name: its terminal's title (Claude Code sets it from the session's name), else its folder's last part. */
@@ -75,8 +75,8 @@ export function windows(terminals) {
   const groups = new Map();
   for (const t of terminals ?? []) {
     const agent = agentOf(t);
-    // Claude Code for now (Codex and Kiro come later).
-    if (agent !== "claude") continue;
+    // Claude Code and Codex (Kiro comes later).
+    if (agent !== "claude" && agent !== "codex") continue;
     const w = whereOf(t);
     const machine = t.address.includes("/") ? t.address.split("/")[0] : null;
     const own = cleanGroup(t.labels?.[GROUP_LABEL]);
@@ -172,4 +172,46 @@ export function moveGroup(ids, id, before) {
   const at = before == null ? rest.length : rest.indexOf(before);
   rest.splice(at < 0 ? rest.length : at, 0, id);
   return rest;
+}
+
+// Moves the person just made (address → group), shown at once, before
+// herdr-core's next picture has them: the terminals with those groups.
+export function withMoves(terminals, moves) {
+  const list = terminals ?? [];
+  if (!moves || !Object.keys(moves).length) return list;
+  return list.map((t) => (t.address in moves ? { ...t, labels: { ...t.labels, [GROUP_LABEL]: moves[t.address] } } : t));
+}
+
+// The moves herdr-core's picture doesn't show yet (the rest are done).
+export function pendingMoves(terminals, moves) {
+  const out = {};
+  for (const [address, group] of Object.entries(moves ?? {})) {
+    const t = (terminals ?? []).find((x) => x.address === address);
+    if (t && cleanGroup(t.labels?.[GROUP_LABEL]) !== cleanGroup(group)) out[address] = group;
+  }
+  return out;
+}
+
+/**
+ * Which of a session's sub-agents to list (`rows` as subagentRow gives them,
+ * running first, then newest). Collapsed: only those still running, and the
+ * one open now. Expanded: the newest `limit`, or every one with `all`.
+ * { shown, running, total, more }: `more` is how many expanding or "all"
+ * would add.
+ * @param {any[] | null | undefined} rows
+ * @param {{ open?: boolean, all?: boolean, current?: string | null, limit?: number }} [opts]
+ * @returns {{ shown: any[], running: number, total: number, more: number }}
+ */
+export function visibleSubagents(rows, { open = false, all = false, current = null, limit = 8 } = {}) {
+  const list = rows ?? [];
+  const running = list.filter((r) => !r.finished).length;
+  let shown;
+  if (!open) shown = list.filter((r) => !r.finished || r.id === current);
+  else if (all) shown = list;
+  else {
+    shown = list.slice(0, limit);
+    const cur = list.find((r) => r.id === current);
+    if (cur && !shown.includes(cur)) shown = [...shown, cur];
+  }
+  return { shown, running, total: list.length, more: list.length - shown.length };
 }

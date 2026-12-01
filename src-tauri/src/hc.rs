@@ -57,10 +57,7 @@ pub async fn exec(on: Option<&str>, argv: &[String], timeout: u64) -> Result<Out
     match on {
         None => {
             let (prog, rest) = argv.split_first().ok_or("nothing to run")?;
-            let child = Command::new(prog)
-                .args(rest)
-                .stdin(Stdio::null())
-                .output();
+            let child = Command::new(prog).args(rest).stdin(Stdio::null()).output();
             let out = tokio::time::timeout(std::time::Duration::from_secs(timeout), child)
                 .await
                 .map_err(|_| format!("{prog} took longer than {timeout}s"))?
@@ -73,7 +70,15 @@ pub async fn exec(on: Option<&str>, argv: &[String], timeout: u64) -> Result<Out
         }
         Some(machine) => {
             let t = timeout.to_string();
-            let mut args = vec!["exec", "--json", "--on", machine, "--timeout", t.as_str(), "--"];
+            let mut args = vec![
+                "exec",
+                "--json",
+                "--on",
+                machine,
+                "--timeout",
+                t.as_str(),
+                "--",
+            ];
             args.extend(argv.iter().map(String::as_str));
             let out = run(&args).await?;
             if !out.ok() && out.stdout.trim().is_empty() {
@@ -100,9 +105,51 @@ pub async fn exec(on: Option<&str>, argv: &[String], timeout: u64) -> Result<Out
     }
 }
 
+/// Runs `argv` on `machine` with `input` fed to its stdin (herdr-core
+/// exec -i), at most `timeout` seconds; its exit code.
+pub async fn exec_with_input(
+    machine: &str,
+    argv: &[&str],
+    input: &[u8],
+    timeout: u64,
+) -> Result<i32, String> {
+    use tokio::io::AsyncWriteExt;
+    let t = timeout.to_string();
+    let mut args = vec!["exec", "-i", "--on", machine, "--timeout", t.as_str(), "--"];
+    args.extend(argv);
+    let mut child = Command::new(bin())
+        .args(&args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("can't run herdr-core: {e}"))?;
+    let mut stdin = child.stdin.take().ok_or("no stdin")?;
+    stdin.write_all(input).await.map_err(|e| e.to_string())?;
+    drop(stdin);
+    let out = tokio::time::timeout(
+        std::time::Duration::from_secs(timeout + 10),
+        child.wait_with_output(),
+    )
+    .await
+    .map_err(|_| format!("took longer than {timeout}s on {machine}"))?
+    .map_err(|e| e.to_string())?;
+    Ok(out.status.code().unwrap_or(-1))
+}
+
 /// `sh -c script` with `args` as $1.., on `on`.
-pub async fn sh(on: Option<&str>, script: &str, args: &[&str], timeout: u64) -> Result<Out, String> {
-    let mut argv = vec!["sh".to_string(), "-c".to_string(), script.to_string(), "sh".to_string()];
+pub async fn sh(
+    on: Option<&str>,
+    script: &str,
+    args: &[&str],
+    timeout: u64,
+) -> Result<Out, String> {
+    let mut argv = vec![
+        "sh".to_string(),
+        "-c".to_string(),
+        script.to_string(),
+        "sh".to_string(),
+    ];
     argv.extend(args.iter().map(|s| s.to_string()));
     exec(on, &argv, timeout).await
 }
@@ -119,7 +166,9 @@ mod tests {
 
     #[tokio::test]
     async fn local_exec_runs_directly() {
-        let out = sh(None, "echo \"$1\"; echo e >&2; exit 4", &["hi there"], 5).await.unwrap();
+        let out = sh(None, "echo \"$1\"; echo e >&2; exit 4", &["hi there"], 5)
+            .await
+            .unwrap();
         assert_eq!(out.code, 4);
         assert_eq!(out.stdout, "hi there\n");
         assert_eq!(out.stderr, "e\n");

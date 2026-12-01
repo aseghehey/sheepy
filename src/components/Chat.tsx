@@ -2,10 +2,11 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Virtuoso, type VirtuosoHandle } from "react-virtuoso";
 import { core, machineOf, type Terminal, type SubAgent } from "../lib/core";
 import { Transcript } from "../lib/parse.js";
-import { statusOf, activityOf, subagentRow } from "../lib/sessions.js";
-import { Markdown } from "./Markdown";
+import { statusOf, activityOf, subagentRow, agentOf } from "../lib/sessions.js";
+import { Markdown, copyToClipboard } from "./Markdown";
 import { Composer } from "./Composer";
 import { QuestionCard } from "./QuestionCard";
+import { ModelMenu, type Shown } from "./ModelMenu";
 import { StatusDot, type Target } from "./Sidebar";
 import { ViewMenu, type View } from "./ViewMenu";
 import { Confirm, type ConfirmRequest } from "./Confirm";
@@ -13,11 +14,12 @@ import { viewStyle } from "../lib/view.js";
 import { QuoteLayer, AnnotationTray, useAnnotations } from "./Annotations";
 import { findEntries, queryWords, step } from "../lib/findin.js";
 import { markWords } from "../lib/find.js";
+import { queuedView, stillPending } from "../lib/queue.js";
 
 type Entry = any;
 
 /** Follows a log: its transcript, re-read when the log is rewritten. */
-function useTranscript(id: string, machine: string | null, file: string | null, sidechain: boolean) {
+function useTranscript(id: string, machine: string | null, file: string | null, sidechain: boolean, kind: "claude" | "codex" = "claude") {
   const t = useRef<any>(null);
   // Every line read so far, oldest first: rebuilding the transcript with
   // earlier history in front needs them.
@@ -27,24 +29,26 @@ function useTranscript(id: string, machine: string | null, file: string | null, 
   const fromRef = useRef(0);
   useEffect(() => {
     if (!file) return;
-    t.current = new Transcript("claude", { sidechain });
+    t.current = new Transcript(kind, { sidechain });
     raw.current = [];
     setState({ loading: true, error: null, truncated: false, from: 0, earlier: false });
     let alive = true;
     const off = core.onLog((e) => {
       if (!alive || e.id !== id) return;
       if (e.error) return setState((s) => ({ ...s, loading: false, error: String(e.error) }));
-      if (e.reset || e.first) { t.current = new Transcript("claude", { sidechain }); raw.current = []; }
+      if (e.reset || e.first) { t.current = new Transcript(kind, { sidechain }); raw.current = []; }
       for (const l of e.lines ?? []) { t.current.feed(l.line, l.at); raw.current.push(l); }
       if (e.first) { fromRef.current = e.from ?? 0; setState({ loading: false, error: null, truncated: Boolean(e.truncated), from: e.from ?? 0, earlier: false }); }
       else setState((s) => (s.error ? { ...s, error: null } : s));
       setVersion((v) => v + 1);
     });
-    core.follow(id, machine, file, sidechain).catch((err) => setState((s) => ({ ...s, loading: false, error: String(err) })));
+    // A sub-agent's log, and Codex's, are read as they are (encontra's pages
+    // are made for a Claude Code session's own log).
+    core.follow(id, machine, file, sidechain || kind === "codex").catch((err) => setState((s) => ({ ...s, loading: false, error: String(err) })));
     return () => { alive = false; off.then((u) => u()); core.unfollow(id); };
-  }, [id, machine, file, sidechain]);
+  }, [id, machine, file, sidechain, kind]);
 
-  // Earlier history, page by page (each within herdr-search's output budget),
+  // Earlier history, page by page (each within encontra's output budget),
   // back to `target` (a log offset) or about 2 MB further. At most 40 pages.
   const loadEarlier = async (target?: number) => {
     if (!file || sidechain || fromRef.current <= 0) return;
@@ -60,7 +64,7 @@ function useTranscript(id: string, machine: string | null, file: string | null, 
         to = p.from;
       }
       raw.current = [...got, ...raw.current];
-      const tr: any = new Transcript("claude", { sidechain });
+      const tr: any = new Transcript(kind, { sidechain });
       for (const l of raw.current) tr.feed(l.line, l.at);
       t.current = tr;
       fromRef.current = to;
@@ -100,6 +104,19 @@ function ToolGroup({ items, subagents, onOpenSubagent }: { items: any[]; subagen
   );
 }
 
+/** Copies a whole message (its text as written, Markdown included). */
+function CopyMessage({ text, side }: { text: string; side: "mine" | "theirs" }) {
+  const [copied, setCopied] = useState(false);
+  return (
+    <div className={`msg-actions ${side}`}>
+      <button className={copied ? "done" : ""} title="Copy this message"
+        onClick={async () => { await copyToClipboard(text); setCopied(true); setTimeout(() => setCopied(false), 1500); }}>
+        {copied ? "Copied" : "Copy"}
+      </button>
+    </div>
+  );
+}
+
 function EntryView({ e, subagents, onOpenSubagent, words }: { e: Entry; subagents: SubAgent[]; onOpenSubagent: (s: SubAgent) => void; words?: string[] }) {
   const mark = (t: string) => (words?.length ? markWords(t, words) : t);
   switch (e.kind) {
@@ -110,10 +127,11 @@ function EntryView({ e, subagents, onOpenSubagent, words }: { e: Entry; subagent
             {e.text && (e.command ? <code>{e.text}</code> : <Markdown text={mark(e.text)} />)}
             {(e.images ?? []).map((im: any, i: number) => <img key={i} className="msg-img" src={`data:image/${im.ext ?? "png"};base64,${im.data}`} />)}
           </div>
+          {e.text && <CopyMessage text={e.text} side="mine" />}
         </div>
       );
     case "assistant":
-      return <div className="msg-row theirs"><Markdown text={mark(e.text)} /></div>;
+      return <div className="msg-row theirs"><Markdown text={mark(e.text)} /><CopyMessage text={e.text} side="theirs" /></div>;
     case "tools":
       return <ToolGroup items={e.items} subagents={subagents} onOpenSubagent={onOpenSubagent} />;
     case "note":
@@ -127,21 +145,24 @@ function EntryView({ e, subagents, onOpenSubagent, words }: { e: Entry; subagent
   }
 }
 
-export function Chat({ target, terminal, onLog, onOpenSubagent, view, setView }: {
+export function Chat({ target, terminal, onLog, onOpenSubagent, view, setView, model, onModelChanged }: {
   target: Target; terminal: Terminal | null;
+  model: Shown; onModelChanged: (c: { model?: string; effort?: string }) => void;
   onLog: (address: string, file: string) => void; onOpenSubagent: (t: Target) => void;
   view: View; setView: (c: Partial<View>) => void;
 }) {
-  const machine = machineOf(target.address);
+  // A session running outside Sheepy ("elsewhere"): read-only, from its log.
+  const ext = target.kind === "external" ? target : null;
+  const machine = ext ? ext.machine : machineOf(target.address);
   const isSub = target.kind === "subagent";
   const pid = terminal?.foreground?.pid ?? null;
 
   // A session's log: found from its Claude Code process (again if that changes).
-  const [file, setFile] = useState<string | null>(isSub ? target.file : null);
+  const [file, setFile] = useState<string | null>(isSub || ext ? (target as any).file : null);
   const [locateError, setLocateError] = useState<string | null>(null);
   const [waitingForLog, setWaitingForLog] = useState(false);
   useEffect(() => {
-    if (isSub) return setFile(target.file);
+    if (isSub || ext) return setFile((target as any).file);
     if (!pid) return;
     // Claude Code writes a session's log with its first message: until then
     // there's none to find, so look again every two seconds.
@@ -160,16 +181,19 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, view, setView }:
     return () => { alive = false; clearTimeout(timer); };
   }, [target.address, pid, isSub]);
 
-  const followId = isSub ? `sub:${target.address}:${target.id}` : `session:${target.address}`;
-  const { transcript, version, loading, error, truncated, from: loadedFrom, earlier, loadEarlier } = useTranscript(followId, machine, file, isSub);
+  const followId = isSub ? `sub:${target.address}:${target.id}` : ext ? `ext:${target.address}` : `session:${target.address}`;
+  // Which agent this is: Claude Code (sub-agents are Claude's) or Codex.
+  const agent: "claude" | "codex" = ext ? (ext.agent === "codex" ? "codex" : "claude") : !isSub && agentOf(terminal) === "codex" ? "codex" : "claude";
+  const agentName = agent === "codex" ? "Codex" : "Claude";
+  const { transcript, version, loading, error, truncated, from: loadedFrom, earlier, loadEarlier } = useTranscript(followId, machine, file, isSub, agent);
   const entries: Entry[] = useMemo(() => (transcript?.entries ?? []).slice(), [transcript, version]);
 
   // The session's sub-agents, to link each Task call to its own transcript.
   const [subagents, setSubagents] = useState<SubAgent[]>([]);
   useEffect(() => {
-    if (isSub || !file) return;
+    if (isSub || !file || agent !== "claude") return;
     core.subagents(machine, file).then(setSubagents).catch(() => {});
-  }, [file, isSub, machine, Math.floor(version / 20)]);
+  }, [file, isSub, machine, agent, Math.floor(version / 20)]);
   const openSub = useCallback((s: SubAgent) => {
     onOpenSubagent({ kind: "subagent", address: target.address, id: s.id, file: s.file, title: subagentRow(s).title, parentTitle: target.title });
   }, [target.address, target.title]);
@@ -234,6 +258,21 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, view, setView }:
     if (next >= 0) list.current?.scrollToIndex({ index: hits[next], align: "center", behavior: "smooth" });
   };
   const notes = useAnnotations(target.address);
+  // Messages sent while Claude works: queued (its own queue, as its log
+  // says, and what was sent from here) until they're in the conversation.
+  const [pending, setPending] = useState<{ id: string; text: string; at: number; working: boolean }[]>([]);
+  const busy = status === "working" || status === "blocked";
+  useEffect(() => { setPending((p) => { const keep = stillPending(p, transcript?.entries ?? [], Date.now(), busy); return keep.length === p.length ? p : keep; }); }, [version, busy]);
+  // Idle again: what's still shown goes once it's 15 s old.
+  useEffect(() => {
+    if (busy || !pending.length) return;
+    const t = setTimeout(() => setPending((p) => stillPending(p, transcript?.entries ?? [], Date.now(), false)), 16000);
+    return () => clearTimeout(t);
+  }, [busy, pending, transcript]);
+  // Continuing a session from elsewhere here.
+  const [confirmTake, setConfirmTake] = useState<ConfirmRequest | null>(null);
+  const [continuing, setContinuing] = useState(false);
+  const [takeError, setTakeError] = useState<string | null>(null);
   // Restarting the session: Claude Code again on this conversation.
   const [confirmRestart, setConfirmRestart] = useState<ConfirmRequest | null>(null);
   const [restarting, setRestarting] = useState(false);
@@ -292,15 +331,16 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, view, setView }:
             onBlur={() => setRenaming(false)}
             onKeyDown={(e) => { if (e.key === "Enter") rename(); else if (e.key === "Escape") setRenaming(false); }} />
         ) : (
-          <div className={`chat-title ${isSub ? "" : "editable"}`} title={isSub ? undefined : "Double-click to rename the session"}
-            onDoubleClick={() => { if (!isSub) { setNewName(title); setRenaming(true); } }}>{title}</div>
+          <div className={`chat-title ${isSub || ext || agent !== "claude" ? "" : "editable"}`} title={isSub || ext || agent !== "claude" ? undefined : "Double-click to rename the session"}
+            onDoubleClick={() => { if (!isSub && !ext && agent === "claude") { setNewName(title); setRenaming(true); } }}>{title}</div>
         )}
-        <div className="chat-sub" style={{ flex: 1 }}>{isSub ? "sub-agent" : [machine ?? "this computer", terminal?.foreground?.cwd?.replace(/^\/(local\/)?home\/[^/]+/, "~")].filter(Boolean).join(" · ")}</div>
+        <div className="chat-sub" style={{ flex: 1 }}>{isSub ? "sub-agent" : ext ? [ext.app ?? "Running elsewhere", machine ?? "this computer", ext.cwd.replace(/^\/(local\/)?home\/[^/]+/, "~")].filter(Boolean).join(" · ") : [machine ?? "this computer", terminal?.foreground?.cwd?.replace(/^\/(local\/)?home\/[^/]+/, "~")].filter(Boolean).join(" · ")}</div>
+        {!isSub && !ext && <ModelMenu address={target.address} status={status} shown={model} onChanged={onModelChanged} readOnly={agent !== "claude"} />}
         <button className={`head-btn ${finding ? "on" : ""}`} title="Find in this conversation (⌘F)" onClick={() => { setFinding(!finding); setTimeout(() => findBox.current?.focus(), 0); }}>
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round"><circle cx="11" cy="11" r="7" /><path d="m20 20-3.5-3.5" /></svg>
         </button>
-        {!isSub && file && (
-          <button className="head-btn" title="Restart this session (Claude Code again, same conversation)" disabled={restarting} onClick={askRestart}>
+        {!isSub && !ext && file && (
+          <button className="head-btn" title={`Restart this session (${agent === "codex" ? "Codex" : "Claude Code"} again, same conversation)`} disabled={restarting} onClick={askRestart}>
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round"><path d="M21 12a9 9 0 1 1-3-6.7L21 8" /><path d="M21 3v5h-5" /></svg>
           </button>
         )}
@@ -324,7 +364,7 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, view, setView }:
         </div>
       )}
       <div className="conversation" ref={conv}>
-        {!isSub && <QuoteLayer root={conv} onAdd={notes.add} />}
+        {!isSub && !ext && <QuoteLayer root={conv} onAdd={notes.add} />}
         {(locateError || error || renameError) && <div className="banner">{error ?? locateError ?? renameError}</div>}
         {loading && file && <div className="hint center">Loading…</div>}
         {!file && !isSub && (
@@ -332,7 +372,7 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, view, setView }:
             {waitingForLog || !pid ? (
               <>
                 <div className="new-chat-title">New conversation</div>
-                <div className="hint center">Send a message to start. It shows here as soon as Claude Code writes it.</div>
+                <div className="hint center">Send a message to start. It shows here as soon as {agent === "codex" ? "Codex" : "Claude Code"} writes it.</div>
               </>
             ) : <div className="hint center">Finding this session…</div>}
           </div>
@@ -353,7 +393,23 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, view, setView }:
                 <button className="link" disabled={earlier} onClick={() => loadEarlier()}>{earlier ? "Loading earlier messages…" : "Load earlier messages"}</button>
               </div>
             ) : <div style={{ height: 12 }} />),
-            Footer: () => <div style={{ height: 16 }} />,
+            Footer: () => (
+              <div className="queued-list">
+                {queuedView(pending, entries, transcript?.queue ?? [], busy).map((m: any) => (
+                  <div key={m.id} className="entry">
+                    <div className="msg-row mine">
+                      <div className={`bubble queued ${m.state}`}>
+                        <Markdown text={m.text} />
+                        <div className="queued-tag">
+                          {m.state === "queued" ? <>◷ Queued · sends when {agentName} is ready</> : <>Sending…</>}
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                ))}
+                <div style={{ height: 16 }} />
+              </div>
+            ),
           }}
           itemContent={(i, e) => (
             <div className={`entry ${hit >= 0 && hits[hit] === i ? "found" : ""}`}>
@@ -368,13 +424,38 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, view, setView }:
       </div>
       {!isSub && terminal && (
         <>
-          {status === "working" && <div className="activity"><span className="spinner" /> {activityOf(terminal) ?? "Working…"}</div>}
+          {status === "working" && <div className="activity" role="status" aria-live="polite"><span className="spinner" aria-hidden="true" /> {activityOf(terminal) ?? "Working…"}</div>}
           {status === "blocked" && <QuestionCard address={target.address} transcript={transcript} version={version} />}
           <AnnotationTray {...notes} />
-          <Composer address={target.address} working={status === "working"} blocked={status === "blocked"} annos={notes.annos} onSentAnnos={notes.clear} />
+          <Composer agentName={agentName} address={target.address} working={status === "working"} blocked={status === "blocked"} annos={notes.annos} onSentAnnos={notes.clear}
+            onSent={(text, busy) => {
+              setPending((p) => [...p, { id: `${Date.now()}`, text, at: Date.now(), working: busy }]);
+              setTimeout(() => list.current?.scrollTo({ top: Number.MAX_SAFE_INTEGER, behavior: "smooth" }), 50);
+            }} />
         </>
       )}
       {isSub && <div className="readonly">A sub-agent's conversation, read-only.</div>}
+      {ext && (
+        <div className="readonly elsewhere-bar">
+          <span>Running in {ext.app ?? "another app"}{machine ? ` on ${machine}` : ""}. Read-only here.</span>
+          <button className="primary" disabled={continuing} onClick={() => setConfirmTake({
+            title: `Continue “${title}” in Sheepy?`,
+            body: `Sheepy ends it in ${ext.app ?? "the app it runs in"} (anything unsent there is lost), then resumes the same conversation here, in ${ext.cwd || "its folder"}.`,
+            action: "Continue here",
+            run: async () => {
+              setContinuing(true);
+              setTakeError(null);
+              try {
+                const address = await core.takeOver(machine, ext.pid, ext.agent, ext.session, ext.cwd, title);
+                core.refreshNow().catch(() => {});
+                onOpenSubagent({ kind: "session", address, title });
+              } catch (e) { setTakeError(String(e)); } finally { setContinuing(false); }
+            },
+          })}>{continuing ? "Continuing…" : "Continue in Sheepy"}</button>
+          {takeError && <span className="banner">{takeError}</span>}
+          <Confirm request={confirmTake} onClose={() => setConfirmTake(null)} />
+        </div>
+      )}
     </div>
   );
 }

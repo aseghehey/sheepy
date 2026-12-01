@@ -1,12 +1,17 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { core, type Facts } from "./lib/core";
-import { hosts, mergeFacts } from "./lib/sessions.js";
+import { hosts, mergeFacts, withMoves, pendingMoves } from "./lib/sessions.js";
 import { Sidebar, type Target } from "./components/Sidebar";
 import { Chat } from "./components/Chat";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { Palette } from "./components/Palette";
 import { CommandPalette } from "./components/CommandPalette";
 import { useView } from "./components/ViewMenu";
+import { useModels } from "./components/ModelMenu";
+import { isUnread, markRead, markUnread, noticeNew, parseSeen } from "./lib/unread.js";
+import { elsewhere } from "./lib/elsewhere.js";
+import { setupNeeds } from "./lib/setup.js";
+import { Setup } from "./components/Setup";
 import type { Machine } from "./lib/core";
 
 export default function App() {
@@ -68,11 +73,109 @@ export default function App() {
   }, []);
   const reachable = useMemo(() => [null, ...machines.filter((m) => m.state === "connected").map((m) => m.name)], [machines]);
 
-  const list = useMemo(() => hosts(facts?.terminals ?? [], machines), [facts, machines]);
+  // Moving sessions to a group shows at once; herdr-core's next picture
+  // (asked for right away) confirms it, and a failed move goes back.
+  const [moves, setMoves] = useState<Record<string, string>>({});
+  useEffect(() => { setMoves((m) => (Object.keys(m).length ? (pendingMoves(facts?.terminals ?? [], m) as Record<string, string>) : m)); }, [facts]);
+  const regroup = async (addresses: string[], group: string) => {
+    setMoves((m) => ({ ...m, ...Object.fromEntries(addresses.map((a) => [a, group])) }));
+    try {
+      await Promise.all(addresses.map((a) => core.setGroup(a, group)));
+    } catch (e) {
+      setMoves((m) => Object.fromEntries(Object.entries(m).filter(([a]) => !addresses.includes(a))));
+      throw e;
+    } finally {
+      core.refreshNow().catch(() => {});
+    }
+  };
+  const list = useMemo(() => hosts(withMoves(facts?.terminals ?? [], moves), machines), [facts, moves, machines]);
+  // Each session's model and effort, from its log (and changes made here).
+  const models = useModels(facts?.terminals ?? []);
   const terminal = target ? (facts?.terminals ?? []).find((t) => t.address === target.address) ?? null : null;
 
+  // Setting up: the setup screen on its own when this Mac lacks herdr-core or
+  // any agent (or from ⌘K); encontra installed quietly where it's missing.
+  const [setup, setSetup] = useState<"checking" | "first" | "asked" | "hidden">("checking");
+  useEffect(() => {
+    core.setupStatus().then((s) => setSetup(setupNeeds(s).show ? "first" : "hidden")).catch(() => setSetup("hidden"));
+    const ask = () => setSetup("asked");
+    window.addEventListener("sheepy:setup", ask);
+    return () => window.removeEventListener("sheepy:setup", ask);
+  }, []);
+  const [notices, setNotices] = useState<{ id: string; text: string; failed: boolean }[]>([]);
+  const tried = useRef(new Set<string>());
+  useEffect(() => {
+    if (setup === "checking" || setup === "first") return;
+    for (const m of reachable) {
+      const key = m ?? "";
+      if (tried.current.has(key)) continue;
+      tried.current.add(key);
+      core.ensureEncontra(m)
+        .then((done) => {
+          if (!done) return;
+          setNotices((n) => [...n, { id: `e:${key}`, text: done, failed: false }]);
+          setTimeout(() => setNotices((n) => n.filter((x) => x.id !== `e:${key}`)), 6000);
+        })
+        .catch((e) => setNotices((n) => [...n, { id: `e:${key}`, text: String(e), failed: true }]));
+    }
+  }, [reachable.join(","), setup]);
+
+  // Sessions running outside Sheepy, on each machine it reaches: asked
+  // every 30 s, Sheepy's own left out.
+  const [found, setFound] = useState<Record<string, any[]>>({});
+  useEffect(() => {
+    let alive = true;
+    const look = () => reachable.forEach((m) => core.discover(m)
+      .then((a) => {
+        // Only a list counts: anything else is nothing found, not a crash.
+        const list = Array.isArray(a?.sessions) ? a.sessions : [];
+        if (alive) setFound((f) => ({ ...f, [m ?? ""]: list }));
+      })
+      .catch(() => {}));
+    look();
+    const t = setInterval(look, 30000);
+    return () => { alive = false; clearInterval(t); };
+  }, [reachable.join(",")]);
+  const outside = useMemo(() => {
+    const out: Record<string, any[]> = {};
+    for (const [m, list] of Object.entries(found)) out[m] = elsewhere(list, m || null, facts?.terminals ?? []);
+    return out;
+  }, [found, facts]);
+
+  // Read and unread: which sessions changed since the person last looked.
+  const [seen, setSeen] = useState(() => parseSeen(localStorage.getItem("seen")));
+  // Each session's turn count, so a reply after the last look counts however its status settles.
+  const turns = useMemo(() => Object.fromEntries((facts?.terminals ?? []).map((t) => [t.address, t.turn])), [facts]);
+  useEffect(() => { localStorage.setItem("seen", JSON.stringify(seen)); }, [seen]);
+  useEffect(() => { setSeen((s) => noticeNew(s, facts?.terminals ?? [])); }, [facts]);
+  // The open session is being read: when it's opened, and as it changes
+  // while the window has the person's attention.
+  useEffect(() => {
+    if (!target || (typeof document.hasFocus === "function" && !document.hasFocus())) return;
+    setSeen((s) => markRead(s, target.address, Date.now(), turns));
+  }, [target?.address, terminal?.status_ms, terminal?.turn]);
+  useEffect(() => {
+    const focus = () => { if (target) setSeen((s) => markRead(s, target.address, Date.now(), turns)); };
+    window.addEventListener("focus", focus);
+    return () => window.removeEventListener("focus", focus);
+  }, [target?.address]);
+  // ⌘K: this session unread, or every session read.
+  useEffect(() => {
+    const unread = () => { if (target) setSeen((s) => markUnread(s, target.address)); };
+    const allRead = () => setSeen((s) => markRead(s, (facts?.terminals ?? []).map((t) => t.address), Date.now(), turns));
+    window.addEventListener("sheepy:mark-unread", unread);
+    window.addEventListener("sheepy:mark-all-read", allRead);
+    return () => { window.removeEventListener("sheepy:mark-unread", unread); window.removeEventListener("sheepy:mark-all-read", allRead); };
+  }, [target?.address, facts]);
+
   return (
-    <div className="app">
+    <div className={`app ${view.sidebar ? "" : "no-sidebar"}`}>
+      {/* The sidebar hidden (⌃⌘S): a button to bring it back, past the window's buttons. */}
+      {!view.sidebar && (
+        <button className="head-btn sidebar-show" title="Show sidebar (⌃⌘S)" aria-label="Show sidebar" onClick={() => setView({ sidebar: true })}>
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><rect x="3" y="4" width="18" height="16" rx="2.5" /><path d="M9 4v16" /></svg>
+        </button>
+      )}
       {newer && (
         <div className="update-bar">
           A newer version of Sheepy is installed.
@@ -80,7 +183,20 @@ export default function App() {
           <button className="link" onClick={() => setNewer(false)}>Later</button>
         </div>
       )}
-      <Palette open={search !== null} tab={search ?? "search"} onClose={() => setSearch(null)} machines={reachable} terminals={facts?.terminals ?? []} onOpen={setTarget} />
+      {(setup === "first" || setup === "asked") && (
+        <Setup onReady={() => (setup === "first" ? window.location.reload() : setSetup("hidden"))} onClose={setup === "asked" ? () => setSetup("hidden") : undefined} />
+      )}
+      {notices.length > 0 && (
+        <div className="notices" role="status">
+          {notices.map((n) => (
+            <div key={n.id} className={`banner ${n.failed ? "" : "info"}`}>
+              {n.text}
+              {n.failed && <button className="link" onClick={() => setNotices((x) => x.filter((y) => y.id !== n.id))}>Dismiss</button>}
+            </div>
+          ))}
+        </div>
+      )}
+      <Palette open={search !== null} tab={search ?? "search"} onClose={() => setSearch(null)} machines={reachable} known={machines} terminals={facts?.terminals ?? []} onOpen={setTarget} />
       <CommandPalette open={commands} onClose={() => setCommands(false)} hosts={list} view={view} setView={setView}
         onOpen={setTarget} onSearch={(tab) => { setCommands(false); setSearch(tab); }} />
       <ErrorBoundary label="sidebar">
@@ -89,9 +205,18 @@ export default function App() {
         target={target}
         logs={logs}
         onSelect={setTarget}
+        onRegroup={regroup}
+        unread={(t) => isUnread(t, seen)}
+        elsewhere={outside}
+        onMarkRead={(addresses) => setSeen((s) => markRead(s, addresses, Date.now(), turns))}
+        onMarkUnread={(address) => setSeen((s) => markUnread(s, address))}
         onClosed={(addresses) => setTarget((t) => (t && addresses.includes(t.address) ? null : t))}
         error={coreError}
         machines={machines}
+        hidden={!view.sidebar}
+        onHide={() => setView({ sidebar: false })}
+        width={view.sidebarWidth}
+        onResize={(px) => setView({ sidebarWidth: px })}
       />
       </ErrorBoundary>
       <main className="main">
@@ -105,11 +230,13 @@ export default function App() {
             onOpenSubagent={(t) => setTarget(t)}
             view={view}
             setView={setView}
+            model={models.shown(target.address)}
+            onModelChanged={(c) => { models.changed(target.address, c); setTimeout(models.read, 1500); }}
           />
           </ErrorBoundary>
         ) : (
-          <div className="empty">
-            <div className="empty-body">Pick a session on the left, or start one with +.</div>
+          <div className="empty" data-tauri-drag-region>
+            <div className="empty-body">{view.sidebar ? "Pick a session on the left, or start one with +." : "Show the sidebar (⌃⌘S) to pick a session, or start one from ⌘K."}</div>
           </div>
         )}
       </main>

@@ -2,9 +2,9 @@
 // Plain functions, tested in test/palette.test.js.
 
 /**
- * One list from each machine's herdr-search answer: [{ machine, session,
+ * One list from each machine's encontra answer: [{ machine, session,
  * project, file, best, last_ts, matches, hits }], best match first or newest
- * first. A machine that failed or has no herdr-search adds nothing.
+ * first. A machine that failed or has no encontra adds nothing.
  */
 export function mergeResults(answers, sort = "best") {
   const all = [];
@@ -92,4 +92,32 @@ export function archivedMatching(lists, filter, results) {
     rows.set(key, { ...row, hit: r.hits?.[0] ?? null, last_ts: row.last_ts ?? r.last_ts });
   }
   return { rows: [...rows.values()].sort((a, b) => (b.last_ts ?? 0) - (a.last_ts ?? 0)), running };
+}
+
+/**
+ * What the search palette has to say about machines it couldn't include:
+ * those herdr-core doesn't reach right now (`known`: [{ name, state }]), and
+ * those whose answer failed (`failed`: { machine: error }). One line each,
+ * so a result list missing a machine never looks complete: [{ text,
+ * reconnect }], `reconnect` naming a machine that needs a login (the window
+ * offers to reconnect it).
+ */
+export function searchNotes(known, failed = {}) {
+  const out = [];
+  const seen = new Set();
+  for (const m of known ?? []) {
+    if (!m?.name || m.state === "connected") continue;
+    seen.add(m.name);
+    const why = m.state === "needs_login"
+      ? `needs a login: refresh your credentials, or run herdr-core machine login ${m.name}`
+      : m.state === "connecting" ? "is still connecting"
+      : "can't be reached";
+    out.push({ text: `${m.name} ${why}. Its sessions aren't included.`, reconnect: m.state === "needs_login" ? m.name : null });
+  }
+  for (const [machine, error] of Object.entries(failed ?? {})) {
+    const name = machine || "This computer";
+    if (seen.has(name)) continue;
+    out.push({ text: `${name}: ${String(error).replace(/^Error: /, "")}. Its sessions aren't included.`, reconnect: null });
+  }
+  return out;
 }

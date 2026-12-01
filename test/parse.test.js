@@ -87,3 +87,11 @@ test("a sub-agent's own log: its side-chain lines are its conversation", () => {
   assert.equal(main.entries.length, 0, "a session's log leaves side chains out");
   assert.deepEqual(sub.entries.map((e) => [e.kind, e.text]), [["user", "Inventory the reviews"], ["assistant", "Found 3."]]);
 });
+
+test("a long paste shows as what was pasted, without its wrapper tag", () => {
+  const t = new Transcript("claude");
+  t.feed(JSON.stringify({ type: "user", message: { role: "user", content: '\n\n<pasted_content id="0ca9">\nThe doc has been updated.\n</pasted_content id="0ca9">\n\nPlease review' } }), 0);
+  const u = t.entries.find((e) => e.kind === "user");
+  assert.equal(u.text, "The doc has been updated.\n\n\nPlease review");
+  assert.doesNotMatch(u.text, /pasted_content/);
+});

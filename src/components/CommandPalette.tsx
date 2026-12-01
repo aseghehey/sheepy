@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { useReturnFocus } from "./focus";
 import { commandList, filterCommands } from "../lib/commands.js";
 import { core } from "../lib/core";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
@@ -17,6 +18,7 @@ export function CommandPalette({ open, onClose, hosts, view, setView, onOpen, on
   const list = useRef<HTMLDivElement>(null);
   const items = useMemo(() => filterCommands(commandList(hosts, view), q), [hosts, view, q]);
   useEffect(() => { if (open) { setQ(""); setSel(0); setTimeout(() => box.current?.focus(), 0); } }, [open]);
+  useReturnFocus(open);
   useEffect(() => { setSel(0); }, [q]);
   useEffect(() => { list.current?.querySelector(".cmd.on")?.scrollIntoView({ block: "nearest" }); }, [sel]);
 
@@ -38,8 +40,9 @@ export function CommandPalette({ open, onClose, hosts, view, setView, onOpen, on
   let lastGroup = "";
   return (
     <div className="palette-backdrop" onMouseDown={(e) => { if (e.target === e.currentTarget) onClose(); }}>
-      <div className="palette commands">
+      <div className="palette commands" role="dialog" aria-modal="true" aria-label="Commands">
         <input ref={box} className="palette-input" value={q} placeholder="Type a command or a session" spellCheck={false}
+          role="combobox" aria-expanded="true" aria-controls="command-list" aria-activedescendant={items[sel] ? `cmd-${sel}` : undefined}
           onChange={(e) => setQ(e.target.value)}
           onKeyDown={(e) => {
             if (e.key === "ArrowDown") { e.preventDefault(); setSel((s) => Math.min(items.length - 1, s + 1)); }
@@ -47,7 +50,7 @@ export function CommandPalette({ open, onClose, hosts, view, setView, onOpen, on
             else if (e.key === "Enter") { e.preventDefault(); if (items[sel]) run(items[sel]); }
             else if (e.key === "Escape") { e.preventDefault(); onClose(); }
           }} />
-        <div className="palette-list" ref={list}>
+        <div className="palette-list" ref={list} role="listbox" id="command-list" aria-label="Commands and sessions">
           {!items.length && <div className="hint">No command or session matches.</div>}
           {items.map((c: any, i: number) => {
             const heading = !q && c.group !== lastGroup ? c.group : null;
@@ -55,7 +58,7 @@ export function CommandPalette({ open, onClose, hosts, view, setView, onOpen, on
             return (
               <div key={c.id}>
                 {heading && <div className="pop-heading">{heading}</div>}
-                <button className={`cmd ${i === sel ? "on" : ""}`} onMouseEnter={() => setSel(i)} onClick={() => run(c)}>
+                <button id={`cmd-${i}`} role="option" aria-selected={i === sel} tabIndex={-1} className={`cmd ${i === sel ? "on" : ""}`} onMouseEnter={() => setSel(i)} onClick={() => run(c)}>
                   {c.status ? <StatusDot status={c.status} /> : <span className="check">{c.on ? "✓" : ""}</span>}
                   <span className="label">{c.title}</span>
                   {c.detail && <span className="meta">{c.detail}</span>}

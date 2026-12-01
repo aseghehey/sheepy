@@ -50,13 +50,26 @@ export const core = {
   follow: (id: string, machine: string | null, file: string, plain = false) => invoke<void>("follow", { id, machine, file, plain }),
   unfollow: (id: string) => invoke<void>("unfollow", { id }),
   machines: () => invoke<{ machines: Machine[] }>("machines"),
+  setupStatus: () => invoke<any>("setup_status"),
+  setupInstall: (item: "herdr-core" | "encontra", machine: string | null) => invoke<string>("setup_install", { item, machine }),
+  ensureEncontra: (machine: string | null) => invoke<string | null>("ensure_encontra", { machine }),
+  codexModels: (machine: string | null) =>
+    invoke<{ models: { slug: string; name: string; efforts: string[]; effort: string | null }[] }>("codex_models", { machine }),
+  discover: (machine: string | null) => invoke<{ sessions: any[]; note?: string }>("discover", { machine }),
+  takeOver: (machine: string | null, pid: number, agent: string, session: string, cwd: string, title: string | null) =>
+    invoke<string>("take_over", { machine, pid, agent, session, cwd, title }),
+  machineLogin: (machine: string) => invoke<string>("machine_login", { machine }),
   machineAdd: (target: string, name?: string) => invoke<unknown>("machine_add", { target, name: name ?? null }),
   resume: (machine: string | null, project: string, session: string, title?: string) =>
-    invoke<string>("resume", { machine, project, session, title: title ?? null }),
+    invoke<string>("resume", { machine, project, session, title: title ?? null, agent: null }),
+  models: (machine: string | null, pids: number[]) =>
+    invoke<{ pid: number; model: string | null; effort: string | null; at: string | null }[]>("models", { machine, pids }),
   machineStats: (machine: string | null) => invoke<string>("machine_stats", { machine }),
   setGroup: (address: string, group: string) => invoke<void>("set_group", { address, group }),
-  newSession: (machine: string | null, folder: string | null, group: string | null) =>
-    invoke<string>("new_session", { machine, folder, group }),
+  newSession: (machine: string | null, folder: string | null, group: string | null, model: string | null = null, effort: string | null = null, create = false, agent: "claude" | "codex" = "claude") =>
+    invoke<string>("new_session", { machine, folder, group, model, effort, create, agent }),
+  listDirs: (machine: string | null, folder: string) =>
+    invoke<{ state: "dir" | "missing" | "file" | "denied"; path: string; dirs: string[] }>("list_dirs", { machine, folder }),
   sshHosts: () => invoke<string[]>("ssh_hosts"),
   closeSession: (address: string) => invoke<void>("close_session", { address }),
   restartSession: (address: string, log: string) => invoke<string>("restart_session", { address, log }),

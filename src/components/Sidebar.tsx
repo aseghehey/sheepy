@@ -1,14 +1,21 @@
 import { useEffect, useState } from "react";
+import { pressable } from "./pressable";
+import { elsewhereTarget } from "../lib/elsewhere.js";
+import { clampSidebar, cardPlace, SIDEBAR_MIN, SIDEBAR_MAX, DEFAULT_VIEW } from "../lib/view.js";
+import { Reconnect } from "./Reconnect";
+import { NewSessionPalette } from "./NewSessionPalette";
+import { ErrorBoundary } from "./ErrorBoundary";
 import { core, machineOf } from "../lib/core";
-import { subagentRow, orderGroups, moveGroup } from "../lib/sessions.js";
+import { subagentRow, visibleSubagents, orderGroups, moveGroup } from "../lib/sessions.js";
 import { Machines, useHealth, Health } from "./Machines";
 import { Confirm, type ConfirmRequest } from "./Confirm";
 
 export type Target =
   | { kind: "session"; address: string; title: string; jump?: { offset: number; words: string } }
-  | { kind: "subagent"; address: string; id: string; file: string; title: string; parentTitle: string };
+  | { kind: "subagent"; address: string; id: string; file: string; title: string; parentTitle: string }
+  | { kind: "external"; address: string; machine: string | null; pid: number; file: string; agent: string; title: string; app: string | null; cwd: string; session: string };
 
-interface Session { address: string; title: string; status: string; activity: string | null; machine: string | null; cwd?: string | null }
+interface Session { address: string; title: string; status: string; activity: string | null; machine: string | null; cwd?: string | null; terminal?: any; agent?: string }
 interface Win { id: string; name: string; space: string; machine: string | null; status: string; sessions: Session[] }
 
 export function StatusDot({ status }: { status: string }) {
@@ -32,6 +39,10 @@ function useFolded() {
 function SubAgents({ session, file, target, onSelect }: { session: Session; file: string; target: Target | null; onSelect: (t: Target) => void }) {
   const [rows, setRows] = useState<ReturnType<typeof subagentRow>[] | null>(null);
   const [all, setAll] = useState(false);
+  // Collapsed unless the person opened it for this session (kept).
+  const key = `subagents.open:${session.address}`;
+  const [open, setOpenState] = useState(() => localStorage.getItem(key) === "1");
+  const setOpen = (on: boolean) => { setOpenState(on); setAll(false); if (on) localStorage.setItem(key, "1"); else localStorage.removeItem(key); };
   useEffect(() => {
     let alive = true;
     const load = () => core.subagents(machineOf(session.address), file)
@@ -43,12 +54,18 @@ function SubAgents({ session, file, target, onSelect }: { session: Session; file
     return () => { alive = false; clearInterval(t); };
   }, [session.address, file]);
   if (!rows?.length) return null;
-  const LIMIT = 6;
-  const shown = all ? rows : rows.slice(0, LIMIT);
+  const current = target?.kind === "subagent" && target.address === session.address ? target.id : null;
+  const { shown, running, total, more } = visibleSubagents(rows, { open, all, current });
   return (
     <div className="subagents">
+      <button className="row sub subagents-head" aria-expanded={open} onClick={() => setOpen(!open)}
+        title={open ? "Collapse sub-agents" : "Expand sub-agents"}>
+        <span className={`chev ${open ? "open" : ""}`}>›</span>
+        <span className="label">Sub-agents</span>
+        <span className="meta">{running ? `${running} running · ${total}` : total}</span>
+      </button>
       {shown.map((r) => {
-        const on = target?.kind === "subagent" && target.id === r.id;
+        const on = current === r.id;
         return (
           <button key={r.id} className={`row sub ${on ? "on" : ""}`} title={r.title}
             onClick={() => onSelect({ kind: "subagent", address: session.address, id: r.id, file: r.file, title: r.title, parentTitle: session.title })}>
@@ -59,96 +76,34 @@ function SubAgents({ session, file, target, onSelect }: { session: Session; file
           </button>
         );
       })}
-      {rows.length > LIMIT && (
+      {open && (more > 0 || all) && (
         <button className="row sub more" onClick={() => setAll(!all)}>
-          {all ? "Show fewer" : `Show all ${rows.length} sub-agents`}
+          {all ? "Show fewer" : `Show all ${total} sub-agents`}
         </button>
       )}
     </div>
   );
 }
 
-/** A new session: where (a host and a folder) and which group. */
-// The last folder a session was started in, per host (a folder on this Mac
-// means nothing on another machine).
-const folderKey = (machine: string) => `new.folder:${machine || "local"}`;
-const lastFolder = (machine: string | null) => localStorage.getItem(folderKey(machine ?? "")) ?? "";
-
-function NewSession({ hosts, initial, folders, groups, onDone, onStarted }: {
-  hosts: string[]; initial: { machine: string | null; folder: string; group: string };
-  folders: (machine: string | null) => string[]; groups: (machine: string | null) => string[];
-  onDone: () => void; onStarted: (address: string, title: string) => void;
-}) {
-  const [machine, setMachine] = useState<string>(initial.machine ?? "");
-  const [folder, setFolder] = useState(initial.folder || lastFolder(initial.machine));
-  const [group, setGroup] = useState(initial.group);
-  // A group of the host's, or a new one typed in.
-  const [newGroup, setNewGroup] = useState(false);
-  const existing = groups(machine || null);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const start = async () => {
-    setBusy(true);
-    setError(null);
-    try {
-      const address = await core.newSession(machine || null, folder || null, group || null);
-      localStorage.setItem(folderKey(machine), folder);
-      onStarted(address, folder.split("/").filter(Boolean).pop() ?? "New session");
-      onDone();
-    } catch (e) { setError(String(e)); } finally { setBusy(false); }
-  };
-  return (
-    <form className="new-session" onSubmit={(e) => { e.preventDefault(); start(); }}
-      onKeyDown={(e) => { if (e.key === "Escape") onDone(); }}>
-      <div className="form-title">New Claude Code session</div>
-      <label>Host
-        <select value={machine} onChange={(e) => { setMachine(e.target.value); setFolder(lastFolder(e.target.value || null)); }}>
-          <option value="">This computer</option>
-          {hosts.map((m) => <option key={m} value={m}>{m}</option>)}
-        </select>
-      </label>
-      <label>Folder on {machine || "this computer"}
-        <input autoFocus value={folder} placeholder="~ (home)" spellCheck={false} list="folders" onChange={(e) => setFolder(e.target.value)} />
-        <datalist id="folders">{folders(machine || null).map((f) => <option key={f} value={f} />)}</datalist>
-      </label>
-      <label>Group
-        {newGroup ? (
-          <span className="inline">
-            <input autoFocus value={group} placeholder="Name the new group" onChange={(e) => setGroup(e.target.value)} />
-            <button type="button" className="link" onClick={() => { setNewGroup(false); setGroup(""); }}>Cancel</button>
-          </span>
-        ) : (
-          <select value={existing.includes(group) ? group : ""} onChange={(e) => {
-            if (e.target.value === "\u0000new") { setNewGroup(true); setGroup(""); } else setGroup(e.target.value);
-          }}>
-            <option value="">Ungrouped</option>
-            {existing.filter((g) => g !== "Ungrouped").map((g) => <option key={g} value={g}>{g}</option>)}
-            <option value={"\u0000new"}>New group…</option>
-          </select>
-        )}
-      </label>
-      {error && <div className="banner">{error}</div>}
-      <div className="form-actions">
-        <button type="button" onClick={onDone}>Cancel</button>
-        <button type="submit" className="primary" disabled={busy}>{busy ? "Starting…" : "Start"}</button>
-      </div>
-    </form>
-  );
-}
 
 interface Host { id: string; name: string; machine: string | null; status: string; groups: Win[] }
 
-export function Sidebar({ hosts, target, logs, onSelect, onClosed, error, machines }: {
+export function Sidebar({ hosts, target, logs, onSelect, onRegroup, unread = () => false, onMarkRead, onMarkUnread, onClosed, error, machines, hidden = false, onHide, width = 280, onResize, elsewhere = {} }: {
   hosts: Host[]; target: Target | null; logs: Record<string, string>; onSelect: (t: Target) => void;
+  onRegroup: (addresses: string[], group: string) => Promise<void>;
+  hidden?: boolean; onHide?: () => void; width?: number; onResize?: (px: number) => void;
+  elsewhere?: Record<string, any[]>;
+  unread?: (t: any) => boolean; onMarkRead?: (addresses: string[]) => void; onMarkUnread?: (address: string) => void;
   onClosed: (addresses: string[]) => void; error: string | null; machines: { name: string; state: string }[];
 }) {
+  const [resizing, setResizing] = useState(false);
   const [folded, toggle] = useFolded();
   const down = machines.filter((m) => m.state !== "connected");
   const stateOf = (name: string | null) => (name === null ? "connected" : machines.find((m) => m.name === name)?.state ?? "unknown");
   const health = useHealth(hosts.filter((h) => stateOf(h.machine) === "connected").map((h) => h.machine));
   // The health card beside a host's name, placed in the window (the list
   // scrolls and clips what sticks out of it).
-  const [hoverHost, setHoverHost] = useState<{ id: string; x: number; y: number } | null>(null);
+  const [hoverHost, setHoverHost] = useState<{ id: string; left: number; top: number } | null>(null);
   const [sshHosts, setSshHosts] = useState<string[]>([]);
   useEffect(() => { core.sshHosts().then(setSshHosts).catch(() => {}); }, []);
   const choices = [...new Set([...machines.map((m) => m.name), ...sshHosts])].sort();
@@ -206,15 +161,13 @@ export function Sidebar({ hosts, target, logs, onSelect, onClosed, error, machin
     window.addEventListener("sheepy:close-group", all);
     return () => { window.removeEventListener("sheepy:close-session", one); window.removeEventListener("sheepy:close-group", all); };
   });
-  const move = (address: string, group: string) => core.setGroup(address, group).then(() => setMoveError(null)).catch((e) => setMoveError(String(e)));
+  const move = (address: string, group: string) => { setMoveError(null); onRegroup([address], group).catch((e) => setMoveError(String(e))); };
   const renameGroup = async (g: Win, name: string) => {
     setRenaming(null);
     const clean = name.replace(/\s+/g, " ").trim();
     if (!clean || clean === g.name) return;
-    try {
-      await Promise.all(g.sessions.map((s) => core.setGroup(s.address, clean)));
-      setMoveError(null);
-    } catch (e) { setMoveError(String(e)); }
+    setMoveError(null);
+    try { await onRegroup(g.sessions.map((s) => s.address), clean); } catch (e) { setMoveError(String(e)); }
   };
 
   // The person's order of a host's groups (drag a group's header onto another).
@@ -258,7 +211,7 @@ export function Sidebar({ hosts, target, logs, onSelect, onClosed, error, machin
               onDragEnd={() => { setDraggingGroup(null); setOver(null); }}>
               <span className={`chev ${open ? "open" : ""}`}>›</span>
               <span className="label">{w.name}</span>
-              <span className="count">{sessions.length}</span>
+              {(() => { const n = sessions.filter((x) => !(target?.address === x.address) && unread(x.terminal)).length; return n ? <span className="count unread-count" title={`${n} unread`}>{n}</span> : <span className="count">{sessions.length}</span>; })()}
               {!open && w.status !== "idle" && <StatusDot status={w.status} />}
             </button>
           )}
@@ -270,19 +223,37 @@ export function Sidebar({ hosts, target, logs, onSelect, onClosed, error, machin
         {open && sessions.map((s) => {
           const on = target?.address === s.address;
           const isClosing = closing.has(s.address);
+          const isNew = !on && unread(s.terminal);
           return (
             <div key={s.address}>
-              <button className={`row ${on && target?.kind === "session" ? "on" : ""} ${isClosing ? "closing" : ""}`} title={s.activity ?? s.title}
+              <button className={`row ${on && target?.kind === "session" ? "on" : ""} ${isClosing ? "closing" : ""} ${isNew ? "unread" : ""}`} title={s.activity ?? s.title}
                 draggable
                 onDragStart={(e) => { e.dataTransfer.setData("text/plain", s.address); e.dataTransfer.effectAllowed = "move"; setDragging(s); }}
                 onDragEnd={() => { setDragging(null); setOver(null); }}
                 onClick={() => onSelect({ kind: "session", address: s.address, title: s.title })}>
                 <StatusDot status={s.status} />
                 <span className="label">{isClosing ? `Closing ${s.title}…` : s.title}</span>
-                <span className="row-x" role="button" title="Close this session…"
-                  onClick={(e) => { e.stopPropagation(); closeSessions([s], `“${s.title}”`); }}>×</span>
+                {isNew && <span className="unread-dot" aria-label="Unread" />}
+                {!isClosing && (onMarkRead || onMarkUnread) && (
+                  <span className="row-x row-mark" title={isNew ? "Mark as read" : "Mark as unread"} aria-label={isNew ? "Mark as read" : "Mark as unread"}
+                    {...pressable(() => { if (isNew) onMarkRead?.([s.address]); else onMarkUnread?.(s.address); })}>
+                    {isNew ? (
+                      // Mark as read: an opened envelope.
+                      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                        <path d="M3 10.5 12 4l9 6.5V19a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 19z" /><path d="m3 10.5 9 6 9-6" />
+                      </svg>
+                    ) : (
+                      // Mark as unread: a closed envelope.
+                      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                        <rect x="3" y="5.5" width="18" height="13" rx="1.5" /><path d="m3.5 6.5 8.5 6.5 8.5-6.5" />
+                      </svg>
+                    )}
+                  </span>
+                )}
+                <span className="row-x" title="Close this session…" aria-label={`Close ${s.title}`}
+                  {...pressable(() => closeSessions([s], `“${s.title}”`))}>×</span>
               </button>
-              {on && logs[s.address] && <SubAgents session={s} file={logs[s.address]} target={target} onSelect={onSelect} />}
+              {on && logs[s.address] && s.agent !== "codex" && <SubAgents session={s} file={logs[s.address]} target={target} onSelect={onSelect} />}
             </div>
           );
         })}
@@ -291,9 +262,18 @@ export function Sidebar({ hosts, target, logs, onSelect, onClosed, error, machin
   };
 
   return (
-    <aside className="sidebar">
+    // Hidden, it keeps its place in the tree (its palettes and shortcuts still
+    // work) and folds to nothing.
+    <aside className={`sidebar ${hidden ? "hidden" : ""} ${resizing ? "resizing" : ""}`} aria-hidden={hidden || undefined}
+      style={hidden ? undefined : { width }}>
+      {!hidden && onResize && <ResizeHandle width={width} onResize={onResize} onDragging={setResizing} />}
       <div className="sidebar-head" data-tauri-drag-region>
         <span style={{ flex: 1 }} data-tauri-drag-region />
+        {onHide && (
+          <button className="head-btn" title="Hide sidebar (⌃⌘S)" aria-label="Hide sidebar" onClick={onHide}>
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><rect x="3" y="4" width="18" height="16" rx="2.5" /><path d="M9 4v16" /></svg>
+          </button>
+        )}
         <button className="head-btn" title="New session" onClick={() => setStarting({ machine: null, folder: "", group: "" })}>+</button>
         <button className="head-btn" title="Search conversations (⌘⇧F)" onClick={() => window.dispatchEvent(new KeyboardEvent("keydown", { key: "f", metaKey: true, shiftKey: true }))}>
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round"><circle cx="11" cy="11" r="7" /><path d="m20 20-3.5-3.5" /></svg>
@@ -301,12 +281,18 @@ export function Sidebar({ hosts, target, logs, onSelect, onClosed, error, machin
       </div>
       {error && <div className="banner">herdr-core: {error}</div>}
       {moveError && <div className="banner">{moveError}</div>}
-      {down.map((m) => <div key={m.name} className="banner">{m.name} is {m.state}</div>)}
+      {down.map((m) => (
+        <div key={m.name} className="banner">
+          {m.state === "needs_login" ? <>{m.name} needs a login. Refresh your credentials, then <Reconnect machine={m.name} onConnected={() => core.refreshNow().catch(() => {})} /></> : <>{m.name} is {m.state}</>}
+        </div>
+      ))}
       {starting && (
-        <NewSession hosts={choices} initial={starting} folders={folders}
+        <ErrorBoundary label="new session form">
+        <NewSessionPalette hosts={choices} initial={starting} folders={folders}
           groups={(m) => hosts.filter((h) => h.machine === m).flatMap((h) => h.groups.map((g) => g.name))}
           onDone={() => setStarting(null)}
           onStarted={(address, title) => { core.refreshNow().catch(() => {}); onSelect({ kind: "session", address, title }); }} />
+        </ErrorBoundary>
       )}
       <div className="sidebar-list">
         {hosts.every((h) => !h.groups.length) && !error && <div className="hint">No Claude Code sessions yet. Start one with +.</div>}
@@ -316,7 +302,7 @@ export function Sidebar({ hosts, target, logs, onSelect, onClosed, error, machin
           return (
             <div key={h.id} className="host">
               <div className="host-head"
-                onMouseEnter={(e) => { const r = e.currentTarget.getBoundingClientRect(); setHoverHost({ id: h.id, x: r.right + 10, y: r.top }); }}
+                onMouseEnter={(e) => { const r = e.currentTarget.getBoundingClientRect(); setHoverHost({ id: h.id, ...cardPlace(r, 92) }); }}
                 onMouseLeave={() => setHoverHost((x) => (x?.id === h.id ? null : x))}>
                 <button className="host-toggle" onClick={() => toggle(h.id)}>
                   <span className={`chev ${open ? "open" : ""}`}>›</span>
@@ -327,13 +313,39 @@ export function Sidebar({ hosts, target, logs, onSelect, onClosed, error, machin
                 <button className="add" title={`New session on ${h.name}`}
                   onClick={() => setStarting({ machine: h.machine, folder: "", group: "" })}>+</button>
                 {hoverHost?.id === h.id && st === "connected" && (
-                  <div className="health-card" style={{ position: "fixed", left: hoverHost.x, top: Math.min(hoverHost.y, window.innerHeight - 220) }}>
+                  <div className="health-card" role="tooltip" style={{ left: hoverHost.left, top: hoverHost.top }}>
                     <Health s={health[h.machine ?? ""] as any} />
                   </div>
                 )}
               </div>
               {open && orderGroups(h.groups, order[h.id]).map((w: Win) => group(h, w))}
               {open && !h.groups.length && <div className="hint indent">No sessions</div>}
+              {open && (elsewhere[h.machine ?? ""] ?? []).length > 0 && (() => {
+                // Sessions running outside Sheepy on this host: folded unless opened.
+                const list = elsewhere[h.machine ?? ""];
+                const shown = folded.has(`elsewhere-open:${h.id}`);
+                const busy = list.filter((x: any) => x.busy).length;
+                return (
+                  <div className="window elsewhere">
+                    <div className="window-head">
+                      <button className="window-toggle" aria-expanded={shown} onClick={() => toggle(`elsewhere-open:${h.id}`)}
+                        title="Claude Code and Codex sessions running outside Sheepy (a terminal app, an editor, tmux)">
+                        <span className={`chev ${shown ? "open" : ""}`}>›</span>
+                        <span className="label">Elsewhere</span>
+                        <span className="count">{busy ? `${busy} busy · ${list.length}` : list.length}</span>
+                      </button>
+                    </div>
+                    {shown && list.map((x: any) => (
+                      <button key={x.address} className={`row ${target?.address === x.address ? "on" : ""}`} title={`${x.label} · ${x.app ?? "elsewhere"} · ${x.cwd ?? ""}`}
+                        onClick={() => onSelect(elsewhereTarget(x) as Target)}>
+                        <span className={`dot ${x.busy ? "dot-working" : "dot-idle"}`} />
+                        <span className="label">{x.label}</span>
+                        <span className="row-model">{[x.agent === "codex" ? "Codex" : null, x.app].filter(Boolean).join(" · ")}</span>
+                      </button>
+                    ))}
+                  </div>
+                );
+              })()}
               {open && dragging && dragging.machine === h.machine && (
                 <div className={`new-group ${over === `new:${h.id}` ? "drop" : ""}`}
                   onDragOver={(e) => { e.preventDefault(); setOver(`new:${h.id}`); }}
@@ -355,5 +367,38 @@ export function Sidebar({ hosts, target, logs, onSelect, onClosed, error, machin
       <Machines live={machines} />
       <Confirm request={confirm} onClose={() => setConfirm(null)} />
     </aside>
+  );
+}
+
+// The sidebar's right edge: drag it to make the sidebar wider or narrower
+// (kept with the view), double-click it for the usual width. With the
+// keyboard: ←/→ by 10 pixels, Shift for 40.
+function ResizeHandle({ width, onResize, onDragging }: { width: number; onResize: (px: number) => void; onDragging: (on: boolean) => void }) {
+  const start = (e: React.MouseEvent) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    const x0 = e.clientX;
+    const w0 = width;
+    onDragging(true);
+    const move = (m: MouseEvent) => onResize(clampSidebar(w0 + m.clientX - x0));
+    const up = () => {
+      onDragging(false);
+      window.removeEventListener("mousemove", move);
+      window.removeEventListener("mouseup", up);
+    };
+    window.addEventListener("mousemove", move);
+    window.addEventListener("mouseup", up);
+  };
+  return (
+    <div className="sidebar-resize" role="separator" aria-orientation="vertical" aria-label="Resize sidebar"
+      aria-valuemin={SIDEBAR_MIN} aria-valuemax={SIDEBAR_MAX} aria-valuenow={width} tabIndex={0}
+      title="Drag to resize · double-click for the usual width"
+      onMouseDown={start}
+      onDoubleClick={() => onResize(DEFAULT_VIEW.sidebarWidth)}
+      onKeyDown={(e) => {
+        const step = e.shiftKey ? 40 : 10;
+        if (e.key === "ArrowLeft") { e.preventDefault(); onResize(clampSidebar(width - step)); }
+        else if (e.key === "ArrowRight") { e.preventDefault(); onResize(clampSidebar(width + step)); }
+      }} />
   );
 }

@@ -1,0 +1,39 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { elsewhere, elsewhereTarget } from "../src/lib/elsewhere.js";
+
+const found = [
+  { agent: "claude", pid: 101, ancestors: [100, 50, 1], cwd: "/w/shop", session: "s1", log: "/l/s1.jsonl", title: "Fix checkout", status: "idle", app: "iTerm" },
+  { agent: "claude", pid: 201, ancestors: [200, 60, 1], cwd: "/w/api", session: "s2", log: "/l/s2.jsonl", title: null, status: "busy", app: "VS Code" },
+  { agent: "codex", pid: 301, ancestors: [300, 1], cwd: "/w/cli", session: "c3", log: "/c/c3.jsonl", title: null, status: null, app: "tmux" },
+  { agent: "claude", pid: 401, ancestors: [400], cwd: "/w/x", session: "s4", log: null, title: "No messages yet", status: "idle", app: null },
+];
+const sheepy = [{ address: "devdesk/t1", state: "live", foreground: { pid: 300 } }, { address: "t9", state: "live", foreground: { pid: 100 } }];
+
+test("leaves out Sheepy's own sessions (by machine) and ones with nothing to show", () => {
+  const onDev = elsewhere(found, "devdesk", sheepy);
+  assert.deepEqual(onDev.map((s) => s.pid), [201, 101], "codex 301 is in devdesk/t1; 401 has no log");
+  const here = elsewhere(found, null, sheepy);
+  assert.deepEqual(here.map((s) => s.pid), [201, 301], "here, pid 100 is Sheepy's t9");
+});
+
+test("busy ones first, then by name; labels from the name or the folder", () => {
+  const list = elsewhere(found, "vps", []);
+  assert.deepEqual(list.map((s) => s.label), ["api", "cli", "Fix checkout"]);
+  assert.equal(list[0].busy, true);
+  assert.equal(list[0].address, "elsewhere:vps:201");
+  assert.equal(elsewhere(found, null, [])[0].address, "elsewhere:local:201");
+});
+
+test("odd answers give nothing rather than breaking", () => {
+  assert.deepEqual(elsewhere(null, null, null), []);
+  assert.deepEqual(elsewhere([null, { log: "/l" }], null, []), []);
+});
+
+test("opening one: a read-only target with what continuing it needs", () => {
+  const [s] = elsewhere([found[0]], "vps", []);
+  assert.deepEqual(elsewhereTarget(s), {
+    kind: "external", address: "elsewhere:vps:101", machine: "vps", pid: 101, file: "/l/s1.jsonl", agent: "claude",
+    title: "Fix checkout", app: "iTerm", cwd: "/w/shop", session: "s1",
+  });
+});

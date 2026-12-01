@@ -24,7 +24,18 @@ export const THEMES = [
   { id: "dark", label: "Dark" },
 ];
 
-export const DEFAULT_VIEW = { font: "system", width: "medium", zoom: 1, theme: "system" };
+export const DEFAULT_VIEW = { font: "system", width: "medium", zoom: 1, theme: "system", sidebar: true, sidebarWidth: 280 };
+
+/** How narrow and how wide the sidebar can be dragged. */
+export const SIDEBAR_MIN = 200;
+export const SIDEBAR_MAX = 560;
+
+/** A sidebar width within its limits, in whole pixels (the default for anything odd). */
+export function clampSidebar(px) {
+  const n = Number(px);
+  if (!Number.isFinite(n)) return DEFAULT_VIEW.sidebarWidth;
+  return Math.round(Math.min(SIDEBAR_MAX, Math.max(SIDEBAR_MIN, n)));
+}
 
 /** A view from whatever was stored. */
 export function parseView(stored) {
@@ -36,7 +47,14 @@ export function parseView(stored) {
     width: WIDTHS.some((w) => w.id === v.width) ? v.width : DEFAULT_VIEW.width,
     zoom: ZOOMS.includes(v.zoom) ? v.zoom : DEFAULT_VIEW.zoom,
     theme: THEMES.some((t) => t.id === v.theme) ? v.theme : DEFAULT_VIEW.theme,
+    sidebar: typeof v.sidebar === "boolean" ? v.sidebar : DEFAULT_VIEW.sidebar,
+    sidebarWidth: v.sidebarWidth == null ? DEFAULT_VIEW.sidebarWidth : clampSidebar(v.sidebarWidth),
   };
+}
+
+/** ⌃⌘S, the Mac's Show/Hide Sidebar: whether a key press is it. */
+export function isSidebarKey(e) {
+  return Boolean(e?.metaKey && e?.ctrlKey && !e?.altKey && !e?.shiftKey && String(e?.key ?? "").toLowerCase() === "s");
 }
 
 /** The CSS variables a view sets on the conversation. */
@@ -51,4 +69,16 @@ export function stepZoom(zoom, dir) {
   const i = ZOOMS.indexOf(zoom);
   const at = i < 0 ? ZOOMS.indexOf(1) : i;
   return ZOOMS[Math.max(0, Math.min(ZOOMS.length - 1, at + dir))];
+}
+
+/**
+ * Where a small card about a sidebar row goes, in the window: just above the
+ * row, from its left edge (a little in), or just below it when there's no
+ * room above. `row`: { left, top, bottom } in pixels; `card`: its height.
+ */
+export function cardPlace(row, card = 90, gap = 6, margin = 8) {
+  const left = Math.round((row?.left ?? 0) + 12);
+  const above = (row?.top ?? 0) - gap - card;
+  const top = above >= margin ? above : (row?.bottom ?? 0) + gap;
+  return { left, top: Math.round(top) };
 }

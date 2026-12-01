@@ -1,17 +1,21 @@
 import { useEffect, useRef, useState } from "react";
+import { useReturnFocus } from "./focus";
+import { pressable } from "./pressable";
+import { Reconnect } from "./Reconnect";
 import { core, type Terminal } from "../lib/core";
-import { mergeResults, sessionLabel, snippetParts, archivedMatching, ago, terminalOfLive } from "../lib/palette.js";
+import { mergeResults, sessionLabel, snippetParts, archivedMatching, ago, terminalOfLive, searchNotes } from "../lib/palette.js";
 import type { Target } from "./Sidebar";
 
 type Tab = "search" | "archived";
 
 /**
- * ⌘K: search what was said in every session on every machine (herdr-search),
+ * ⌘K: search what was said in every session on every machine (encontra),
  * or browse recent sessions that aren't running: resume one, or rename it.
  * Opening a running one goes to its conversation.
  */
-export function Palette({ open, tab: initialTab = "search", onClose, machines, terminals, onOpen }: {
+export function Palette({ open, tab: initialTab = "search", onClose, machines, known = [], terminals, onOpen }: {
   open: boolean; tab?: Tab; onClose: () => void; machines: (string | null)[]; terminals: Terminal[];
+  known?: { name: string; state: string }[];
   onOpen: (t: Target) => void;
 }) {
   const [tab, setTab] = useState<Tab>(initialTab);
@@ -27,13 +31,27 @@ export function Palette({ open, tab: initialTab = "search", onClose, machines, t
   const run = useRef(0);
 
   useEffect(() => { if (open) setTimeout(() => box.current?.select(), 0); }, [open, tab]);
+  useReturnFocus(open);
   useEffect(() => { localStorage.setItem("palette.sort", sort); }, [sort]);
+
+  // Machines whose answer failed (by name, "" for this computer): said, not
+  // left out silently.
+  const [failed, setFailed] = useState<Record<string, string>>({});
+  const fail = (m: string | null, e: unknown) => setFailed((f) => ({ ...f, [m ?? ""]: String(e) }));
+  const ok = (m: string | null) => setFailed((f) => {
+    if (!((m ?? "") in f)) return f;
+    const rest = { ...f };
+    delete rest[m ?? ""];
+    return rest;
+  });
 
   // Every machine's sessions, for names and Archived (once per opening).
   useEffect(() => {
     if (!open) return;
-    Promise.all(machines.map(async (m) => ({ machine: m, answer: await core.search(m, ["sessions", "--update", "--limit", "500"]).catch(() => null) })))
-      .then(setLists);
+    Promise.all(machines.map(async (m) => {
+      try { const answer = await core.search(m, ["sessions", "--update", "--limit", "500"]); ok(m); return { machine: m, answer }; }
+      catch (e) { fail(m, e); return { machine: m, answer: null }; }
+    })).then(setLists);
   }, [open, machines.join(",")]);
 
   // Searching, a quarter second after typing stops; only the latest answer counts.
@@ -48,7 +66,9 @@ export function Palette({ open, tab: initialTab = "search", onClose, machines, t
       const order = sort === "recent" ? ["--recent"] : [];
       const answers = await Promise.all(machines.map(async (m) => ({
         machine: m,
-        answer: await core.search(m, ["query", "--json", "--sessions", tab === "archived" ? "60" : "15", "--hits", "3", ...order, query]).catch((e) => { setError(String(e)); return null; }),
+        answer: await core.search(m, ["query", "--json", "--sessions", tab === "archived" ? "60" : "15", "--hits", "3", ...order, query])
+          .then((a) => { ok(m); return a; })
+          .catch((e) => { fail(m, e); return null; }),
       })));
       if (id !== run.current) return;
       setResults(mergeResults(answers, sort));
@@ -93,7 +113,7 @@ export function Palette({ open, tab: initialTab = "search", onClose, machines, t
   const rows = allRows.slice(0, 200);
   return (
     <div className="palette-backdrop" onMouseDown={(e) => { if (e.target === e.currentTarget) onClose(); }}>
-      <div className="palette" onKeyDown={(e) => { if (e.key === "Escape") { e.preventDefault(); onClose(); } }}>
+      <div className="palette" role="dialog" aria-modal="true" aria-label="Search conversations" onKeyDown={(e) => { if (e.key === "Escape") { e.preventDefault(); onClose(); } }}>
         <div className="palette-tabs">
           <button className={tab === "search" ? "on" : ""} onClick={() => setTab("search")}>Search conversations</button>
           <button className={tab === "archived" ? "on" : ""} onClick={() => setTab("archived")}>Archived</button>
@@ -109,6 +129,9 @@ export function Palette({ open, tab: initialTab = "search", onClose, machines, t
           placeholder={tab === "search" ? "Search what was said in every session (words, \"a phrase\", -not, in:folder, after:7d)" : "Filter by name, folder, or what was said"}
           onChange={(e) => setQ(e.target.value)} />
         {error && <div className="banner">{error}</div>}
+        {searchNotes(known, failed).map((n: any) => (
+          <div key={n.text} className="banner info">{n.text}{n.reconnect && <> <Reconnect machine={n.reconnect} /></>}</div>
+        ))}
         <div className="palette-list">
           {tab === "search" && !q.trim() && <div className="hint">Type to search what was said in every session, on every machine.</div>}
           {tab === "search" && q.trim() && !busy && !results.length && <div className="hint">Nothing found.</div>}
@@ -123,7 +146,7 @@ export function Palette({ open, tab: initialTab = "search", onClose, machines, t
                   <span className="meta">{[s.machine, ago(s.last_ts)].filter(Boolean).join(" · ")}</span>
                 </div>
                 {(s.hits ?? []).map((h: any, i: number) => (
-                  <div key={i} className="snippet" role="button" onClick={(e) => { e.stopPropagation(); openSession(s.machine, s, h); }}>
+                  <div key={i} className="snippet" {...pressable(() => openSession(s.machine, s, h))}>
                     <span className="role">{h.role === "user" ? "You" : "Claude"}</span>
                     {snippetParts(h.snippet, h.highlights).map((p, j) => (p.hit ? <mark key={j}>{p.text}</mark> : <span key={j}>{p.text}</span>))}
                   </div>

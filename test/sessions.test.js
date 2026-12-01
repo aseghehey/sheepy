@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { isClaude, statusOf, sessionTitle, whereOf, windows, subagentRow } from "../src/lib/sessions.js";
+import { isClaude, statusOf, activityOf, sessionTitle, whereOf, windows, subagentRow } from "../src/lib/sessions.js";
 
 const term = (address, extra = {}) => ({
   address, state: "live", agent: "claude-code", title: "", cwd: "/home/me",
@@ -144,4 +144,61 @@ test("moving a group before another, or to the end", () => {
   assert.deepEqual(moveGroup(["a", "b", "c", "d"], "d", "b"), ["a", "d", "b", "c"]);
   assert.deepEqual(moveGroup(["a", "b", "c"], "a", null), ["b", "c", "a"]);
   assert.deepEqual(moveGroup(["a", "b", "c"], "b", "b"), ["a", "c", "b"], "onto itself: to the end of the rest");
+});
+
+import { withMoves, pendingMoves } from "../src/lib/sessions.js";
+test("a move shows at once and is dropped once herdr-core has it", () => {
+  const ts = [{ address: "t1", labels: { "sheepy.group": "A" } }, { address: "h/t2", labels: {} }];
+  const moves = { "h/t2": "B" };
+  const shown = withMoves(ts, moves);
+  assert.equal(shown[1].labels["sheepy.group"], "B");
+  assert.equal(shown[0], ts[0], "the others untouched");
+  assert.equal(withMoves(ts, {}), ts);
+  assert.deepEqual(pendingMoves(ts, moves), { "h/t2": "B" });
+  assert.deepEqual(pendingMoves(shown, moves), {}, "done once the picture shows it");
+  assert.deepEqual(pendingMoves([], moves), {}, "a session that's gone");
+});
+
+test("a session that has just started (status still null) doesn't break the sidebar", () => {
+  const fresh = { address: "devdesk/t20", agent: "claude", status: null, labels: {}, foreground: { cwd: "/w" } };
+  assert.equal(activityOf(fresh), null);
+  assert.equal(activityOf({ status: { msg: "Reading files" } }), "Reading files");
+  assert.equal(activityOf({}), null);
+  assert.equal(activityOf(null), null);
+  assert.doesNotThrow(() => windows([fresh]));
+  assert.doesNotThrow(() => hosts([fresh], []));
+});
+
+import { visibleSubagents } from "../src/lib/sessions.js";
+const sub = (id, finished) => ({ id, finished, title: id });
+test("sub-agents: collapsed shows only running ones and the open one", () => {
+  const rows = [sub("r1", false), sub("r2", false), sub("d1", true), sub("d2", true), sub("d3", true)];
+  const v = visibleSubagents(rows, { open: false });
+  assert.deepEqual(v.shown.map((r) => r.id), ["r1", "r2"]);
+  assert.deepEqual([v.running, v.total, v.more], [2, 5, 3]);
+  assert.deepEqual(visibleSubagents(rows, { open: false, current: "d3" }).shown.map((r) => r.id), ["r1", "r2", "d3"]);
+  assert.deepEqual(visibleSubagents([sub("d1", true)], { open: false }).shown, [], "nothing running: just the header");
+});
+
+test("sub-agents: expanded shows the newest, all on asking, and keeps the open one", () => {
+  const rows = Array.from({ length: 12 }, (_, i) => sub(`a${i}`, i > 1));
+  const v = visibleSubagents(rows, { open: true, limit: 8 });
+  assert.equal(v.shown.length, 8);
+  assert.equal(v.more, 4);
+  assert.equal(visibleSubagents(rows, { open: true, all: true }).shown.length, 12);
+  const withCur = visibleSubagents(rows, { open: true, limit: 8, current: "a11" });
+  assert.equal(withCur.shown.at(-1).id, "a11");
+  assert.equal(withCur.more, 3);
+  assert.deepEqual(visibleSubagents(null, { open: true }), { shown: [], running: 0, total: 0, more: 0 });
+});
+
+test("Codex sessions are listed with Claude Code's; other programs aren't", () => {
+  const live = (address, extra) => ({ address, state: "live", labels: {}, ...extra });
+  const ws = windows([
+    live("t1", { agent: "claude", foreground: { name: "claude", cwd: "/w" } }),
+    live("t2", { foreground: { name: "launcher", cwd: "/w" }, status: { app: "codex", state: "idle" } }),
+    live("t3", { foreground: { name: "zsh", cwd: "/w" } }),
+  ]);
+  const listed = ws.flatMap((w) => w.sessions.map((s) => [s.address, s.agent]));
+  assert.deepEqual(listed, [["t1", "claude"], ["t2", "codex"]]);
 });
