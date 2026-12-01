@@ -52,13 +52,18 @@ export function NewSessionPalette({ hosts, initial, folders, groups, onDone, onS
   // Codex's own models on the chosen host (asked once per host), and the
   // choice of one and its effort, kept apart from Claude Code's.
   const [codexModels, setCodexModels] = useState<Record<string, { slug: string; name: string; efforts: string[]; effort: string | null }[] | "error">>({});
+  const [codexDefault, setCodexDefault] = useState<Record<string, string | null>>({});
   const [cxModel, setCxModel] = useState(() => localStorage.getItem("new.codex.model") ?? "");
   const [cxEffort, setCxEffort] = useState(() => localStorage.getItem("new.codex.effort") ?? "");
   useEffect(() => {
     if (agent !== "codex" || machine in codexModels) return;
     let alive = true;
     core.codexModels(machine || null)
-      .then((r) => { if (alive) setCodexModels((c) => ({ ...c, [machine]: Array.isArray(r?.models) ? r.models : [] })); })
+      .then((r: any) => {
+        if (!alive) return;
+        setCodexModels((c) => ({ ...c, [machine]: Array.isArray(r?.models) ? r.models : [] }));
+        setCodexDefault((c) => ({ ...c, [machine]: typeof r?.default === "string" ? r.default : null }));
+      })
       .catch(() => { if (alive) setCodexModels((c) => ({ ...c, [machine]: "error" })); });
     return () => { alive = false; };
   }, [agent, machine]);
@@ -208,7 +213,7 @@ export function NewSessionPalette({ hosts, initial, folders, groups, onDone, onS
           </label>}
           {agent === "codex" && <label>Model
             <span className="select"><select value={cxList.some((m) => m.slug === cxModel) ? cxModel : ""} disabled={busy} onChange={(e) => setCxModel(e.target.value)}>
-              <option value="">{codexModels[machine] === undefined ? "Looking…" : "Codex's default"}</option>
+              <option value="">{codexModels[machine] === undefined ? "Looking…" : codexDefault[machine] ? `Codex's default (${cxList.find((m) => m.slug === codexDefault[machine])?.name ?? codexDefault[machine]})` : "Codex's default"}</option>
               {cxList.map((m) => <option key={m.slug} value={m.slug}>{m.name}</option>)}
             </select></span>
           </label>}

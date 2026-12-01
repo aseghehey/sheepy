@@ -7,6 +7,11 @@ const MAX_RESULT = 6000;
 const stripAnsi = (s) => s.replace(/\u001b\[[0-9;?]*[ -\/]*[@-~]/g, "");
 
 // Anything content-like (string, [{text}], {output}) as plain text.
+/** A Codex error as a person reads it: the message, without the URL and request id. */
+export function codexError(message) {
+  return String(message ?? "").split(/,\s*(?:url|request id):/i)[0].replace(/^unexpected status \d+ [A-Za-z ]+?:\s*/i, "").trim() || "The turn failed";
+}
+
 export function toText(x) {
   if (x == null) return "";
   if (typeof x === "string") return x;
@@ -268,6 +273,10 @@ export class Transcript {
       return;
     }
     if (d.type === "event_msg" && p.type === "turn_aborted") return this.note("Interrupted");
+    // A turn that failed (a model the provider doesn't serve, a lost connection):
+    // its error, without the request's URL and id.
+    const failed = d.type === "event_msg" && (p.type === "task_complete" ? p.error?.message : p.type === "error" || p.type === "stream_error" ? p.message : null);
+    if (failed) return this.push({ kind: "note", error: true, text: codexError(failed) });
     // Codex's running totals: tokens, how full the context is, and its limits.
     if (d.type === "event_msg" && p.type === "token_count") {
       const total = p.info?.total_token_usage;

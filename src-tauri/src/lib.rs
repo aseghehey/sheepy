@@ -688,6 +688,20 @@ i=0; while alive "$1" && [ $i -lt 40 ]; do sleep 0.25; i=$((i+1)); done
 alive "$1" && { echo running; exit 4; }
 echo stopped"#;
 
+/// Finds Claude Code's and Codex's programs on a machine ahead of time, so
+/// starting a session there doesn't wait for a login shell. Which were found.
+#[tauri::command]
+async fn prewarm(machine: Option<String>) -> Vec<String> {
+    let mut found = vec![];
+    for agent in [Agent::Claude, Agent::Codex] {
+        let argv = agent_argv(machine.as_deref(), agent).await;
+        if argv[0].contains('/') {
+            found.push(agent.program().to_string());
+        }
+    }
+    found
+}
+
 /// What this Mac has of what Sheepy needs (herdr-core, encontra, Claude
 /// Code, Codex), for the setup screen.
 #[tauri::command]
@@ -903,14 +917,28 @@ async fn new_session(
                 None
             }
         });
+    let t0 = std::time::Instant::now();
+    if folder.as_deref().is_some_and(|f| f.starts_with('-')) {
+        return Err("not a folder".into());
+    }
+    // The folder's state and the agent's program, looked up at once (the
+    // program is usually known already: prewarm finds it when a machine
+    // connects).
+    let (place_check, program) = tokio::join!(
+        async {
+            match &folder {
+                Some(f) => Some(folder_state_on(machine.as_deref(), f).await),
+                None => None,
+            }
+        },
+        agent_argv(machine.as_deref(), agent)
+    );
+    let looked = t0.elapsed().as_millis();
     if let Some(f) = &folder {
-        if f.starts_with('-') {
-            return Err("not a folder".into());
-        }
         // The folder as it is on that machine: there, a file, or not yet.
         let place = machine.as_deref().unwrap_or("this computer");
-        let (state, path) = folder_state_on(machine.as_deref(), f)
-            .await
+        let (state, path) = place_check
+            .expect("checked above")
             .map_err(|e| format!("couldn't check {f} on {place}: {e}"))?;
         match state.as_str() {
             "dir" => {}
@@ -942,15 +970,16 @@ async fn new_session(
         ]);
     }
     args.push("--".into());
-    args.extend(agent_argv(machine.as_deref(), agent).await);
+    args.extend(program);
     args.extend(flags);
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let out = hc::run(&refs).await?;
     let address = started(&out, machine.as_deref(), folder.as_deref())?;
     log::info!(
-        "started {address} on {} in {}",
+        "started {address} on {} in {} ({} ms: folder and program {looked} ms)",
         machine.as_deref().unwrap_or("this computer"),
-        folder.as_deref().unwrap_or("~")
+        folder.as_deref().unwrap_or("~"),
+        t0.elapsed().as_millis()
     );
     if agent == Agent::Claude {
         tauri::async_runtime::spawn(trust_folder(address.clone()));
@@ -1308,6 +1337,7 @@ pub fn run() {
             setup_status,
             setup_install,
             ensure_encontra,
+            prewarm,
             models,
             list_dirs,
             save_snapshot,

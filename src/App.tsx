@@ -110,6 +110,8 @@ export default function App() {
       const key = m ?? "";
       if (tried.current.has(key)) continue;
       tried.current.add(key);
+      // Its agents' programs, found now rather than when a session starts.
+      core.prewarm(m).catch(() => {});
       core.ensureEncontra(m)
         .then((done) => {
           if (!done) return;

@@ -89,4 +89,21 @@ describe("Codex sessions", () => {
     expect(callsOf("new_session")[0]).toMatchObject({ agent: "codex", model: null, effort: null });
   });
 
+
+  it("show a turn that failed as its error, not as a question to answer", async () => {
+    serve();
+    handlers.terminals = () => ({ terminals: [{ ...codexTerm, status: { app: "codex", state: "error" } }] });
+    render(<App />);
+    const side = within(document.querySelector("aside.sidebar") as HTMLElement);
+    fireEvent.click(await side.findByText("api"));
+    await waitFor(() => expect(callsOf("follow").length).toBe(1));
+    emit("log", { id: "session:t2", first: true, from: 0, to: 300, lines: [
+      { at: 0, line: JSON.stringify({ type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: "hi" }] } }) },
+      { at: 100, line: JSON.stringify({ type: "event_msg", payload: { type: "task_complete", error: { message: "unexpected status 404 Not Found: The model 'openai.gpt-6.2-sol' does not exist, url: https://x.test, request id: r1" } } }) },
+    ] });
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toBe("The model 'openai.gpt-6.2-sol' does not exist");
+    expect(screen.getByPlaceholderText("Message Codex")).toBeTruthy();
+    expect(screen.queryByPlaceholderText(/Answer the question/)).toBeNull();
+  });
 });

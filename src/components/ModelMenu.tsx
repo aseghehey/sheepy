@@ -70,7 +70,7 @@ export function ModelMenu({ address, status, shown, onChanged, readOnly = false 
     window.addEventListener("keydown", esc);
     return () => { window.removeEventListener("mousedown", close); window.removeEventListener("keydown", esc); };
   }, [open]);
-  const ready = status === "idle" || status === "done";
+  const ready = status === "idle" || status === "done" || status === "error";
   const run = async (command: string, change?: { model?: string; effort?: string }) => {
     setError(null);
     try {

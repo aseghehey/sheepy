@@ -19,7 +19,7 @@ test("Claude Code terminals, live only", () => {
 
 test("status words", () => {
   assert.equal(statusOf(term("t", { status: { state: "working" } })), "working");
-  assert.equal(statusOf(term("t", { status: { state: "error" } })), "blocked");
+  assert.equal(statusOf(term("t", { status: { state: "error" } })), "error", "a failed turn, back at the prompt: not a question");
   assert.equal(statusOf(term("t", { status: "blocked" })), "blocked");
   assert.equal(statusOf(term("t", { status: null })), "idle");
 });

@@ -52,9 +52,10 @@ export const core = {
   machines: () => invoke<{ machines: Machine[] }>("machines"),
   setupStatus: () => invoke<any>("setup_status"),
   setupInstall: (item: "herdr-core" | "encontra", machine: string | null) => invoke<string>("setup_install", { item, machine }),
+  prewarm: (machine: string | null) => invoke<string[]>("prewarm", { machine }),
   ensureEncontra: (machine: string | null) => invoke<string | null>("ensure_encontra", { machine }),
   codexModels: (machine: string | null) =>
-    invoke<{ models: { slug: string; name: string; efforts: string[]; effort: string | null }[] }>("codex_models", { machine }),
+    invoke<{ models: { slug: string; name: string; efforts: string[]; effort: string | null }[]; default?: string | null }>("codex_models", { machine }),
   discover: (machine: string | null) => invoke<{ sessions: any[]; note?: string }>("discover", { machine }),
   takeOver: (machine: string | null, pid: number, agent: string, session: string, cwd: string, title: string | null) =>
     invoke<string>("take_over", { machine, pid, agent, session, cwd, title }),

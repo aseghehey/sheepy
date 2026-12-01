@@ -135,7 +135,7 @@ function EntryView({ e, subagents, onOpenSubagent, words }: { e: Entry; subagent
     case "tools":
       return <ToolGroup items={e.items} subagents={subagents} onOpenSubagent={onOpenSubagent} />;
     case "note":
-      return <div className="note">{e.text}{e.summary && <details><summary>Summary</summary><Markdown text={e.summary} /></details>}</div>;
+      return <div className={`note ${e.error ? "error" : ""}`} role={e.error ? "alert" : undefined}>{e.text}{e.summary && <details><summary>Summary</summary><Markdown text={e.summary} /></details>}</div>;
     case "output":
       return <pre className="output">{e.text}</pre>;
     case "card":

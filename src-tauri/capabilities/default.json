@@ -46,6 +46,7 @@
     "allow-codex-models",
     "allow-setup-status",
     "allow-setup-install",
-    "allow-ensure-encontra"
+    "allow-ensure-encontra",
+    "allow-prewarm"
   ]
 }
