@@ -123,7 +123,7 @@ export default function App() {
   }, [reachable.join(","), setup]);
 
   // Sessions running outside Sheepy, on each machine it reaches: asked
-  // every 30 s, Sheepy's own left out.
+  // every 15 s and on coming back to the window, Sheepy's own left out.
   const [found, setFound] = useState<Record<string, any[]>>({});
   useEffect(() => {
     let alive = true;
@@ -135,8 +135,9 @@ export default function App() {
       })
       .catch(() => {}));
     look();
-    const t = setInterval(look, 30000);
-    return () => { alive = false; clearInterval(t); };
+    const t = setInterval(look, 15000);
+    window.addEventListener("focus", look);
+    return () => { alive = false; clearInterval(t); window.removeEventListener("focus", look); };
   }, [reachable.join(",")]);
   const outside = useMemo(() => {
     const out: Record<string, any[]> = {};

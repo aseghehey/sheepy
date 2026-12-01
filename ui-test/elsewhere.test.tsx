@@ -22,23 +22,32 @@ function serve() {
 const side = () => within(document.querySelector("aside.sidebar") as HTMLElement);
 
 describe("sessions running elsewhere", () => {
-  it("are listed under their host, folded, without Sheepy's own", async () => {
+  it("are listed under their host, open, without Sheepy's own, and fold", async () => {
     serve();
     render(<App />);
     const head = await side().findByText("Elsewhere");
     expect(side().getByText("1 busy · 1")).toBeTruthy();
-    expect(side().queryByText("API work")).toBeNull();
-    fireEvent.click(head);
     expect(side().getByText("API work")).toBeTruthy();
     expect(side().getByText("iTerm")).toBeTruthy();
     expect(side().queryByText("Mine (Sheepy's)")).toBeNull();
+    fireEvent.click(head);
+    expect(side().queryByText("API work")).toBeNull();
+  });
+
+  it("look again when the window comes back", async () => {
+    serve();
+    render(<App />);
+    await side().findByText("Elsewhere");
+    const before = callsOf("discover").length;
+    fireEvent.focus(window);
+    expect(callsOf("discover").length).toBeGreaterThan(before);
   });
 
   it("open read-only from their log, and continue here after asking", async () => {
     serve();
     handlers.take_over = () => "t7";
     render(<App />);
-    fireEvent.click(await side().findByText("Elsewhere"));
+    await side().findByText("Elsewhere");
     fireEvent.click(side().getByText("API work"));
     await waitFor(() => expect(callsOf("follow")[0]).toMatchObject({ file: "/h/.claude/projects/-srv-api/s-api.jsonl" }));
     emit("log", { id: "ext:elsewhere:local:101", first: true, from: 0, to: 10, lines: [
@@ -57,7 +66,7 @@ describe("sessions running elsewhere", () => {
     serve();
     handlers.take_over = () => { throw "it didn't stop: quit it where it runs, then try again"; };
     render(<App />);
-    fireEvent.click(await side().findByText("Elsewhere"));
+    await side().findByText("Elsewhere");
     fireEvent.click(side().getByText("API work"));
     fireEvent.click(await screen.findByText("Continue in Sheepy"));
     fireEvent.click(screen.getByText("Continue here"));

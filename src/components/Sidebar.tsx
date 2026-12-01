@@ -321,14 +321,14 @@ export function Sidebar({ hosts, target, logs, onSelect, onRegroup, unread = () 
               {open && orderGroups(h.groups, order[h.id]).map((w: Win) => group(h, w))}
               {open && !h.groups.length && <div className="hint indent">No sessions</div>}
               {open && (elsewhere[h.machine ?? ""] ?? []).length > 0 && (() => {
-                // Sessions running outside Sheepy on this host: folded unless opened.
+                // Sessions running outside Sheepy on this host: shown unless folded.
                 const list = elsewhere[h.machine ?? ""];
-                const shown = folded.has(`elsewhere-open:${h.id}`);
+                const shown = !folded.has(`elsewhere:${h.id}`);
                 const busy = list.filter((x: any) => x.busy).length;
                 return (
                   <div className="window elsewhere">
                     <div className="window-head">
-                      <button className="window-toggle" aria-expanded={shown} onClick={() => toggle(`elsewhere-open:${h.id}`)}
+                      <button className="window-toggle" aria-expanded={shown} onClick={() => toggle(`elsewhere:${h.id}`)}
                         title="Claude Code and Codex sessions running outside Sheepy (a terminal app, an editor, tmux)">
                         <span className={`chev ${shown ? "open" : ""}`}>›</span>
                         <span className="label">Elsewhere</span>
