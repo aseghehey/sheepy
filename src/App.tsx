@@ -144,23 +144,25 @@ export default function App() {
 
   // Read and unread: which sessions changed since the person last looked.
   const [seen, setSeen] = useState(() => parseSeen(localStorage.getItem("seen")));
+  // Each session's turn count, so a reply after the last look counts however its status settles.
+  const turns = useMemo(() => Object.fromEntries((facts?.terminals ?? []).map((t) => [t.address, t.turn])), [facts]);
   useEffect(() => { localStorage.setItem("seen", JSON.stringify(seen)); }, [seen]);
   useEffect(() => { setSeen((s) => noticeNew(s, facts?.terminals ?? [])); }, [facts]);
   // The open session is being read: when it's opened, and as it changes
   // while the window has the person's attention.
   useEffect(() => {
     if (!target || (typeof document.hasFocus === "function" && !document.hasFocus())) return;
-    setSeen((s) => markRead(s, target.address));
-  }, [target?.address, terminal?.status_ms]);
+    setSeen((s) => markRead(s, target.address, Date.now(), turns));
+  }, [target?.address, terminal?.status_ms, terminal?.turn]);
   useEffect(() => {
-    const focus = () => { if (target) setSeen((s) => markRead(s, target.address)); };
+    const focus = () => { if (target) setSeen((s) => markRead(s, target.address, Date.now(), turns)); };
     window.addEventListener("focus", focus);
     return () => window.removeEventListener("focus", focus);
   }, [target?.address]);
   // ⌘K: this session unread, or every session read.
   useEffect(() => {
     const unread = () => { if (target) setSeen((s) => markUnread(s, target.address)); };
-    const allRead = () => setSeen((s) => markRead(s, (facts?.terminals ?? []).map((t) => t.address)));
+    const allRead = () => setSeen((s) => markRead(s, (facts?.terminals ?? []).map((t) => t.address), Date.now(), turns));
     window.addEventListener("sheepy:mark-unread", unread);
     window.addEventListener("sheepy:mark-all-read", allRead);
     return () => { window.removeEventListener("sheepy:mark-unread", unread); window.removeEventListener("sheepy:mark-all-read", allRead); };
@@ -206,7 +208,7 @@ export default function App() {
         onRegroup={regroup}
         unread={(t) => isUnread(t, seen)}
         elsewhere={outside}
-        onMarkRead={(addresses) => setSeen((s) => markRead(s, addresses))}
+        onMarkRead={(addresses) => setSeen((s) => markRead(s, addresses, Date.now(), turns))}
         onMarkUnread={(address) => setSeen((s) => markUnread(s, address))}
         onClosed={(addresses) => setTarget((t) => (t && addresses.includes(t.address) ? null : t))}
         error={coreError}

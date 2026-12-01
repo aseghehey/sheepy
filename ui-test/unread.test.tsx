@@ -4,10 +4,10 @@ import { render, screen, fireEvent, waitFor, within } from "@testing-library/rea
 import App from "../src/App";
 import { handlers, emit } from "./tauri";
 
-const term = (address: string, title: string, state: string, status_ms: number) => ({
+const term = (address: string, title: string, state: string, status_ms: number, turn?: number) => ({
   address, state: "live", agent: "claude", title, labels: {},
   foreground: { name: "claude", pid: address.length + 10, cwd: "/srv/shop" },
-  status: { app: "claude-code", state }, status_ms,
+  status: { app: "claude-code", state }, status_ms, turn,
 });
 
 function serve(terminals: any[]) {
@@ -20,12 +20,25 @@ function serve(terminals: any[]) {
 const row = (title: string) => within(document.querySelector("aside.sidebar") as HTMLElement).getByText(title).closest("button.row") as HTMLElement;
 
 describe("read and unread sessions", () => {
-  it("nothing is unread the first time sessions are seen", async () => {
-    serve([term("t1", "Fix checkout", "done", 5000), term("t2", "Router work", "done", 6000)]);
+  it("first time seen: a reply no one has opened is unread, a settled session isn't", async () => {
+    serve([term("t1", "Fix checkout", "done", 5000, 3), term("t2", "Router work", "idle", 6000, 2)]);
     render(<App />);
     await screen.findByText("Fix checkout");
-    expect(row("Fix checkout").classList.contains("unread")).toBe(false);
+    await waitFor(() => expect(row("Fix checkout").classList.contains("unread")).toBe(true));
     expect(row("Router work").classList.contains("unread")).toBe(false);
+  });
+
+  it("stays unread once its status settles from done to idle, until it's opened", async () => {
+    localStorage.setItem("seen", JSON.stringify({ t1: { at: 1000, turn: 4 }, t2: { at: 1000, turn: 1 } }));
+    serve([term("t1", "Fix checkout", "done", 5000, 5), term("t2", "Router work", "idle", 900, 1)]);
+    render(<App />);
+    await screen.findByText("Fix checkout");
+    expect(row("Fix checkout").classList.contains("unread")).toBe(true);
+    emit("terminals", { terminals: [term("t1", "Fix checkout", "idle", 6000, 5), term("t2", "Router work", "idle", 900, 1)] });
+    await waitFor(() => expect(row("Fix checkout").querySelector(".unread-dot")).toBeTruthy());
+    fireEvent.click(row("Fix checkout"));
+    await waitFor(() => expect(row("Fix checkout").classList.contains("unread")).toBe(false));
+    expect(JSON.parse(localStorage.getItem("seen")!).t1.turn).toBe(5);
   });
 
   it("a session the agent finished since it was last seen is unread, and opening it reads it", async () => {
