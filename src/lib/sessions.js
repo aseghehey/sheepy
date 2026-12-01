@@ -191,3 +191,27 @@ export function pendingMoves(terminals, moves) {
   }
   return out;
 }
+
+/**
+ * Which of a session's sub-agents to list (`rows` as subagentRow gives them,
+ * running first, then newest). Collapsed: only those still running, and the
+ * one open now. Expanded: the newest `limit`, or every one with `all`.
+ * { shown, running, total, more }: `more` is how many expanding or "all"
+ * would add.
+ * @param {any[] | null | undefined} rows
+ * @param {{ open?: boolean, all?: boolean, current?: string | null, limit?: number }} [opts]
+ * @returns {{ shown: any[], running: number, total: number, more: number }}
+ */
+export function visibleSubagents(rows, { open = false, all = false, current = null, limit = 8 } = {}) {
+  const list = rows ?? [];
+  const running = list.filter((r) => !r.finished).length;
+  let shown;
+  if (!open) shown = list.filter((r) => !r.finished || r.id === current);
+  else if (all) shown = list;
+  else {
+    shown = list.slice(0, limit);
+    const cur = list.find((r) => r.id === current);
+    if (cur && !shown.includes(cur)) shown = [...shown, cur];
+  }
+  return { shown, running, total: list.length, more: list.length - shown.length };
+}

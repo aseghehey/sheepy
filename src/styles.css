@@ -450,3 +450,9 @@ kbd { display: inline-block; min-width: 18px; padding: 0 4px; margin-right: 2px;
 .sidebar-resize:hover, .sidebar-resize:focus-visible, .sidebar.resizing .sidebar-resize { background: var(--accent); opacity: 0.35; outline: none; }
 .sidebar.resizing { transition: none; user-select: none; }
 .sidebar.resizing ~ .main { pointer-events: none; }
+
+/* A session's sub-agents: a header that folds them; folded, only running ones show. */
+.subagents-head { color: var(--dim); font-size: 11.5px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.03em; }
+.subagents-head .label { flex: 1; }
+.subagents-head .chev { display: inline-block; width: 10px; transition: transform 0.12s; }
+.subagents-head .chev.open { transform: rotate(90deg); }

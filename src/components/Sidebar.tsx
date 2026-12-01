@@ -4,7 +4,7 @@ import { Reconnect } from "./Reconnect";
 import { NewSessionPalette } from "./NewSessionPalette";
 import { ErrorBoundary } from "./ErrorBoundary";
 import { core, machineOf } from "../lib/core";
-import { subagentRow, orderGroups, moveGroup } from "../lib/sessions.js";
+import { subagentRow, visibleSubagents, orderGroups, moveGroup } from "../lib/sessions.js";
 import { Machines, useHealth, Health } from "./Machines";
 import { Confirm, type ConfirmRequest } from "./Confirm";
 
@@ -36,6 +36,10 @@ function useFolded() {
 function SubAgents({ session, file, target, onSelect }: { session: Session; file: string; target: Target | null; onSelect: (t: Target) => void }) {
   const [rows, setRows] = useState<ReturnType<typeof subagentRow>[] | null>(null);
   const [all, setAll] = useState(false);
+  // Collapsed unless the person opened it for this session (kept).
+  const key = `subagents.open:${session.address}`;
+  const [open, setOpenState] = useState(() => localStorage.getItem(key) === "1");
+  const setOpen = (on: boolean) => { setOpenState(on); setAll(false); if (on) localStorage.setItem(key, "1"); else localStorage.removeItem(key); };
   useEffect(() => {
     let alive = true;
     const load = () => core.subagents(machineOf(session.address), file)
@@ -47,12 +51,18 @@ function SubAgents({ session, file, target, onSelect }: { session: Session; file
     return () => { alive = false; clearInterval(t); };
   }, [session.address, file]);
   if (!rows?.length) return null;
-  const LIMIT = 6;
-  const shown = all ? rows : rows.slice(0, LIMIT);
+  const current = target?.kind === "subagent" && target.address === session.address ? target.id : null;
+  const { shown, running, total, more } = visibleSubagents(rows, { open, all, current });
   return (
     <div className="subagents">
+      <button className="row sub subagents-head" aria-expanded={open} onClick={() => setOpen(!open)}
+        title={open ? "Collapse sub-agents" : "Expand sub-agents"}>
+        <span className={`chev ${open ? "open" : ""}`}>›</span>
+        <span className="label">Sub-agents</span>
+        <span className="meta">{running ? `${running} running · ${total}` : total}</span>
+      </button>
       {shown.map((r) => {
-        const on = target?.kind === "subagent" && target.id === r.id;
+        const on = current === r.id;
         return (
           <button key={r.id} className={`row sub ${on ? "on" : ""}`} title={r.title}
             onClick={() => onSelect({ kind: "subagent", address: session.address, id: r.id, file: r.file, title: r.title, parentTitle: session.title })}>
@@ -63,9 +73,9 @@ function SubAgents({ session, file, target, onSelect }: { session: Session; file
           </button>
         );
       })}
-      {rows.length > LIMIT && (
+      {open && (more > 0 || all) && (
         <button className="row sub more" onClick={() => setAll(!all)}>
-          {all ? "Show fewer" : `Show all ${rows.length} sub-agents`}
+          {all ? "Show fewer" : `Show all ${total} sub-agents`}
         </button>
       )}
     </div>
