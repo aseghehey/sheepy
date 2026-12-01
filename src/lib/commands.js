@@ -18,6 +18,7 @@ export function commandList(hosts, view) {
     { id: "close-session", title: "Close this session…", group: "Sessions", run: { kind: "event", name: "sheepy:close-session" } },
     { id: "close-group", title: "Close this session's group…", group: "Sessions", run: { kind: "event", name: "sheepy:close-group" } },
     { id: "logs", title: "Show logs", group: "Help", run: { kind: "logs" } },
+    { id: "setup", title: "Check setup…", group: "Help", run: { kind: "event", name: "sheepy:setup" } },
     { id: "reload", title: "Reload window", group: "Help", keys: "⌘R", run: { kind: "reload" } },
     { id: "restart", title: "Restart Sheepy", group: "Help", run: { kind: "restart" } },
     { id: "sidebar", title: view?.sidebar === false ? "Show sidebar" : "Hide sidebar", group: "View", keys: "⌃⌘S", run: { kind: "view", change: { sidebar: view?.sidebar === false } } },

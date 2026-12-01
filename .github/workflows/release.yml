@@ -1,0 +1,35 @@
+# A tag like v0.2.0 builds Sheepy.app for Apple silicon Macs and attaches it,
+# zipped with its checksum, to a GitHub release. install.sh installs it.
+name: Release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write
+jobs:
+  app:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+      - run: npm ci
+      - run: npx tauri build --bundles app
+      - name: Package
+        run: |
+          cd src-tauri/target/release/bundle/macos
+          ditto -c -k --keepParent Sheepy.app "$GITHUB_WORKSPACE/Sheepy-aarch64.zip"
+          cd "$GITHUB_WORKSPACE"
+          shasum -a 256 Sheepy-aarch64.zip > Sheepy-aarch64.zip.sha256
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            Sheepy-aarch64.zip
+            Sheepy-aarch64.zip.sha256
+          generate_release_notes: true

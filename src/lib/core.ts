@@ -50,6 +50,9 @@ export const core = {
   follow: (id: string, machine: string | null, file: string, plain = false) => invoke<void>("follow", { id, machine, file, plain }),
   unfollow: (id: string) => invoke<void>("unfollow", { id }),
   machines: () => invoke<{ machines: Machine[] }>("machines"),
+  setupStatus: () => invoke<any>("setup_status"),
+  setupInstall: (item: "herdr-core" | "encontra", machine: string | null) => invoke<string>("setup_install", { item, machine }),
+  ensureEncontra: (machine: string | null) => invoke<string | null>("ensure_encontra", { machine }),
   codexModels: (machine: string | null) =>
     invoke<{ models: { slug: string; name: string; efforts: string[]; effort: string | null }[] }>("codex_models", { machine }),
   discover: (machine: string | null) => invoke<{ sessions: any[]; note?: string }>("discover", { machine }),

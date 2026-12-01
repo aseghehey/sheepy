@@ -2,6 +2,7 @@
 
 mod hc;
 mod logs;
+mod setup;
 
 use serde_json::Value;
 use std::sync::Mutex;
@@ -379,6 +380,17 @@ impl Agent {
     }
 }
 
+/// Where `program` is on `machine`: its PATH, else a login shell's (the
+/// answer is marked, as a login shell can print other things first: a
+/// terminal's shell integration codes, greetings). Nothing if it isn't there.
+pub(crate) async fn find_program(machine: Option<&str>, program: &str) -> Option<String> {
+    let look = r#"p=$(command -v "$1" 2>/dev/null) || p=$("${SHELL:-/bin/sh}" -lic "command -v $1" 2>/dev/null | tail -1); printf 'SHEEPY-PATH:%s\n' "$p""#;
+    hc::sh(machine, look, &[program], 20)
+        .await
+        .ok()
+        .and_then(|o| program_path(&o.stdout, program))
+}
+
 /// How to start an agent on `machine`: its path there, found once (a login
 /// shell's PATH when herdr-core's own lacks it), and the flags it always gets.
 async fn agent_argv(machine: Option<&str>, agent: Agent) -> Vec<String> {
@@ -390,22 +402,13 @@ async fn agent_argv(machine: Option<&str>, agent: Agent) -> Vec<String> {
     let cached = cache.lock().unwrap().get(&key).cloned();
     let path = match cached {
         Some(p) => p,
-        None => {
-            // The answer is marked: a login shell can print other things
-            // first (a terminal's shell integration codes, greetings).
-            let look = r#"p=$(command -v "$1" 2>/dev/null) || p=$("${SHELL:-/bin/sh}" -lic "command -v $1" 2>/dev/null | tail -1); printf 'SHEEPY-PATH:%s\n' "$p""#;
-            let found = hc::sh(machine, look, &[program], 20)
-                .await
-                .ok()
-                .and_then(|o| program_path(&o.stdout, program));
-            match found {
-                Some(p) => {
-                    cache.lock().unwrap().insert(key, p.clone());
-                    p
-                }
-                None => program.into(),
+        None => match find_program(machine, program).await {
+            Some(p) => {
+                cache.lock().unwrap().insert(key, p.clone());
+                p
             }
-        }
+            None => program.into(),
+        },
     };
     match agent {
         Agent::Claude => vec![path, "--dangerously-skip-permissions".into()],
@@ -684,6 +687,31 @@ kill -TERM "$1" 2>/dev/null
 i=0; while alive "$1" && [ $i -lt 40 ]; do sleep 0.25; i=$((i+1)); done
 alive "$1" && { echo running; exit 4; }
 echo stopped"#;
+
+/// What this Mac has of what Sheepy needs (herdr-core, encontra, Claude
+/// Code, Codex), for the setup screen.
+#[tauri::command]
+async fn setup_status() -> Value {
+    setup::status().await
+}
+
+/// Installs one of Sheepy's helpers: "herdr-core" (this Mac) or
+/// "encontra" (this Mac, or `machine`).
+#[tauri::command]
+async fn setup_install(item: String, machine: Option<String>) -> Result<String, String> {
+    match item.as_str() {
+        "herdr-core" => setup::install_herdr_core().await,
+        "encontra" => setup::install_encontra(machine.as_deref()).await,
+        other => Err(format!("Sheepy doesn't install {other}")),
+    }
+}
+
+/// encontra on a machine Sheepy reaches, installed if it's missing: what
+/// was done, or nothing when it was already there.
+#[tauri::command]
+async fn ensure_encontra(machine: Option<String>) -> Result<Option<String>, String> {
+    setup::ensure_encontra(machine.as_deref()).await
+}
 
 /// The models Codex offers on a machine, for the new-session palette.
 #[tauri::command]
@@ -1277,6 +1305,9 @@ pub fn run() {
             discover,
             take_over,
             codex_models,
+            setup_status,
+            setup_install,
+            ensure_encontra,
             models,
             list_dirs,
             save_snapshot,

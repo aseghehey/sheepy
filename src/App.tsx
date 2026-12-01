@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { core, type Facts } from "./lib/core";
 import { hosts, mergeFacts, withMoves, pendingMoves } from "./lib/sessions.js";
 import { Sidebar, type Target } from "./components/Sidebar";
@@ -10,6 +10,8 @@ import { useView } from "./components/ViewMenu";
 import { useModels } from "./components/ModelMenu";
 import { isUnread, markRead, markUnread, noticeNew, parseSeen } from "./lib/unread.js";
 import { elsewhere } from "./lib/elsewhere.js";
+import { setupNeeds } from "./lib/setup.js";
+import { Setup } from "./components/Setup";
 import type { Machine } from "./lib/core";
 
 export default function App() {
@@ -91,6 +93,33 @@ export default function App() {
   const models = useModels(facts?.terminals ?? []);
   const terminal = target ? (facts?.terminals ?? []).find((t) => t.address === target.address) ?? null : null;
 
+  // Setting up: the setup screen on its own when this Mac lacks herdr-core or
+  // any agent (or from ⌘K); encontra installed quietly where it's missing.
+  const [setup, setSetup] = useState<"checking" | "first" | "asked" | "hidden">("checking");
+  useEffect(() => {
+    core.setupStatus().then((s) => setSetup(setupNeeds(s).show ? "first" : "hidden")).catch(() => setSetup("hidden"));
+    const ask = () => setSetup("asked");
+    window.addEventListener("sheepy:setup", ask);
+    return () => window.removeEventListener("sheepy:setup", ask);
+  }, []);
+  const [notices, setNotices] = useState<{ id: string; text: string; failed: boolean }[]>([]);
+  const tried = useRef(new Set<string>());
+  useEffect(() => {
+    if (setup === "checking" || setup === "first") return;
+    for (const m of reachable) {
+      const key = m ?? "";
+      if (tried.current.has(key)) continue;
+      tried.current.add(key);
+      core.ensureEncontra(m)
+        .then((done) => {
+          if (!done) return;
+          setNotices((n) => [...n, { id: `e:${key}`, text: done, failed: false }]);
+          setTimeout(() => setNotices((n) => n.filter((x) => x.id !== `e:${key}`)), 6000);
+        })
+        .catch((e) => setNotices((n) => [...n, { id: `e:${key}`, text: String(e), failed: true }]));
+    }
+  }, [reachable.join(","), setup]);
+
   // Sessions running outside Sheepy, on each machine it reaches: asked
   // every 30 s, Sheepy's own left out.
   const [found, setFound] = useState<Record<string, any[]>>({});
@@ -150,6 +179,19 @@ export default function App() {
           A newer version of Sheepy is installed.
           <button onClick={() => core.restart()}>Restart now</button>
           <button className="link" onClick={() => setNewer(false)}>Later</button>
+        </div>
+      )}
+      {(setup === "first" || setup === "asked") && (
+        <Setup onReady={() => (setup === "first" ? window.location.reload() : setSetup("hidden"))} onClose={setup === "asked" ? () => setSetup("hidden") : undefined} />
+      )}
+      {notices.length > 0 && (
+        <div className="notices" role="status">
+          {notices.map((n) => (
+            <div key={n.id} className={`banner ${n.failed ? "" : "info"}`}>
+              {n.text}
+              {n.failed && <button className="link" onClick={() => setNotices((x) => x.filter((y) => y.id !== n.id))}>Dismiss</button>}
+            </div>
+          ))}
         </div>
       )}
       <Palette open={search !== null} tab={search ?? "search"} onClose={() => setSearch(null)} machines={reachable} known={machines} terminals={facts?.terminals ?? []} onOpen={setTarget} />

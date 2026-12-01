@@ -105,6 +105,38 @@ pub async fn exec(on: Option<&str>, argv: &[String], timeout: u64) -> Result<Out
     }
 }
 
+/// Runs `argv` on `machine` with `input` fed to its stdin (herdr-core
+/// exec -i), at most `timeout` seconds; its exit code.
+pub async fn exec_with_input(
+    machine: &str,
+    argv: &[&str],
+    input: &[u8],
+    timeout: u64,
+) -> Result<i32, String> {
+    use tokio::io::AsyncWriteExt;
+    let t = timeout.to_string();
+    let mut args = vec!["exec", "-i", "--on", machine, "--timeout", t.as_str(), "--"];
+    args.extend(argv);
+    let mut child = Command::new(bin())
+        .args(&args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("can't run herdr-core: {e}"))?;
+    let mut stdin = child.stdin.take().ok_or("no stdin")?;
+    stdin.write_all(input).await.map_err(|e| e.to_string())?;
+    drop(stdin);
+    let out = tokio::time::timeout(
+        std::time::Duration::from_secs(timeout + 10),
+        child.wait_with_output(),
+    )
+    .await
+    .map_err(|_| format!("took longer than {timeout}s on {machine}"))?
+    .map_err(|e| e.to_string())?;
+    Ok(out.status.code().unwrap_or(-1))
+}
+
 /// `sh -c script` with `args` as $1.., on `on`.
 pub async fn sh(
     on: Option<&str>,

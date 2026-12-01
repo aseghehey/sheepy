@@ -1,9 +1,40 @@
 # Sheepy
 
-A chat for Claude Code sessions. Sheepy shows the conversations of the
-Claude Code sessions running in [herdr-core](https://herdr.dev) terminals,
-here and on other machines, live, and lets you talk to them: send messages,
-answer their questions, stop them, read their sub-agents.
+A chat for your coding agents. Sheepy shows the conversations of your
+Claude Code and Codex sessions, on this Mac and on other machines you reach
+over ssh, live, and lets you talk to them: send messages, answer their
+questions, stop them, read their sub-agents, search everything they said.
+
+## Install
+
+On an Apple silicon Mac:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/aseghehey/sheepy/main/install.sh | sh
+```
+
+That puts Sheepy in /Applications and opens it. On first launch Sheepy
+checks what it needs and installs it with one click, with no password
+(everything goes in your home folder):
+
+- [herdr-core](https://github.com/herdrdev/herdr-core), which runs your
+  agents' terminals, from its official installer.
+- [encontra](https://github.com/aseghehey/encontra), for search and long
+  conversations, from its release (checksum-checked).
+
+You bring an agent: [Claude Code](https://docs.claude.com/en/docs/claude-code/setup)
+(`npm install -g @anthropic-ai/claude-code`) and/or
+[Codex](https://github.com/openai/codex) (`npm install -g @openai/codex`),
+signed in once from a terminal. Then press **+** to start a session.
+
+Other machines: hosts in your `~/.ssh/config` show up in **+**. Picking one
+connects it and sets it up the same way (herdr-core when it connects,
+encontra the first time Sheepy reaches it). ⌘K → *Check setup…* shows the
+state of this Mac at any time.
+
+The app isn't notarized by Apple; the installer clears the download flag
+for it. Downloading the zip from the releases page by hand, run
+`xattr -dr com.apple.quarantine /Applications/Sheepy.app` once.
 
 It's a [Tauri](https://tauri.app) app: a Rust side that drives herdr-core,
 and a web window (macOS's own WebKit) for the chat, so text works the way it
@@ -43,7 +74,15 @@ uncommitted work can't reach it. Use it day to day; update it when a change
 is committed and works in Sheepy Dev.
 
 Needs herdr-core (`~/.local/bin/herdr-core`) and, for live logs and search,
-encontra on each machine ([encontra](https://github.com/aseghehey/encontra), at `~/.local/bin/encontra`).
+encontra on each machine ([encontra](https://github.com/aseghehey/encontra), at `~/.local/bin/encontra`);
+the app installs both itself (see Install).
+
+## Releasing
+
+Bump `version` in `src-tauri/tauri.conf.json` and `package.json`, commit,
+then `git tag -a v0.2.0 -m "Sheepy 0.2.0" && git push origin v0.2.0`. The
+Release workflow builds Sheepy.app for Apple silicon and attaches it,
+zipped with its checksum, to a GitHub release, which `install.sh` installs.
 
 ## Tests
 
