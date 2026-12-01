@@ -458,3 +458,7 @@ kbd { display: inline-block; min-width: 18px; padding: 0 4px; margin-right: 2px;
 .subagents-head .chev.open { transform: rotate(90deg); }
 
 .model-chip.static { display: inline-flex; align-items: center; cursor: default; }
+.readonly.elsewhere-bar { display: flex; align-items: center; justify-content: center; gap: 12px; flex-wrap: wrap; }
+.readonly.elsewhere-bar .primary { padding: 4px 12px; border-radius: 8px; background: var(--accent); color: #fff; font-weight: 600; }
+.readonly.elsewhere-bar .primary:disabled { opacity: 0.6; }
+.window.elsewhere .window-toggle .label { color: var(--dim); }

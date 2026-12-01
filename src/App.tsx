@@ -10,6 +10,7 @@ import { useView } from "./components/ViewMenu";
 import { useModels } from "./components/ModelMenu";
 import { modelLabel } from "./lib/models.js";
 import { isUnread, markRead, markUnread, noticeNew, parseSeen } from "./lib/unread.js";
+import { elsewhere } from "./lib/elsewhere.js";
 import type { Machine } from "./lib/core";
 
 export default function App() {
@@ -91,6 +92,24 @@ export default function App() {
   const models = useModels(facts?.terminals ?? []);
   const terminal = target ? (facts?.terminals ?? []).find((t) => t.address === target.address) ?? null : null;
 
+  // Sessions running outside Sheepy, on each machine it reaches: asked
+  // every 30 s, Sheepy's own left out.
+  const [found, setFound] = useState<Record<string, any[]>>({});
+  useEffect(() => {
+    let alive = true;
+    const look = () => reachable.forEach((m) => core.discover(m)
+      .then((a) => { if (alive) setFound((f) => ({ ...f, [m ?? ""]: a.sessions ?? [] })); })
+      .catch(() => {}));
+    look();
+    const t = setInterval(look, 30000);
+    return () => { alive = false; clearInterval(t); };
+  }, [reachable.join(",")]);
+  const outside = useMemo(() => {
+    const out: Record<string, any[]> = {};
+    for (const [m, list] of Object.entries(found)) out[m] = elsewhere(list, m || null, facts?.terminals ?? []);
+    return out;
+  }, [found, facts]);
+
   // Read and unread: which sessions changed since the person last looked.
   const [seen, setSeen] = useState(() => parseSeen(localStorage.getItem("seen")));
   useEffect(() => { localStorage.setItem("seen", JSON.stringify(seen)); }, [seen]);
@@ -142,6 +161,7 @@ export default function App() {
         onRegroup={regroup}
         modelOf={(address) => modelLabel(models.shown(address))}
         unread={(t) => isUnread(t, seen)}
+        elsewhere={outside}
         onMarkRead={(addresses) => setSeen((s) => markRead(s, addresses))}
         onMarkUnread={(address) => setSeen((s) => markUnread(s, address))}
         onClosed={(addresses) => setTarget((t) => (t && addresses.includes(t.address) ? null : t))}

@@ -674,7 +674,54 @@ async fn restart_session(address: String, log: String) -> Result<String, String>
     Ok(new)
 }
 
-/// Where Sheepy writes its log.
+/// Ends process $1 if it's still program $2: SIGTERM, then up to 10 s for it
+/// to go (a zombie, ended but not yet reaped by its parent, counts as gone). Exit 0: stopped (or already gone); 3: it's something else now;
+/// 4: still running.
+const STOP: &str = r#"a=$(ps -o args= -p "$1" 2>/dev/null) || { echo gone; exit 0; }
+case "$a" in *"$2"*) ;; *) echo "not $2"; exit 3 ;; esac
+alive() { kill -0 "$1" 2>/dev/null && case "$(ps -o stat= -p "$1" 2>/dev/null)" in Z*) false ;; *) true ;; esac; }
+kill -TERM "$1" 2>/dev/null
+i=0; while alive "$1" && [ $i -lt 40 ]; do sleep 0.25; i=$((i+1)); done
+alive "$1" && { echo running; exit 4; }
+echo stopped"#;
+
+/// The sessions running on a machine (Claude Code and Codex), for showing
+/// the ones Sheepy didn't start.
+#[tauri::command]
+async fn discover(machine: Option<String>) -> Result<Value, String> {
+    logs::discover(machine.as_deref()).await
+}
+
+/// Continues a session that runs outside Sheepy here: ends its process
+/// there (a polite SIGTERM, only if it's still that agent), waits for it to
+/// go, then resumes the same conversation in a Sheepy terminal in its
+/// folder. The new address.
+#[tauri::command]
+async fn take_over(
+    machine: Option<String>,
+    pid: u64,
+    agent: String,
+    session: String,
+    cwd: String,
+    title: Option<String>,
+) -> Result<String, String> {
+    let kind = Agent::parse(Some(&agent))?;
+    if pid < 2 {
+        return Err("not a process".into());
+    }
+    let pid_s = pid.to_string();
+    let out = hc::sh(machine.as_deref(), STOP, &[&pid_s, kind.program()], 30).await?;
+    match out.code {
+        0 => {}
+        3 => return Err(format!("process {pid} isn't {} any more", kind.program())),
+        4 => return Err("it didn't stop: quit it where it runs, then try again".into()),
+        _ => return Err(format!("couldn't stop it: {}", out.stderr.trim())),
+    }
+    log::info!("took over {} {pid} ({session})", kind.program());
+    resume(machine, cwd, session, title, Some(agent)).await
+}
+
+/// Where Sheepy writes its log./// Where Sheepy writes its log.
 #[tauri::command]
 fn log_dir(app: AppHandle) -> Result<String, String> {
     app.path()
@@ -1220,6 +1267,8 @@ pub fn run() {
             machines,
             machine_add,
             machine_login,
+            discover,
+            take_over,
             models,
             list_dirs,
             save_snapshot,
@@ -1242,6 +1291,22 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn stop_ends_only_the_program_named() {
+        let mut child = tokio::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let pid = child.id().unwrap().to_string();
+        let other = hc::sh(None, STOP, &[&pid, "codex"], 20).await.unwrap();
+        assert_eq!(other.code, 3, "a sleep isn't codex: left alone");
+        let out = hc::sh(None, STOP, &[&pid, "sleep"], 20).await.unwrap();
+        assert_eq!(out.code, 0, "{}", out.stdout);
+        let _ = child.wait().await;
+        let gone = hc::sh(None, STOP, &[&pid, "sleep"], 20).await.unwrap();
+        assert_eq!((gone.code, gone.stdout.trim()), (0, "gone"));
+    }
 
     #[test]
     fn agents_and_their_logs() {

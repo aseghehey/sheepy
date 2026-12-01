@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { elsewhereTarget } from "../lib/elsewhere.js";
 import { clampSidebar, SIDEBAR_MIN, SIDEBAR_MAX, DEFAULT_VIEW } from "../lib/view.js";
 import { Reconnect } from "./Reconnect";
 import { NewSessionPalette } from "./NewSessionPalette";
@@ -10,7 +11,8 @@ import { Confirm, type ConfirmRequest } from "./Confirm";
 
 export type Target =
   | { kind: "session"; address: string; title: string; jump?: { offset: number; words: string } }
-  | { kind: "subagent"; address: string; id: string; file: string; title: string; parentTitle: string };
+  | { kind: "subagent"; address: string; id: string; file: string; title: string; parentTitle: string }
+  | { kind: "external"; address: string; machine: string | null; pid: number; file: string; agent: string; title: string; app: string | null; cwd: string; session: string };
 
 interface Session { address: string; title: string; status: string; activity: string | null; machine: string | null; cwd?: string | null; terminal?: any; agent?: string }
 interface Win { id: string; name: string; space: string; machine: string | null; status: string; sessions: Session[] }
@@ -85,11 +87,12 @@ function SubAgents({ session, file, target, onSelect }: { session: Session; file
 
 interface Host { id: string; name: string; machine: string | null; status: string; groups: Win[] }
 
-export function Sidebar({ hosts, target, logs, onSelect, onRegroup, modelOf, unread = () => false, onMarkRead, onMarkUnread, onClosed, error, machines, hidden = false, onHide, width = 280, onResize }: {
+export function Sidebar({ hosts, target, logs, onSelect, onRegroup, modelOf, unread = () => false, onMarkRead, onMarkUnread, onClosed, error, machines, hidden = false, onHide, width = 280, onResize, elsewhere = {} }: {
   hosts: Host[]; target: Target | null; logs: Record<string, string>; onSelect: (t: Target) => void;
   onRegroup: (addresses: string[], group: string) => Promise<void>;
   modelOf: (address: string) => string | null;
   hidden?: boolean; onHide?: () => void; width?: number; onResize?: (px: number) => void;
+  elsewhere?: Record<string, any[]>;
   unread?: (t: any) => boolean; onMarkRead?: (addresses: string[]) => void; onMarkUnread?: (address: string) => void;
   onClosed: (addresses: string[]) => void; error: string | null; machines: { name: string; state: string }[];
 }) {
@@ -308,6 +311,32 @@ export function Sidebar({ hosts, target, logs, onSelect, onRegroup, modelOf, unr
               </div>
               {open && orderGroups(h.groups, order[h.id]).map((w: Win) => group(h, w))}
               {open && !h.groups.length && <div className="hint indent">No sessions</div>}
+              {open && (elsewhere[h.machine ?? ""] ?? []).length > 0 && (() => {
+                // Sessions running outside Sheepy on this host: folded unless opened.
+                const list = elsewhere[h.machine ?? ""];
+                const shown = folded.has(`elsewhere-open:${h.id}`);
+                const busy = list.filter((x: any) => x.busy).length;
+                return (
+                  <div className="window elsewhere">
+                    <div className="window-head">
+                      <button className="window-toggle" aria-expanded={shown} onClick={() => toggle(`elsewhere-open:${h.id}`)}
+                        title="Claude Code and Codex sessions running outside Sheepy (a terminal app, an editor, tmux)">
+                        <span className={`chev ${shown ? "open" : ""}`}>›</span>
+                        <span className="label">Elsewhere</span>
+                        <span className="count">{busy ? `${busy} busy · ${list.length}` : list.length}</span>
+                      </button>
+                    </div>
+                    {shown && list.map((x: any) => (
+                      <button key={x.address} className={`row ${target?.address === x.address ? "on" : ""}`} title={`${x.label} · ${x.app ?? "elsewhere"} · ${x.cwd ?? ""}`}
+                        onClick={() => onSelect(elsewhereTarget(x) as Target)}>
+                        <span className={`dot ${x.busy ? "dot-working" : "dot-idle"}`} />
+                        <span className="label">{x.label}</span>
+                        <span className="row-model">{[x.agent === "codex" ? "Codex" : null, x.app].filter(Boolean).join(" · ")}</span>
+                      </button>
+                    ))}
+                  </div>
+                );
+              })()}
               {open && dragging && dragging.machine === h.machine && (
                 <div className={`new-group ${over === `new:${h.id}` ? "drop" : ""}`}
                   onDragOver={(e) => { e.preventDefault(); setOver(`new:${h.id}`); }}

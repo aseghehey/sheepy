@@ -151,16 +151,18 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, view, setView, m
   onLog: (address: string, file: string) => void; onOpenSubagent: (t: Target) => void;
   view: View; setView: (c: Partial<View>) => void;
 }) {
-  const machine = machineOf(target.address);
+  // A session running outside Sheepy ("elsewhere"): read-only, from its log.
+  const ext = target.kind === "external" ? target : null;
+  const machine = ext ? ext.machine : machineOf(target.address);
   const isSub = target.kind === "subagent";
   const pid = terminal?.foreground?.pid ?? null;
 
   // A session's log: found from its Claude Code process (again if that changes).
-  const [file, setFile] = useState<string | null>(isSub ? target.file : null);
+  const [file, setFile] = useState<string | null>(isSub || ext ? (target as any).file : null);
   const [locateError, setLocateError] = useState<string | null>(null);
   const [waitingForLog, setWaitingForLog] = useState(false);
   useEffect(() => {
-    if (isSub) return setFile(target.file);
+    if (isSub || ext) return setFile((target as any).file);
     if (!pid) return;
     // Claude Code writes a session's log with its first message: until then
     // there's none to find, so look again every two seconds.
@@ -179,9 +181,9 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, view, setView, m
     return () => { alive = false; clearTimeout(timer); };
   }, [target.address, pid, isSub]);
 
-  const followId = isSub ? `sub:${target.address}:${target.id}` : `session:${target.address}`;
+  const followId = isSub ? `sub:${target.address}:${target.id}` : ext ? `ext:${target.address}` : `session:${target.address}`;
   // Which agent this is: Claude Code (sub-agents are Claude's) or Codex.
-  const agent: "claude" | "codex" = !isSub && agentOf(terminal) === "codex" ? "codex" : "claude";
+  const agent: "claude" | "codex" = ext ? (ext.agent === "codex" ? "codex" : "claude") : !isSub && agentOf(terminal) === "codex" ? "codex" : "claude";
   const agentName = agent === "codex" ? "Codex" : "Claude";
   const { transcript, version, loading, error, truncated, from: loadedFrom, earlier, loadEarlier } = useTranscript(followId, machine, file, isSub, agent);
   const entries: Entry[] = useMemo(() => (transcript?.entries ?? []).slice(), [transcript, version]);
@@ -267,6 +269,10 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, view, setView, m
     const t = setTimeout(() => setPending((p) => stillPending(p, transcript?.entries ?? [], Date.now(), false)), 16000);
     return () => clearTimeout(t);
   }, [busy, pending, transcript]);
+  // Continuing a session from elsewhere here.
+  const [confirmTake, setConfirmTake] = useState<ConfirmRequest | null>(null);
+  const [continuing, setContinuing] = useState(false);
+  const [takeError, setTakeError] = useState<string | null>(null);
   // Restarting the session: Claude Code again on this conversation.
   const [confirmRestart, setConfirmRestart] = useState<ConfirmRequest | null>(null);
   const [restarting, setRestarting] = useState(false);
@@ -325,15 +331,15 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, view, setView, m
             onBlur={() => setRenaming(false)}
             onKeyDown={(e) => { if (e.key === "Enter") rename(); else if (e.key === "Escape") setRenaming(false); }} />
         ) : (
-          <div className={`chat-title ${isSub || agent !== "claude" ? "" : "editable"}`} title={isSub || agent !== "claude" ? undefined : "Double-click to rename the session"}
-            onDoubleClick={() => { if (!isSub && agent === "claude") { setNewName(title); setRenaming(true); } }}>{title}</div>
+          <div className={`chat-title ${isSub || ext || agent !== "claude" ? "" : "editable"}`} title={isSub || ext || agent !== "claude" ? undefined : "Double-click to rename the session"}
+            onDoubleClick={() => { if (!isSub && !ext && agent === "claude") { setNewName(title); setRenaming(true); } }}>{title}</div>
         )}
-        <div className="chat-sub" style={{ flex: 1 }}>{isSub ? "sub-agent" : [machine ?? "this computer", terminal?.foreground?.cwd?.replace(/^\/(local\/)?home\/[^/]+/, "~")].filter(Boolean).join(" · ")}</div>
-        {!isSub && <ModelMenu address={target.address} status={status} shown={model} onChanged={onModelChanged} readOnly={agent !== "claude"} />}
+        <div className="chat-sub" style={{ flex: 1 }}>{isSub ? "sub-agent" : ext ? [ext.app ?? "Running elsewhere", machine ?? "this computer", ext.cwd.replace(/^\/(local\/)?home\/[^/]+/, "~")].filter(Boolean).join(" · ") : [machine ?? "this computer", terminal?.foreground?.cwd?.replace(/^\/(local\/)?home\/[^/]+/, "~")].filter(Boolean).join(" · ")}</div>
+        {!isSub && !ext && <ModelMenu address={target.address} status={status} shown={model} onChanged={onModelChanged} readOnly={agent !== "claude"} />}
         <button className={`head-btn ${finding ? "on" : ""}`} title="Find in this conversation (⌘F)" onClick={() => { setFinding(!finding); setTimeout(() => findBox.current?.focus(), 0); }}>
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round"><circle cx="11" cy="11" r="7" /><path d="m20 20-3.5-3.5" /></svg>
         </button>
-        {!isSub && file && (
+        {!isSub && !ext && file && (
           <button className="head-btn" title={`Restart this session (${agent === "codex" ? "Codex" : "Claude Code"} again, same conversation)`} disabled={restarting} onClick={askRestart}>
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round"><path d="M21 12a9 9 0 1 1-3-6.7L21 8" /><path d="M21 3v5h-5" /></svg>
           </button>
@@ -358,7 +364,7 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, view, setView, m
         </div>
       )}
       <div className="conversation" ref={conv}>
-        {!isSub && <QuoteLayer root={conv} onAdd={notes.add} />}
+        {!isSub && !ext && <QuoteLayer root={conv} onAdd={notes.add} />}
         {(locateError || error || renameError) && <div className="banner">{error ?? locateError ?? renameError}</div>}
         {loading && file && <div className="hint center">Loading…</div>}
         {!file && !isSub && (
@@ -429,6 +435,27 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, view, setView, m
         </>
       )}
       {isSub && <div className="readonly">A sub-agent's conversation, read-only.</div>}
+      {ext && (
+        <div className="readonly elsewhere-bar">
+          <span>Running in {ext.app ?? "another app"}{machine ? ` on ${machine}` : ""}. Read-only here.</span>
+          <button className="primary" disabled={continuing} onClick={() => setConfirmTake({
+            title: `Continue “${title}” in Sheepy?`,
+            body: `Sheepy ends it in ${ext.app ?? "the app it runs in"} (anything unsent there is lost), then resumes the same conversation here, in ${ext.cwd || "its folder"}.`,
+            action: "Continue here",
+            run: async () => {
+              setContinuing(true);
+              setTakeError(null);
+              try {
+                const address = await core.takeOver(machine, ext.pid, ext.agent, ext.session, ext.cwd, title);
+                core.refreshNow().catch(() => {});
+                onOpenSubagent({ kind: "session", address, title });
+              } catch (e) { setTakeError(String(e)); } finally { setContinuing(false); }
+            },
+          })}>{continuing ? "Continuing…" : "Continue in Sheepy"}</button>
+          {takeError && <span className="banner">{takeError}</span>}
+          <Confirm request={confirmTake} onClose={() => setConfirmTake(null)} />
+        </div>
+      )}
     </div>
   );
 }
