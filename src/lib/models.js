@@ -51,7 +51,7 @@ export function shownModel(log, change) {
   const fresh = change && change.at > logAt;
   const model = fresh && change.model ? (change.model === "default" ? null : change.model) : log?.model ?? null;
   const effort = fresh && change.effort ? change.effort : log?.effort ?? null;
-  return { model: modelName(model) ?? (fresh && change.model === "default" ? "Default" : null), effort, pending: Boolean(fresh) };
+  return { model: modelName(model) ?? (fresh && change.model === "default" ? "Default" : null), effort, pending: Boolean(fresh), id: model ?? null };
 }
 
 /** "Opus 5.5 · high", or null when nothing's known yet. */

@@ -44,7 +44,7 @@ describe("Codex sessions", () => {
     // Codex has no sub-agents or /rename here; its model is shown, not changed.
     expect(callsOf("subagents")).toEqual([]);
     expect(document.querySelector(".chat-title.editable")).toBeNull();
-    await waitFor(() => expect(document.querySelector(".model-chip.static")?.textContent).toBe("GPT-5.6 Sol · high"));
+    await waitFor(() => expect((screen.getByLabelText("Model") as HTMLSelectElement).selectedOptions[0].textContent).toBe("GPT-5.6 Sol"));
   });
 
   it("start from the palette with one of Codex's own models and efforts", async () => {

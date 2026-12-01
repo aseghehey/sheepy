@@ -276,11 +276,11 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, view, setView, m
   // Restarting the session: Claude Code again on this conversation.
   const [confirmRestart, setConfirmRestart] = useState<ConfirmRequest | null>(null);
   const [restarting, setRestarting] = useState(false);
-  const doRestart = async () => {
+  const doRestart = async (effort: string | null = null) => {
     if (!file) return;
     setRestarting(true);
     try {
-      const address = await core.restartSession(target.address, file);
+      const address = await core.restartSession(target.address, file, null, effort);
       core.refreshNow().catch(() => {});
       onOpenSubagent({ kind: "session", address, title });
     } catch (e) { setRenameError(String(e)); } finally { setRestarting(false); }
@@ -292,9 +292,29 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, view, setView, m
         title: "Restart this session?",
         body: status === "working" ? "The agent is working: restarting stops what it's doing. The conversation continues where it was." : "The agent is waiting on a question, which restarting dismisses. The conversation continues where it was.",
         action: "Restart",
-        run: doRestart,
+        run: () => doRestart(),
       });
     } else doRestart();
+  };
+  // ⌘K's commands for the open Claude Code session (its output style).
+  useEffect(() => {
+    const run = (e: Event) => {
+      const text = (e as CustomEvent<string>).detail;
+      if (isSub || ext || agent !== "claude" || typeof text !== "string") return;
+      core.send(target.address, text).catch((err) => setRenameError(String(err).replace(/^blocked: /, "")));
+    };
+    window.addEventListener("sheepy:session-command", run);
+    return () => window.removeEventListener("sheepy:session-command", run);
+  }, [target.address, isSub, ext, agent]);
+  // Codex takes a new effort only as it starts: restart it with that effort, after asking.
+  const restartWithEffort = (effort: string) => {
+    if (isSub || ext || !file) return;
+    setConfirmRestart({
+      title: `Restart with ${effort} effort?`,
+      body: `Codex changes its reasoning effort only when it starts, so this restarts the session with ${effort} effort. The conversation continues where it was.${status === "working" ? " It's working now: restarting stops what it's doing." : ""}`,
+      action: "Restart",
+      run: () => doRestart(effort),
+    });
   };
   useEffect(() => {
     window.addEventListener("sheepy:restart-session", askRestart);
@@ -335,7 +355,7 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, view, setView, m
             onDoubleClick={() => { if (!isSub && !ext && agent === "claude") { setNewName(title); setRenaming(true); } }}>{title}</div>
         )}
         <div className="chat-sub" style={{ flex: 1 }}>{isSub ? "sub-agent" : ext ? [ext.app ?? "Running elsewhere", machine ?? "this computer", ext.cwd.replace(/^\/(local\/)?home\/[^/]+/, "~")].filter(Boolean).join(" · ") : [machine ?? "this computer", terminal?.foreground?.cwd?.replace(/^\/(local\/)?home\/[^/]+/, "~")].filter(Boolean).join(" · ")}</div>
-        {!isSub && !ext && <ModelMenu address={target.address} status={status} shown={model} onChanged={onModelChanged} readOnly={agent !== "claude"} />}
+        {!isSub && !ext && <ModelMenu address={target.address} machine={machine} agent={agent} status={status} shown={model} onChanged={onModelChanged} onRestart={file ? restartWithEffort : undefined} />}
         <button className={`head-btn ${finding ? "on" : ""}`} title="Find in this conversation (⌘F)" onClick={() => { setFinding(!finding); setTimeout(() => findBox.current?.focus(), 0); }}>
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round"><circle cx="11" cy="11" r="7" /><path d="m20 20-3.5-3.5" /></svg>
         </button>

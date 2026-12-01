@@ -622,8 +622,18 @@ async fn close_session(address: String) -> Result<(), String> {
 /// conversation (--resume), in the same folder, machine, group and window
 /// labels. `log`: the session's log, whose name is its id. The new address.
 #[tauri::command]
-async fn restart_session(address: String, log: String) -> Result<String, String> {
+async fn restart_session(
+    address: String,
+    log: String,
+    model: Option<String>,
+    effort: Option<String>,
+) -> Result<String, String> {
     let (agent, session) = Agent::of_log(&log).ok_or("couldn't tell which conversation this is")?;
+    // A model or effort to restart with (Codex changes its effort only at start).
+    let flags = match agent {
+        Agent::Claude => launch_flags(model.as_deref(), effort.as_deref())?,
+        Agent::Codex => codex_flags(model.as_deref(), effort.as_deref())?,
+    };
     let got = hc::run(&["get", &address, "--json"]).await?;
     let t: Value = serde_json::from_str(got.stdout.trim()).map_err(|_| core_error(&got))?;
     let machine = hc::machine_of(&address).map(String::from);
@@ -666,6 +676,7 @@ async fn restart_session(address: String, log: String) -> Result<String, String>
     args.push("--".into());
     args.extend(agent_argv(machine.as_deref(), agent).await);
     args.extend(agent.resume_args(&session));
+    args.extend(flags);
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let out = hc::run(&refs).await?;
     let new = started(

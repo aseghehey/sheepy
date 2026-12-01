@@ -1,6 +1,7 @@
 // ⌘K, the command palette: actions and the sessions to go to, filtered as
 // the person types. Plain functions, tested in test/commands.test.js.
 import { FONTS, WIDTHS, THEMES, stepZoom } from "./view.js";
+import { OUTPUT_STYLES } from "./models.js";
 
 /**
  * Every command: { id, title, group, keys?, run: { kind, ... } }. `run` says
@@ -25,6 +26,8 @@ export function commandList(hosts, view) {
     { id: "zoom-in", title: "Zoom in", group: "View", keys: "⌘+", run: { kind: "view", change: { zoom: stepZoom(view?.zoom ?? 1, 1) } } },
     { id: "zoom-out", title: "Zoom out", group: "View", keys: "⌘−", run: { kind: "view", change: { zoom: stepZoom(view?.zoom ?? 1, -1) } } },
     { id: "zoom-reset", title: "Actual size", group: "View", keys: "⌘0", run: { kind: "view", change: { zoom: 1 } } },
+    // Claude Code's /output-style, for the open session.
+    ...OUTPUT_STYLES.map((o) => ({ id: `style-${o}`, title: `Output style: ${o}`, group: "Sessions", run: { kind: "session-command", text: `/output-style ${o}` } })),
     ...THEMES.map((t) => ({ id: `theme-${t.id}`, title: `Appearance: ${t.label}`, group: "View", run: { kind: "view", change: { theme: t.id } }, on: view?.theme === t.id })),
     ...WIDTHS.map((w) => ({ id: `width-${w.id}`, title: `Width: ${w.label}`, group: "View", run: { kind: "view", change: { width: w.id } }, on: view?.width === w.id })),
     ...FONTS.map((f) => ({ id: `font-${f.id}`, title: `Font: ${f.label}`, group: "View", run: { kind: "view", change: { font: f.id } }, on: view?.font === f.id })),

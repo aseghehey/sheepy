@@ -73,7 +73,8 @@ export const core = {
     invoke<{ state: "dir" | "missing" | "file" | "denied"; path: string; dirs: string[] }>("list_dirs", { machine, folder }),
   sshHosts: () => invoke<string[]>("ssh_hosts"),
   closeSession: (address: string) => invoke<void>("close_session", { address }),
-  restartSession: (address: string, log: string) => invoke<string>("restart_session", { address, log }),
+  restartSession: (address: string, log: string, model: string | null = null, effort: string | null = null) =>
+    invoke<string>("restart_session", { address, log, model, effort }),
   logDir: () => invoke<string>("log_dir"),
   restart: () => invoke<void>("restart"),
   refreshNow: () => invoke<void>("refresh_now"),

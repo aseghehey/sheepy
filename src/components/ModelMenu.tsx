@@ -1,11 +1,11 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { core, machineOf } from "../lib/core";
 import { agentOf } from "../lib/sessions.js";
-import { EFFORTS, MODEL_CHOICES, OUTPUT_STYLES, shownModel, modelLabel, validModel } from "../lib/models.js";
+import { EFFORTS, MODEL_CHOICES, shownModel } from "../lib/models.js";
 
 export type ModelLog = { model: string | null; effort: string | null; at: string | null };
 export type ModelChange = { model?: string; effort?: string; at: number };
-export type Shown = { model: string | null; effort: string | null; pending: boolean };
+export type Shown = { model: string | null; effort: string | null; pending: boolean; id?: string | null };
 
 /**
  * Each Claude Code session's model and effort, by terminal address: read
@@ -51,71 +51,69 @@ export function useModels(terminals: any[]) {
   return { shown, changed, read };
 }
 
-// The chat header's model chip: what this session runs with, and a menu to
-// change it. Changes go to Claude Code as /model, /effort and /output-style,
-// as if typed: /model is then also the default for new sessions.
-export function ModelMenu({ address, status, shown, onChanged, readOnly = false }: {
-  address: string; status: string; shown: Shown; onChanged: (c: { model?: string; effort?: string }) => void;
-  readOnly?: boolean;
+// The chat header's model and effort: two dropdowns, showing what the session
+// runs with. Claude Code: a choice goes in as /model or /effort, as if typed
+// (/model is then also the default for new sessions). Codex: a model goes in
+// as /model (this session only); its effort changes only when it starts, so
+// that restarts the session on the same conversation, after asking.
+export function ModelMenu({ address, machine = null, agent = "claude", status, shown, onChanged, onRestart }: {
+  address: string; machine?: string | null; agent?: "claude" | "codex"; status: string; shown: Shown;
+  onChanged: (c: { model?: string; effort?: string }) => void;
+  onRestart?: (effort: string) => void;
 }) {
-  const [open, setOpen] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [other, setOther] = useState("");
-  const box = useRef<HTMLDivElement>(null);
+  const [codex, setCodex] = useState<{ slug: string; name: string; efforts: string[] }[]>([]);
   useEffect(() => {
-    if (!open) return;
-    const close = (e: MouseEvent) => { if (!box.current?.contains(e.target as Node)) setOpen(false); };
-    const esc = (e: KeyboardEvent) => { if (e.key === "Escape") setOpen(false); };
-    window.addEventListener("mousedown", close);
-    window.addEventListener("keydown", esc);
-    return () => { window.removeEventListener("mousedown", close); window.removeEventListener("keydown", esc); };
-  }, [open]);
+    if (agent !== "codex") return;
+    let alive = true;
+    codexModelsOf(machine).then((m) => { if (alive) setCodex(m); }).catch(() => {});
+    return () => { alive = false; };
+  }, [agent, machine]);
   const ready = status === "idle" || status === "done" || status === "error";
-  const run = async (command: string, change?: { model?: string; effort?: string }) => {
+  const send = async (command: string, change: { model?: string; effort?: string }) => {
     setError(null);
-    try {
-      await core.send(address, command);
-      if (change) onChanged(change);
-      setOpen(false);
-    } catch (e) { setError(String(e).replace(/^blocked: /, "")); }
+    try { await core.send(address, command); onChanged(change); } catch (e) { setError(String(e).replace(/^blocked: /, "")); }
   };
-  const label = modelLabel(shown);
-  // Codex: what it runs with, shown; it's changed in Codex itself (/model).
-  if (readOnly) return label ? <span className="model-chip static" title="Model · effort (change it in the session with /model)">{label}</span> : null;
+  const busyNote = ready ? undefined : `${agent === "codex" ? "Codex" : "Claude"} is ${status === "blocked" ? "waiting on a question" : "working"}: change these once it's ready`;
+
+  // The options: Claude Code's aliases; Codex's own models on that machine.
+  const models = agent === "codex"
+    ? codex.map((m) => ({ id: m.slug, label: m.name }))
+    : MODEL_CHOICES.filter((m) => m.id !== "default").map((m) => ({ id: m.id, label: m.label }));
+  const current = models.find((m) => m.id === shown.id) ? shown.id! : "";
+  const efforts = agent === "codex"
+    ? (codex.find((m) => m.slug === shown.id)?.efforts ?? [...new Set(codex.flatMap((m) => m.efforts))])
+    : EFFORTS;
   return (
-    <div className="view-menu model-menu" ref={box}>
-      <button className={`model-chip ${open ? "on" : ""} ${shown.pending ? "pending" : ""}`} onClick={() => setOpen(!open)}
-        title={label ? `Model and effort${shown.pending ? " (just changed; Claude confirms it with its next reply)" : ""}` : "Model and effort show after Claude's first reply"}>
-        {label ?? "Model…"}
-      </button>
-      {open && (
-        <div className="popover model-pop">
-          {!ready && <div className="pop-note">Claude is {status === "blocked" ? "waiting on a question" : "working"}: change these once it's ready.</div>}
-          <div className="pop-heading">Model</div>
-          {MODEL_CHOICES.map((m) => (
-            <button key={m.id} className="pop-item" disabled={!ready} onClick={() => run(`/model ${m.id}`, { model: m.id })}>
-              <span className="check">{shown.model && m.label.replace(" (1M context)", " (1M)") === shown.model ? "✓" : ""}</span>{m.label}
-            </button>
-          ))}
-          <form className="pop-other" onSubmit={(e) => { e.preventDefault(); const v = other.trim(); if (validModel(v)) { run(`/model ${v}`, { model: v }); setOther(""); } else setError("Not a model name"); }}>
-            <input value={other} placeholder="Other model id" disabled={!ready} onChange={(e) => setOther(e.target.value)} spellCheck={false} />
-          </form>
-          <div className="pop-heading">Effort</div>
-          <div className="seg">
-            {EFFORTS.map((e) => (
-              <button key={e} className={shown.effort === e ? "on" : ""} disabled={!ready} onClick={() => run(`/effort ${e}`, { effort: e })}>{e}</button>
-            ))}
-          </div>
-          <div className="pop-heading">Output style</div>
-          <div className="seg">
-            {OUTPUT_STYLES.map((s) => (
-              <button key={s} disabled={!ready} onClick={() => run(`/output-style ${s}`)}>{s}</button>
-            ))}
-          </div>
-          <div className="pop-note">Sent to Claude as /model, /effort and /output-style. Like typing them, a model chosen here is also your default for new sessions.</div>
-          {error && <div className="banner">{error}</div>}
-        </div>
-      )}
+    <div className={`model-picker ${shown.pending ? "pending" : ""}`} title={busyNote}>
+      <select aria-label="Model" value={current} disabled={!ready}
+        onChange={(e) => { const id = e.target.value; if (id) send(`/model ${id}`, { model: id }); }}>
+        {!current && <option value="">{shown.model ?? "Model"}</option>}
+        {models.map((m) => <option key={m.id} value={m.id}>{m.label}</option>)}
+      </select>
+      <select aria-label="Effort" value={shown.effort && efforts.includes(shown.effort) ? shown.effort : ""} disabled={!ready || (agent === "codex" && !onRestart)}
+        onChange={(e) => {
+          const x = e.target.value;
+          if (!x) return;
+          if (agent === "codex") onRestart?.(x);
+          else send(`/effort ${x}`, { effort: x });
+        }}>
+        {!(shown.effort && efforts.includes(shown.effort)) && <option value="">{shown.effort ?? "Effort"}</option>}
+        {efforts.map((x) => <option key={x} value={x}>{x}</option>)}
+      </select>
+      {error && <span className="banner">{error}</span>}
     </div>
   );
+}
+
+/** Codex's models on a machine, asked once per machine while Sheepy runs. */
+const codexCache = new Map<string, Promise<{ slug: string; name: string; efforts: string[] }[]>>();
+function codexModelsOf(machine: string | null) {
+  const key = machine ?? "";
+  if (!codexCache.has(key)) {
+    const p = core.codexModels(machine).then((r) => (Array.isArray(r?.models) ? r.models : []));
+    p.catch(() => codexCache.delete(key));
+    codexCache.set(key, p);
+  }
+  return codexCache.get(key)!;
 }
