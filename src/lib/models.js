@@ -31,6 +31,9 @@ export function modelName(id) {
   s = s.replace(/\[1m\]$/i, "").split("/").pop();
   s = s.replace(/^(global|us|eu|apac|jp|au)\./, "").replace(/^anthropic\./, "").replace(/-v\d+(:\d+)?$/, "").replace(/^claude-/, "");
   let name = s;
+  // Codex's: "openai.gpt-5.6-sol" → "GPT-5.6 Sol", "gpt-6" → "GPT-6".
+  const gpt = /^(?:openai\.)?gpt-([\d.]+)(?:-([a-z][\w-]*))?$/i.exec(s);
+  if (gpt) return `GPT-${gpt[1]}${gpt[2] ? ` ${gpt[2].split("-").map(cap).join(" ")}` : ""}${long ? " (1M)" : ""}`;
   const m = /^(opus|sonnet|haiku|fable)(?:-(\d+))?(?:-(\d{1,2}))?(?:-\d{8})?$/i.exec(s);
   const old = /^(\d+)(?:-(\d))?-(opus|sonnet|haiku)(?:-\d{8})?$/i.exec(s);
   if (m) name = cap(m[1].toLowerCase()) + (m[2] ? ` ${m[2]}${m[3] ? `.${m[3]}` : ""}` : "");

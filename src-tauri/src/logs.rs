@@ -74,15 +74,29 @@ async fn search(on: Option<&str>, args: &[&str], timeout: u64) -> Result<Option<
 /// The log an agent terminal's Claude Code is writing, from its foreground pid.
 pub async fn locate(address: &str, pid: u64) -> Result<Option<String>, String> {
     let pid = pid.to_string();
-    let out = hc::sh(hc::machine_of(address), LOCATE, &[&pid], 30).await?;
-    Ok(out
-        .stdout
-        .lines()
-        .next()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(String::from))
+    let on = hc::machine_of(address);
+    let first_line = |out: &hc::Out| {
+        out.stdout
+            .lines()
+            .next()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+    };
+    let out = hc::sh(on, LOCATE, &[&pid], 30).await?;
+    if let Some(log) = first_line(&out) {
+        return Ok(Some(log));
+    }
+    // Not Claude Code: a Codex session, found by codex.py.
+    let out = hc::sh(on, CODEX, &[CODEX_PY, "locate", &pid], 30).await?;
+    Ok(first_line(&out))
 }
+
+/// Codex's side (src/codex.py): finding a running Codex's log, and its
+/// model. Run with python3 on the agent's machine; nothing without it.
+const CODEX_PY: &str = include_str!("codex.py");
+const CODEX: &str = r#"command -v python3 >/dev/null 2>&1 || exit 1
+py=$1; shift; exec python3 -c "$py" "$@""#;
 
 /// For each Claude Code process under the pids given (as LOCATE finds them):
 /// the model and effort of its session's latest reply, and when it was.
@@ -126,7 +140,29 @@ pub async fn models(on: Option<&str>, pids: &[u64]) -> Result<Vec<ModelOf>, Stri
     let args: Vec<String> = pids.iter().map(u64::to_string).collect();
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let out = hc::sh(on, MODELS, &refs, 30).await?;
-    Ok(parse_models(&out.stdout))
+    let mut found = parse_models(&out.stdout);
+    // The ones that aren't Claude Code (no model found): Codex, maybe.
+    let rest: Vec<String> = found
+        .iter()
+        .filter(|m| m.model.is_none())
+        .map(|m| m.pid.to_string())
+        .chain(
+            pids.iter()
+                .filter(|p| !found.iter().any(|m| m.pid == **p))
+                .map(u64::to_string),
+        )
+        .collect();
+    if !rest.is_empty() {
+        let mut args: Vec<&str> = vec![CODEX_PY, "models"];
+        args.extend(rest.iter().map(String::as_str));
+        if let Ok(out) = hc::sh(on, CODEX, &args, 30).await {
+            for m in parse_models(&out.stdout) {
+                found.retain(|f| f.pid != m.pid);
+                found.push(m);
+            }
+        }
+    }
+    Ok(found)
 }
 
 pub fn parse_models(text: &str) -> Vec<ModelOf> {
@@ -356,6 +392,20 @@ pub fn split_lines(text: &str, offset: u64, skip_first: bool) -> (Vec<Value>, u6
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn the_codex_helper_runs_and_finds_nothing_without_codex() {
+        // No such process: no model lines, and locating finds nothing.
+        let out = hc::sh(None, CODEX, &[CODEX_PY, "models", "999999"], 30)
+            .await
+            .unwrap();
+        assert_eq!(out.code, 0, "{}", out.stderr);
+        assert_eq!(out.stdout, "");
+        let out = hc::sh(None, CODEX, &[CODEX_PY, "locate", "999999"], 30)
+            .await
+            .unwrap();
+        assert_eq!(out.code, 1, "{}", out.stderr);
+    }
 
     #[test]
     fn models_read_from_the_script() {

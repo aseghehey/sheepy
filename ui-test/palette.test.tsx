@@ -81,7 +81,7 @@ describe("the new session palette", () => {
     key(input, "Enter");
     await waitFor(() => expect(onStarted).toHaveBeenCalledWith("devdesk/t9", "shop"));
     expect(onDone).toHaveBeenCalled();
-    expect(callsOf("new_session")[0]).toEqual({ machine: "devdesk", folder: "~/code/shop", group: null, model: "opus[1m]", effort: "xhigh", create: false });
+    expect(callsOf("new_session")[0]).toEqual({ machine: "devdesk", folder: "~/code/shop", group: null, model: "opus[1m]", effort: "xhigh", create: false, agent: "claude" });
     expect(localStorage.getItem("new.folder:devdesk")).toBe("~/code/shop");
   });
 

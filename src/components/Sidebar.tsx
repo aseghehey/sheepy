@@ -12,7 +12,7 @@ export type Target =
   | { kind: "session"; address: string; title: string; jump?: { offset: number; words: string } }
   | { kind: "subagent"; address: string; id: string; file: string; title: string; parentTitle: string };
 
-interface Session { address: string; title: string; status: string; activity: string | null; machine: string | null; cwd?: string | null; terminal?: any }
+interface Session { address: string; title: string; status: string; activity: string | null; machine: string | null; cwd?: string | null; terminal?: any; agent?: string }
 interface Win { id: string; name: string; space: string; machine: string | null; status: string; sessions: Session[] }
 
 export function StatusDot({ status }: { status: string }) {
@@ -241,7 +241,7 @@ export function Sidebar({ hosts, target, logs, onSelect, onRegroup, modelOf, unr
                 <span className="row-x" role="button" title="Close this session…"
                   onClick={(e) => { e.stopPropagation(); closeSessions([s], `“${s.title}”`); }}>×</span>
               </button>
-              {on && logs[s.address] && <SubAgents session={s} file={logs[s.address]} target={target} onSelect={onSelect} />}
+              {on && logs[s.address] && s.agent !== "codex" && <SubAgents session={s} file={logs[s.address]} target={target} onSelect={onSelect} />}
             </div>
           );
         })}

@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Virtuoso, type VirtuosoHandle } from "react-virtuoso";
 import { core, machineOf, type Terminal, type SubAgent } from "../lib/core";
 import { Transcript } from "../lib/parse.js";
-import { statusOf, activityOf, subagentRow } from "../lib/sessions.js";
+import { statusOf, activityOf, subagentRow, agentOf } from "../lib/sessions.js";
 import { Markdown, copyToClipboard } from "./Markdown";
 import { Composer } from "./Composer";
 import { QuestionCard } from "./QuestionCard";
@@ -19,7 +19,7 @@ import { queuedView, stillPending } from "../lib/queue.js";
 type Entry = any;
 
 /** Follows a log: its transcript, re-read when the log is rewritten. */
-function useTranscript(id: string, machine: string | null, file: string | null, sidechain: boolean) {
+function useTranscript(id: string, machine: string | null, file: string | null, sidechain: boolean, kind: "claude" | "codex" = "claude") {
   const t = useRef<any>(null);
   // Every line read so far, oldest first: rebuilding the transcript with
   // earlier history in front needs them.
@@ -29,22 +29,24 @@ function useTranscript(id: string, machine: string | null, file: string | null, 
   const fromRef = useRef(0);
   useEffect(() => {
     if (!file) return;
-    t.current = new Transcript("claude", { sidechain });
+    t.current = new Transcript(kind, { sidechain });
     raw.current = [];
     setState({ loading: true, error: null, truncated: false, from: 0, earlier: false });
     let alive = true;
     const off = core.onLog((e) => {
       if (!alive || e.id !== id) return;
       if (e.error) return setState((s) => ({ ...s, loading: false, error: String(e.error) }));
-      if (e.reset || e.first) { t.current = new Transcript("claude", { sidechain }); raw.current = []; }
+      if (e.reset || e.first) { t.current = new Transcript(kind, { sidechain }); raw.current = []; }
       for (const l of e.lines ?? []) { t.current.feed(l.line, l.at); raw.current.push(l); }
       if (e.first) { fromRef.current = e.from ?? 0; setState({ loading: false, error: null, truncated: Boolean(e.truncated), from: e.from ?? 0, earlier: false }); }
       else setState((s) => (s.error ? { ...s, error: null } : s));
       setVersion((v) => v + 1);
     });
-    core.follow(id, machine, file, sidechain).catch((err) => setState((s) => ({ ...s, loading: false, error: String(err) })));
+    // A sub-agent's log, and Codex's, are read as they are (encontra's pages
+    // are made for a Claude Code session's own log).
+    core.follow(id, machine, file, sidechain || kind === "codex").catch((err) => setState((s) => ({ ...s, loading: false, error: String(err) })));
     return () => { alive = false; off.then((u) => u()); core.unfollow(id); };
-  }, [id, machine, file, sidechain]);
+  }, [id, machine, file, sidechain, kind]);
 
   // Earlier history, page by page (each within encontra's output budget),
   // back to `target` (a log offset) or about 2 MB further. At most 40 pages.
@@ -62,7 +64,7 @@ function useTranscript(id: string, machine: string | null, file: string | null, 
         to = p.from;
       }
       raw.current = [...got, ...raw.current];
-      const tr: any = new Transcript("claude", { sidechain });
+      const tr: any = new Transcript(kind, { sidechain });
       for (const l of raw.current) tr.feed(l.line, l.at);
       t.current = tr;
       fromRef.current = to;
@@ -178,15 +180,18 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, view, setView, m
   }, [target.address, pid, isSub]);
 
   const followId = isSub ? `sub:${target.address}:${target.id}` : `session:${target.address}`;
-  const { transcript, version, loading, error, truncated, from: loadedFrom, earlier, loadEarlier } = useTranscript(followId, machine, file, isSub);
+  // Which agent this is: Claude Code (sub-agents are Claude's) or Codex.
+  const agent: "claude" | "codex" = !isSub && agentOf(terminal) === "codex" ? "codex" : "claude";
+  const agentName = agent === "codex" ? "Codex" : "Claude";
+  const { transcript, version, loading, error, truncated, from: loadedFrom, earlier, loadEarlier } = useTranscript(followId, machine, file, isSub, agent);
   const entries: Entry[] = useMemo(() => (transcript?.entries ?? []).slice(), [transcript, version]);
 
   // The session's sub-agents, to link each Task call to its own transcript.
   const [subagents, setSubagents] = useState<SubAgent[]>([]);
   useEffect(() => {
-    if (isSub || !file) return;
+    if (isSub || !file || agent !== "claude") return;
     core.subagents(machine, file).then(setSubagents).catch(() => {});
-  }, [file, isSub, machine, Math.floor(version / 20)]);
+  }, [file, isSub, machine, agent, Math.floor(version / 20)]);
   const openSub = useCallback((s: SubAgent) => {
     onOpenSubagent({ kind: "subagent", address: target.address, id: s.id, file: s.file, title: subagentRow(s).title, parentTitle: target.title });
   }, [target.address, target.title]);
@@ -320,16 +325,16 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, view, setView, m
             onBlur={() => setRenaming(false)}
             onKeyDown={(e) => { if (e.key === "Enter") rename(); else if (e.key === "Escape") setRenaming(false); }} />
         ) : (
-          <div className={`chat-title ${isSub ? "" : "editable"}`} title={isSub ? undefined : "Double-click to rename the session"}
-            onDoubleClick={() => { if (!isSub) { setNewName(title); setRenaming(true); } }}>{title}</div>
+          <div className={`chat-title ${isSub || agent !== "claude" ? "" : "editable"}`} title={isSub || agent !== "claude" ? undefined : "Double-click to rename the session"}
+            onDoubleClick={() => { if (!isSub && agent === "claude") { setNewName(title); setRenaming(true); } }}>{title}</div>
         )}
         <div className="chat-sub" style={{ flex: 1 }}>{isSub ? "sub-agent" : [machine ?? "this computer", terminal?.foreground?.cwd?.replace(/^\/(local\/)?home\/[^/]+/, "~")].filter(Boolean).join(" · ")}</div>
-        {!isSub && <ModelMenu address={target.address} status={status} shown={model} onChanged={onModelChanged} />}
+        {!isSub && <ModelMenu address={target.address} status={status} shown={model} onChanged={onModelChanged} readOnly={agent !== "claude"} />}
         <button className={`head-btn ${finding ? "on" : ""}`} title="Find in this conversation (⌘F)" onClick={() => { setFinding(!finding); setTimeout(() => findBox.current?.focus(), 0); }}>
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round"><circle cx="11" cy="11" r="7" /><path d="m20 20-3.5-3.5" /></svg>
         </button>
         {!isSub && file && (
-          <button className="head-btn" title="Restart this session (Claude Code again, same conversation)" disabled={restarting} onClick={askRestart}>
+          <button className="head-btn" title={`Restart this session (${agent === "codex" ? "Codex" : "Claude Code"} again, same conversation)`} disabled={restarting} onClick={askRestart}>
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round"><path d="M21 12a9 9 0 1 1-3-6.7L21 8" /><path d="M21 3v5h-5" /></svg>
           </button>
         )}
@@ -361,7 +366,7 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, view, setView, m
             {waitingForLog || !pid ? (
               <>
                 <div className="new-chat-title">New conversation</div>
-                <div className="hint center">Send a message to start. It shows here as soon as Claude Code writes it.</div>
+                <div className="hint center">Send a message to start. It shows here as soon as {agent === "codex" ? "Codex" : "Claude Code"} writes it.</div>
               </>
             ) : <div className="hint center">Finding this session…</div>}
           </div>
@@ -390,7 +395,7 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, view, setView, m
                       <div className={`bubble queued ${m.state}`}>
                         <Markdown text={m.text} />
                         <div className="queued-tag">
-                          {m.state === "queued" ? <>◷ Queued · sends when Claude is ready</> : <>Sending…</>}
+                          {m.state === "queued" ? <>◷ Queued · sends when {agentName} is ready</> : <>Sending…</>}
                         </div>
                       </div>
                     </div>
@@ -416,7 +421,7 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, view, setView, m
           {status === "working" && <div className="activity"><span className="spinner" /> {activityOf(terminal) ?? "Working…"}</div>}
           {status === "blocked" && <QuestionCard address={target.address} transcript={transcript} version={version} />}
           <AnnotationTray {...notes} />
-          <Composer address={target.address} working={status === "working"} blocked={status === "blocked"} annos={notes.annos} onSentAnnos={notes.clear}
+          <Composer agentName={agentName} address={target.address} working={status === "working"} blocked={status === "blocked"} annos={notes.annos} onSentAnnos={notes.clear}
             onSent={(text, busy) => {
               setPending((p) => [...p, { id: `${Date.now()}`, text, at: Date.now(), working: busy }]);
               setTimeout(() => list.current?.scrollTo({ top: Number.MAX_SAFE_INTEGER, behavior: "smooth" }), 50);

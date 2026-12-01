@@ -75,8 +75,8 @@ export function windows(terminals) {
   const groups = new Map();
   for (const t of terminals ?? []) {
     const agent = agentOf(t);
-    // Claude Code for now (Codex and Kiro come later).
-    if (agent !== "claude") continue;
+    // Claude Code and Codex (Kiro comes later).
+    if (agent !== "claude" && agent !== "codex") continue;
     const w = whereOf(t);
     const machine = t.address.includes("/") ? t.address.split("/")[0] : null;
     const own = cleanGroup(t.labels?.[GROUP_LABEL]);

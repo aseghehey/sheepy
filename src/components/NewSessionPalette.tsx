@@ -44,6 +44,9 @@ export function NewSessionPalette({ hosts, initial, folders, groups, onDone, onS
   const [path, setPath] = useState(() => startPath(initial.machine, initial.folder));
   const [group, setGroup] = useState(initial.group);
   const [naming, setNaming] = useState(false);
+  // Which agent: Claude Code or Codex (the last one chosen). Model and effort
+  // are Claude Code's choices; Codex uses its own config.
+  const [agent, setAgent] = useState<"claude" | "codex">(() => (localStorage.getItem("new.agent") === "codex" ? "codex" : "claude"));
   const [model, setModel] = useState(() => localStorage.getItem("new.model") ?? "");
   const [effort, setEffort] = useState(() => localStorage.getItem("new.effort") ?? "");
   const [sel, setSel] = useState(0);
@@ -90,7 +93,9 @@ export function NewSessionPalette({ hosts, initial, folders, groups, onDone, onS
     setBusy(true);
     setError(null);
     try {
-      const address = await core.newSession(machine || null, target, group || null, model || null, effort || null, create);
+      const claude = agent === "claude";
+      const address = await core.newSession(machine || null, target, group || null, claude ? model || null : null, claude ? effort || null : null, create, agent);
+      localStorage.setItem("new.agent", agent);
       localStorage.setItem(folderKey(machine), target);
       localStorage.setItem("new.model", model);
       localStorage.setItem("new.effort", effort);
@@ -139,6 +144,12 @@ export function NewSessionPalette({ hosts, initial, folders, groups, onDone, onS
             else if (e.key === "Escape") { e.preventDefault(); if (!busy) onDone(); }
           }} />
         <div className="new-session-options">
+          <label>Agent
+            <span className="select"><select value={agent} disabled={busy} onChange={(e) => setAgent(e.target.value === "codex" ? "codex" : "claude")}>
+              <option value="claude">Claude Code</option>
+              <option value="codex">Codex</option>
+            </select></span>
+          </label>
           <label>Host
             <span className="select"><select value={machine} disabled={busy} onChange={(e) => { const m = e.target.value; setMachine(m); setPath(startPath(m || null)); setGroup(""); setNaming(false); }}>
               <option value="">This computer</option>
@@ -160,18 +171,18 @@ export function NewSessionPalette({ hosts, initial, folders, groups, onDone, onS
               </select></span>
             )}
           </label>
-          <label>Model
+          {agent === "claude" && <label>Model
             <span className="select"><select value={model} disabled={busy} onChange={(e) => setModel(e.target.value)}>
               <option value="">Claude's default</option>
               {MODEL_CHOICES.filter((m) => m.id !== "default").map((m) => <option key={m.id} value={m.id}>{m.label}</option>)}
             </select></span>
-          </label>
-          <label>Effort
+          </label>}
+          {agent === "claude" && <label>Effort
             <span className="select"><select value={effort} disabled={busy} onChange={(e) => setEffort(e.target.value)}>
               <option value="">Claude's default</option>
               {EFFORTS.map((x) => <option key={x} value={x}>{x}</option>)}
             </select></span>
-          </label>
+          </label>}
         </div>
         {error && <div className="banner">{error}</div>}
         <div className="palette-list" ref={list}>

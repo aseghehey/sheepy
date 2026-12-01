@@ -35,3 +35,10 @@ test("labels and safe values", () => {
   assert.ok(!validModel("opus; rm -rf"));
   assert.ok(!validModel(""));
 });
+
+test("Codex's model ids as people say them", () => {
+  assert.equal(modelName("openai.gpt-5.6-sol"), "GPT-5.6 Sol");
+  assert.equal(modelName("gpt-6-luna"), "GPT-6 Luna");
+  assert.equal(modelName("gpt-5"), "GPT-5");
+  assert.equal(modelName("openai.gpt-5.1-codex-max"), "GPT-5.1 Codex Max");
+});

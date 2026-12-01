@@ -330,38 +330,87 @@ async fn machine_stats(machine: Option<String>) -> Result<String, String> {
     }
 }
 
-/// How Claude Code is started (with the person's flags), on `machine`.
-///
-/// herdr-core runs in the background, without the PATH a login shell sets up
-/// (where installers put claude, ~/.local/bin and the like), so claude is
-/// looked up the way the person's own shell would, once per machine, and
-/// started by its full path.
-async fn claude_argv(machine: Option<&str>) -> Vec<String> {
+/// The coding agents Sheepy starts. Claude Code is told to skip permission
+/// prompts (the person asked for that); Codex runs with its own config.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Agent {
+    Claude,
+    Codex,
+}
+
+impl Agent {
+    fn parse(name: Option<&str>) -> Result<Agent, String> {
+        match name.map(str::trim).unwrap_or("claude") {
+            "" | "claude" => Ok(Agent::Claude),
+            "codex" => Ok(Agent::Codex),
+            other => Err(format!("Sheepy doesn't start {other} sessions")),
+        }
+    }
+    fn program(self) -> &'static str {
+        match self {
+            Agent::Claude => "claude",
+            Agent::Codex => "codex",
+        }
+    }
+    /// The arguments that go on a conversation again.
+    fn resume_args(self, session: &str) -> Vec<String> {
+        match self {
+            Agent::Claude => vec!["--resume".into(), session.into()],
+            Agent::Codex => vec!["resume".into(), session.into()],
+        }
+    }
+    /// Which agent wrote a log, and the conversation's id: Claude Code's
+    /// logs are `<id>.jsonl`; Codex's are `rollout-<time>-<id>.jsonl` under
+    /// ~/.codex/sessions.
+    fn of_log(log: &str) -> Option<(Agent, String)> {
+        let stem = std::path::Path::new(log).file_stem()?.to_str()?;
+        let ok =
+            |id: &str| !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
+        if log.contains("/.codex/") || stem.starts_with("rollout-") {
+            // The id is the last five dash-separated parts (a UUID).
+            let parts: Vec<&str> = stem.split('-').collect();
+            if parts.len() < 6 {
+                return None;
+            }
+            let id = parts[parts.len() - 5..].join("-");
+            return ok(&id).then_some((Agent::Codex, id));
+        }
+        ok(stem).then(|| (Agent::Claude, stem.to_string()))
+    }
+}
+
+/// How to start an agent on `machine`: its path there, found once (a login
+/// shell's PATH when herdr-core's own lacks it), and the flags it always gets.
+async fn agent_argv(machine: Option<&str>, agent: Agent) -> Vec<String> {
     static FOUND: std::sync::OnceLock<Mutex<std::collections::HashMap<String, String>>> =
         std::sync::OnceLock::new();
     let cache = FOUND.get_or_init(Default::default);
-    let key = machine.unwrap_or("").to_string();
+    let program = agent.program();
+    let key = format!("{}\u{0}{program}", machine.unwrap_or(""));
     let cached = cache.lock().unwrap().get(&key).cloned();
     let path = match cached {
         Some(p) => p,
         None => {
             // The answer is marked: a login shell can print other things
             // first (a terminal's shell integration codes, greetings).
-            let look = r#"p=$(command -v claude 2>/dev/null) || p=$("${SHELL:-/bin/sh}" -lic 'command -v claude' 2>/dev/null | tail -1); printf 'SHEEPY-PATH:%s\n' "$p""#;
-            let found = hc::sh(machine, look, &[], 20)
+            let look = r#"p=$(command -v "$1" 2>/dev/null) || p=$("${SHELL:-/bin/sh}" -lic "command -v $1" 2>/dev/null | tail -1); printf 'SHEEPY-PATH:%s\n' "$p""#;
+            let found = hc::sh(machine, look, &[program], 20)
                 .await
                 .ok()
-                .and_then(|o| claude_path(&o.stdout));
+                .and_then(|o| program_path(&o.stdout, program));
             match found {
                 Some(p) => {
                     cache.lock().unwrap().insert(key, p.clone());
                     p
                 }
-                None => "claude".into(),
+                None => program.into(),
             }
         }
     };
-    vec![path, "--dangerously-skip-permissions".into()]
+    match agent {
+        Agent::Claude => vec![path, "--dangerously-skip-permissions".into()],
+        Agent::Codex => vec![path],
+    }
 }
 
 /// The hosts in ~/.ssh/config a new session can go to: every `Host` name
@@ -571,18 +620,7 @@ async fn close_session(address: String) -> Result<(), String> {
 /// labels. `log`: the session's log, whose name is its id. The new address.
 #[tauri::command]
 async fn restart_session(address: String, log: String) -> Result<String, String> {
-    let session = std::path::Path::new(&log)
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("")
-        .to_string();
-    if session.is_empty()
-        || !session
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-')
-    {
-        return Err("couldn't tell which conversation this is".into());
-    }
+    let (agent, session) = Agent::of_log(&log).ok_or("couldn't tell which conversation this is")?;
     let got = hc::run(&["get", &address, "--json"]).await?;
     let t: Value = serde_json::from_str(got.stdout.trim()).map_err(|_| core_error(&got))?;
     let machine = hc::machine_of(&address).map(String::from);
@@ -623,8 +661,8 @@ async fn restart_session(address: String, log: String) -> Result<String, String>
         args.extend(["--label".into(), l]);
     }
     args.push("--".into());
-    args.extend(claude_argv(machine.as_deref()).await);
-    args.extend(["--resume".into(), session.clone()]);
+    args.extend(agent_argv(machine.as_deref(), agent).await);
+    args.extend(agent.resume_args(&session));
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let out = hc::run(&refs).await?;
     let new = started(
@@ -647,7 +685,7 @@ fn log_dir(app: AppHandle) -> Result<String, String> {
 
 /// The path in the lookup's marked answer: what follows "SHEEPY-PATH:", from
 /// its last "/" run that starts a path (escape codes before it dropped).
-fn claude_path(out: &str) -> Option<String> {
+fn program_path(out: &str, program: &str) -> Option<String> {
     let line = out
         .lines()
         .rev()
@@ -655,7 +693,8 @@ fn claude_path(out: &str) -> Option<String> {
     let line = line.rsplit(['\x07', '\x1b']).next().unwrap_or(line).trim();
     let start = line.find('/')?;
     let path = &line[start..];
-    (path.ends_with("/claude") && !path.contains(char::is_whitespace)).then(|| path.to_string())
+    (path.ends_with(&format!("/{program}")) && !path.contains(char::is_whitespace))
+        .then(|| path.to_string())
 }
 
 /// Resumes a session that isn't running: Claude Code with --resume, in its
@@ -667,7 +706,9 @@ async fn resume(
     project: String,
     session: String,
     title: Option<String>,
+    agent: Option<String>,
 ) -> Result<String, String> {
+    let agent = Agent::parse(agent.as_deref())?;
     if session.is_empty()
         || !session
             .chars()
@@ -693,8 +734,8 @@ async fn resume(
         args.extend(["--on".into(), m.clone()]);
     }
     args.extend(["--label".into(), where_label, "--".into()]);
-    args.extend(claude_argv(machine.as_deref()).await);
-    args.extend(["--resume".into(), session]);
+    args.extend(agent_argv(machine.as_deref(), agent).await);
+    args.extend(agent.resume_args(&session));
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let out = hc::run(&refs).await?;
     started(&out, machine.as_deref(), None)
@@ -732,8 +773,13 @@ async fn new_session(
     model: Option<String>,
     effort: Option<String>,
     create: Option<bool>,
+    agent: Option<String>,
 ) -> Result<String, String> {
-    let flags = launch_flags(model.as_deref(), effort.as_deref())?;
+    let agent = Agent::parse(agent.as_deref())?;
+    let flags = match agent {
+        Agent::Claude => launch_flags(model.as_deref(), effort.as_deref())?,
+        Agent::Codex => codex_flags(model.as_deref(), effort.as_deref())?,
+    };
     if let Some(m) = &machine {
         let known = hc::run(&["machine", "ls", "--json"]).await?;
         let listed = serde_json::from_str::<Value>(known.stdout.trim())
@@ -814,7 +860,7 @@ async fn new_session(
         ]);
     }
     args.push("--".into());
-    args.extend(claude_argv(machine.as_deref()).await);
+    args.extend(agent_argv(machine.as_deref(), agent).await);
     args.extend(flags);
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let out = hc::run(&refs).await?;
@@ -824,7 +870,9 @@ async fn new_session(
         machine.as_deref().unwrap_or("this computer"),
         folder.as_deref().unwrap_or("~")
     );
-    tauri::async_runtime::spawn(trust_folder(address.clone()));
+    if agent == Agent::Claude {
+        tauri::async_runtime::spawn(trust_folder(address.clone()));
+    }
     Ok(address)
 }
 
@@ -957,6 +1005,35 @@ fn parse_dir_list(text: &str) -> Option<Value> {
     })?;
     let dirs: Vec<&str> = lines.filter(|l| !l.is_empty()).collect();
     Some(serde_json::json!({ "state": state, "path": path, "dirs": dirs }))
+}
+
+/// Codex's own flags for a new session's model (`-m`) and reasoning effort
+/// (a config override), when chosen. Only values Codex could take.
+fn codex_flags(model: Option<&str>, effort: Option<&str>) -> Result<Vec<String>, String> {
+    let mut out = vec![];
+    if let Some(m) = model
+        .map(str::trim)
+        .filter(|m| !m.is_empty() && *m != "default")
+    {
+        let ok = m.len() <= 80
+            && !m.starts_with('-')
+            && m.chars()
+                .all(|c| c.is_ascii_alphanumeric() || "._:/-".contains(c));
+        if !ok {
+            return Err(format!("not a model name: {m}"));
+        }
+        out.extend(["-m".to_string(), m.to_string()]);
+    }
+    if let Some(e) = effort
+        .map(str::trim)
+        .filter(|e| !e.is_empty() && *e != "default")
+    {
+        if !["minimal", "low", "medium", "high", "xhigh"].contains(&e) {
+            return Err(format!("not a Codex reasoning effort: {e}"));
+        }
+        out.extend(["-c".to_string(), format!("model_reasoning_effort={e}")]);
+    }
+    Ok(out)
 }
 
 /// Claude Code's own flags for a new session's model and effort, when chosen
@@ -1165,6 +1242,55 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn agents_and_their_logs() {
+        assert_eq!(Agent::parse(None).unwrap(), Agent::Claude);
+        assert_eq!(Agent::parse(Some("codex")).unwrap(), Agent::Codex);
+        assert!(Agent::parse(Some("kiro")).is_err());
+        assert_eq!(
+            Agent::of_log(
+                "/home/me/.claude/projects/-w-shop/0412402d-2239-43de-b2a4-2e360538da88.jsonl"
+            ),
+            Some((Agent::Claude, "0412402d-2239-43de-b2a4-2e360538da88".into()))
+        );
+        assert_eq!(
+            Agent::of_log(
+                "/home/me/.codex/sessions/2026/12/01/rollout-2026-12-01T15-45-27-01a23391-ddb5-7183-a25d-c6052d8c7d86.jsonl"
+            ),
+            Some((Agent::Codex, "01a23391-ddb5-7183-a25d-c6052d8c7d86".into()))
+        );
+        assert_eq!(
+            Agent::of_log("/home/me/.codex/sessions/rollout-x.jsonl"),
+            None
+        );
+        assert_eq!(Agent::of_log("/tmp/a b.jsonl"), None);
+        assert_eq!(Agent::Claude.resume_args("abc"), vec!["--resume", "abc"]);
+        assert_eq!(Agent::Codex.resume_args("abc"), vec!["resume", "abc"]);
+    }
+
+    #[test]
+    fn codex_flags_for_model_and_effort() {
+        assert_eq!(codex_flags(None, None).unwrap(), Vec::<String>::new());
+        assert_eq!(
+            codex_flags(Some("gpt-5.6-sol"), Some("high")).unwrap(),
+            vec!["-m", "gpt-5.6-sol", "-c", "model_reasoning_effort=high"]
+        );
+        assert!(codex_flags(Some("-x"), None).is_err());
+        assert!(
+            codex_flags(None, Some("max")).is_err(),
+            "max is Claude's, not Codex's"
+        );
+    }
+
+    #[test]
+    fn program_paths_for_each_agent() {
+        assert_eq!(
+            program_path("SHEEPY-PATH:/opt/bin/codex\n", "codex").as_deref(),
+            Some("/opt/bin/codex")
+        );
+        assert_eq!(program_path("SHEEPY-PATH:/opt/bin/claude\n", "codex"), None);
+    }
 
     #[test]
     fn machine_names_herdr_core_takes() {
@@ -1412,16 +1538,16 @@ mod tests {
     #[test]
     fn claude_is_found_in_a_login_shells_noisy_answer() {
         assert_eq!(
-            claude_path("SHEEPY-PATH:/home/me/.local/bin/claude\n").as_deref(),
+            program_path("SHEEPY-PATH:/home/me/.local/bin/claude\n", "claude").as_deref(),
             Some("/home/me/.local/bin/claude")
         );
         let noisy = "SHEEPY-PATH:\x1b]1337;RemoteHost=me@mac\x07\x1b]1337;CurrentDir=/Users/me\x07/Users/me/.local/bin/claude\n";
         assert_eq!(
-            claude_path(noisy).as_deref(),
+            program_path(noisy, "claude").as_deref(),
             Some("/Users/me/.local/bin/claude")
         );
-        assert_eq!(claude_path("SHEEPY-PATH:\n"), None);
-        assert_eq!(claude_path("nothing marked"), None);
+        assert_eq!(program_path("SHEEPY-PATH:\n", "claude"), None);
+        assert_eq!(program_path("nothing marked", "claude"), None);
     }
 
     #[test]

@@ -20,7 +20,7 @@ export function useModels(terminals: any[]) {
     const out: Record<string, { address: string; pid: number }[]> = {};
     for (const t of terminals ?? []) {
       const pid = t?.foreground?.pid;
-      if (!pid || agentOf(t) !== "claude") continue;
+      if (!pid || (agentOf(t) !== "claude" && agentOf(t) !== "codex")) continue;
       (out[machineOf(t.address) ?? ""] ??= []).push({ address: t.address, pid });
     }
     return out;
@@ -54,8 +54,9 @@ export function useModels(terminals: any[]) {
 // The chat header's model chip: what this session runs with, and a menu to
 // change it. Changes go to Claude Code as /model, /effort and /output-style,
 // as if typed: /model is then also the default for new sessions.
-export function ModelMenu({ address, status, shown, onChanged }: {
+export function ModelMenu({ address, status, shown, onChanged, readOnly = false }: {
   address: string; status: string; shown: Shown; onChanged: (c: { model?: string; effort?: string }) => void;
+  readOnly?: boolean;
 }) {
   const [open, setOpen] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -79,6 +80,8 @@ export function ModelMenu({ address, status, shown, onChanged }: {
     } catch (e) { setError(String(e).replace(/^blocked: /, "")); }
   };
   const label = modelLabel(shown);
+  // Codex: what it runs with, shown; it's changed in Codex itself (/model).
+  if (readOnly) return label ? <span className="model-chip static" title="Model · effort (change it in the session with /model)">{label}</span> : null;
   return (
     <div className="view-menu model-menu" ref={box}>
       <button className={`model-chip ${open ? "on" : ""} ${shown.pending ? "pending" : ""}`} onClick={() => setOpen(!open)}

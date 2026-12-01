@@ -18,6 +18,22 @@ vi.mock("@tauri-apps/plugin-notification", () => ({
   isPermissionGranted: async () => false, requestPermission: async () => "denied", sendNotification: () => {},
 }));
 
+// The message list is virtualized, and jsdom has no layout to measure: a
+// plain list stands in, drawing every message.
+vi.mock("react-virtuoso", async () => {
+  const React = await import("react");
+  const Virtuoso = React.forwardRef(function Virtuoso(props: any, ref: any) {
+    React.useImperativeHandle(ref, () => ({ scrollToIndex() {}, scrollTo() {}, scrollBy() {} }));
+    const { data = [], itemContent, components = {}, className } = props;
+    const { Header, Footer } = components;
+    return React.createElement("div", { className, "data-virtuoso-scroller": true },
+      Header ? React.createElement(Header) : null,
+      data.map((item: any, i: number) => React.createElement("div", { key: i }, itemContent(i, item))),
+      Footer ? React.createElement(Footer) : null);
+  });
+  return { Virtuoso };
+});
+
 Element.prototype.scrollIntoView = function () {};
 class NoResize { observe() {} unobserve() {} disconnect() {} }
 (globalThis as any).ResizeObserver ??= NoResize;

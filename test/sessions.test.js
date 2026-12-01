@@ -191,3 +191,14 @@ test("sub-agents: expanded shows the newest, all on asking, and keeps the open o
   assert.equal(withCur.more, 3);
   assert.deepEqual(visibleSubagents(null, { open: true }), { shown: [], running: 0, total: 0, more: 0 });
 });
+
+test("Codex sessions are listed with Claude Code's; other programs aren't", () => {
+  const live = (address, extra) => ({ address, state: "live", labels: {}, ...extra });
+  const ws = windows([
+    live("t1", { agent: "claude", foreground: { name: "claude", cwd: "/w" } }),
+    live("t2", { foreground: { name: "launcher", cwd: "/w" }, status: { app: "codex", state: "idle" } }),
+    live("t3", { foreground: { name: "zsh", cwd: "/w" } }),
+  ]);
+  const listed = ws.flatMap((w) => w.sessions.map((s) => [s.address, s.agent]));
+  assert.deepEqual(listed, [["t1", "claude"], ["t2", "codex"]]);
+});

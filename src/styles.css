@@ -404,7 +404,7 @@ textarea { overflow-y: auto; scrollbar-width: thin; }
 .new-session-palette { width: min(680px, 92vw); }
 .palette-title { padding: 12px 16px 0; font-size: 11px; font-weight: 600; color: var(--dim); text-transform: uppercase; letter-spacing: 0.04em; }
 .new-session-palette .palette-input { margin: 8px 12px 10px; }
-.new-session-options { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; padding: 0 12px 10px; border-bottom: 1px solid var(--border); }
+.new-session-options { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); gap: 8px; padding: 0 12px 10px; border-bottom: 1px solid var(--border); }
 .new-session-options label { min-width: 0; display: flex; flex-direction: column; gap: 4px; font-size: 10.5px; font-weight: 600; color: var(--dim); text-transform: uppercase; letter-spacing: 0.03em; }
 .new-session-options .select { position: relative; display: block; }
 .new-session-options .select::after { content: ""; position: absolute; right: 9px; top: 50%; width: 6px; height: 6px; margin-top: -5px; border-right: 1.5px solid var(--dim); border-bottom: 1.5px solid var(--dim); transform: rotate(45deg); pointer-events: none; }
@@ -456,3 +456,5 @@ kbd { display: inline-block; min-width: 18px; padding: 0 4px; margin-right: 2px;
 .subagents-head .label { flex: 1; }
 .subagents-head .chev { display: inline-block; width: 10px; transition: transform 0.12s; }
 .subagents-head .chev.open { transform: rotate(90deg); }
+
+.model-chip.static { display: inline-flex; align-items: center; cursor: default; }
