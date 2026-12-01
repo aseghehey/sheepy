@@ -107,43 +107,52 @@ describe("the message box", () => {
   });
 });
 
-describe("the model menu", () => {
-  const shown = { model: "Opus 5.5", effort: "high", pending: false };
+describe("the model and effort dropdowns", () => {
+  const shown = { model: "Opus 5.5", effort: "high", pending: false, id: "global.anthropic.claude-opus-5-5" };
 
-  it("shows the model and effort, and changes them with Claude Code's own commands", async () => {
+  it("show what a Claude Code session runs with, and change it with its own commands", async () => {
     const onChanged = vi.fn();
     render(<ModelMenu address="t1" status="idle" shown={shown} onChanged={onChanged} />);
-    fireEvent.click(screen.getByText("Opus 5.5 · high"));
-    fireEvent.click(screen.getByText("Sonnet"));
+    const model = screen.getByLabelText("Model") as HTMLSelectElement;
+    const effort = screen.getByLabelText("Effort") as HTMLSelectElement;
+    expect(model.selectedOptions[0].textContent).toBe("Opus 5.5");
+    expect(effort.value).toBe("high");
+    fireEvent.change(model, { target: { value: "sonnet" } });
     await waitFor(() => expect(callsOf("send")).toEqual([{ address: "t1", text: "/model sonnet", force: false }]));
     expect(onChanged).toHaveBeenCalledWith({ model: "sonnet" });
-    fireEvent.click(screen.getByText("Opus 5.5 · high"));
-    fireEvent.click(screen.getByText("xhigh"));
+    fireEvent.change(effort, { target: { value: "xhigh" } });
     await waitFor(() => expect(callsOf("send").slice(-1)[0].text).toBe("/effort xhigh"));
   });
 
-  it("can't change anything while Claude works", () => {
+  it("can't change anything while the agent works", () => {
     render(<ModelMenu address="t1" status="working" shown={shown} onChanged={() => {}} />);
-    fireEvent.click(screen.getByText("Opus 5.5 · high"));
-    expect(screen.getByText(/Claude is working/)).toBeTruthy();
-    expect((screen.getByText("Sonnet").closest("button") as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByLabelText("Model") as HTMLSelectElement).disabled).toBe(true);
+    expect((screen.getByLabelText("Effort") as HTMLSelectElement).disabled).toBe(true);
   });
 
-  it("refuses a model name that isn't one", () => {
-    render(<ModelMenu address="t1" status="idle" shown={shown} onChanged={() => {}} />);
-    fireEvent.click(screen.getByText("Opus 5.5 · high"));
-    const other = screen.getByPlaceholderText("Other model id");
-    fireEvent.change(other, { target: { value: "opus; rm -rf ~" } });
-    fireEvent.submit(other.closest("form")!);
-    expect(screen.getByText("Not a model name")).toBeTruthy();
-    expect(callsOf("send")).toEqual([]);
+  it("offer Codex's own models; a model goes in live, an effort restarts after asking", async () => {
+    handlers.codex_models = () => ({ models: [
+      { slug: "openai.gpt-5.6-sol", name: "GPT-5.6 Sol", efforts: ["low", "medium", "high"], effort: "low" },
+      { slug: "openai.gpt-5.5", name: "GPT-5.5", efforts: ["low", "medium"], effort: "medium" },
+    ] });
+    const onRestart = vi.fn();
+    render(<ModelMenu address="t2" machine="vps-codex" agent="codex" status="idle"
+      shown={{ model: "GPT-5.6 Sol", effort: "high", pending: false, id: "openai.gpt-5.6-sol" }} onChanged={() => {}} onRestart={onRestart} />);
+    const model = screen.getByLabelText("Model") as HTMLSelectElement;
+    await waitFor(() => expect(model.value).toBe("openai.gpt-5.6-sol"));
+    fireEvent.change(model, { target: { value: "openai.gpt-5.5" } });
+    await waitFor(() => expect(callsOf("send")).toEqual([{ address: "t2", text: "/model openai.gpt-5.5", force: false }]));
+    fireEvent.change(screen.getByLabelText("Effort"), { target: { value: "medium" } });
+    expect(onRestart).toHaveBeenCalledWith("medium");
+    expect(callsOf("send").length).toBe(1);
   });
 
-  it("says so before the first reply, when nothing is known yet", () => {
-    render(<ModelMenu address="t1" status="idle" shown={{ model: null, effort: null, pending: false }} onChanged={() => {}} />);
-    expect(screen.getByText("Model…")).toBeTruthy();
+  it("say what's known before the first reply", () => {
+    render(<ModelMenu address="t1" status="idle" shown={{ model: null, effort: null, pending: false, id: null }} onChanged={() => {}} />);
+    expect((screen.getByLabelText("Model") as HTMLSelectElement).selectedOptions[0].textContent).toBe("Model");
   });
 });
+
 
 describe("a part of the window that breaks", () => {
   function Broken(): never { throw new Error("drawing failed"); }

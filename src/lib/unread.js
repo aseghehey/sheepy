@@ -21,7 +21,7 @@ export function isUnread(t, seen) {
   // A turn the person hasn't seen, finished (it stays unread when the status
   // later settles from done to idle).
   if (Number.isFinite(rec.turn) && Number.isFinite(t?.turn) && t.turn > rec.turn) return true;
-  return (s === "done" || s === "blocked") && Number(t?.status_ms ?? 0) > rec.at;
+  return (s === "done" || s === "blocked" || s === "error") && Number(t?.status_ms ?? 0) > rec.at;
 }
 
 /** Seen now (opened, or marked read), as of each one's turn (`turns`: by address). */

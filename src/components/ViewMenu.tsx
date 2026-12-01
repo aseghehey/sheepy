@@ -46,11 +46,11 @@ export function ViewMenu({ view, setView }: { view: View; setView: (c: Partial<V
       {open && (
         <div className="popover">
           <div className="pop-heading">Font</div>
-          {FONTS.map((f) => (
-            <button key={f.id} className="pop-item" style={{ fontFamily: f.css }} onClick={() => setView({ font: f.id })}>
-              <span className="check">{view.font === f.id ? "✓" : ""}</span>{f.label}
-            </button>
-          ))}
+          <span className="select pop-select">
+            <select aria-label="Font" value={view.font} onChange={(e) => setView({ font: e.target.value })}>
+              {FONTS.map((f) => <option key={f.id} value={f.id}>{f.label}</option>)}
+            </select>
+          </span>
           <div className="pop-heading">Width</div>
           <div className="seg">
             {WIDTHS.map((w) => (

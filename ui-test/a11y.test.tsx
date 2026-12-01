@@ -3,7 +3,7 @@
 import { describe, expect, it } from "vitest";
 import { render, screen, fireEvent, waitFor, within } from "@testing-library/react";
 import App from "../src/App";
-import { handlers } from "./tauri";
+import { handlers, callsOf } from "./tauri";
 
 function serve(state = "idle") {
   handlers.terminals = () => ({ terminals: [{ address: "t1", state: "live", agent: "claude", title: "Fix checkout", labels: {},
@@ -82,5 +82,29 @@ describe("the host's health card", () => {
     expect(card.style.height).toBe("");
     fireEvent.mouseLeave(document.querySelector(".host-head") as HTMLElement);
     expect(screen.queryByRole("tooltip")).toBeNull();
+  });
+});
+
+describe("the Aa menu", () => {
+  it("picks the font from a dropdown, kept with the view", async () => {
+    serve();
+    render(<App />);
+    fireEvent.click(await side().findByText("Fix checkout"));
+    fireEvent.click(await screen.findByTitle("Font, width and zoom"));
+    const font = screen.getByLabelText("Font") as HTMLSelectElement;
+    expect(font.tagName).toBe("SELECT");
+    const other = [...font.options].find((o) => o.value !== font.value)!.value;
+    fireEvent.change(font, { target: { value: other } });
+    expect(JSON.parse(localStorage.getItem("view")!).font).toBe(other);
+  });
+
+  it("⌘K's output style goes to the open Claude Code session", async () => {
+    serve();
+    render(<App />);
+    fireEvent.click(await side().findByText("Fix checkout"));
+    await screen.findByLabelText("Model");
+    fireEvent.keyDown(window, { key: "k", metaKey: true });
+    fireEvent.click(await screen.findByText("Output style: Learning"));
+    await waitFor(() => expect(callsOf("send").slice(-1)[0]).toEqual({ address: "t1", text: "/output-style Learning", force: false }));
   });
 });

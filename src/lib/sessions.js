@@ -35,11 +35,14 @@ export function isClaude(t) {
   return agentOf(t) === "claude";
 }
 
-/** working | blocked | done | idle, from what herdr-core reports. */
+/**
+ * working | blocked | error | done | idle, from what herdr-core reports.
+ * "error": the agent's last turn failed and it's back at its prompt (not
+ * waiting on a question).
+ */
 export function statusOf(t) {
   const s = typeof t?.status === "object" ? t?.status?.state : t?.status;
-  if (s === "working" || s === "blocked" || s === "done") return s;
-  if (s === "error") return "blocked";
+  if (s === "working" || s === "blocked" || s === "done" || s === "error") return s;
   return "idle";
 }
 
@@ -64,7 +67,7 @@ export function whereOf(t) {
   return { where, space: space || "Ungrouped", tab: tab || space || "Ungrouped" };
 }
 
-const RANK = { blocked: 3, working: 2, done: 1, idle: 0 };
+const RANK = { blocked: 3, error: 3, working: 2, done: 1, idle: 0 };
 
 /**
  * [{ id, name, space, machine, status, sessions: [{ address, title, status, activity, machine, terminal }] }]

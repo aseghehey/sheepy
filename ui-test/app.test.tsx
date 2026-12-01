@@ -34,7 +34,7 @@ describe("the window", () => {
     await waitFor(() => expect(callsOf("models").length).toBeGreaterThan(0));
     expect(screen.queryByText("Opus 5.5 · high")).toBeNull();
     fireEvent.click(screen.getByText("Fix checkout"));
-    expect(await screen.findByText("Opus 5.5 · high")).toBeTruthy();
+    await waitFor(() => expect((screen.getByLabelText("Effort") as HTMLSelectElement).value).toBe("high"));
   });
 
   it("still draws when a session has only just started (no status yet)", async () => {

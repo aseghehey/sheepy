@@ -46,3 +46,10 @@ test("⌘K marks this session unread, or every session read", () => {
   assert.deepEqual(list.find((c) => c.id === "mark-all-read").run, { kind: "event", name: "sheepy:mark-all-read" });
   assert.equal(filterCommands(list, "unread")[0].id, "mark-unread");
 });
+
+test("⌘K sets the open session's output style", () => {
+  const list = commandList([], { zoom: 1 });
+  const s = list.find((c) => c.id === "style-Explanatory");
+  assert.equal(s.title, "Output style: Explanatory");
+  assert.deepEqual(s.run, { kind: "session-command", text: "/output-style Explanatory" });
+});

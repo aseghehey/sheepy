@@ -71,6 +71,26 @@ export default function App() {
     const t = setInterval(check, 60000);
     return () => clearInterval(t);
   }, []);
+  // A newer release on GitHub: offered, installed with one click (the same
+  // checksum-checked installer), and restarted into. Asked at start and
+  // every 6 hours; "Later" hides that version until the next one.
+  const [release, setRelease] = useState<{ latest: string; state: "offer" | "updating" | "failed"; error?: string } | null>(null);
+  useEffect(() => {
+    const check = () => core.updateCheck()
+      .then((r) => {
+        if (!r?.newer || !r.latest || localStorage.getItem("update.later") === r.latest) return;
+        setRelease((x) => (x?.state === "updating" ? x : { latest: r.latest!, state: "offer" }));
+      })
+      .catch(() => {});
+    check();
+    const t = setInterval(check, 6 * 3600 * 1000);
+    return () => clearInterval(t);
+  }, []);
+  const update = async () => {
+    if (!release) return;
+    setRelease({ ...release, state: "updating" });
+    try { await core.updateInstall(); } catch (e) { setRelease({ ...release, state: "failed", error: String(e) }); }
+  };
   const reachable = useMemo(() => [null, ...machines.filter((m) => m.state === "connected").map((m) => m.name)], [machines]);
 
   // Moving sessions to a group shows at once; herdr-core's next picture
@@ -110,6 +130,8 @@ export default function App() {
       const key = m ?? "";
       if (tried.current.has(key)) continue;
       tried.current.add(key);
+      // Its agents' programs, found now rather than when a session starts.
+      core.prewarm(m).catch(() => {});
       core.ensureEncontra(m)
         .then((done) => {
           if (!done) return;
@@ -121,7 +143,7 @@ export default function App() {
   }, [reachable.join(","), setup]);
 
   // Sessions running outside Sheepy, on each machine it reaches: asked
-  // every 30 s, Sheepy's own left out.
+  // every 15 s and on coming back to the window, Sheepy's own left out.
   const [found, setFound] = useState<Record<string, any[]>>({});
   useEffect(() => {
     let alive = true;
@@ -133,8 +155,9 @@ export default function App() {
       })
       .catch(() => {}));
     look();
-    const t = setInterval(look, 30000);
-    return () => { alive = false; clearInterval(t); };
+    const t = setInterval(look, 15000);
+    window.addEventListener("focus", look);
+    return () => { alive = false; clearInterval(t); window.removeEventListener("focus", look); };
   }, [reachable.join(",")]);
   const outside = useMemo(() => {
     const out: Record<string, any[]> = {};
@@ -194,6 +217,15 @@ export default function App() {
               {n.failed && <button className="link" onClick={() => setNotices((x) => x.filter((y) => y.id !== n.id))}>Dismiss</button>}
             </div>
           ))}
+        </div>
+      )}
+      {release && (
+        <div className="update-bar" role="status">
+          {release.state === "updating" ? `Updating to Sheepy ${release.latest}… it restarts when done.`
+            : release.state === "failed" ? `Couldn't update: ${release.error}`
+            : `Sheepy ${release.latest.replace(/^v/, "")} is available.`}
+          {release.state !== "updating" && <button onClick={update}>{release.state === "failed" ? "Try again" : "Update"}</button>}
+          {release.state !== "updating" && <button className="link" onClick={() => { localStorage.setItem("update.later", release.latest); setRelease(null); }}>Later</button>}
         </div>
       )}
       <Palette open={search !== null} tab={search ?? "search"} onClose={() => setSearch(null)} machines={reachable} known={machines} terminals={facts?.terminals ?? []} onOpen={setTarget} />

@@ -622,8 +622,18 @@ async fn close_session(address: String) -> Result<(), String> {
 /// conversation (--resume), in the same folder, machine, group and window
 /// labels. `log`: the session's log, whose name is its id. The new address.
 #[tauri::command]
-async fn restart_session(address: String, log: String) -> Result<String, String> {
+async fn restart_session(
+    address: String,
+    log: String,
+    model: Option<String>,
+    effort: Option<String>,
+) -> Result<String, String> {
     let (agent, session) = Agent::of_log(&log).ok_or("couldn't tell which conversation this is")?;
+    // A model or effort to restart with (Codex changes its effort only at start).
+    let flags = match agent {
+        Agent::Claude => launch_flags(model.as_deref(), effort.as_deref())?,
+        Agent::Codex => codex_flags(model.as_deref(), effort.as_deref())?,
+    };
     let got = hc::run(&["get", &address, "--json"]).await?;
     let t: Value = serde_json::from_str(got.stdout.trim()).map_err(|_| core_error(&got))?;
     let machine = hc::machine_of(&address).map(String::from);
@@ -666,6 +676,7 @@ async fn restart_session(address: String, log: String) -> Result<String, String>
     args.push("--".into());
     args.extend(agent_argv(machine.as_deref(), agent).await);
     args.extend(agent.resume_args(&session));
+    args.extend(flags);
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let out = hc::run(&refs).await?;
     let new = started(
@@ -687,6 +698,40 @@ kill -TERM "$1" 2>/dev/null
 i=0; while alive "$1" && [ $i -lt 40 ]; do sleep 0.25; i=$((i+1)); done
 alive "$1" && { echo running; exit 4; }
 echo stopped"#;
+
+/// Whether a newer Sheepy is released: { current, latest, newer }. A
+/// development build never asks.
+#[tauri::command]
+async fn update_check(app: AppHandle) -> Result<Value, String> {
+    let current = app.package_info().version.to_string();
+    if cfg!(debug_assertions) {
+        return Ok(serde_json::json!({ "current": current, "latest": null, "newer": false }));
+    }
+    let latest = setup::latest_release().await?;
+    let newer = setup::newer(&latest, &current);
+    Ok(serde_json::json!({ "current": current, "latest": latest, "newer": newer }))
+}
+
+/// Installs the latest release over this Sheepy, then restarts into it.
+#[tauri::command]
+async fn update_install(app: AppHandle) -> Result<(), String> {
+    setup::install_update().await?;
+    app.restart();
+}
+
+/// Finds Claude Code's and Codex's programs on a machine ahead of time, so
+/// starting a session there doesn't wait for a login shell. Which were found.
+#[tauri::command]
+async fn prewarm(machine: Option<String>) -> Vec<String> {
+    let mut found = vec![];
+    for agent in [Agent::Claude, Agent::Codex] {
+        let argv = agent_argv(machine.as_deref(), agent).await;
+        if argv[0].contains('/') {
+            found.push(agent.program().to_string());
+        }
+    }
+    found
+}
 
 /// What this Mac has of what Sheepy needs (herdr-core, encontra, Claude
 /// Code, Codex), for the setup screen.
@@ -903,14 +948,28 @@ async fn new_session(
                 None
             }
         });
+    let t0 = std::time::Instant::now();
+    if folder.as_deref().is_some_and(|f| f.starts_with('-')) {
+        return Err("not a folder".into());
+    }
+    // The folder's state and the agent's program, looked up at once (the
+    // program is usually known already: prewarm finds it when a machine
+    // connects).
+    let (place_check, program) = tokio::join!(
+        async {
+            match &folder {
+                Some(f) => Some(folder_state_on(machine.as_deref(), f).await),
+                None => None,
+            }
+        },
+        agent_argv(machine.as_deref(), agent)
+    );
+    let looked = t0.elapsed().as_millis();
     if let Some(f) = &folder {
-        if f.starts_with('-') {
-            return Err("not a folder".into());
-        }
         // The folder as it is on that machine: there, a file, or not yet.
         let place = machine.as_deref().unwrap_or("this computer");
-        let (state, path) = folder_state_on(machine.as_deref(), f)
-            .await
+        let (state, path) = place_check
+            .expect("checked above")
             .map_err(|e| format!("couldn't check {f} on {place}: {e}"))?;
         match state.as_str() {
             "dir" => {}
@@ -942,15 +1001,16 @@ async fn new_session(
         ]);
     }
     args.push("--".into());
-    args.extend(agent_argv(machine.as_deref(), agent).await);
+    args.extend(program);
     args.extend(flags);
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let out = hc::run(&refs).await?;
     let address = started(&out, machine.as_deref(), folder.as_deref())?;
     log::info!(
-        "started {address} on {} in {}",
+        "started {address} on {} in {} ({} ms: folder and program {looked} ms)",
         machine.as_deref().unwrap_or("this computer"),
-        folder.as_deref().unwrap_or("~")
+        folder.as_deref().unwrap_or("~"),
+        t0.elapsed().as_millis()
     );
     if agent == Agent::Claude {
         tauri::async_runtime::spawn(trust_folder(address.clone()));
@@ -1308,6 +1368,9 @@ pub fn run() {
             setup_status,
             setup_install,
             ensure_encontra,
+            prewarm,
+            update_check,
+            update_install,
             models,
             list_dirs,
             save_snapshot,

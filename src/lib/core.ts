@@ -52,9 +52,12 @@ export const core = {
   machines: () => invoke<{ machines: Machine[] }>("machines"),
   setupStatus: () => invoke<any>("setup_status"),
   setupInstall: (item: "herdr-core" | "encontra", machine: string | null) => invoke<string>("setup_install", { item, machine }),
+  updateCheck: () => invoke<{ current: string; latest: string | null; newer: boolean }>("update_check"),
+  updateInstall: () => invoke<void>("update_install"),
+  prewarm: (machine: string | null) => invoke<string[]>("prewarm", { machine }),
   ensureEncontra: (machine: string | null) => invoke<string | null>("ensure_encontra", { machine }),
   codexModels: (machine: string | null) =>
-    invoke<{ models: { slug: string; name: string; efforts: string[]; effort: string | null }[] }>("codex_models", { machine }),
+    invoke<{ models: { slug: string; name: string; efforts: string[]; effort: string | null }[]; default?: string | null }>("codex_models", { machine }),
   discover: (machine: string | null) => invoke<{ sessions: any[]; note?: string }>("discover", { machine }),
   takeOver: (machine: string | null, pid: number, agent: string, session: string, cwd: string, title: string | null) =>
     invoke<string>("take_over", { machine, pid, agent, session, cwd, title }),
@@ -72,7 +75,8 @@ export const core = {
     invoke<{ state: "dir" | "missing" | "file" | "denied"; path: string; dirs: string[] }>("list_dirs", { machine, folder }),
   sshHosts: () => invoke<string[]>("ssh_hosts"),
   closeSession: (address: string) => invoke<void>("close_session", { address }),
-  restartSession: (address: string, log: string) => invoke<string>("restart_session", { address, log }),
+  restartSession: (address: string, log: string, model: string | null = null, effort: string | null = null) =>
+    invoke<string>("restart_session", { address, log, model, effort }),
   logDir: () => invoke<string>("log_dir"),
   restart: () => invoke<void>("restart"),
   refreshNow: () => invoke<void>("refresh_now"),

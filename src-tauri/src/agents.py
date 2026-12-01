@@ -14,7 +14,7 @@
 #   python3 agents.py models <pid>...   -> pid<TAB>model<TAB>effort<TAB>time per line
 #   python3 agents.py discover          -> {"sessions": [...]} as JSON
 #   python3 agents.py codex-models <codex path>
-#                                       -> {"models": [{slug, name, efforts, effort}]}
+#                                       -> {"models": [{slug, name, efforts, effort}], "default": slug}
 import glob, json, os, re, subprocess, sys, time
 from datetime import datetime
 
@@ -216,6 +216,23 @@ def discover():
     return found
 
 
+def codex_default():
+    """The model Codex's config chooses (~/.codex/config.toml's top-level
+    `model`), if it says: what a new session gets without -m."""
+    try:
+        with open(os.path.expanduser("~/.codex/config.toml")) as f:
+            for line in f:
+                s = line.strip()
+                if s.startswith("["):
+                    break
+                m = re.match(r'model\s*=\s*"([^"]+)"', s)
+                if m:
+                    return m.group(1)
+    except Exception:
+        pass
+    return None
+
+
 def codex_models(codex):
     """Codex's own list of models (`codex debug models`), just what a picker
     needs: the ones it lists, with their names and reasoning efforts."""
@@ -241,7 +258,7 @@ if __name__ == "__main__":
             sys.exit(1)
         print(found)
     elif mode == "codex-models":
-        print(json.dumps({"models": codex_models(sys.argv[2]) if len(sys.argv) > 2 else []}))
+        print(json.dumps({"models": codex_models(sys.argv[2]) if len(sys.argv) > 2 else [], "default": codex_default()}))
     elif mode == "discover":
         print(json.dumps({"sessions": discover()}))
     elif mode == "models":

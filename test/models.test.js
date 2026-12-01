@@ -18,13 +18,13 @@ test("model ids as people say them", () => {
 
 test("a change made here shows until a later reply says what's in effect", () => {
   const log = { model: "global.anthropic.claude-opus-5-5", effort: "high", at: "2026-11-25T14:00:00Z" };
-  assert.deepEqual(shownModel(log, null), { model: "Opus 5.5", effort: "high", pending: false });
+  assert.deepEqual(shownModel(log, null), { model: "Opus 5.5", effort: "high", pending: false, id: "global.anthropic.claude-opus-5-5" });
   const change = { model: "sonnet", at: Date.parse("2026-11-25T14:05:00Z") };
-  assert.deepEqual(shownModel(log, change), { model: "Sonnet", effort: "high", pending: true });
+  assert.deepEqual(shownModel(log, change), { model: "Sonnet", effort: "high", pending: true, id: "sonnet" });
   const later = { model: "global.anthropic.claude-sonnet-5-5", effort: "medium", at: "2026-11-25T14:06:00Z" };
-  assert.deepEqual(shownModel(later, change), { model: "Sonnet 5.5", effort: "medium", pending: false });
-  assert.deepEqual(shownModel(null, { model: "default", at: 1 }), { model: "Default", effort: null, pending: true });
-  assert.deepEqual(shownModel(null, null), { model: null, effort: null, pending: false });
+  assert.deepEqual(shownModel(later, change), { model: "Sonnet 5.5", effort: "medium", pending: false, id: "global.anthropic.claude-sonnet-5-5" });
+  assert.deepEqual(shownModel(null, { model: "default", at: 1 }), { model: "Default", effort: null, pending: true, id: null });
+  assert.deepEqual(shownModel(null, null), { model: null, effort: null, pending: false, id: null });
 });
 
 test("labels and safe values", () => {

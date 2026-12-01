@@ -95,3 +95,21 @@ test("a long paste shows as what was pasted, without its wrapper tag", () => {
   assert.equal(u.text, "The doc has been updated.\n\n\nPlease review");
   assert.doesNotMatch(u.text, /pasted_content/);
 });
+
+import { codexError } from "../src/lib/parse.js";
+test("a Codex turn that failed shows its error, without the URL and request id", () => {
+  const t = new Transcript("codex");
+  const msg = "unexpected status 404 Not Found: The model 'openai.gpt-6.2-sol' does not exist, url: https://example.test/v1/responses, request id: req_abc";
+  t.feed(JSON.stringify({ type: "event_msg", payload: { type: "task_complete", last_agent_message: null, error: { message: msg } } }), 0);
+  const e = t.entries.at(-1);
+  assert.equal(e.kind, "note");
+  assert.equal(e.error, true);
+  assert.equal(e.text, "The model 'openai.gpt-6.2-sol' does not exist");
+  t.feed(JSON.stringify({ type: "event_msg", payload: { type: "stream_error", message: "stream disconnected before completion" } }), 1);
+  assert.equal(t.entries.at(-1).text, "stream disconnected before completion");
+  // A turn that finished fine adds nothing.
+  const n = t.entries.length;
+  t.feed(JSON.stringify({ type: "event_msg", payload: { type: "task_complete", last_agent_message: "ok" } }), 2);
+  assert.equal(t.entries.length, n);
+  assert.equal(codexError(""), "The turn failed");
+});
