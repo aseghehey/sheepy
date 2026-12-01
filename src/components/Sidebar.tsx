@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { pressable } from "./pressable";
 import { elsewhereTarget } from "../lib/elsewhere.js";
-import { clampSidebar, SIDEBAR_MIN, SIDEBAR_MAX, DEFAULT_VIEW } from "../lib/view.js";
+import { clampSidebar, cardPlace, SIDEBAR_MIN, SIDEBAR_MAX, DEFAULT_VIEW } from "../lib/view.js";
 import { Reconnect } from "./Reconnect";
 import { NewSessionPalette } from "./NewSessionPalette";
 import { ErrorBoundary } from "./ErrorBoundary";
@@ -104,7 +104,7 @@ export function Sidebar({ hosts, target, logs, onSelect, onRegroup, modelOf, unr
   const health = useHealth(hosts.filter((h) => stateOf(h.machine) === "connected").map((h) => h.machine));
   // The health card beside a host's name, placed in the window (the list
   // scrolls and clips what sticks out of it).
-  const [hoverHost, setHoverHost] = useState<{ id: string; x: number; y: number } | null>(null);
+  const [hoverHost, setHoverHost] = useState<{ id: string; left: number; top: number } | null>(null);
   const [sshHosts, setSshHosts] = useState<string[]>([]);
   useEffect(() => { core.sshHosts().then(setSshHosts).catch(() => {}); }, []);
   const choices = [...new Set([...machines.map((m) => m.name), ...sshHosts])].sort();
@@ -294,7 +294,7 @@ export function Sidebar({ hosts, target, logs, onSelect, onRegroup, modelOf, unr
           return (
             <div key={h.id} className="host">
               <div className="host-head"
-                onMouseEnter={(e) => { const r = e.currentTarget.getBoundingClientRect(); setHoverHost({ id: h.id, x: r.right + 10, y: r.top }); }}
+                onMouseEnter={(e) => { const r = e.currentTarget.getBoundingClientRect(); setHoverHost({ id: h.id, ...cardPlace(r, 92) }); }}
                 onMouseLeave={() => setHoverHost((x) => (x?.id === h.id ? null : x))}>
                 <button className="host-toggle" onClick={() => toggle(h.id)}>
                   <span className={`chev ${open ? "open" : ""}`}>›</span>
@@ -305,7 +305,7 @@ export function Sidebar({ hosts, target, logs, onSelect, onRegroup, modelOf, unr
                 <button className="add" title={`New session on ${h.name}`}
                   onClick={() => setStarting({ machine: h.machine, folder: "", group: "" })}>+</button>
                 {hoverHost?.id === h.id && st === "connected" && (
-                  <div className="health-card" style={{ position: "fixed", left: hoverHost.x, top: Math.min(hoverHost.y, window.innerHeight - 220) }}>
+                  <div className="health-card" role="tooltip" style={{ left: hoverHost.left, top: hoverHost.top }}>
                     <Health s={health[h.machine ?? ""] as any} />
                   </div>
                 )}

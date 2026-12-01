@@ -57,3 +57,10 @@ test("the sidebar's width: kept, within its limits, the usual one for anything o
   assert.equal(clampSidebar(301.6), 302);
   assert.equal(clampSidebar(NaN), 280);
 });
+
+import { cardPlace } from "../src/lib/view.js";
+test("a row's card sits just above it, or below when there's no room above", () => {
+  assert.deepEqual(cardPlace({ left: 10, top: 300, bottom: 326 }, 90), { left: 22, top: 204 });
+  assert.deepEqual(cardPlace({ left: 10, top: 60, bottom: 86 }, 90), { left: 22, top: 92 }, "near the top: below");
+  assert.deepEqual(cardPlace(null, 90), { left: 12, top: 6 });
+});

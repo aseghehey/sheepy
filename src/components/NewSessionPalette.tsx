@@ -49,6 +49,22 @@ export function NewSessionPalette({ hosts, initial, folders, groups, onDone, onS
   // are Claude Code's choices; Codex uses its own config.
   const [agent, setAgent] = useState<"claude" | "codex">(() => (localStorage.getItem("new.agent") === "codex" ? "codex" : "claude"));
   const [model, setModel] = useState(() => localStorage.getItem("new.model") ?? "");
+  // Codex's own models on the chosen host (asked once per host), and the
+  // choice of one and its effort, kept apart from Claude Code's.
+  const [codexModels, setCodexModels] = useState<Record<string, { slug: string; name: string; efforts: string[]; effort: string | null }[] | "error">>({});
+  const [cxModel, setCxModel] = useState(() => localStorage.getItem("new.codex.model") ?? "");
+  const [cxEffort, setCxEffort] = useState(() => localStorage.getItem("new.codex.effort") ?? "");
+  useEffect(() => {
+    if (agent !== "codex" || machine in codexModels) return;
+    let alive = true;
+    core.codexModels(machine || null)
+      .then((r) => { if (alive) setCodexModels((c) => ({ ...c, [machine]: Array.isArray(r?.models) ? r.models : [] })); })
+      .catch(() => { if (alive) setCodexModels((c) => ({ ...c, [machine]: "error" })); });
+    return () => { alive = false; };
+  }, [agent, machine]);
+  const cxList = Array.isArray(codexModels[machine]) ? (codexModels[machine] as any[]) : [];
+  const cxChosen = cxList.find((m) => m.slug === cxModel);
+  const cxEfforts: string[] = cxChosen?.efforts ?? [...new Set(cxList.flatMap((m) => m.efforts))];
   const [effort, setEffort] = useState(() => localStorage.getItem("new.effort") ?? "");
   const [sel, setSel] = useState(0);
   const [busy, setBusy] = useState(false);
@@ -96,8 +112,12 @@ export function NewSessionPalette({ hosts, initial, folders, groups, onDone, onS
     setError(null);
     try {
       const claude = agent === "claude";
-      const address = await core.newSession(machine || null, target, group || null, claude ? model || null : null, claude ? effort || null : null, create, agent);
+      // A Codex model or effort only when it's one Codex offers on this host.
+      const cxM = cxList.some((m) => m.slug === cxModel) ? cxModel : null;
+      const cxE = cxEffort && cxEfforts.includes(cxEffort) ? cxEffort : null;
+      const address = await core.newSession(machine || null, target, group || null, claude ? model || null : cxM, claude ? effort || null : cxE, create, agent);
       localStorage.setItem("new.agent", agent);
+      if (!claude) { localStorage.setItem("new.codex.model", cxModel); localStorage.setItem("new.codex.effort", cxEffort); }
       localStorage.setItem(folderKey(machine), target);
       localStorage.setItem("new.model", model);
       localStorage.setItem("new.effort", effort);
@@ -184,6 +204,18 @@ export function NewSessionPalette({ hosts, initial, folders, groups, onDone, onS
             <span className="select"><select value={effort} disabled={busy} onChange={(e) => setEffort(e.target.value)}>
               <option value="">Claude's default</option>
               {EFFORTS.map((x) => <option key={x} value={x}>{x}</option>)}
+            </select></span>
+          </label>}
+          {agent === "codex" && <label>Model
+            <span className="select"><select value={cxList.some((m) => m.slug === cxModel) ? cxModel : ""} disabled={busy} onChange={(e) => setCxModel(e.target.value)}>
+              <option value="">{codexModels[machine] === undefined ? "Looking…" : "Codex's default"}</option>
+              {cxList.map((m) => <option key={m.slug} value={m.slug}>{m.name}</option>)}
+            </select></span>
+          </label>}
+          {agent === "codex" && <label>Effort
+            <span className="select"><select value={cxEfforts.includes(cxEffort) ? cxEffort : ""} disabled={busy} onChange={(e) => setCxEffort(e.target.value)}>
+              <option value="">{cxChosen?.effort ? `Default (${cxChosen.effort})` : "Codex's default"}</option>
+              {cxEfforts.map((x) => <option key={x} value={x}>{x}</option>)}
             </select></span>
           </label>}
         </div>

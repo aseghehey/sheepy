@@ -70,3 +70,15 @@ export function stepZoom(zoom, dir) {
   const at = i < 0 ? ZOOMS.indexOf(1) : i;
   return ZOOMS[Math.max(0, Math.min(ZOOMS.length - 1, at + dir))];
 }
+
+/**
+ * Where a small card about a sidebar row goes, in the window: just above the
+ * row, from its left edge (a little in), or just below it when there's no
+ * room above. `row`: { left, top, bottom } in pixels; `card`: its height.
+ */
+export function cardPlace(row, card = 90, gap = 6, margin = 8) {
+  const left = Math.round((row?.left ?? 0) + 12);
+  const above = (row?.top ?? 0) - gap - card;
+  const top = above >= margin ? above : (row?.bottom ?? 0) + gap;
+  return { left, top: Math.round(top) };
+}

@@ -90,7 +90,9 @@ export class Transcript {
   note(text) { if (text) this.push({ kind: "note", text }); }
 
   user(text, images = []) {
-    text = (text ?? "").replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, "").trim();
+    text = (text ?? "").replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, "")
+      // A long paste is wrapped in <pasted_content id="…">: shown as what was pasted.
+      .replace(/<\/?pasted_content\b[^>]*>/g, "").trim();
     // Slash commands and their output, as Claude Code records them.
     const cmd = /<command-name>([^<]*)<\/command-name>/.exec(text);
     if (cmd) {

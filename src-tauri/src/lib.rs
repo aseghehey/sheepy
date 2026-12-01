@@ -685,6 +685,13 @@ i=0; while alive "$1" && [ $i -lt 40 ]; do sleep 0.25; i=$((i+1)); done
 alive "$1" && { echo running; exit 4; }
 echo stopped"#;
 
+/// The models Codex offers on a machine, for the new-session palette.
+#[tauri::command]
+async fn codex_models(machine: Option<String>) -> Result<Value, String> {
+    let argv = agent_argv(machine.as_deref(), Agent::Codex).await;
+    logs::codex_models(machine.as_deref(), &argv[0]).await
+}
+
 /// The sessions running on a machine (Claude Code and Codex), for showing
 /// the ones Sheepy didn't start.
 #[tauri::command]
@@ -1075,7 +1082,7 @@ fn codex_flags(model: Option<&str>, effort: Option<&str>) -> Result<Vec<String>,
         .map(str::trim)
         .filter(|e| !e.is_empty() && *e != "default")
     {
-        if !["minimal", "low", "medium", "high", "xhigh"].contains(&e) {
+        if !["minimal", "low", "medium", "high", "xhigh", "max", "ultra"].contains(&e) {
             return Err(format!("not a Codex reasoning effort: {e}"));
         }
         out.extend(["-c".to_string(), format!("model_reasoning_effort={e}")]);
@@ -1269,6 +1276,7 @@ pub fn run() {
             machine_login,
             discover,
             take_over,
+            codex_models,
             models,
             list_dirs,
             save_snapshot,
@@ -1383,9 +1391,10 @@ mod tests {
             vec!["-m", "gpt-5.6-sol", "-c", "model_reasoning_effort=high"]
         );
         assert!(codex_flags(Some("-x"), None).is_err());
-        assert!(
-            codex_flags(None, Some("max")).is_err(),
-            "max is Claude's, not Codex's"
+        assert!(codex_flags(None, Some("extreme")).is_err());
+        assert_eq!(
+            codex_flags(None, Some("ultra")).unwrap(),
+            vec!["-c", "model_reasoning_effort=ultra"]
         );
     }
 

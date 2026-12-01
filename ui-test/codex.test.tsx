@@ -47,20 +47,46 @@ describe("Codex sessions", () => {
     expect(document.querySelector(".model-chip.static")?.textContent).toBe("GPT-5.6 Sol · high");
   });
 
-  it("start from the palette, without Claude's model and effort", async () => {
+  it("start from the palette with one of Codex's own models and efforts", async () => {
     handlers.list_dirs = () => ({ state: "dir", path: "/home/me", dirs: [] });
     handlers.new_session = () => "t9";
+    handlers.codex_models = () => ({ models: [
+      { slug: "openai.gpt-6-sol", name: "GPT-6 Sol", efforts: ["low", "medium", "high", "ultra"], effort: "medium" },
+      { slug: "openai.gpt-5.5", name: "GPT-5.5", efforts: ["low", "medium", "high"], effort: "medium" },
+    ] });
     const onStarted = vi.fn();
     render(<NewSessionPalette hosts={[]} initial={{ machine: null, folder: "", group: "" }}
       folders={() => []} groups={() => []} onDone={() => {}} onStarted={onStarted} />);
-    expect(screen.getByLabelText("Model")).toBeTruthy();
     fireEvent.change(screen.getByLabelText("Agent"), { target: { value: "codex" } });
-    expect(screen.queryByLabelText("Model")).toBeNull();
-    expect(screen.queryByLabelText("Effort")).toBeNull();
+    const model = screen.getByLabelText("Model") as HTMLSelectElement;
+    await waitFor(() => expect(within(model).getByText("GPT-6 Sol")).toBeTruthy());
+    fireEvent.change(model, { target: { value: "openai.gpt-6-sol" } });
+    const effort = screen.getByLabelText("Effort") as HTMLSelectElement;
+    expect(within(effort).getByText("Default (medium)")).toBeTruthy();
+    expect(within(effort).getByText("ultra")).toBeTruthy();
+    fireEvent.change(effort, { target: { value: "ultra" } });
+    await screen.findByText("Start in ~");
+    fireEvent.keyDown(screen.getByLabelText("Folder"), { key: "Enter" });
+    await waitFor(() => expect(onStarted).toHaveBeenCalled());
+    expect(callsOf("new_session")[0]).toMatchObject({ agent: "codex", model: "openai.gpt-6-sol", effort: "ultra" });
+    expect(localStorage.getItem("new.agent")).toBe("codex");
+    expect(localStorage.getItem("new.codex.model")).toBe("openai.gpt-6-sol");
+  });
+
+  it("start with Codex's defaults when its models can't be listed", async () => {
+    handlers.list_dirs = () => ({ state: "dir", path: "/home/me", dirs: [] });
+    handlers.new_session = () => "t9";
+    handlers.codex_models = () => { throw "codex isn't installed there"; };
+    localStorage.setItem("new.codex.model", "openai.gpt-6-sol");
+    const onStarted = vi.fn();
+    render(<NewSessionPalette hosts={[]} initial={{ machine: null, folder: "", group: "" }}
+      folders={() => []} groups={() => []} onDone={() => {}} onStarted={onStarted} />);
+    fireEvent.change(screen.getByLabelText("Agent"), { target: { value: "codex" } });
+    await waitFor(() => expect(within(screen.getByLabelText("Model")).getByText("Codex's default")).toBeTruthy());
     await screen.findByText("Start in ~");
     fireEvent.keyDown(screen.getByLabelText("Folder"), { key: "Enter" });
     await waitFor(() => expect(onStarted).toHaveBeenCalled());
     expect(callsOf("new_session")[0]).toMatchObject({ agent: "codex", model: null, effort: null });
-    expect(localStorage.getItem("new.agent")).toBe("codex");
   });
+
 });

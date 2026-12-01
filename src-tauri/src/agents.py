@@ -13,6 +13,8 @@
 #   python3 agents.py locate <pid>      -> a Codex log's path (exit 1: none yet)
 #   python3 agents.py models <pid>...   -> pid<TAB>model<TAB>effort<TAB>time per line
 #   python3 agents.py discover          -> {"sessions": [...]} as JSON
+#   python3 agents.py codex-models <codex path>
+#                                       -> {"models": [{slug, name, efforts, effort}]}
 import glob, json, os, re, subprocess, sys, time
 from datetime import datetime
 
@@ -214,13 +216,32 @@ def discover():
     return found
 
 
+def codex_models(codex):
+    """Codex's own list of models (`codex debug models`), just what a picker
+    needs: the ones it lists, with their names and reasoning efforts."""
+    try:
+        d = json.loads(run(codex, "debug", "models") or "{}")
+    except Exception:
+        d = {}
+    out = []
+    for m in d.get("models") or []:
+        if m.get("visibility") not in (None, "list") or not m.get("slug"):
+            continue
+        out.append({"slug": m["slug"], "name": m.get("display_name") or m["slug"],
+                    "efforts": [e.get("effort") for e in m.get("supported_reasoning_levels") or [] if e.get("effort")],
+                    "effort": m.get("default_reasoning_level")})
+    return out
+
+
 if __name__ == "__main__":
-    mode, rest = sys.argv[1], [int(a) for a in sys.argv[2:] if a.isdigit()]
+    mode, rest = sys.argv[1], [int(a) for a in sys.argv[2:] if a.isdigit()]  # pids, for the modes that take them
     if mode == "locate":
         found = locate(rest[0]) if rest else None
         if not found:
             sys.exit(1)
         print(found)
+    elif mode == "codex-models":
+        print(json.dumps({"models": codex_models(sys.argv[2]) if len(sys.argv) > 2 else []}))
     elif mode == "discover":
         print(json.dumps({"sessions": discover()}))
     elif mode == "models":

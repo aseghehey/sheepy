@@ -110,6 +110,20 @@ pub async fn discover(on: Option<&str>) -> Result<Value, String> {
     })
 }
 
+/// The models Codex offers on `on` (its program at `codex`), with their
+/// reasoning efforts: { models: [{ slug, name, efforts, effort }] }.
+pub async fn codex_models(on: Option<&str>, codex: &str) -> Result<Value, String> {
+    let out = hc::sh(on, PYTHON, &[AGENTS_PY, "codex-models", codex], 60).await?;
+    serde_json::from_str(out.stdout.trim()).map_err(|_| {
+        out.stderr
+            .trim()
+            .lines()
+            .last()
+            .unwrap_or("couldn't ask Codex for its models")
+            .to_string()
+    })
+}
+
 /// src/agents.py: finding a running Codex's log and its model, and
 /// discovering sessions Sheepy didn't start. Run with python3 on the
 /// agent's machine; nothing without it.

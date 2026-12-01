@@ -34,6 +34,7 @@ const COMMANDS: &[&str] = &[
     "newer_installed",
     "refresh_now",
     "restart_session",
+    "codex_models",
 ];
 
 fn main() {

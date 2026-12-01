@@ -42,6 +42,7 @@
     "allow-restart",
     "allow-newer-installed",
     "allow-refresh-now",
-    "allow-restart-session"
+    "allow-restart-session",
+    "allow-codex-models"
   ]
 }

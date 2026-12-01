@@ -50,6 +50,8 @@ export const core = {
   follow: (id: string, machine: string | null, file: string, plain = false) => invoke<void>("follow", { id, machine, file, plain }),
   unfollow: (id: string) => invoke<void>("unfollow", { id }),
   machines: () => invoke<{ machines: Machine[] }>("machines"),
+  codexModels: (machine: string | null) =>
+    invoke<{ models: { slug: string; name: string; efforts: string[]; effort: string | null }[] }>("codex_models", { machine }),
   discover: (machine: string | null) => invoke<{ sessions: any[]; note?: string }>("discover", { machine }),
   takeOver: (machine: string | null, pid: number, agent: string, session: string, cwd: string, title: string | null) =>
     invoke<string>("take_over", { machine, pid, agent, session, cwd, title }),

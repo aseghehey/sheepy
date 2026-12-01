@@ -254,7 +254,7 @@ button { font: inherit; color: inherit; background: none; border: 0; cursor: poi
 /* Machine health */
 .machine-wrap { position: relative; }
 .mini { display: flex; gap: 6px; font-size: 10.5px; font-weight: 600; flex: none; }
-.health-card { position: absolute; left: 100%; bottom: 0; margin-left: 8px; z-index: 40; width: 280px; padding: 10px 12px; border-radius: 12px; background: var(--card); border: 1px solid var(--border); box-shadow: var(--shadow); }
+.health-card { position: fixed; z-index: 60; width: 280px; padding: 10px 12px; border-radius: 12px; background: var(--card); border: 1px solid var(--border); box-shadow: var(--shadow); }
 .health-title { font-weight: 600; margin-bottom: 6px; }
 .health { display: flex; flex-direction: column; gap: 6px; }
 .stat { display: grid; grid-template-columns: 70px 1fr auto; align-items: center; gap: 8px; font-size: 12px; color: var(--muted); }
@@ -319,8 +319,8 @@ button { font: inherit; color: inherit; background: none; border: 0; cursor: poi
 .new-chat { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px; pointer-events: none; }
 .new-chat-title { font-size: 18px; font-weight: 600; color: var(--muted); }
 
-/* The health popup: small */
-.host-head .health-card { width: 168px; padding: 7px 9px; border-radius: 9px; }
+/* The health popup: a small card just above the host name */
+.host-head .health-card { width: 172px; height: auto; padding: 7px 9px; border-radius: 9px; }
 .host-head .health { gap: 3px; }
 .host-head .stat { grid-template-columns: 34px 1fr 30px; gap: 6px; font-size: 10.5px; }
 .host-head .bar { height: 4px; }
@@ -476,3 +476,9 @@ kbd { display: inline-block; min-width: 18px; padding: 0 4px; margin-right: 2px;
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: 0.01ms !important; animation-iteration-count: 1 !important; transition-duration: 0.01ms !important; scroll-behavior: auto !important; }
 }
+
+/* Quotes and code inside your own (blue) bubble: drawn from its text colour,
+   so they read on the blue in light and dark. */
+.bubble .md blockquote { color: var(--mine-fg); opacity: 0.85; border-left-color: color-mix(in srgb, var(--mine-fg) 45%, transparent); }
+.bubble .md code, .bubble .md pre { background: color-mix(in srgb, var(--mine-fg) 14%, transparent); color: var(--mine-fg); }
+.bubble .md a { color: var(--mine-fg); text-decoration: underline; }

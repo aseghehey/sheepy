@@ -68,3 +68,19 @@ describe("keyboard and assistive tech", () => {
     expect(line.textContent).toContain("Working");
   });
 });
+
+describe("the host's health card", () => {
+  it("is a small card placed by the host name, not a panel down the window", async () => {
+    serve();
+    handlers.machine_stats = () => "cpu 10\nmem 17\n";
+    render(<App />);
+    await side().findByText("Fix checkout");
+    fireEvent.mouseEnter(document.querySelector(".host-head") as HTMLElement);
+    const card = await screen.findByRole("tooltip");
+    expect(card.style.top).not.toBe("");
+    expect(card.style.bottom).toBe("");
+    expect(card.style.height).toBe("");
+    fireEvent.mouseLeave(document.querySelector(".host-head") as HTMLElement);
+    expect(screen.queryByRole("tooltip")).toBeNull();
+  });
+});
