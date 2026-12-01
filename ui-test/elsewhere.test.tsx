@@ -73,3 +73,14 @@ describe("sessions running elsewhere", () => {
     expect(side().queryByText("Elsewhere")).toBeNull();
   });
 });
+
+describe("an odd discovery answer", () => {
+  it("is nothing found, not a crash", async () => {
+    serve();
+    handlers.discover = () => null;
+    render(<App />);
+    expect(await side().findByText("Mine")).toBeTruthy();
+    expect(side().queryByText("Elsewhere")).toBeNull();
+    expect(screen.queryByText(/hit a problem/)).toBeNull();
+  });
+});

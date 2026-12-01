@@ -98,7 +98,11 @@ export default function App() {
   useEffect(() => {
     let alive = true;
     const look = () => reachable.forEach((m) => core.discover(m)
-      .then((a) => { if (alive) setFound((f) => ({ ...f, [m ?? ""]: a.sessions ?? [] })); })
+      .then((a) => {
+        // Only a list counts: anything else is nothing found, not a crash.
+        const list = Array.isArray(a?.sessions) ? a.sessions : [];
+        if (alive) setFound((f) => ({ ...f, [m ?? ""]: list }));
+      })
       .catch(() => {}));
     look();
     const t = setInterval(look, 30000);
