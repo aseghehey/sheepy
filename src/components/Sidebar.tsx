@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { clampSidebar, SIDEBAR_MIN, SIDEBAR_MAX, DEFAULT_VIEW } from "../lib/view.js";
 import { Reconnect } from "./Reconnect";
 import { NewSessionPalette } from "./NewSessionPalette";
 import { ErrorBoundary } from "./ErrorBoundary";
@@ -74,14 +75,15 @@ function SubAgents({ session, file, target, onSelect }: { session: Session; file
 
 interface Host { id: string; name: string; machine: string | null; status: string; groups: Win[] }
 
-export function Sidebar({ hosts, target, logs, onSelect, onRegroup, modelOf, unread = () => false, onMarkRead, onMarkUnread, onClosed, error, machines, hidden = false, onHide }: {
+export function Sidebar({ hosts, target, logs, onSelect, onRegroup, modelOf, unread = () => false, onMarkRead, onMarkUnread, onClosed, error, machines, hidden = false, onHide, width = 280, onResize }: {
   hosts: Host[]; target: Target | null; logs: Record<string, string>; onSelect: (t: Target) => void;
   onRegroup: (addresses: string[], group: string) => Promise<void>;
   modelOf: (address: string) => string | null;
-  hidden?: boolean; onHide?: () => void;
+  hidden?: boolean; onHide?: () => void; width?: number; onResize?: (px: number) => void;
   unread?: (t: any) => boolean; onMarkRead?: (addresses: string[]) => void; onMarkUnread?: (address: string) => void;
   onClosed: (addresses: string[]) => void; error: string | null; machines: { name: string; state: string }[];
 }) {
+  const [resizing, setResizing] = useState(false);
   const [folded, toggle] = useFolded();
   const down = machines.filter((m) => m.state !== "connected");
   const stateOf = (name: string | null) => (name === null ? "connected" : machines.find((m) => m.name === name)?.state ?? "unknown");
@@ -240,7 +242,9 @@ export function Sidebar({ hosts, target, logs, onSelect, onRegroup, modelOf, unr
   return (
     // Hidden, it keeps its place in the tree (its palettes and shortcuts still
     // work) and folds to nothing.
-    <aside className={`sidebar ${hidden ? "hidden" : ""}`} aria-hidden={hidden || undefined}>
+    <aside className={`sidebar ${hidden ? "hidden" : ""} ${resizing ? "resizing" : ""}`} aria-hidden={hidden || undefined}
+      style={hidden ? undefined : { width }}>
+      {!hidden && onResize && <ResizeHandle width={width} onResize={onResize} onDragging={setResizing} />}
       <div className="sidebar-head" data-tauri-drag-region>
         <span style={{ flex: 1 }} data-tauri-drag-region />
         {onHide && (
@@ -315,5 +319,38 @@ export function Sidebar({ hosts, target, logs, onSelect, onRegroup, modelOf, unr
       <Machines live={machines} />
       <Confirm request={confirm} onClose={() => setConfirm(null)} />
     </aside>
+  );
+}
+
+// The sidebar's right edge: drag it to make the sidebar wider or narrower
+// (kept with the view), double-click it for the usual width. With the
+// keyboard: ←/→ by 10 pixels, Shift for 40.
+function ResizeHandle({ width, onResize, onDragging }: { width: number; onResize: (px: number) => void; onDragging: (on: boolean) => void }) {
+  const start = (e: React.MouseEvent) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    const x0 = e.clientX;
+    const w0 = width;
+    onDragging(true);
+    const move = (m: MouseEvent) => onResize(clampSidebar(w0 + m.clientX - x0));
+    const up = () => {
+      onDragging(false);
+      window.removeEventListener("mousemove", move);
+      window.removeEventListener("mouseup", up);
+    };
+    window.addEventListener("mousemove", move);
+    window.addEventListener("mouseup", up);
+  };
+  return (
+    <div className="sidebar-resize" role="separator" aria-orientation="vertical" aria-label="Resize sidebar"
+      aria-valuemin={SIDEBAR_MIN} aria-valuemax={SIDEBAR_MAX} aria-valuenow={width} tabIndex={0}
+      title="Drag to resize · double-click for the usual width"
+      onMouseDown={start}
+      onDoubleClick={() => onResize(DEFAULT_VIEW.sidebarWidth)}
+      onKeyDown={(e) => {
+        const step = e.shiftKey ? 40 : 10;
+        if (e.key === "ArrowLeft") { e.preventDefault(); onResize(clampSidebar(width - step)); }
+        else if (e.key === "ArrowRight") { e.preventDefault(); onResize(clampSidebar(width + step)); }
+      }} />
   );
 }

@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { parseView, viewStyle, stepZoom, DEFAULT_VIEW } from "../src/lib/view.js";
 
 test("a stored view comes back, unknown values as defaults", () => {
-  assert.deepEqual(parseView('{"font":"serif","width":"wide","zoom":1.25,"theme":"light"}'), { font: "serif", width: "wide", zoom: 1.25, theme: "light", sidebar: true });
+  assert.deepEqual(parseView('{"font":"serif","width":"wide","zoom":1.25,"theme":"light"}'), { font: "serif", width: "wide", zoom: 1.25, theme: "light", sidebar: true, sidebarWidth: 280 });
   assert.equal(parseView('{"theme":"neon"}').theme, "system");
   assert.deepEqual(parseView('{"font":"comic","width":"huge","zoom":3}'), DEFAULT_VIEW);
   for (const bad of [null, "", "{", "7", '"x"']) assert.deepEqual(parseView(bad), DEFAULT_VIEW);
@@ -43,4 +43,17 @@ test("⌃⌘S hides and shows the sidebar; nothing else does", () => {
   assert.ok(!isSidebarKey({ key: "s", metaKey: true, ctrlKey: true, altKey: true }));
   assert.ok(!isSidebarKey({ key: "d", metaKey: true, ctrlKey: true }));
   assert.ok(!isSidebarKey(null));
+});
+
+import { clampSidebar, SIDEBAR_MIN, SIDEBAR_MAX } from "../src/lib/view.js";
+test("the sidebar's width: kept, within its limits, the usual one for anything odd", () => {
+  assert.equal(DEFAULT_VIEW.sidebarWidth, 280);
+  assert.equal(parseView(null).sidebarWidth, 280);
+  assert.equal(parseView(JSON.stringify({ sidebarWidth: 340 })).sidebarWidth, 340);
+  assert.equal(parseView(JSON.stringify({ sidebarWidth: 50 })).sidebarWidth, SIDEBAR_MIN);
+  assert.equal(parseView(JSON.stringify({ sidebarWidth: 5000 })).sidebarWidth, SIDEBAR_MAX);
+  assert.equal(parseView(JSON.stringify({ sidebarWidth: "wide" })).sidebarWidth, 280);
+  assert.equal(parseView(JSON.stringify({ font: "system" })).sidebarWidth, 280, "views saved before there was a width");
+  assert.equal(clampSidebar(301.6), 302);
+  assert.equal(clampSidebar(NaN), 280);
 });

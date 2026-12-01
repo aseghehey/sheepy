@@ -24,7 +24,18 @@ export const THEMES = [
   { id: "dark", label: "Dark" },
 ];
 
-export const DEFAULT_VIEW = { font: "system", width: "medium", zoom: 1, theme: "system", sidebar: true };
+export const DEFAULT_VIEW = { font: "system", width: "medium", zoom: 1, theme: "system", sidebar: true, sidebarWidth: 280 };
+
+/** How narrow and how wide the sidebar can be dragged. */
+export const SIDEBAR_MIN = 200;
+export const SIDEBAR_MAX = 560;
+
+/** A sidebar width within its limits, in whole pixels (the default for anything odd). */
+export function clampSidebar(px) {
+  const n = Number(px);
+  if (!Number.isFinite(n)) return DEFAULT_VIEW.sidebarWidth;
+  return Math.round(Math.min(SIDEBAR_MAX, Math.max(SIDEBAR_MIN, n)));
+}
 
 /** A view from whatever was stored. */
 export function parseView(stored) {
@@ -37,6 +48,7 @@ export function parseView(stored) {
     zoom: ZOOMS.includes(v.zoom) ? v.zoom : DEFAULT_VIEW.zoom,
     theme: THEMES.some((t) => t.id === v.theme) ? v.theme : DEFAULT_VIEW.theme,
     sidebar: typeof v.sidebar === "boolean" ? v.sidebar : DEFAULT_VIEW.sidebar,
+    sidebarWidth: v.sidebarWidth == null ? DEFAULT_VIEW.sidebarWidth : clampSidebar(v.sidebarWidth),
   };
 }
 

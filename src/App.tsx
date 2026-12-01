@@ -149,6 +149,8 @@ export default function App() {
         machines={machines}
         hidden={!view.sidebar}
         onHide={() => setView({ sidebar: false })}
+        width={view.sidebarWidth}
+        onResize={(px) => setView({ sidebarWidth: px })}
       />
       </ErrorBoundary>
       <main className="main">

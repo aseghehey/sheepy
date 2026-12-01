@@ -60,3 +60,51 @@ describe("the sidebar", () => {
     expect(await screen.findByLabelText("Folder")).toBeTruthy();
   });
 });
+
+describe("resizing the sidebar", () => {
+  const handle = () => screen.getByLabelText("Resize sidebar");
+  it("follows a drag of its edge, within limits, and keeps the width", async () => {
+    serve();
+    render(<App />);
+    await screen.findByText("Fix checkout");
+    expect(sidebar().style.width).toBe("280px");
+    fireEvent.mouseDown(handle(), { button: 0, clientX: 280 });
+    fireEvent.mouseMove(window, { clientX: 400 });
+    expect(sidebar().classList.contains("resizing")).toBe(true);
+    expect(sidebar().style.width).toBe("400px");
+    fireEvent.mouseMove(window, { clientX: 2000 });
+    expect(sidebar().style.width).toBe("560px");
+    fireEvent.mouseMove(window, { clientX: 10 });
+    expect(sidebar().style.width).toBe("200px");
+    fireEvent.mouseMove(window, { clientX: 330 });
+    fireEvent.mouseUp(window);
+    expect(sidebar().classList.contains("resizing")).toBe(false);
+    expect(savedView().sidebarWidth).toBe(330);
+    fireEvent.mouseMove(window, { clientX: 500 });
+    expect(sidebar().style.width).toBe("330px"); // after letting go, moving doesn't resize
+  });
+
+  it("goes back to the usual width on double-click, and moves with the arrow keys", async () => {
+    serve();
+    localStorage.setItem("view", JSON.stringify({ sidebarWidth: 420 }));
+    render(<App />);
+    await screen.findByText("Fix checkout");
+    expect(sidebar().style.width).toBe("420px");
+    fireEvent.doubleClick(handle());
+    expect(sidebar().style.width).toBe("280px");
+    fireEvent.keyDown(handle(), { key: "ArrowRight" });
+    expect(sidebar().style.width).toBe("290px");
+    fireEvent.keyDown(handle(), { key: "ArrowLeft", shiftKey: true });
+    expect(sidebar().style.width).toBe("250px");
+    expect(handle().getAttribute("aria-valuenow")).toBe("250");
+  });
+
+  it("has no edge to drag while hidden", async () => {
+    serve();
+    localStorage.setItem("view", JSON.stringify({ sidebar: false, sidebarWidth: 400 }));
+    render(<App />);
+    await waitFor(() => expect(sidebar().classList.contains("hidden")).toBe(true));
+    expect(screen.queryByLabelText("Resize sidebar")).toBeNull();
+    expect(sidebar().style.width).toBe("");
+  });
+});
