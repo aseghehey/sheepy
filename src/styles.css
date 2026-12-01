@@ -15,7 +15,7 @@
   --blocked: #ff453a;
   --done: #30d158;
   --card: #ffffff;
-  --shadow: 0 8px 28px rgba(0, 0, 0, 0.12);
+  --shadow: 0 0 0 0.5px rgba(0, 0, 0, 0.1), 0 1px 2px rgba(0, 0, 0, 0.06), 0 8px 28px rgba(0, 0, 0, 0.12);
   font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", sans-serif;
   font-size: 14px;
   line-height: 1.5;
@@ -37,7 +37,7 @@
     --accent: #0a84ff;
     --code-bg: #2c2c2e;
     --card: #2c2c2e;
-    --shadow: 0 8px 28px rgba(0, 0, 0, 0.45);
+    --shadow: 0 0 0 0.5px rgba(255, 255, 255, 0.12), 0 1px 2px rgba(0, 0, 0, 0.3), 0 8px 28px rgba(0, 0, 0, 0.45);
   }
 }
 :root[data-theme="dark"] {
@@ -52,7 +52,7 @@
     --accent: #0a84ff;
     --code-bg: #2c2c2e;
     --card: #2c2c2e;
-    --shadow: 0 8px 28px rgba(0, 0, 0, 0.45);
+    --shadow: 0 0 0 0.5px rgba(255, 255, 255, 0.12), 0 1px 2px rgba(0, 0, 0, 0.3), 0 8px 28px rgba(0, 0, 0, 0.45);
 }
 :root[data-theme="light"] { color-scheme: light; }
 :root[data-theme="dark"] { color-scheme: dark; }
@@ -462,3 +462,17 @@ kbd { display: inline-block; min-width: 18px; padding: 0 4px; margin-right: 2px;
 .readonly.elsewhere-bar .primary { padding: 4px 12px; border-radius: 8px; background: var(--accent); color: #fff; font-weight: 600; }
 .readonly.elsewhere-bar .primary:disabled { opacity: 0.6; }
 .window.elsewhere .window-toggle .label { color: var(--dim); }
+
+/* Keyboard focus: one ring, only for the keyboard (not mouse clicks). */
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; border-radius: 6px; }
+.row-x:focus-visible { display: flex; }
+.row:focus-within .row-x { display: block; }
+.row:focus-within .row-mark { display: flex; }
+
+/* Floating surfaces get their edge from the shadow's hairline. */
+.popover, .palette, .confirm { border-color: transparent; }
+
+/* Reduced motion: no pulsing, spinning or sliding. */
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation-duration: 0.01ms !important; animation-iteration-count: 1 !important; transition-duration: 0.01ms !important; scroll-behavior: auto !important; }
+}

@@ -1292,6 +1292,47 @@ pub fn run() {
 mod tests {
     use super::*;
 
+    #[test]
+    fn every_command_is_declared_and_allowed() {
+        // What generate_handler! registers, what build.rs declares, and what
+        // the window's capability allows must be the same set, or a command
+        // can't be called (or one is allowed that doesn't exist).
+        let src = include_str!("lib.rs");
+        let at = src.find("tauri::generate_handler![").unwrap();
+        let list = &src[at + "tauri::generate_handler![".len()..];
+        let registered: std::collections::BTreeSet<String> = list[..list.find(']').unwrap()]
+            .split(',')
+            .map(|c| c.trim().to_string())
+            .filter(|c| !c.is_empty())
+            .collect();
+        let build = include_str!("../build.rs");
+        let decl = &build[build.find("COMMANDS").unwrap()..build.find("];").unwrap()];
+        let declared: std::collections::BTreeSet<String> = decl
+            .split('"')
+            .skip(1)
+            .step_by(2)
+            .map(String::from)
+            .collect();
+        let cap: Value =
+            serde_json::from_str(include_str!("../capabilities/default.json")).unwrap();
+        let allowed: std::collections::BTreeSet<String> = cap["permissions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .filter_map(|p| p.strip_prefix("allow-"))
+            .map(|p| p.replace('-', "_"))
+            .collect();
+        assert_eq!(
+            registered, declared,
+            "build.rs COMMANDS vs generate_handler!"
+        );
+        assert_eq!(
+            registered, allowed,
+            "capabilities/default.json vs generate_handler!"
+        );
+    }
+
     #[tokio::test]
     async fn stop_ends_only_the_program_named() {
         let mut child = tokio::process::Command::new("sleep")

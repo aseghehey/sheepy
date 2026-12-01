@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Capability for the main window",
+  "description": "The main window: Tauri's basics, the plugins it uses, and each of Sheepy's commands by name",
   "windows": [
     "main"
   ],
@@ -12,7 +12,36 @@
     "core:window:allow-start-dragging",
     "core:window:allow-toggle-maximize",
     "log:default",
-    "opener:allow-reveal-item-in-dir",
-    "opener:allow-open-path"
+    "allow-terminals",
+    "allow-terminal",
+    "allow-send",
+    "allow-keys",
+    "allow-interrupt",
+    "allow-screen",
+    "allow-locate",
+    "allow-subagents",
+    "allow-page",
+    "allow-search",
+    "allow-follow",
+    "allow-unfollow",
+    "allow-machines",
+    "allow-machine-add",
+    "allow-machine-login",
+    "allow-discover",
+    "allow-take-over",
+    "allow-models",
+    "allow-list-dirs",
+    "allow-save-snapshot",
+    "allow-resume",
+    "allow-machine-stats",
+    "allow-set-group",
+    "allow-new-session",
+    "allow-ssh-hosts",
+    "allow-close-session",
+    "allow-log-dir",
+    "allow-restart",
+    "allow-newer-installed",
+    "allow-refresh-now",
+    "allow-restart-session"
   ]
 }

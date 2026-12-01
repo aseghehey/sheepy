@@ -1,4 +1,6 @@
 import { useEffect, useRef, useState } from "react";
+import { useReturnFocus } from "./focus";
+import { pressable } from "./pressable";
 import { Reconnect } from "./Reconnect";
 import { core, type Terminal } from "../lib/core";
 import { mergeResults, sessionLabel, snippetParts, archivedMatching, ago, terminalOfLive, searchNotes } from "../lib/palette.js";
@@ -29,6 +31,7 @@ export function Palette({ open, tab: initialTab = "search", onClose, machines, k
   const run = useRef(0);
 
   useEffect(() => { if (open) setTimeout(() => box.current?.select(), 0); }, [open, tab]);
+  useReturnFocus(open);
   useEffect(() => { localStorage.setItem("palette.sort", sort); }, [sort]);
 
   // Machines whose answer failed (by name, "" for this computer): said, not
@@ -110,7 +113,7 @@ export function Palette({ open, tab: initialTab = "search", onClose, machines, k
   const rows = allRows.slice(0, 200);
   return (
     <div className="palette-backdrop" onMouseDown={(e) => { if (e.target === e.currentTarget) onClose(); }}>
-      <div className="palette" onKeyDown={(e) => { if (e.key === "Escape") { e.preventDefault(); onClose(); } }}>
+      <div className="palette" role="dialog" aria-modal="true" aria-label="Search conversations" onKeyDown={(e) => { if (e.key === "Escape") { e.preventDefault(); onClose(); } }}>
         <div className="palette-tabs">
           <button className={tab === "search" ? "on" : ""} onClick={() => setTab("search")}>Search conversations</button>
           <button className={tab === "archived" ? "on" : ""} onClick={() => setTab("archived")}>Archived</button>
@@ -143,7 +146,7 @@ export function Palette({ open, tab: initialTab = "search", onClose, machines, k
                   <span className="meta">{[s.machine, ago(s.last_ts)].filter(Boolean).join(" · ")}</span>
                 </div>
                 {(s.hits ?? []).map((h: any, i: number) => (
-                  <div key={i} className="snippet" role="button" onClick={(e) => { e.stopPropagation(); openSession(s.machine, s, h); }}>
+                  <div key={i} className="snippet" {...pressable(() => openSession(s.machine, s, h))}>
                     <span className="role">{h.role === "user" ? "You" : "Claude"}</span>
                     {snippetParts(h.snippet, h.highlights).map((p, j) => (p.hit ? <mark key={j}>{p.text}</mark> : <span key={j}>{p.text}</span>))}
                   </div>

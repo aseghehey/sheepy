@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { useReturnFocus } from "./focus";
 import { core } from "../lib/core";
 import { splitPath, intoDir, upDir, baseName, folderItems } from "../lib/paths.js";
 import { EFFORTS, MODEL_CHOICES } from "../lib/models.js";
@@ -55,6 +56,7 @@ export function NewSessionPalette({ hosts, initial, folders, groups, onDone, onS
   const input = useRef<HTMLInputElement>(null);
   const list = useRef<HTMLDivElement>(null);
   useEffect(() => { setTimeout(() => input.current?.focus(), 0); }, []);
+  useReturnFocus(true);
 
   // The folder being typed in, listed on the host (each listing kept, so
   // going back and forth is instant).
@@ -127,6 +129,7 @@ export function NewSessionPalette({ hosts, initial, folders, groups, onDone, onS
       <div className="palette new-session-palette" role="dialog" aria-label="New Claude Code session">
         <div className="palette-title">New Claude Code session</div>
         <input ref={input} className="palette-input" value={path} spellCheck={false} disabled={busy}
+          role="combobox" aria-expanded="true" aria-controls="folder-list" aria-activedescendant={items[sel] ? `folder-${sel}` : undefined}
           placeholder="Folder, e.g. ~/code/project" aria-label="Folder"
           onChange={(e) => { setPath(e.target.value); setError(null); }}
           onKeyDown={(e) => {
@@ -185,7 +188,7 @@ export function NewSessionPalette({ hosts, initial, folders, groups, onDone, onS
           </label>}
         </div>
         {error && <div className="banner">{error}</div>}
-        <div className="palette-list" ref={list}>
+        <div className="palette-list" ref={list} role="listbox" id="folder-list" aria-label="Folders">
           {items.map((it, i) => {
             const group = it.kind === "dir" ? `Folders in ${parent}` : it.kind === "recent" ? "Recent folders" : "";
             const head = group && group !== heading ? group : null;
@@ -195,9 +198,9 @@ export function NewSessionPalette({ hosts, initial, folders, groups, onDone, onS
               <div key={`${it.kind}:${"name" in it ? it.name : "path" in it ? it.path : it.label}`}>
                 {head && <div className="pop-heading">{head}</div>}
                 {it.kind === "note" ? (
-                  <div className={`cmd note ${on}`}>{it.label}</div>
+                  <div id={`folder-${i}`} role="option" aria-selected={i === sel} aria-disabled="true" className={`cmd note ${on}`}>{it.label}</div>
                 ) : (
-                  <button className={`cmd ${on} ${it.kind}`} disabled={busy} onMouseEnter={() => setSel(i)} onClick={() => choose(it)}>
+                  <button id={`folder-${i}`} role="option" aria-selected={i === sel} tabIndex={-1} className={`cmd ${on} ${it.kind}`} disabled={busy} onMouseEnter={() => setSel(i)} onClick={() => choose(it)}>
                     <span className="cmd-icon"><Icon kind={it.kind === "start" ? (it.create ? "create" : "start") : it.kind} /></span>
                     <span className="label">
                       {it.kind === "start" ? (busy ? "Starting…" : it.label) : it.kind === "dir" ? <>{it.name}<span className="slash">/</span></> : it.path}

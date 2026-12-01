@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { pressable } from "./pressable";
 import { elsewhereTarget } from "../lib/elsewhere.js";
 import { clampSidebar, SIDEBAR_MIN, SIDEBAR_MAX, DEFAULT_VIEW } from "../lib/view.js";
 import { Reconnect } from "./Reconnect";
@@ -236,13 +237,13 @@ export function Sidebar({ hosts, target, logs, onSelect, onRegroup, modelOf, unr
                 {!isClosing && modelOf(s.address) && <span className="row-model" title="Model · effort">{modelOf(s.address)}</span>}
                 {isNew && <span className="unread-dot" aria-label="Unread" />}
                 {!isClosing && (onMarkRead || onMarkUnread) && (
-                  <span className="row-x row-mark" role="button" title={isNew ? "Mark as read" : "Mark as unread"} aria-label={isNew ? "Mark as read" : "Mark as unread"}
-                    onClick={(e) => { e.stopPropagation(); if (isNew) onMarkRead?.([s.address]); else onMarkUnread?.(s.address); }}>
+                  <span className="row-x row-mark" title={isNew ? "Mark as read" : "Mark as unread"} aria-label={isNew ? "Mark as read" : "Mark as unread"}
+                    {...pressable(() => { if (isNew) onMarkRead?.([s.address]); else onMarkUnread?.(s.address); })}>
                     <svg width="10" height="10" viewBox="0 0 10 10"><circle cx="5" cy="5" r={isNew ? 3.2 : 3} fill={isNew ? "none" : "currentColor"} stroke="currentColor" strokeWidth="1.4" /></svg>
                   </span>
                 )}
-                <span className="row-x" role="button" title="Close this session…"
-                  onClick={(e) => { e.stopPropagation(); closeSessions([s], `“${s.title}”`); }}>×</span>
+                <span className="row-x" title="Close this session…" aria-label={`Close ${s.title}`}
+                  {...pressable(() => closeSessions([s], `“${s.title}”`))}>×</span>
               </button>
               {on && logs[s.address] && s.agent !== "codex" && <SubAgents session={s} file={logs[s.address]} target={target} onSelect={onSelect} />}
             </div>
