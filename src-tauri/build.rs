@@ -39,6 +39,8 @@ const COMMANDS: &[&str] = &[
     "setup_install",
     "ensure_encontra",
     "prewarm",
+    "update_check",
+    "update_install",
 ];
 
 fn main() {

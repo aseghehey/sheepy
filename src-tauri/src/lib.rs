@@ -699,6 +699,26 @@ i=0; while alive "$1" && [ $i -lt 40 ]; do sleep 0.25; i=$((i+1)); done
 alive "$1" && { echo running; exit 4; }
 echo stopped"#;
 
+/// Whether a newer Sheepy is released: { current, latest, newer }. A
+/// development build never asks.
+#[tauri::command]
+async fn update_check(app: AppHandle) -> Result<Value, String> {
+    let current = app.package_info().version.to_string();
+    if cfg!(debug_assertions) {
+        return Ok(serde_json::json!({ "current": current, "latest": null, "newer": false }));
+    }
+    let latest = setup::latest_release().await?;
+    let newer = setup::newer(&latest, &current);
+    Ok(serde_json::json!({ "current": current, "latest": latest, "newer": newer }))
+}
+
+/// Installs the latest release over this Sheepy, then restarts into it.
+#[tauri::command]
+async fn update_install(app: AppHandle) -> Result<(), String> {
+    setup::install_update().await?;
+    app.restart();
+}
+
 /// Finds Claude Code's and Codex's programs on a machine ahead of time, so
 /// starting a session there doesn't wait for a login shell. Which were found.
 #[tauri::command]
@@ -1349,6 +1369,8 @@ pub fn run() {
             setup_install,
             ensure_encontra,
             prewarm,
+            update_check,
+            update_install,
             models,
             list_dirs,
             save_snapshot,

@@ -265,3 +265,135 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+/// Sheepy's releases, for knowing when there's a newer one.
+const RELEASES_API: &str = "https://api.github.com/repos/aseghehey/sheepy/releases/latest";
+/// The installer the README gives, which also updates.
+const INSTALLER: &str = "https://raw.githubusercontent.com/aseghehey/sheepy/main/install.sh";
+
+/// Whether `latest` (a release tag, "v0.2.0") is newer than `current`
+/// ("0.1.0"): numbers compared part by part; anything unreadable isn't.
+pub fn newer(latest: &str, current: &str) -> bool {
+    let parts = |v: &str| -> Option<Vec<u64>> {
+        v.trim()
+            .trim_start_matches('v')
+            .split(['.', '-'])
+            .take(3)
+            .map(|p| p.parse().ok())
+            .collect()
+    };
+    match (parts(latest), parts(current)) {
+        (Some(a), Some(b)) => a > b,
+        _ => false,
+    }
+}
+
+/// The latest release's tag, from GitHub (no account needed).
+pub async fn latest_release() -> Result<String, String> {
+    let run = tokio::process::Command::new("curl")
+        .args([
+            "-fsSL",
+            "-H",
+            "Accept: application/vnd.github+json",
+            "-A",
+            "Sheepy",
+            RELEASES_API,
+        ])
+        .stdin(std::process::Stdio::null())
+        .output();
+    let out = tokio::time::timeout(Duration::from_secs(20), run)
+        .await
+        .map_err(|_| "GitHub didn't answer".to_string())?
+        .map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        return Err("couldn't reach GitHub".into());
+    }
+    let v: Value = serde_json::from_slice(&out.stdout)
+        .map_err(|_| "GitHub answered something unexpected".to_string())?;
+    v.get("tag_name")
+        .and_then(Value::as_str)
+        .map(String::from)
+        .ok_or("no release yet".into())
+}
+
+/// The folder the running Sheepy.app is in, when it's an installed app
+/// (…/Sheepy.app/Contents/MacOS/sheepy), not a development build.
+pub fn app_folder(exe: &std::path::Path) -> Option<std::path::PathBuf> {
+    let bundle = exe.parent()?.parent()?.parent()?;
+    (bundle.file_name()? == "Sheepy.app")
+        .then(|| bundle.parent().map(std::path::Path::to_path_buf))?
+}
+
+/// Installs the latest release over this one, with the same installer
+/// (checksum-checked, swapped in whole), without opening it: the caller
+/// restarts into it.
+pub async fn install_update() -> Result<String, String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let dir = app_folder(&exe)
+        .ok_or("this isn't an installed Sheepy (a development build updates from its source)")?;
+    let script = format!("curl -fsSL {INSTALLER} | sh");
+    let run = tokio::process::Command::new("sh")
+        .args(["-c", &script])
+        .env("SHEEPY_NO_OPEN", "1")
+        .env("SHEEPY_APPS", &dir)
+        .stdin(std::process::Stdio::null())
+        .output();
+    let out = tokio::time::timeout(Duration::from_secs(300), run)
+        .await
+        .map_err(|_| "the update took longer than 5 minutes".to_string())?
+        .map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        let said = String::from_utf8_lossy(&out.stderr);
+        return Err(said
+            .lines()
+            .rev()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or("the update failed")
+            .trim()
+            .to_string());
+    }
+    log::info!("updated Sheepy in {}", dir.display());
+    Ok("updated".into())
+}
+
+#[cfg(test)]
+mod update_tests {
+    use super::*;
+
+    #[test]
+    fn which_release_is_newer() {
+        assert!(newer("v0.2.0", "0.1.0"));
+        assert!(newer("v0.10.0", "0.9.3"), "numbers, not text");
+        assert!(newer("v1.0.0", "0.99.99"));
+        assert!(!newer("v0.1.0", "0.1.0"));
+        assert!(!newer("v0.1.0", "0.2.0"));
+        assert!(!newer("nightly", "0.1.0"), "unreadable: not newer");
+        assert!(!newer("v0.2.0", "dev"));
+    }
+
+    #[test]
+    fn only_an_installed_app_updates_itself() {
+        let installed = std::path::Path::new("/Applications/Sheepy.app/Contents/MacOS/sheepy");
+        assert_eq!(
+            app_folder(installed),
+            Some(std::path::PathBuf::from("/Applications"))
+        );
+        let mine = std::path::Path::new("/Users/me/Applications/Sheepy.app/Contents/MacOS/sheepy");
+        assert_eq!(
+            app_folder(mine),
+            Some(std::path::PathBuf::from("/Users/me/Applications"))
+        );
+        assert_eq!(
+            app_folder(std::path::Path::new(
+                "/w/sheepy/src-tauri/target/debug/sheepy"
+            )),
+            None
+        );
+        assert_eq!(
+            app_folder(std::path::Path::new(
+                "/Applications/Sheepy Dev.app/Contents/MacOS/sheepy"
+            )),
+            None
+        );
+    }
+}

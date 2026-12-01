@@ -47,6 +47,8 @@
     "allow-setup-status",
     "allow-setup-install",
     "allow-ensure-encontra",
-    "allow-prewarm"
+    "allow-prewarm",
+    "allow-update-check",
+    "allow-update-install"
   ]
 }
