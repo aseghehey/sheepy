@@ -202,3 +202,17 @@ test("Codex sessions are listed with Claude Code's; other programs aren't", () =
   const listed = ws.flatMap((w) => w.sessions.map((s) => [s.address, s.agent]));
   assert.deepEqual(listed, [["t1", "claude"], ["t2", "codex"]]);
 });
+
+import { lockedElsewhere, sessionOfLog } from "../src/lib/sessions.js";
+test("a conversation locked to another copy is recognized on the screen", () => {
+  assert.equal(lockedElsewhere("  🔒  This conversation is open in another app        r to retry\n      Close it there and press R to continue here."), true);
+  assert.equal(lockedElsewhere("› Ask Codex to do anything"), false);
+  assert.equal(lockedElsewhere(null), false);
+});
+
+test("a conversation's id from its log's name", () => {
+  assert.equal(sessionOfLog("/h/.codex/sessions/2026/12/02/rollout-2026-12-02T06-10-41-01a2355f-9596-7920-932d-3f9cfaed69bd.jsonl"), "01a2355f-9596-7920-932d-3f9cfaed69bd");
+  assert.equal(sessionOfLog("/h/.claude/projects/-w/0412402d-2239-43de-b2a4-2e360538da88.jsonl"), "0412402d-2239-43de-b2a4-2e360538da88");
+  assert.equal(sessionOfLog("/tmp/notes.txt"), null);
+  assert.equal(sessionOfLog(null), null);
+});

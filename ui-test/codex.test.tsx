@@ -35,7 +35,7 @@ describe("Codex sessions", () => {
     expect(side.queryByText("GPT-5.6 Sol · high")).toBeNull();
     fireEvent.click(side.getByText("api"));
     await waitFor(() => expect(callsOf("follow").length).toBe(1));
-    expect(callsOf("follow")[0]).toMatchObject({ file: LOG, plain: true });
+    expect(callsOf("follow")[0]).toMatchObject({ file: LOG, plain: false });
     emit("log", { id: "session:t2", first: true, lines, from: 0, to: 700 });
     expect(await screen.findByText("Add a health check")).toBeTruthy();
     expect(screen.getByText("Added /health to the router.")).toBeTruthy();
@@ -105,5 +105,39 @@ describe("Codex sessions", () => {
     expect(alert.textContent).toBe("The model 'openai.gpt-6.2-sol' does not exist");
     expect(screen.getByPlaceholderText("Message Codex")).toBeTruthy();
     expect(screen.queryByPlaceholderText(/Answer the question/)).toBeNull();
+  });
+});
+
+describe("a Codex conversation locked to another copy", () => {
+  const LOCK = "  🔒  This conversation is open in another app        r to retry\n      Close it there and press R to continue here.";
+  it("is said, and ends the other copy and retries from here", async () => {
+    handlers.terminals = () => ({ terminals: [{ ...codexTerm, address: "devdesk/t2d" }] });
+    handlers.machines = () => ({ machines: [{ name: "devdesk", state: "connected" }] });
+    handlers.ssh_hosts = () => [];
+    handlers.models = () => [];
+    handlers.locate = () => LOG;
+    handlers.discover = ({ machine }: any) => (machine !== "devdesk" ? { sessions: [] } : { sessions: [
+      { agent: "codex", pid: 10872, ancestors: [1], cwd: "/srv/api", session: "01a23391-ddb5-7183-a25d-c6052d8c7d86", log: LOG, title: null, status: null, app: "ssh" },
+    ] });
+    handlers.screen = () => LOCK;
+    handlers.end_outside = () => "ended";
+    handlers.send = () => null;
+    render(<App />);
+    const side = within(document.querySelector("aside.sidebar") as HTMLElement);
+    // Sheepy's own row (the groups come before the sessions outside Sheepy).
+    await waitFor(() => expect(side.getAllByText("api").length).toBe(2));
+    fireEvent.click(side.getAllByText("api")[0]);
+    await waitFor(() => expect(callsOf("follow").length).toBeGreaterThan(0));
+    expect(callsOf("follow")[0]).toMatchObject({ plain: false });
+    const box = await screen.findByPlaceholderText("Message Codex");
+    fireEvent.change(box, { target: { value: "are you there?" } });
+    fireEvent.keyDown(box, { key: "Enter" });
+    const alert = await screen.findByText(/Codex has this conversation locked to another copy/);
+    expect(alert.textContent).toContain("(in ssh)");
+    handlers.screen = () => "› Ask Codex to do anything";
+    fireEvent.click(screen.getByText("End the other copy"));
+    await waitFor(() => expect(callsOf("end_outside")).toEqual([{ machine: "devdesk", pid: 10872, agent: "codex" }]));
+    await waitFor(() => expect(callsOf("keys").slice(-1)[0]).toEqual({ address: "devdesk/t2d", keys: ["r"] }));
+    await waitFor(() => expect(screen.queryByText(/locked to another copy/)).toBeNull(), { timeout: 4000 });
   });
 });

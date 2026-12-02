@@ -273,6 +273,7 @@ export default function App() {
             setView={setView}
             model={models.shown(target.address)}
             onModelChanged={(c) => { models.changed(target.address, c); setTimeout(models.read, 1500); }}
+            outside={(outside[target.kind === "external" ? target.machine ?? "" : (target.address.includes("/") ? target.address.split("/")[0] : "")] ?? [])}
           />
           </ErrorBoundary>
         ) : (

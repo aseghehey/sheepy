@@ -218,3 +218,21 @@ export function visibleSubagents(rows, { open = false, all = false, current = nu
   }
   return { shown, running, total: list.length, more: list.length - shown.length };
 }
+
+/**
+ * Whether an agent's screen says its conversation is locked to another copy
+ * of it (Codex: "This conversation is open in another app … press R to
+ * continue here"): what's sent from here can't reach it until that copy ends.
+ */
+export function lockedElsewhere(screen) {
+  return /conversation is open in another app/i.test(String(screen ?? ""));
+}
+
+/** A conversation's id from its log's name (Claude Code: <id>.jsonl; Codex: rollout-<time>-<id>.jsonl), or null. */
+export function sessionOfLog(file) {
+  const name = String(file ?? "").split("/").pop() ?? "";
+  const codex = /^rollout-.*-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$/i.exec(name);
+  if (codex) return codex[1];
+  const claude = /^([0-9a-f-]{16,})\.jsonl$/i.exec(name);
+  return claude ? claude[1] : null;
+}

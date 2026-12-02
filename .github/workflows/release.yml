@@ -1,13 +1,76 @@
-# A tag like v0.2.0 builds Sheepy.app for Apple silicon Macs and attaches it,
-# zipped with its checksum, to a GitHub release. install.sh installs it.
+# Releases Sheepy.app for Apple silicon Macs, zipped with its checksum, on
+# GitHub; install.sh installs it, and the app's updater offers it.
+#
+# - Every morning (7 AM CST): if main has changed since the latest release, it's released as
+#   the next version: the version in src-tauri/tauri.conf.json when that's
+#   newer (bump it for a minor or major release), else the latest release's
+#   patch plus one. The version is stamped into the build; nothing is
+#   committed.
+# - "Run workflow" (Actions tab): the same, now.
+# - A v* tag: that tag, as it is.
 name: Release
 on:
+  schedule:
+    - cron: "0 13 * * *" # 7 AM CST (8 AM CDT): GitHub schedules run on UTC
+  workflow_dispatch:
   push:
     tags: ["v*"]
 permissions:
   contents: write
+concurrency:
+  group: release
+  cancel-in-progress: false
 jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.v.outputs.tag }}
+      version: ${{ steps.v.outputs.version }}
+      release: ${{ steps.v.outputs.release }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: v
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          if [ "${GITHUB_REF_TYPE}" = tag ]; then
+            tag="${GITHUB_REF_NAME}"
+            release=true
+            gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 && release=false
+          else
+            latest=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName -q .tagName 2>/dev/null || echo "")
+            base=$(jq -r .version src-tauri/tauri.conf.json)
+            if [ -n "$latest" ] && git rev-parse -q --verify "refs/tags/$latest" >/dev/null && \
+               [ "$(git rev-parse "$latest^{commit}")" = "$(git rev-parse HEAD)" ]; then
+              echo "main hasn't changed since $latest"; tag="$latest"; release=false
+            else
+              # The next version: the configured one if it's newer, else the latest's patch + 1.
+              next=$(python3 - "$base" "${latest#v}" <<'PY'
+          import sys
+          base, latest = sys.argv[1], sys.argv[2]
+          p = lambda v: tuple(int(x) for x in v.split("-")[0].split(".")[:3])
+          if not latest:
+              print(base)
+          elif p(base) > p(latest):
+              print(base)
+          else:
+              a, b, c = p(latest)
+              print(f"{a}.{b}.{c + 1}")
+          PY
+              )
+              tag="v$next"; release=true
+            fi
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "version=${tag#v}" >> "$GITHUB_OUTPUT"
+          echo "release=$release" >> "$GITHUB_OUTPUT"
+          echo "tag $tag, release $release"
   app:
+    needs: version
+    if: needs.version.outputs.release == 'true'
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
@@ -20,6 +83,12 @@ jobs:
         with:
           workspaces: src-tauri
       - run: npm ci
+      - name: Stamp the version
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          jq --arg v "$VERSION" '.version = $v' src-tauri/tauri.conf.json > t.json && mv t.json src-tauri/tauri.conf.json
+          jq --arg v "$VERSION" '.version = $v' package.json > p.json && mv p.json package.json
       - run: npx tauri build --bundles app
       - name: Package
         run: |
@@ -29,6 +98,8 @@ jobs:
           shasum -a 256 Sheepy-aarch64.zip > Sheepy-aarch64.zip.sha256
       - uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ needs.version.outputs.tag }}
+          target_commitish: ${{ github.sha }}
           files: |
             Sheepy-aarch64.zip
             Sheepy-aarch64.zip.sha256

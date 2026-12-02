@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useFindHighlights, canHighlight } from "./findHighlights";
 import { Virtuoso, type VirtuosoHandle } from "react-virtuoso";
 import { core, machineOf, type Terminal, type SubAgent } from "../lib/core";
 import { Transcript } from "../lib/parse.js";
-import { statusOf, activityOf, subagentRow, agentOf } from "../lib/sessions.js";
+import { statusOf, activityOf, subagentRow, agentOf, lockedElsewhere, sessionOfLog } from "../lib/sessions.js";
 import { Markdown, copyToClipboard } from "./Markdown";
 import { Composer } from "./Composer";
 import { QuestionCard } from "./QuestionCard";
@@ -42,9 +43,9 @@ function useTranscript(id: string, machine: string | null, file: string | null, 
       else setState((s) => (s.error ? { ...s, error: null } : s));
       setVersion((v) => v + 1);
     });
-    // A sub-agent's log, and Codex's, are read as they are (encontra's pages
-    // are made for a Claude Code session's own log).
-    core.follow(id, machine, file, sidechain || kind === "codex").catch((err) => setState((s) => ({ ...s, loading: false, error: String(err) })));
+    // A sub-agent's log is read as it is (encontra's pages leave out side
+    // chains); a session's own, Claude Code's or Codex's, through encontra.
+    core.follow(id, machine, file, sidechain).catch((err) => setState((s) => ({ ...s, loading: false, error: String(err) })));
     return () => { alive = false; off.then((u) => u()); core.unfollow(id); };
   }, [id, machine, file, sidechain, kind]);
 
@@ -145,8 +146,9 @@ function EntryView({ e, subagents, onOpenSubagent, words }: { e: Entry; subagent
   }
 }
 
-export function Chat({ target, terminal, onLog, onOpenSubagent, view, setView, model, onModelChanged }: {
+export function Chat({ target, terminal, onLog, onOpenSubagent, view, setView, model, onModelChanged, outside = [] }: {
   target: Target; terminal: Terminal | null;
+  outside?: any[];
   model: Shown; onModelChanged: (c: { model?: string; effort?: string }) => void;
   onLog: (address: string, file: string) => void; onOpenSubagent: (t: Target) => void;
   view: View; setView: (c: Partial<View>) => void;
@@ -282,7 +284,7 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, view, setView, m
     try {
       const address = await core.restartSession(target.address, file, null, effort);
       core.refreshNow().catch(() => {});
-      onOpenSubagent({ kind: "session", address, title });
+      onOpenSubagent({ kind: "session", address, title, resumed: true });
     } catch (e) { setRenameError(String(e)); } finally { setRestarting(false); }
   };
   const askRestart = () => {
@@ -296,6 +298,32 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, view, setView, m
       });
     } else doRestart();
   };
+  // Codex locks a conversation to one copy of it: while another still runs,
+  // its screen says so and what's sent from here waits. Watched while
+  // messages wait, after resuming, and while locked.
+  const [locked, setLocked] = useState(false);
+  const resumed = target.kind === "session" && target.resumed === true;
+  useEffect(() => {
+    if (agent !== "codex" || isSub || ext || !terminal) { setLocked(false); return; }
+    if (!(pending.length > 0 || locked || resumed)) return;
+    let alive = true;
+    const look = () => core.screen(target.address, 0).then((scr) => { if (alive) setLocked(lockedElsewhere(scr)); }).catch(() => {});
+    look();
+    const t = setInterval(look, 3000);
+    return () => { alive = false; clearInterval(t); };
+  }, [agent, isSub, ext, target.address, pending.length > 0, locked, resumed, Boolean(terminal)]);
+  const thisSession = sessionOfLog(file);
+  const otherCopy = outside.find((x) => x.session && x.session === thisSession) ?? null;
+  const [unlocking, setUnlocking] = useState<string | null>(null);
+  const unlock = async (endOther: boolean) => {
+    setUnlocking(endOther ? "Ending the other copy…" : "Retrying…");
+    try {
+      if (endOther && otherCopy) await core.endOutside(machine, otherCopy.pid, otherCopy.agent);
+      await core.keys(target.address, ["r"]);
+      setTimeout(() => core.screen(target.address, 0).then((scr) => setLocked(lockedElsewhere(scr))).catch(() => {}), 1500);
+    } catch (e) { setRenameError(String(e)); } finally { setUnlocking(null); }
+  };
+
   // ⌘K's commands for the open Claude Code session (its output style).
   useEffect(() => {
     const run = (e: Event) => {
@@ -321,6 +349,10 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, view, setView, m
     return () => window.removeEventListener("sheepy:restart-session", askRestart);
   });
   const conv = useRef<HTMLDivElement>(null);
+  // Just the searched-for words highlighted (where the window can; else the
+  // matches are made bold).
+  const highlighting = canHighlight();
+  useFindHighlights(conv, finding ? words : [], hit >= 0 ? hits[hit] ?? null : null);
 
   // Renaming the session: Claude Code's /rename keeps the name in its log (so
   // search and its own resume list show it). Not while the agent shows a
@@ -368,6 +400,16 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, view, setView, m
       </header>
       <Confirm request={confirmRestart} onClose={() => setConfirmRestart(null)} />
       {restarting && <div className="banner info">Restarting the session…</div>}
+      {resumed && !isSub && !ext && (!file || loading) && (
+        <div className="banner info" role="status">Resuming the conversation… a long one can take a moment to load.</div>
+      )}
+      {locked && (
+        <div className="banner" role="alert">
+          Codex has this conversation locked to another copy that's still running{otherCopy?.app ? ` (in ${otherCopy.app})` : ""}. What's sent from here waits until that copy ends.{" "}
+          {otherCopy && <button className="link" disabled={Boolean(unlocking)} onClick={() => unlock(true)}>End the other copy</button>}{" "}
+          <button className="link" disabled={Boolean(unlocking)} onClick={() => unlock(false)}>{unlocking ?? "Retry"}</button>
+        </div>
+      )}
       {finding && (
         <div className="find-bar">
           <input ref={findBox} autoFocus value={query} placeholder="Find in this conversation" spellCheck={false}
@@ -432,8 +474,8 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, view, setView, m
             ),
           }}
           itemContent={(i, e) => (
-            <div className={`entry ${hit >= 0 && hits[hit] === i ? "found" : ""}`}>
-              <EntryView e={e} subagents={subagents} onOpenSubagent={openSub} words={hits.includes(i) ? words : undefined} />
+            <div className={`entry ${hit >= 0 && hits[hit] === i ? "found" : ""}`} data-index={i}>
+              <EntryView e={e} subagents={subagents} onOpenSubagent={openSub} words={!highlighting && hits.includes(i) ? words : undefined} />
             </div>
           )}
           computeItemKey={(_, e) => e.key}
@@ -457,8 +499,22 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, view, setView, m
       {isSub && <div className="readonly">A sub-agent's conversation, read-only.</div>}
       {ext && (
         <div className="readonly elsewhere-bar">
-          <span>Running in {ext.app ?? "another app"}{machine ? ` on ${machine}` : ""}. Read-only here.</span>
-          <button className="primary" disabled={continuing} onClick={() => setConfirmTake({
+          <span>{ext.duplicate
+            ? `A second copy of a conversation that's also open in Sheepy, running in ${ext.app ?? "another app"}${machine ? ` on ${machine}` : ""}. Two copies can't both write to it; end this one to keep Sheepy's.`
+            : `Running in ${ext.app ?? "another app"}${machine ? ` on ${machine}` : ""}. Read-only here.`}</span>
+          {ext.duplicate ? (
+            <button className="primary" disabled={continuing} onClick={() => setConfirmTake({
+              title: "End this copy?",
+              body: `It stops in ${ext.app ?? "the app it runs in"} (with what it started). The conversation stays, open in Sheepy.`,
+              action: "End this copy",
+              run: async () => {
+                setContinuing(true);
+                setTakeError(null);
+                try { await core.endOutside(machine, ext.pid, ext.agent); core.refreshNow().catch(() => {}); }
+                catch (e) { setTakeError(String(e)); } finally { setContinuing(false); }
+              },
+            })}>{continuing ? "Ending…" : "End this copy"}</button>
+          ) : <button className="primary" disabled={continuing} onClick={() => setConfirmTake({
             title: `Continue “${title}” in Sheepy?`,
             body: `Sheepy ends it in ${ext.app ?? "the app it runs in"} (anything unsent there is lost), then resumes the same conversation here, in ${ext.cwd || "its folder"}.`,
             action: "Continue here",
@@ -468,10 +524,10 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, view, setView, m
               try {
                 const address = await core.takeOver(machine, ext.pid, ext.agent, ext.session, ext.cwd, title);
                 core.refreshNow().catch(() => {});
-                onOpenSubagent({ kind: "session", address, title });
+                onOpenSubagent({ kind: "session", address, title, resumed: true });
               } catch (e) { setTakeError(String(e)); } finally { setContinuing(false); }
             },
-          })}>{continuing ? "Continuing…" : "Continue in Sheepy"}</button>
+          })}>{continuing ? "Continuing…" : "Continue in Sheepy"}</button>}
           {takeError && <span className="banner">{takeError}</span>}
           <Confirm request={confirmTake} onClose={() => setConfirmTake(null)} />
         </div>

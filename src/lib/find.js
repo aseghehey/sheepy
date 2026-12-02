@@ -25,3 +25,26 @@ export function markWords(text, words) {
     .map((part, i) => (i % 2 === 1 ? part : part.split(/(`[^`\n]*`)/).map((p, j) => (j % 2 === 1 ? p : p.replace(re, "**$&**"))).join("")))
     .join("");
 }
+
+/**
+ * Where `words` occur in `text`, case-insensitively: sorted, non-overlapping
+ * [start, end) pairs, every occurrence (inside words too: "test" in
+ * "tests"), for highlighting just what was searched for.
+ */
+export function matchRanges(text, words) {
+  const t = String(text ?? "").toLowerCase();
+  const ws = [...new Set((words ?? []).map((w) => String(w).toLowerCase()).filter(Boolean))].sort((a, b) => b.length - a.length);
+  if (!t || !ws.length) return [];
+  const found = [];
+  for (const w of ws) {
+    for (let at = t.indexOf(w); at >= 0; at = t.indexOf(w, at + w.length)) found.push([at, at + w.length]);
+  }
+  found.sort((a, b) => a[0] - b[0] || b[1] - a[1]);
+  const out = [];
+  for (const r of found) {
+    const last = out.at(-1);
+    if (last && r[0] < last[1]) { last[1] = Math.max(last[1], r[1]); continue; }
+    out.push([...r]);
+  }
+  return out;
+}

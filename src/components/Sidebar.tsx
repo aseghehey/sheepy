@@ -11,9 +11,9 @@ import { Machines, useHealth, Health } from "./Machines";
 import { Confirm, type ConfirmRequest } from "./Confirm";
 
 export type Target =
-  | { kind: "session"; address: string; title: string; jump?: { offset: number; words: string } }
+  | { kind: "session"; address: string; title: string; jump?: { offset: number; words: string }; resumed?: boolean }
   | { kind: "subagent"; address: string; id: string; file: string; title: string; parentTitle: string }
-  | { kind: "external"; address: string; machine: string | null; pid: number; file: string; agent: string; title: string; app: string | null; cwd: string; session: string };
+  | { kind: "external"; address: string; machine: string | null; pid: number; file: string; agent: string; title: string; app: string | null; cwd: string; session: string; duplicate?: boolean };
 
 interface Session { address: string; title: string; status: string; activity: string | null; machine: string | null; cwd?: string | null; terminal?: any; agent?: string }
 interface Win { id: string; name: string; space: string; machine: string | null; status: string; sessions: Session[] }
@@ -343,7 +343,7 @@ export function Sidebar({ hosts, target, logs, onSelect, onRegroup, unread = () 
                         onClick={() => onSelect(elsewhereTarget(x) as Target)}>
                         <span className={`dot ${x.busy ? "dot-working" : "dot-idle"}`} />
                         <span className="label">{x.label}</span>
-                        <span className="row-model">{[x.agent === "codex" ? "Codex" : null, x.app].filter(Boolean).join(" · ")}</span>
+                        <span className={`row-model ${x.duplicate ? "warn" : ""}`}>{x.duplicate ? "Also open in Sheepy" : [x.agent === "codex" ? "Codex" : null, x.app].filter(Boolean).join(" · ")}</span>
                       </button>
                     ))}
                   </div>
