@@ -11,7 +11,7 @@ import { Machines, useHealth, Health } from "./Machines";
 import { Confirm, type ConfirmRequest } from "./Confirm";
 
 export type Target =
-  | { kind: "session"; address: string; title: string; jump?: { offset: number; words: string } }
+  | { kind: "session"; address: string; title: string; jump?: { offset: number; words: string }; resumed?: boolean }
   | { kind: "subagent"; address: string; id: string; file: string; title: string; parentTitle: string }
   | { kind: "external"; address: string; machine: string | null; pid: number; file: string; agent: string; title: string; app: string | null; cwd: string; session: string; duplicate?: boolean };
 

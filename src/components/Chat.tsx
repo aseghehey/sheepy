@@ -3,7 +3,7 @@ import { useFindHighlights, canHighlight } from "./findHighlights";
 import { Virtuoso, type VirtuosoHandle } from "react-virtuoso";
 import { core, machineOf, type Terminal, type SubAgent } from "../lib/core";
 import { Transcript } from "../lib/parse.js";
-import { statusOf, activityOf, subagentRow, agentOf } from "../lib/sessions.js";
+import { statusOf, activityOf, subagentRow, agentOf, lockedElsewhere, sessionOfLog } from "../lib/sessions.js";
 import { Markdown, copyToClipboard } from "./Markdown";
 import { Composer } from "./Composer";
 import { QuestionCard } from "./QuestionCard";
@@ -43,9 +43,9 @@ function useTranscript(id: string, machine: string | null, file: string | null, 
       else setState((s) => (s.error ? { ...s, error: null } : s));
       setVersion((v) => v + 1);
     });
-    // A sub-agent's log, and Codex's, are read as they are (encontra's pages
-    // are made for a Claude Code session's own log).
-    core.follow(id, machine, file, sidechain || kind === "codex").catch((err) => setState((s) => ({ ...s, loading: false, error: String(err) })));
+    // A sub-agent's log is read as it is (encontra's pages leave out side
+    // chains); a session's own, Claude Code's or Codex's, through encontra.
+    core.follow(id, machine, file, sidechain).catch((err) => setState((s) => ({ ...s, loading: false, error: String(err) })));
     return () => { alive = false; off.then((u) => u()); core.unfollow(id); };
   }, [id, machine, file, sidechain, kind]);
 
@@ -146,8 +146,9 @@ function EntryView({ e, subagents, onOpenSubagent, words }: { e: Entry; subagent
   }
 }
 
-export function Chat({ target, terminal, onLog, onOpenSubagent, view, setView, model, onModelChanged }: {
+export function Chat({ target, terminal, onLog, onOpenSubagent, view, setView, model, onModelChanged, outside = [] }: {
   target: Target; terminal: Terminal | null;
+  outside?: any[];
   model: Shown; onModelChanged: (c: { model?: string; effort?: string }) => void;
   onLog: (address: string, file: string) => void; onOpenSubagent: (t: Target) => void;
   view: View; setView: (c: Partial<View>) => void;
@@ -283,7 +284,7 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, view, setView, m
     try {
       const address = await core.restartSession(target.address, file, null, effort);
       core.refreshNow().catch(() => {});
-      onOpenSubagent({ kind: "session", address, title });
+      onOpenSubagent({ kind: "session", address, title, resumed: true });
     } catch (e) { setRenameError(String(e)); } finally { setRestarting(false); }
   };
   const askRestart = () => {
@@ -297,6 +298,32 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, view, setView, m
       });
     } else doRestart();
   };
+  // Codex locks a conversation to one copy of it: while another still runs,
+  // its screen says so and what's sent from here waits. Watched while
+  // messages wait, after resuming, and while locked.
+  const [locked, setLocked] = useState(false);
+  const resumed = target.kind === "session" && target.resumed === true;
+  useEffect(() => {
+    if (agent !== "codex" || isSub || ext || !terminal) { setLocked(false); return; }
+    if (!(pending.length > 0 || locked || resumed)) return;
+    let alive = true;
+    const look = () => core.screen(target.address, 0).then((scr) => { if (alive) setLocked(lockedElsewhere(scr)); }).catch(() => {});
+    look();
+    const t = setInterval(look, 3000);
+    return () => { alive = false; clearInterval(t); };
+  }, [agent, isSub, ext, target.address, pending.length > 0, locked, resumed, Boolean(terminal)]);
+  const thisSession = sessionOfLog(file);
+  const otherCopy = outside.find((x) => x.session && x.session === thisSession) ?? null;
+  const [unlocking, setUnlocking] = useState<string | null>(null);
+  const unlock = async (endOther: boolean) => {
+    setUnlocking(endOther ? "Ending the other copy…" : "Retrying…");
+    try {
+      if (endOther && otherCopy) await core.endOutside(machine, otherCopy.pid, otherCopy.agent);
+      await core.keys(target.address, ["r"]);
+      setTimeout(() => core.screen(target.address, 0).then((scr) => setLocked(lockedElsewhere(scr))).catch(() => {}), 1500);
+    } catch (e) { setRenameError(String(e)); } finally { setUnlocking(null); }
+  };
+
   // ⌘K's commands for the open Claude Code session (its output style).
   useEffect(() => {
     const run = (e: Event) => {
@@ -373,6 +400,16 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, view, setView, m
       </header>
       <Confirm request={confirmRestart} onClose={() => setConfirmRestart(null)} />
       {restarting && <div className="banner info">Restarting the session…</div>}
+      {resumed && !isSub && !ext && (!file || loading) && (
+        <div className="banner info" role="status">Resuming the conversation… a long one can take a moment to load.</div>
+      )}
+      {locked && (
+        <div className="banner" role="alert">
+          Codex has this conversation locked to another copy that's still running{otherCopy?.app ? ` (in ${otherCopy.app})` : ""}. What's sent from here waits until that copy ends.{" "}
+          {otherCopy && <button className="link" disabled={Boolean(unlocking)} onClick={() => unlock(true)}>End the other copy</button>}{" "}
+          <button className="link" disabled={Boolean(unlocking)} onClick={() => unlock(false)}>{unlocking ?? "Retry"}</button>
+        </div>
+      )}
       {finding && (
         <div className="find-bar">
           <input ref={findBox} autoFocus value={query} placeholder="Find in this conversation" spellCheck={false}
@@ -487,7 +524,7 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, view, setView, m
               try {
                 const address = await core.takeOver(machine, ext.pid, ext.agent, ext.session, ext.cwd, title);
                 core.refreshNow().catch(() => {});
-                onOpenSubagent({ kind: "session", address, title });
+                onOpenSubagent({ kind: "session", address, title, resumed: true });
               } catch (e) { setTakeError(String(e)); } finally { setContinuing(false); }
             },
           })}>{continuing ? "Continuing…" : "Continue in Sheepy"}</button>}
