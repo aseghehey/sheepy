@@ -44,3 +44,14 @@ test("words outside ASCII", () => {
   assert.equal(markWords("über alles", ["über"]), "**über** alles");
   assert.equal(markWords("日本語のテキスト", ["日本"]), "**日本語のテキスト**");
 });
+
+import { matchRanges } from "../src/lib/find.js";
+test("just the searched-for text, every occurrence, case-insensitively", () => {
+  assert.deepEqual(matchRanges("Run the tests. Tests pass.", ["test"]), [[8, 12], [15, 19]]);
+  assert.deepEqual(matchRanges("checkout timeout", ["out", "check"]), [[0, 5], [5, 8], [13, 16]]);
+  assert.deepEqual(matchRanges("aaaa", ["aa"]), [[0, 2], [2, 4]]);
+  assert.deepEqual(matchRanges("timeout bug", ["timeout bug", "bug"]), [[0, 11]], "a phrase and a word in it: one highlight");
+  assert.deepEqual(matchRanges("nothing here", ["zz"]), []);
+  assert.deepEqual(matchRanges("", ["a"]), []);
+  assert.deepEqual(matchRanges("abc", []), []);
+});
