@@ -42,6 +42,7 @@ export const core = {
   keys: (address: string, keys: string[]) => invoke<void>("keys", { address, keys }),
   interrupt: (address: string) => invoke<string>("interrupt", { address }),
   screen: (address: string, lines = 60) => invoke<string>("screen", { address, lines }),
+  asks: (machine: string | null, session: string) => invoke<{ tool: string; input: any }[]>("asks", { machine, session }),
   locate: (address: string, pid: number) => invoke<string | null>("locate", { address, pid }),
   subagents: (machine: string | null, file: string) => invoke<SubAgent[]>("subagents", { machine, file }),
   page: (machine: string | null, file: string, from: number, to: number) =>

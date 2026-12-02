@@ -18,6 +18,7 @@
     "allow-keys",
     "allow-interrupt",
     "allow-screen",
+    "allow-asks",
     "allow-locate",
     "allow-subagents",
     "allow-page",

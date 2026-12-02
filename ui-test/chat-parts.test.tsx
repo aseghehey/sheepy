@@ -48,6 +48,42 @@ describe("the question card", () => {
     expect(container.innerHTML).toBe("");
   });
 
+  it("shows a permission prompt from the request Claude Code filed, its command exactly", async () => {
+    const command = 'for spec in a:1,2 b:3; do f=${spec%%:*}; echo "$f"; done';
+    handlers.screen = () => [
+      "─".repeat(40), " Bash command", " Loop over specs", "╌".repeat(40),
+      ` │ ${command.slice(0, 30)}`, ` │ ${command.slice(30)}`, "╌".repeat(40),
+      " Claude Code can't be sure it read this command the way the shell will.",
+      " Do you want to proceed?", " ❯ 1. Yes", "   2. No", " Esc to cancel · Tab to amend",
+    ].join("\n");
+    handlers.asks = () => [{ tool: "Bash", input: { command: "ls", description: "List" } }, { tool: "Bash", input: { command, description: "Loop over specs" } }];
+    const { container } = render(<QuestionCard address="devdesk/t1" machine="devdesk" session="6a6d8ac6-009a-430d-bd94-aa7632dcbd1f" transcript={null} />);
+    expect(await screen.findByText("Run a command")).toBeTruthy();
+    expect(container.querySelector("pre.ask-code")!.textContent).toBe(command);
+    expect(screen.getByText(/can't be sure it read this command/)).toBeTruthy();
+    expect(screen.getByText("Do you want to proceed?")).toBeTruthy();
+    expect(screen.queryByText("Bash command")).toBeNull();
+    expect(callsOf("asks")[0]).toEqual({ machine: "devdesk", session: "6a6d8ac6-009a-430d-bd94-aa7632dcbd1f" });
+    fireEvent.click(screen.getByText("No"));
+    await waitFor(() => expect(callsOf("keys")[0]).toEqual({ address: "devdesk/t1", keys: ["down", "enter"] }));
+  });
+
+  it("shows the prompt from the screen when no filed request matches it", async () => {
+    handlers.screen = () => MENU;
+    handlers.asks = () => [{ tool: "Bash", input: { command: "rm -rf build" } }];
+    const { container } = render(<QuestionCard address="t1" session="6a6d8ac6-009a-430d-bd94-aa7632dcbd1f" transcript={null} />);
+    expect(await screen.findByText("Which size?")).toBeTruthy();
+    await waitFor(() => expect(callsOf("asks").length).toBeGreaterThan(0));
+    expect(container.querySelector("pre.ask-code")).toBeNull();
+  });
+
+  it("doesn't look for filed requests without a session", async () => {
+    handlers.screen = () => MENU;
+    render(<QuestionCard address="t1" transcript={null} />);
+    expect(await screen.findByText("Which size?")).toBeTruthy();
+    expect(callsOf("asks")).toEqual([]);
+  });
+
   it("shows a failed key press instead of breaking", async () => {
     handlers.screen = () => MENU;
     handlers.keys = () => { throw "devdesk is unreachable"; };

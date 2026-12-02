@@ -1,0 +1,14 @@
+⏺ Looping over specs and printing each file/line pair
+  ⎿  $ cd /tmp/w/out && for spec in a:1,2 b:3; do f=${spec%%:*}; for l in ${${spec#*:}//,/ }; do echo "$f $l"; done; done
+────────────────────────────────────────────────────────────
+ Bash command
+ Loop over specs and print each file/line pair
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ │ cd /tmp/w/out && for spec in a:1,2 b:3; do f=${spec%%:*}; for l in ${${spec#*:}//,/ }; do echo "$f $l"; done; done
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ │ Claude Code can't be sure it read this command the way the shell will, so it can't rule out a dangerous removal. Read the command, and don't go ahead if you can't tell what it does.
+ ⚠ Claude Code will automatically block this request in 2:00, to avoid holding up an unattended session
+ Do you want to proceed?
+ ❯ 1. Yes
+   2. No
+ Esc to cancel · Tab to amend

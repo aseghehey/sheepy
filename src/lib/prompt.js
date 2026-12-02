@@ -29,9 +29,10 @@ function stepsOf(line) {
   return out.length >= 2 ? out : null;
 }
 
-// { question, options: [label], details: [text], selected, steps } or null
-// when the screen has no menu. `details`: each option's description, the
+// { question, options: [label], details: [text], selected, steps, lines } or
+// null when the screen has no menu. `details`: each option's description, the
 // lines under its label. `steps`: the parts of a question in several.
+// `lines`: the question's screen lines as they are, without their frame.
 export function parsePrompt(screen) {
   // A ✔ marks the current choice; read it as an indent, so its line lines up.
   const current = new Set();
@@ -88,7 +89,7 @@ export function parsePrompt(screen) {
     return true;
   });
   const question = reflow(above);
-  return { question, options, details, selected, steps };
+  return { question, options, details, selected, steps, lines: above.map(clean).filter(Boolean) };
 }
 
 // Terminal-wrapped text as paragraphs, without the frame the terminal draws
