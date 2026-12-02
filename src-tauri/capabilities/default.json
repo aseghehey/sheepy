@@ -49,6 +49,8 @@
     "allow-ensure-encontra",
     "allow-prewarm",
     "allow-update-check",
-    "allow-update-install"
+    "allow-update-install",
+    "allow-agent-settings-read",
+    "allow-agent-settings-write"
   ]
 }

@@ -41,6 +41,8 @@ const COMMANDS: &[&str] = &[
     "prewarm",
     "update_check",
     "update_install",
+    "agent_settings_read",
+    "agent_settings_write",
 ];
 
 fn main() {

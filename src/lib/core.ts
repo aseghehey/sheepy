@@ -52,6 +52,10 @@ export const core = {
   machines: () => invoke<{ machines: Machine[] }>("machines"),
   setupStatus: () => invoke<any>("setup_status"),
   setupInstall: (item: "herdr-core" | "encontra", machine: string | null) => invoke<string>("setup_install", { item, machine }),
+  agentSettingsRead: (machine: string | null, agent: "claude" | "codex") =>
+    invoke<{ path: string; text: string; exists: boolean }>("agent_settings_read", { machine, agent }),
+  agentSettingsWrite: (machine: string | null, agent: "claude" | "codex", text: string) =>
+    invoke<string>("agent_settings_write", { machine, agent, text }),
   updateCheck: () => invoke<{ current: string; latest: string | null; newer: boolean }>("update_check"),
   updateInstall: () => invoke<void>("update_install"),
   prewarm: (machine: string | null) => invoke<string[]>("prewarm", { machine }),

@@ -2,6 +2,7 @@
 
 mod hc;
 mod logs;
+mod settings;
 mod setup;
 
 use serde_json::Value;
@@ -699,6 +700,23 @@ i=0; while alive "$1" && [ $i -lt 40 ]; do sleep 0.25; i=$((i+1)); done
 alive "$1" && { echo running; exit 4; }
 echo stopped"#;
 
+/// An agent's settings file on a machine ("claude": ~/.claude/settings.json,
+/// "codex": ~/.codex/config.toml): { path, text, exists }.
+#[tauri::command]
+async fn agent_settings_read(machine: Option<String>, agent: String) -> Result<Value, String> {
+    settings::read(machine.as_deref(), &agent).await
+}
+
+/// Saves an agent's settings file, after checking it parses, keeping a backup.
+#[tauri::command]
+async fn agent_settings_write(
+    machine: Option<String>,
+    agent: String,
+    text: String,
+) -> Result<String, String> {
+    settings::write(machine.as_deref(), &agent, &text).await
+}
+
 /// Whether a newer Sheepy is released: { current, latest, newer }. A
 /// development build never asks.
 #[tauri::command]
@@ -1371,6 +1389,8 @@ pub fn run() {
             prewarm,
             update_check,
             update_install,
+            agent_settings_read,
+            agent_settings_write,
             models,
             list_dirs,
             save_snapshot,
