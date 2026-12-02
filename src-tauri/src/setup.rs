@@ -43,7 +43,7 @@ const ENCONTRA_FIND: &str = r#"for s in "$HOME/.local/bin/encontra" "$(command -
 done
 exit 1"#;
 
-/// What this Mac has of what Sheepy needs.
+/// What your computer has of what Sheepy needs.
 pub async fn status() -> Value {
     let core = hc::bin();
     let core_ok = core.exists();
@@ -115,10 +115,10 @@ pub async fn install_herdr_core() -> Result<String, String> {
     Ok("herdr-core is installed and running".into())
 }
 
-/// Installs encontra on `on` (None: this Mac). On a machine that can't
+/// Installs encontra on `on` (None: your computer). On a machine that can't
 /// reach GitHub, the Linux build is downloaded here, checked, and sent over.
 pub async fn install_encontra(on: Option<&str>) -> Result<String, String> {
-    let place = on.unwrap_or("this Mac");
+    let place = on.unwrap_or("your computer");
     let out = hc::sh(on, ENCONTRA_INSTALL, &[ENCONTRA_RELEASES], 180).await?;
     match out.code {
         0 => {

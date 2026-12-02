@@ -3,7 +3,7 @@ import { core } from "../lib/core";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { setupNeeds, type SetupStatus } from "../lib/setup.js";
 
-// First launch (or ⌘K "Check setup"): what Sheepy needs on this Mac, and one
+// First launch (or ⌘K "Check setup"): what Sheepy needs on your computer, and one
 // button that installs what it can. herdr-core and encontra install in the
 // home folder, nothing asks for a password; Claude Code and Codex each need
 // their own sign-in, so they're pointed to rather than installed.
@@ -46,7 +46,7 @@ export function Setup({ onReady, onClose }: { onReady: () => void; onClose?: () 
       <div className="setup-card">
         <div className="setup-title">{needs.ready ? "Sheepy is ready" : "Set up Sheepy"}</div>
         <div className="setup-lead">
-          {needs.ready ? "Everything it needs is on this Mac." : "A few things on this Mac first. Installing them needs no password: they go in your home folder."}
+          {needs.ready ? "Everything it needs is on your computer." : "A few things on your computer first. Installing them needs no password: they go in your home folder."}
         </div>
         {!status && !error && <div className="setup-detail">Checking…</div>}
         {status && (

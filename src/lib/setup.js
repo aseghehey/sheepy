@@ -1,4 +1,4 @@
-// What setting Sheepy up still needs, from what this Mac has. Plain
+// What setting Sheepy up still needs, from what your computer has. Plain
 // functions, tested in test/setup.test.js.
 
 /**
@@ -10,7 +10,7 @@
 /**
  * { install, ready, unsupported, show }: what the Set up button installs
  * (herdr-core first: it runs everything), whether Sheepy can be used (a core
- * and at least one agent), whether this Mac can't run the helpers' builds,
+ * and at least one agent), whether this computer can't run the helpers' builds,
  * and whether the setup screen should open by itself (no core, or no agent).
  * @param {SetupStatus | null | undefined} s
  */

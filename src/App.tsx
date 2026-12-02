@@ -113,7 +113,7 @@ export default function App() {
   const models = useModels(facts?.terminals ?? []);
   const terminal = target ? (facts?.terminals ?? []).find((t) => t.address === target.address) ?? null : null;
 
-  // Setting up: the setup screen on its own when this Mac lacks herdr-core or
+  // Setting up: the setup screen on its own when your computer lacks herdr-core or
   // any agent (or from ⌘K); encontra installed quietly where it's missing.
   const [setup, setSetup] = useState<"checking" | "first" | "asked" | "hidden">("checking");
   useEffect(() => {

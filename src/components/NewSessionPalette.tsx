@@ -20,7 +20,7 @@ function Icon({ kind }: { kind: string }) {
   return <svg {...ICON}><path d="m8 5 11 7-11 7z" /></svg>;
 }
 
-// The last folder a session was started in, per host (a folder on this Mac
+// The last folder a session was started in, per host (a folder on your computer
 // means nothing on another machine).
 const folderKey = (machine: string) => `new.folder:${machine || "local"}`;
 const lastFolder = (machine: string | null) => localStorage.getItem(folderKey(machine ?? "")) ?? "";
