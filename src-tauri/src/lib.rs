@@ -733,15 +733,15 @@ async fn prewarm(machine: Option<String>) -> Vec<String> {
     found
 }
 
-/// What this Mac has of what Sheepy needs (herdr-core, encontra, Claude
+/// What your computer has of what Sheepy needs (herdr-core, encontra, Claude
 /// Code, Codex), for the setup screen.
 #[tauri::command]
 async fn setup_status() -> Value {
     setup::status().await
 }
 
-/// Installs one of Sheepy's helpers: "herdr-core" (this Mac) or
-/// "encontra" (this Mac, or `machine`).
+/// Installs one of Sheepy's helpers: "herdr-core" (your computer) or
+/// "encontra" (your computer, or `machine`).
 #[tauri::command]
 async fn setup_install(item: String, machine: Option<String>) -> Result<String, String> {
     match item.as_str() {

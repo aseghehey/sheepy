@@ -25,7 +25,7 @@ describe("sessions running elsewhere", () => {
   it("are listed under their host, open, without Sheepy's own, and fold", async () => {
     serve();
     render(<App />);
-    const head = await side().findByText("Elsewhere");
+    const head = await side().findByText("Sessions outside Sheepy");
     expect(side().getByText("1 busy · 1")).toBeTruthy();
     expect(side().getByText("API work")).toBeTruthy();
     expect(side().getByText("iTerm")).toBeTruthy();
@@ -37,7 +37,7 @@ describe("sessions running elsewhere", () => {
   it("look again when the window comes back", async () => {
     serve();
     render(<App />);
-    await side().findByText("Elsewhere");
+    await side().findByText("Sessions outside Sheepy");
     const before = callsOf("discover").length;
     fireEvent.focus(window);
     expect(callsOf("discover").length).toBeGreaterThan(before);
@@ -47,7 +47,7 @@ describe("sessions running elsewhere", () => {
     serve();
     handlers.take_over = () => "t7";
     render(<App />);
-    await side().findByText("Elsewhere");
+    await side().findByText("Sessions outside Sheepy");
     fireEvent.click(side().getByText("API work"));
     await waitFor(() => expect(callsOf("follow")[0]).toMatchObject({ file: "/h/.claude/projects/-srv-api/s-api.jsonl" }));
     emit("log", { id: "ext:elsewhere:local:101", first: true, from: 0, to: 10, lines: [
@@ -66,7 +66,7 @@ describe("sessions running elsewhere", () => {
     serve();
     handlers.take_over = () => { throw "it didn't stop: quit it where it runs, then try again"; };
     render(<App />);
-    await side().findByText("Elsewhere");
+    await side().findByText("Sessions outside Sheepy");
     fireEvent.click(side().getByText("API work"));
     fireEvent.click(await screen.findByText("Continue in Sheepy"));
     fireEvent.click(screen.getByText("Continue here"));
@@ -79,7 +79,7 @@ describe("sessions running elsewhere", () => {
     handlers.discover = () => { throw "python3 missing"; };
     render(<App />);
     await side().findByText("Mine");
-    expect(side().queryByText("Elsewhere")).toBeNull();
+    expect(side().queryByText("Sessions outside Sheepy")).toBeNull();
   });
 });
 
@@ -89,7 +89,7 @@ describe("an odd discovery answer", () => {
     handlers.discover = () => null;
     render(<App />);
     expect(await side().findByText("Mine")).toBeTruthy();
-    expect(side().queryByText("Elsewhere")).toBeNull();
+    expect(side().queryByText("Sessions outside Sheepy")).toBeNull();
     expect(screen.queryByText(/hit a problem/)).toBeNull();
   });
 });

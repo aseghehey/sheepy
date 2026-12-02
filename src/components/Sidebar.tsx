@@ -331,7 +331,7 @@ export function Sidebar({ hosts, target, logs, onSelect, onRegroup, unread = () 
                       <button className="window-toggle" aria-expanded={shown} onClick={() => toggle(`elsewhere:${h.id}`)}
                         title="Claude Code and Codex sessions running outside Sheepy (a terminal app, an editor, tmux)">
                         <span className={`chev ${shown ? "open" : ""}`}>›</span>
-                        <span className="label">Elsewhere</span>
+                        <span className="label">Sessions outside Sheepy</span>
                         <span className="count">{busy ? `${busy} busy · ${list.length}` : list.length}</span>
                       </button>
                     </div>
