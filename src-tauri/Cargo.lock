@@ -3430,6 +3430,7 @@ dependencies = [
  "tauri-plugin-notification",
  "tauri-plugin-opener",
  "tokio",
+ "toml 1.2.2+spec-1.1.0",
 ]
 
 [[package]]

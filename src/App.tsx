@@ -12,6 +12,7 @@ import { isUnread, markRead, markUnread, noticeNew, parseSeen } from "./lib/unre
 import { elsewhere } from "./lib/elsewhere.js";
 import { setupNeeds } from "./lib/setup.js";
 import { Setup } from "./components/Setup";
+import { AgentSettings } from "./components/AgentSettings";
 import type { Machine } from "./lib/core";
 
 export default function App() {
@@ -122,6 +123,13 @@ export default function App() {
     window.addEventListener("sheepy:setup", ask);
     return () => window.removeEventListener("sheepy:setup", ask);
   }, []);
+  // The agents' own settings, per machine (⌘K or the sidebar's gear).
+  const [settings, setSettings] = useState(false);
+  useEffect(() => {
+    const open = () => setSettings(true);
+    window.addEventListener("sheepy:agent-settings", open);
+    return () => window.removeEventListener("sheepy:agent-settings", open);
+  }, []);
   const [notices, setNotices] = useState<{ id: string; text: string; failed: boolean }[]>([]);
   const tried = useRef(new Set<string>());
   useEffect(() => {
@@ -228,6 +236,7 @@ export default function App() {
           {release.state !== "updating" && <button className="link" onClick={() => { localStorage.setItem("update.later", release.latest); setRelease(null); }}>Later</button>}
         </div>
       )}
+      {settings && <AgentSettings machines={reachable} onClose={() => setSettings(false)} />}
       <Palette open={search !== null} tab={search ?? "search"} onClose={() => setSearch(null)} machines={reachable} known={machines} terminals={facts?.terminals ?? []} onOpen={setTarget} />
       <CommandPalette open={commands} onClose={() => setCommands(false)} hosts={list} view={view} setView={setView}
         onOpen={setTarget} onSearch={(tab) => { setCommands(false); setSearch(tab); }} />
