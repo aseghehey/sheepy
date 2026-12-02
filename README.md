@@ -123,10 +123,12 @@ the app installs both itself (see Install).
 
 ## Releasing
 
-Bump `version` in `src-tauri/tauri.conf.json` and `package.json`, commit,
-then `git tag -a v0.2.0 -m "Sheepy 0.2.0" && git push origin v0.2.0`. The
-Release workflow builds Sheepy.app for Apple silicon and attaches it,
-zipped with its checksum, to a GitHub release, which `install.sh` installs.
+Bump `version` in `src-tauri/tauri.conf.json` and `package.json` in a PR and
+merge it. On the push to `main`, the Release workflow sees a version with no
+release yet, builds Sheepy.app for Apple silicon and publishes it, zipped
+with its checksum, as release `v<version>`. `install.sh` installs it and the
+app's updater offers it. A `v*` tag, or **Run workflow** in the Actions tab,
+also releases.
 
 ## Tests
 

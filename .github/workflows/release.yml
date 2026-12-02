@@ -1,13 +1,47 @@
-# A tag like v0.2.0 builds Sheepy.app for Apple silicon Macs and attaches it,
-# zipped with its checksum, to a GitHub release. install.sh installs it.
+# Releases Sheepy.app for Apple silicon Macs, zipped with its checksum, on
+# GitHub; install.sh installs it, and the app's updater offers it.
+#
+# - A push to main whose version (src-tauri/tauri.conf.json) has no release
+#   yet releases it: bump the version in a PR, merge it, done.
+# - A v* tag releases that tag.
+# - "Run workflow" (Actions tab) releases main's version if it isn't yet.
 name: Release
 on:
   push:
+    branches: [main]
     tags: ["v*"]
+  workflow_dispatch:
 permissions:
   contents: write
+concurrency:
+  group: release
+  cancel-in-progress: false
 jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.v.outputs.tag }}
+      release: ${{ steps.v.outputs.release }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: v
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ "${GITHUB_REF_TYPE}" = tag ]; then
+            tag="${GITHUB_REF_NAME}"
+          else
+            tag="v$(jq -r .version src-tauri/tauri.conf.json)"
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "release=false" >> "$GITHUB_OUTPUT"; echo "$tag is already released"
+          else
+            echo "release=true" >> "$GITHUB_OUTPUT"; echo "releasing $tag"
+          fi
   app:
+    needs: version
+    if: needs.version.outputs.release == 'true'
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
@@ -29,6 +63,8 @@ jobs:
           shasum -a 256 Sheepy-aarch64.zip > Sheepy-aarch64.zip.sha256
       - uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ needs.version.outputs.tag }}
+          target_commitish: ${{ github.sha }}
           files: |
             Sheepy-aarch64.zip
             Sheepy-aarch64.zip.sha256
