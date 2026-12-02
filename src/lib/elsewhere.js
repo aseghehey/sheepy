@@ -8,22 +8,27 @@ import { terminalOfLive } from "./palette.js";
  * The sessions to list for `machine` (null: this computer) from its
  * discovery answer: not in one of Sheepy's terminals, with a conversation to
  * show (a log), the busy ones first, then by name. Each gets a `label` and
- * an `address` of its own.
+ * an `address` of its own. `duplicate`: the same conversation also runs in
+ * one of Sheepy's terminals (two copies writing one conversation; the
+ * agent may lock it to one of them).
  */
 export function elsewhere(found, machine, terminals) {
   const out = [];
+  const mine = (s) => terminalOfLive({ pid: s.pid, ancestors: s.ancestors ?? [] }, machine, terminals);
+  const inSheepy = new Set((found ?? []).filter((s) => s && s.session && Number.isFinite(s.pid) && mine(s)).map((s) => s.session));
   for (const s of found ?? []) {
     if (!s || !s.log || !Number.isFinite(s.pid)) continue;
-    if (terminalOfLive({ pid: s.pid, ancestors: s.ancestors ?? [] }, machine, terminals)) continue;
+    if (mine(s)) continue;
     out.push({
       ...s,
       machine: machine ?? null,
       label: s.title || baseOf(s.cwd) || `${s.agent} ${s.pid}`,
       address: `elsewhere:${machine ?? "local"}:${s.pid}`,
       busy: s.status === "busy" || s.status === "waiting",
+      duplicate: Boolean(s.session && inSheepy.has(s.session)),
     });
   }
-  return out.sort((a, b) => Number(b.busy) - Number(a.busy) || a.label.localeCompare(b.label));
+  return out.sort((a, b) => Number(b.duplicate) - Number(a.duplicate) || Number(b.busy) - Number(a.busy) || a.label.localeCompare(b.label));
 }
 
 const baseOf = (p) => String(p ?? "").split("/").filter(Boolean).pop() ?? "";
@@ -32,6 +37,6 @@ const baseOf = (p) => String(p ?? "").split("/").filter(Boolean).pop() ?? "";
 export function elsewhereTarget(s) {
   return {
     kind: "external", address: s.address, machine: s.machine, pid: s.pid, file: s.log, agent: s.agent,
-    title: s.label, app: s.app ?? null, cwd: s.cwd ?? "", session: s.session ?? "",
+    title: s.label, app: s.app ?? null, cwd: s.cwd ?? "", session: s.session ?? "", duplicate: Boolean(s.duplicate),
   };
 }

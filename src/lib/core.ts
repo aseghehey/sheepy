@@ -61,6 +61,7 @@ export const core = {
   discover: (machine: string | null) => invoke<{ sessions: any[]; note?: string }>("discover", { machine }),
   takeOver: (machine: string | null, pid: number, agent: string, session: string, cwd: string, title: string | null) =>
     invoke<string>("take_over", { machine, pid, agent, session, cwd, title }),
+  endOutside: (machine: string | null, pid: number, agent: string) => invoke<string>("end_outside", { machine, pid, agent }),
   machineLogin: (machine: string) => invoke<string>("machine_login", { machine }),
   machineAdd: (target: string, name?: string) => invoke<unknown>("machine_add", { target, name: name ?? null }),
   resume: (machine: string | null, project: string, session: string, title?: string) =>

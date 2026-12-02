@@ -688,15 +688,25 @@ async fn restart_session(
     Ok(new)
 }
 
-/// Ends process $1 if it's still program $2: SIGTERM, then up to 10 s for it
-/// to go (a zombie, ended but not yet reaped by its parent, counts as gone). Exit 0: stopped (or already gone); 3: it's something else now;
-/// 4: still running.
+/// Ends process $1, if it's still program $2, and everything it started:
+/// an agent is often a launcher with the real program (and its MCP servers)
+/// below it, and ending only the launcher would leave the program running
+/// on its own. SIGTERM to all of them, then up to 10 s for all to go (a
+/// zombie, ended but not yet reaped, counts as gone). Exit 0: stopped (or
+/// already gone); 3: it's something else now; 4: something still runs.
 const STOP: &str = r#"a=$(ps -o args= -p "$1" 2>/dev/null) || { echo gone; exit 0; }
 case "$a" in *"$2"*) ;; *) echo "not $2"; exit 3 ;; esac
+tree=$(ps -e -o pid= -o ppid=)
+all=$1; next=$1
+while [ -n "$next" ]; do
+  kids=$(printf '%s\n' "$tree" | awk -v want=" $next " 'index(want, " " $2 " ") { print $1 }' | tr '\n' ' ')
+  all="$all $kids"; next=$(echo $kids)
+done
 alive() { kill -0 "$1" 2>/dev/null && case "$(ps -o stat= -p "$1" 2>/dev/null)" in Z*) false ;; *) true ;; esac; }
-kill -TERM "$1" 2>/dev/null
-i=0; while alive "$1" && [ $i -lt 40 ]; do sleep 0.25; i=$((i+1)); done
-alive "$1" && { echo running; exit 4; }
+any() { for p in $all; do alive "$p" && return 0; done; return 1; }
+kill -TERM $all 2>/dev/null
+i=0; while any && [ $i -lt 40 ]; do sleep 0.25; i=$((i+1)); done
+any && { echo running; exit 4; }
 echo stopped"#;
 
 /// Whether a newer Sheepy is released: { current, latest, newer }. A
@@ -763,6 +773,33 @@ async fn ensure_encontra(machine: Option<String>) -> Result<Option<String>, Stri
 async fn codex_models(machine: Option<String>) -> Result<Value, String> {
     let argv = agent_argv(machine.as_deref(), Agent::Codex).await;
     logs::codex_models(machine.as_deref(), &argv[0]).await
+}
+
+/// Ends a session running outside Sheepy (it and everything it started),
+/// without resuming it here: for a second copy of a conversation Sheepy
+/// already has.
+#[tauri::command]
+async fn end_outside(machine: Option<String>, pid: u64, agent: String) -> Result<String, String> {
+    let kind = Agent::parse(Some(&agent))?;
+    if pid < 2 {
+        return Err("not a process".into());
+    }
+    let out = hc::sh(
+        machine.as_deref(),
+        STOP,
+        &[&pid.to_string(), kind.program()],
+        30,
+    )
+    .await?;
+    match out.code {
+        0 => {
+            log::info!("ended {} {pid} outside Sheepy", kind.program());
+            Ok("ended".into())
+        }
+        3 => Err(format!("process {pid} isn't {} any more", kind.program())),
+        4 => Err("it didn't stop: quit it where it runs".into()),
+        _ => Err(format!("couldn't stop it: {}", out.stderr.trim())),
+    }
 }
 
 /// The sessions running on a machine (Claude Code and Codex), for showing
@@ -1364,6 +1401,7 @@ pub fn run() {
             machine_login,
             discover,
             take_over,
+            end_outside,
             codex_models,
             setup_status,
             setup_install,
@@ -1393,6 +1431,32 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn stop_ends_what_the_process_started_too() {
+        // A launcher (sh) whose real program (sleep) runs below it.
+        let mut child = tokio::process::Command::new("sh")
+            .args(["-c", "sleep 30 & echo $! ; wait"])
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let pid = child.id().unwrap().to_string();
+        let mut out = tokio::io::BufReader::new(child.stdout.take().unwrap());
+        let mut kid = String::new();
+        tokio::io::AsyncBufReadExt::read_line(&mut out, &mut kid)
+            .await
+            .unwrap();
+        let kid = kid.trim().to_string();
+        let r = hc::sh(None, STOP, &[&pid, "sh"], 20).await.unwrap();
+        assert_eq!(r.code, 0, "{}", r.stdout);
+        let _ = child.wait().await;
+        let left = hc::sh(None, r#"kill -0 "$1" 2>/dev/null && case "$(ps -o stat= -p "$1")" in Z*) echo gone ;; *) echo running ;; esac || echo gone"#, &[&kid], 10).await.unwrap();
+        assert_eq!(
+            left.stdout.trim(),
+            "gone",
+            "the program below the launcher ended too"
+        );
+    }
 
     #[test]
     fn every_command_is_declared_and_allowed() {

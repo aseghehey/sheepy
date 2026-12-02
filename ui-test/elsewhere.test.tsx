@@ -93,3 +93,28 @@ describe("an odd discovery answer", () => {
     expect(screen.queryByText(/hit a problem/)).toBeNull();
   });
 });
+
+describe("a conversation running twice", () => {
+  it("marks the outside copy and ends just it, after asking", async () => {
+    handlers.terminals = () => ({ terminals: [{ address: "t2d", state: "live", agent: "codex", title: null, labels: {},
+      foreground: { name: "codex", pid: 19, cwd: "/w" }, status: { app: "codex", state: "idle" } }] });
+    handlers.machines = () => ({ machines: [] });
+    handlers.ssh_hosts = () => [];
+    handlers.models = () => [];
+    handlers.locate = () => null;
+    handlers.discover = () => ({ sessions: [
+      { agent: "codex", pid: 10, ancestors: [1], cwd: "/w/api", session: "c1", log: "/c/1.jsonl", title: null, status: null, app: null },
+      { agent: "codex", pid: 20, ancestors: [19, 1], cwd: "/w/api", session: "c1", log: "/c/1.jsonl", title: null, status: null, app: "herdr" },
+    ] });
+    handlers.end_outside = () => "ended";
+    render(<App />);
+    expect(await side().findByText("Also open in Sheepy")).toBeTruthy();
+    fireEvent.click(side().getByText("api"));
+    expect(await screen.findByText(/A second copy of a conversation/)).toBeTruthy();
+    expect(screen.queryByText("Continue in Sheepy")).toBeNull();
+    fireEvent.click(screen.getByText("End this copy"));
+    fireEvent.click(within(screen.getByRole("alertdialog")).getByText("End this copy"));
+    await waitFor(() => expect(callsOf("end_outside")).toEqual([{ machine: null, pid: 10, agent: "codex" }]));
+    expect(callsOf("take_over")).toEqual([]);
+  });
+});
