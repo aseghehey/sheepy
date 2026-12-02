@@ -123,12 +123,13 @@ the app installs both itself (see Install).
 
 ## Releasing
 
-Bump `version` in `src-tauri/tauri.conf.json` and `package.json` in a PR and
-merge it. On the push to `main`, the Release workflow sees a version with no
-release yet, builds Sheepy.app for Apple silicon and publishes it, zipped
-with its checksum, as release `v<version>`. `install.sh` installs it and the
-app's updater offers it. A `v*` tag, or **Run workflow** in the Actions tab,
-also releases.
+Releases go out daily on their own (the Release workflow, 14:00 UTC): if
+`main` has changed since the latest release, it's built for Apple silicon
+and published, zipped with its checksum, as the next version: the latest
+release's patch plus one, or the `version` in `src-tauri/tauri.conf.json`
+when that's newer (bump it there for a minor or major release). `install.sh`
+installs it and the app's updater offers it. **Run workflow** in the
+Actions tab releases now the same way; a `v*` tag releases that tag.
 
 ## Tests
 
