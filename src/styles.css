@@ -533,3 +533,4 @@ kbd { display: inline-block; min-width: 18px; padding: 0 4px; margin-right: 2px;
 .settings-edit .form-actions { align-items: center; }
 .settings-edit .settings-help { flex: 1; }
 .agent-settings .banner { margin: 0 12px 12px; }
+.row-model.warn { color: var(--blocked); }

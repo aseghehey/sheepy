@@ -34,6 +34,16 @@ test("opening one: a read-only target with what continuing it needs", () => {
   const [s] = elsewhere([found[0]], "vps", []);
   assert.deepEqual(elsewhereTarget(s), {
     kind: "external", address: "elsewhere:vps:101", machine: "vps", pid: 101, file: "/l/s1.jsonl", agent: "claude",
-    title: "Fix checkout", app: "iTerm", cwd: "/w/shop", session: "s1",
+    title: "Fix checkout", app: "iTerm", cwd: "/w/shop", session: "s1", duplicate: false,
   });
+});
+
+test("a conversation running outside and in Sheepy at once is marked, and listed first", () => {
+  const found = [
+    { agent: "codex", pid: 10, ancestors: [1], cwd: "/w", session: "c1", log: "/c/1.jsonl", title: null, status: null, app: null },
+    { agent: "codex", pid: 20, ancestors: [19, 1], cwd: "/w", session: "c1", log: "/c/1.jsonl", title: null, status: null, app: "herdr" },
+    { agent: "claude", pid: 30, ancestors: [1], cwd: "/x", session: "s3", log: "/l/3.jsonl", title: "Other", status: "busy", app: "iTerm" },
+  ];
+  const list = elsewhere(found, "devdesk", [{ address: "devdesk/t2d", state: "live", foreground: { pid: 19 } }]);
+  assert.deepEqual(list.map((s) => [s.pid, s.duplicate]), [[10, true], [30, false]]);
 });

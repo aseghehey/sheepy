@@ -20,6 +20,7 @@ const COMMANDS: &[&str] = &[
     "machine_login",
     "discover",
     "take_over",
+    "end_outside",
     "models",
     "list_dirs",
     "save_snapshot",

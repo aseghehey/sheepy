@@ -462,8 +462,22 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, view, setView, m
       {isSub && <div className="readonly">A sub-agent's conversation, read-only.</div>}
       {ext && (
         <div className="readonly elsewhere-bar">
-          <span>Running in {ext.app ?? "another app"}{machine ? ` on ${machine}` : ""}. Read-only here.</span>
-          <button className="primary" disabled={continuing} onClick={() => setConfirmTake({
+          <span>{ext.duplicate
+            ? `A second copy of a conversation that's also open in Sheepy, running in ${ext.app ?? "another app"}${machine ? ` on ${machine}` : ""}. Two copies can't both write to it; end this one to keep Sheepy's.`
+            : `Running in ${ext.app ?? "another app"}${machine ? ` on ${machine}` : ""}. Read-only here.`}</span>
+          {ext.duplicate ? (
+            <button className="primary" disabled={continuing} onClick={() => setConfirmTake({
+              title: "End this copy?",
+              body: `It stops in ${ext.app ?? "the app it runs in"} (with what it started). The conversation stays, open in Sheepy.`,
+              action: "End this copy",
+              run: async () => {
+                setContinuing(true);
+                setTakeError(null);
+                try { await core.endOutside(machine, ext.pid, ext.agent); core.refreshNow().catch(() => {}); }
+                catch (e) { setTakeError(String(e)); } finally { setContinuing(false); }
+              },
+            })}>{continuing ? "Ending…" : "End this copy"}</button>
+          ) : <button className="primary" disabled={continuing} onClick={() => setConfirmTake({
             title: `Continue “${title}” in Sheepy?`,
             body: `Sheepy ends it in ${ext.app ?? "the app it runs in"} (anything unsent there is lost), then resumes the same conversation here, in ${ext.cwd || "its folder"}.`,
             action: "Continue here",
@@ -476,7 +490,7 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, view, setView, m
                 onOpenSubagent({ kind: "session", address, title });
               } catch (e) { setTakeError(String(e)); } finally { setContinuing(false); }
             },
-          })}>{continuing ? "Continuing…" : "Continue in Sheepy"}</button>
+          })}>{continuing ? "Continuing…" : "Continue in Sheepy"}</button>}
           {takeError && <span className="banner">{takeError}</span>}
           <Confirm request={confirmTake} onClose={() => setConfirmTake(null)} />
         </div>
