@@ -1,8 +1,8 @@
 # Sheepy
 
 A chat for your coding agents. Sheepy shows the conversations of your
-Claude Code and Codex sessions, on this Mac and on other machines you reach
-over ssh, live, and lets you talk to them: send messages, answer their
+Claude Code and Codex sessions, on your computer and on other machines you
+reach over ssh, live, and lets you talk to them: send messages, answer their
 questions, stop them, read their sub-agents, search everything they said.
 
 ## Install
@@ -30,7 +30,7 @@ signed in once from a terminal. Then press **+** to start a session.
 Other machines: hosts in your `~/.ssh/config` show up in **+**. Picking one
 connects it and sets it up the same way (herdr-core when it connects,
 encontra the first time Sheepy reaches it). ⌘K → *Check setup…* shows the
-state of this Mac at any time.
+state of your computer at any time.
 
 The app isn't notarized by Apple; the installer clears the download flag
 for it. Downloading the zip from the releases page by hand, run
@@ -95,7 +95,7 @@ dictation, accessibility.
   and permission menus are answered with its keys (`herdr-core keys`).
 - **Setup** (`src-tauri/src/setup.rs`) installs herdr-core with its official
   installer and encontra from its release, checksum-checked, into
-  `~/.local/bin`, on this Mac and on each machine as Sheepy first reaches it.
+  `~/.local/bin`, on your computer and on each machine as Sheepy first reaches it.
 - **The window can call only Sheepy's own commands**, each by name:
   `generate_handler!` in `src-tauri/src/lib.rs`, `COMMANDS` in
   `src-tauri/build.rs` and `allow-<name>` in
