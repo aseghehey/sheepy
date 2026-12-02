@@ -123,7 +123,8 @@ the app installs both itself (see Install).
 
 ## Releasing
 
-Releases go out daily on their own (the Release workflow, 14:00 UTC): if
+Releases go out every morning on their own (the Release workflow, 7 AM CST,
+13:00 UTC): if
 `main` has changed since the latest release, it's built for Apple silicon
 and published, zipped with its checksum, as the next version: the latest
 release's patch plus one, or the `version` in `src-tauri/tauri.conf.json`

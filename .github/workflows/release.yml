@@ -1,7 +1,7 @@
 # Releases Sheepy.app for Apple silicon Macs, zipped with its checksum, on
 # GitHub; install.sh installs it, and the app's updater offers it.
 #
-# - Daily: if main has changed since the latest release, it's released as
+# - Every morning (7 AM CST): if main has changed since the latest release, it's released as
 #   the next version: the version in src-tauri/tauri.conf.json when that's
 #   newer (bump it for a minor or major release), else the latest release's
 #   patch plus one. The version is stamped into the build; nothing is
@@ -11,7 +11,7 @@
 name: Release
 on:
   schedule:
-    - cron: "0 14 * * *"
+    - cron: "0 13 * * *" # 7 AM CST (8 AM CDT): GitHub schedules run on UTC
   workflow_dispatch:
   push:
     tags: ["v*"]
