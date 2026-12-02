@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useFindHighlights, canHighlight } from "./findHighlights";
 import { Virtuoso, type VirtuosoHandle } from "react-virtuoso";
 import { core, machineOf, type Terminal, type SubAgent } from "../lib/core";
 import { Transcript } from "../lib/parse.js";
@@ -321,6 +322,10 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, view, setView, m
     return () => window.removeEventListener("sheepy:restart-session", askRestart);
   });
   const conv = useRef<HTMLDivElement>(null);
+  // Just the searched-for words highlighted (where the window can; else the
+  // matches are made bold).
+  const highlighting = canHighlight();
+  useFindHighlights(conv, finding ? words : [], hit >= 0 ? hits[hit] ?? null : null);
 
   // Renaming the session: Claude Code's /rename keeps the name in its log (so
   // search and its own resume list show it). Not while the agent shows a
@@ -432,8 +437,8 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, view, setView, m
             ),
           }}
           itemContent={(i, e) => (
-            <div className={`entry ${hit >= 0 && hits[hit] === i ? "found" : ""}`}>
-              <EntryView e={e} subagents={subagents} onOpenSubagent={openSub} words={hits.includes(i) ? words : undefined} />
+            <div className={`entry ${hit >= 0 && hits[hit] === i ? "found" : ""}`} data-index={i}>
+              <EntryView e={e} subagents={subagents} onOpenSubagent={openSub} words={!highlighting && hits.includes(i) ? words : undefined} />
             </div>
           )}
           computeItemKey={(_, e) => e.key}
