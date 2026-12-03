@@ -45,12 +45,22 @@ export function Palette({ open, tab: initialTab = "search", onClose, machines, k
     return rest;
   });
 
-  // Every machine's sessions, for names and Archived (once per opening).
+  // Every machine's sessions, for names and Archived (once per opening):
+  // Claude Code's from encontra, Codex's from its own list of tasks (by
+  // Codex's names). A machine without Codex just has none.
   useEffect(() => {
     if (!open) return;
     Promise.all(machines.map(async (m) => {
-      try { const answer = await core.search(m, ["sessions", "--update", "--limit", "500"]); ok(m); return { machine: m, answer }; }
-      catch (e) { fail(m, e); return { machine: m, answer: null }; }
+      const codex = core.codexTasks(m).then((a) => a?.sessions ?? []).catch(() => []);
+      try {
+        const answer = await core.search(m, ["sessions", "--update", "--limit", "500"]);
+        ok(m);
+        return { machine: m, answer: { ...answer, sessions: [...(answer?.sessions ?? []), ...(await codex)] } };
+      } catch (e) {
+        fail(m, e);
+        const tasks = await codex;
+        return { machine: m, answer: tasks.length ? { sessions: tasks } : null };
+      }
     })).then(setLists);
   }, [open, machines.join(",")]);
 
@@ -92,7 +102,7 @@ export function Palette({ open, tab: initialTab = "search", onClose, machines, k
     }
     try {
       setBusy(true);
-      const address = await core.resume(machine, full.project ?? "", full.session, sessionLabel(full));
+      const address = await core.resume(machine, full.project ?? "", full.session, sessionLabel(full), full.agent === "codex" ? "codex" : undefined);
       onOpen({ kind: "session", address, title: sessionLabel(full), jump });
       onClose();
     } catch (e) { setError(String(e)); } finally { setBusy(false); }
@@ -168,7 +178,7 @@ export function Palette({ open, tab: initialTab = "search", onClose, machines, k
                       onBlur={() => setRenaming(null)} />
                   ) : <span className="label">{s.label}</span>}
                   <span className="meta">{[s.machine, (s.project ?? "").split("/").filter(Boolean).pop(), ago(s.last_ts)].filter(Boolean).join(" · ")}</span>
-                  <button className="link" onClick={() => setRenaming({ key, name: s.label })}>Rename</button>
+                  {s.agent === "codex" ? <span className="chip">Codex</span> : <button className="link" onClick={() => setRenaming({ key, name: s.label })}>Rename</button>}
                   <button className="link" disabled={busy} onClick={() => openSession(s.machine, s, s.hit)}>Resume</button>
                 </div>
                 {s.hit && (

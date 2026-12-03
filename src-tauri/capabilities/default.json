@@ -29,6 +29,7 @@
     "allow-machine-add",
     "allow-machine-login",
     "allow-discover",
+    "allow-codex-tasks",
     "allow-take-over",
     "allow-models",
     "allow-list-dirs",
