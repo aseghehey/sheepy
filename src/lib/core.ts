@@ -68,8 +68,9 @@ export const core = {
   endOutside: (machine: string | null, pid: number, agent: string) => invoke<string>("end_outside", { machine, pid, agent }),
   machineLogin: (machine: string) => invoke<string>("machine_login", { machine }),
   machineAdd: (target: string, name?: string) => invoke<unknown>("machine_add", { target, name: name ?? null }),
-  resume: (machine: string | null, project: string, session: string, title?: string) =>
-    invoke<string>("resume", { machine, project, session, title: title ?? null, agent: null }),
+  codexTasks: (machine: string | null) => invoke<{ sessions: any[] }>("codex_tasks", { machine }),
+  resume: (machine: string | null, project: string, session: string, title?: string, agent?: "claude" | "codex") =>
+    invoke<string>("resume", { machine, project, session, title: title ?? null, agent: agent ?? null }),
   models: (machine: string | null, pids: number[]) =>
     invoke<{ pid: number; model: string | null; effort: string | null; at: string | null }[]>("models", { machine, pids }),
   machineStats: (machine: string | null) => invoke<string>("machine_stats", { machine }),

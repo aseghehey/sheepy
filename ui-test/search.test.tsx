@@ -2,7 +2,7 @@
 import { describe, expect, it } from "vitest";
 import { render, screen, fireEvent, waitFor } from "@testing-library/react";
 import { Palette } from "../src/components/Palette";
-import { handlers } from "./tauri";
+import { handlers, callsOf } from "./tauri";
 
 const session = (id: string, name: string) => ({
   session: id, project: "/srv/shop", title: name, name: null, first: name, first_ts: 1, last_ts: Date.now() - 60000,
@@ -51,6 +51,42 @@ describe("searching sessions", () => {
     down = false;
     fireEvent.change(screen.getByRole("textbox"), { target: { value: "checkout" } });
     await waitFor(() => expect(screen.queryByText(/vps: lost the line/)).toBeNull());
+  });
+});
+
+describe("Codex's tasks with the sessions that aren't running", () => {
+  const task = (id: string, name: string | null, extra: any = {}) => ({
+    agent: "codex", session: id, name, first: "do it", project: "/home/me/work/verifier", last_ts: Date.now() - 120000,
+    file: `/home/me/.codex/sessions/2026/12/03/rollout-x-${id}.jsonl`, live: null, ...extra,
+  });
+
+  it("are listed by Codex's names, apart from running ones, and resume as Codex", async () => {
+    serve({ "": () => ({ sessions: [session("s1", "Fix checkout")], total: 1 }) });
+    handlers.codex_tasks = () => ({ sessions: [
+      task("01a2-run", "Run Rust tests on Gamma"),
+      task("01a2-live", "Get verifier working", { live: { pid: 4242, ancestors: [] } }),
+    ] });
+    handlers.resume = () => "t9";
+    const onOpen = (t: any) => opened.push(t);
+    const opened: any[] = [];
+    render(<Palette open tab="archived" onClose={() => {}} machines={[null]} known={[]} terminals={[]} onOpen={onOpen} />);
+    expect(await screen.findByText("Run Rust tests on Gamma")).toBeTruthy();
+    expect(screen.getByText("Fix checkout")).toBeTruthy();
+    expect(screen.queryByText("Get verifier working")).toBeNull();
+    const row = screen.getByText("Run Rust tests on Gamma").closest(".result") as HTMLElement;
+    expect(row.querySelector(".chip")!.textContent).toBe("Codex");
+    expect(row.textContent).not.toMatch(/Rename/);
+    fireEvent.click(row.querySelector("button.link") as HTMLElement);
+    await waitFor(() => expect(callsOf("resume")[0]).toEqual({ machine: null, project: "/home/me/work/verifier", session: "01a2-run", title: "Run Rust tests on Gamma", agent: "codex" }));
+    await waitFor(() => expect(opened[0]).toMatchObject({ kind: "session", address: "t9" }));
+  });
+
+  it("are listed even when encontra can't answer, and a machine without Codex just has none", async () => {
+    serve({ "": () => { throw "encontra isn't installed"; }, vps: () => ({ sessions: [session("s2", "Tune cache")], total: 1 }) });
+    handlers.codex_tasks = ({ machine }: any) => { if (machine) throw "no codex"; return { sessions: [task("01a2-x", "Investigate build failure")] }; };
+    render(<Palette open tab="archived" onClose={() => {}} machines={[null, "vps"]} known={[]} terminals={[]} onOpen={() => {}} />);
+    expect(await screen.findByText("Investigate build failure")).toBeTruthy();
+    expect(screen.getByText("Tune cache")).toBeTruthy();
   });
 });
 

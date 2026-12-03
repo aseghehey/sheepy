@@ -827,6 +827,13 @@ async fn discover(machine: Option<String>) -> Result<Value, String> {
     logs::discover(machine.as_deref()).await
 }
 
+/// Codex's own list of its tasks on a machine, named as Codex names them:
+/// the window lists the ones not running with the sessions it can resume.
+#[tauri::command]
+async fn codex_tasks(machine: Option<String>) -> Result<Value, String> {
+    logs::codex_tasks(machine.as_deref()).await
+}
+
 /// Continues a session that runs outside Sheepy here: ends its process
 /// there (a polite SIGTERM, only if it's still that agent), waits for it to
 /// go, then resumes the same conversation in a Sheepy terminal in its
@@ -1418,6 +1425,7 @@ pub fn run() {
             machine_add,
             machine_login,
             discover,
+            codex_tasks,
             take_over,
             end_outside,
             codex_models,

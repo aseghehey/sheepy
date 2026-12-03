@@ -110,6 +110,24 @@ pub async fn discover(on: Option<&str>) -> Result<Value, String> {
     })
 }
 
+/// Codex's own list of its tasks on `on` (src/agents.py codex_tasks), as
+/// encontra lists sessions: { sessions: [{ session, name, project, last_ts,
+/// file, live, agent: "codex" }] }. No Codex there: none.
+pub async fn codex_tasks(on: Option<&str>) -> Result<Value, String> {
+    let out = hc::sh(on, PYTHON, &[AGENTS_PY, "codex-tasks"], 30).await?;
+    if out.code == 1 && out.stdout.trim().is_empty() {
+        return Ok(serde_json::json!({ "sessions": [] }));
+    }
+    serde_json::from_str(out.stdout.trim()).map_err(|_| {
+        out.stderr
+            .trim()
+            .lines()
+            .last()
+            .unwrap_or("couldn't read Codex's tasks")
+            .to_string()
+    })
+}
+
 /// The models Codex offers on `on` (its program at `codex`), with their
 /// reasoning efforts: { models: [{ slug, name, efforts, effort }] }.
 pub async fn codex_models(on: Option<&str>, codex: &str) -> Result<Value, String> {
@@ -438,6 +456,186 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(out.code, 1, "{}", out.stderr);
+    }
+
+    /// agents.py's Codex task list from a Codex state database made in a
+    /// temporary home: named tasks newest first, without archived ones or
+    /// Codex's own helpers, a name from the title when it has none.
+    #[test]
+    fn codex_tasks_come_from_codex_own_list() {
+        use std::process::Command;
+        let home = std::env::temp_dir().join(format!("sheepy-codex-tasks-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(home.join(".codex")).unwrap();
+        let make = r#"
+import sqlite3, sys
+con = sqlite3.connect(sys.argv[1])
+con.execute("create table threads (id text primary key, rollout_path text, updated_at integer, updated_at_ms integer, recency_at_ms integer, source text, cwd text, title text, name text, archived integer, first_user_message text, model text, reasoning_effort text)")
+rows = [
+  ("t-old", "/r/old.jsonl", 100, 100000, 100000, "cli", "/srv/a", "Old task", None, 0, "do the old thing", "m", "low"),
+  ("t-new", "/r/new.jsonl", 300, 300000, 300500, "cli", "/srv/b", "Ignored title", "Run Rust tests", 0, "run them", "m", "high"),
+  ("t-arch", "/r/arch.jsonl", 400, 400000, 400000, "cli", "/srv/c", "Archived", None, 1, "", "m", None),
+  ("t-help", "/r/help.jsonl", 500, 500000, 500000, '{"subagent":{"other":"guardian"}}', "/srv/b", "Guardian review", None, 0, "", "m", None),
+]
+con.executemany("insert into threads values (?,?,?,?,?,?,?,?,?,?,?,?,?)", rows)
+con.commit()
+"#;
+        let made = Command::new("python3")
+            .args([
+                "-c",
+                make,
+                home.join(".codex/state_5.sqlite").to_str().unwrap(),
+            ])
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let out = Command::new("python3")
+            .args(["-c", AGENTS_PY, "codex-tasks"])
+            .env("HOME", &home)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let tasks = v["sessions"].as_array().unwrap();
+        let got: Vec<(&str, &str, i64)> = tasks
+            .iter()
+            .map(|t| {
+                (
+                    t["session"].as_str().unwrap(),
+                    t["name"].as_str().unwrap(),
+                    t["last_ts"].as_i64().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("t-new", "Run Rust tests", 300500),
+                ("t-old", "Old task", 100000)
+            ]
+        );
+        assert_eq!(tasks[0]["agent"], "codex");
+        assert_eq!(tasks[0]["project"], "/srv/b");
+        assert_eq!(tasks[0]["file"], "/r/new.jsonl");
+        assert!(tasks[0]["live"].is_null());
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// Where Codex's database can't be read (an old SQLite, here a file that
+    /// isn't one), its tasks come from its session index and session files:
+    /// named ones by their latest name, unnamed ones too, never its helpers.
+    #[test]
+    fn codex_tasks_without_its_database() {
+        let home = std::env::temp_dir().join(format!("sheepy-codex-files-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let day = home.join(".codex/sessions/2026/12/03");
+        std::fs::create_dir_all(&day).unwrap();
+        std::fs::write(home.join(".codex/state_5.sqlite"), "not a database").unwrap();
+        let ids = [
+            "01a20000-0000-7000-8000-000000000001",
+            "01a20000-0000-7000-8000-000000000002",
+            "01a20000-0000-7000-8000-000000000003",
+        ];
+        let meta = |id: &str, source: &str| {
+            format!(
+                "{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"{id}\",\"cwd\":\"/srv/{id}\",\"source\":{source}}}}}\n"
+            )
+        };
+        std::fs::write(
+            day.join(format!("rollout-a-{}.jsonl", ids[0])),
+            meta(ids[0], "\"cli\""),
+        )
+        .unwrap();
+        std::fs::write(
+            day.join(format!("rollout-b-{}.jsonl", ids[1])),
+            meta(ids[1], "{\"subagent\":\"guardian\"}"),
+        )
+        .unwrap();
+        std::fs::write(
+            day.join(format!("rollout-c-{}.jsonl", ids[2])),
+            meta(ids[2], "\"cli\""),
+        )
+        .unwrap();
+        std::fs::write(
+            home.join(".codex/session_index.jsonl"),
+            format!(
+                "{{\"id\":\"{a}\",\"thread_name\":\"First name\",\"updated_at\":\"2030-01-01T00:00:00.5Z\"}}\n{{\"id\":\"{a}\",\"thread_name\":\"Run Rust tests\",\"updated_at\":\"2030-01-02T00:00:00.123456789Z\"}}\n{{\"id\":\"{b}\",\"thread_name\":\"Guardian review\"}}\n",
+                a = ids[0],
+                b = ids[1]
+            ),
+        )
+        .unwrap();
+        let out = std::process::Command::new("python3")
+            .args(["-c", AGENTS_PY, "codex-tasks"])
+            .env("HOME", &home)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let tasks = v["sessions"].as_array().unwrap();
+        assert_eq!(tasks.len(), 2, "{tasks:?}");
+        assert_eq!(tasks[0]["session"], ids[0]);
+        assert_eq!(tasks[0]["name"], "Run Rust tests");
+        assert_eq!(tasks[0]["last_ts"], 1893542400000i64);
+        assert_eq!(tasks[0]["project"], format!("/srv/{}", ids[0]));
+        assert_eq!(tasks[1]["session"], ids[2]);
+        assert!(tasks[1]["name"].is_null());
+        assert_eq!(tasks[1]["first"], "Untitled task");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// Running Codex sessions get Codex's names: from its database, or from
+    /// its session index where an older Codex has no database.
+    #[test]
+    fn codex_names_fall_back_to_its_session_index() {
+        let home = std::env::temp_dir().join(format!("sheepy-codex-names-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(home.join(".codex")).unwrap();
+        std::fs::write(
+            home.join(".codex/session_index.jsonl"),
+            "{\"id\":\"t-1\",\"thread_name\":\"Review the test plan\"}\nnot json\n{\"id\":\"t-2\"}\n",
+        )
+        .unwrap();
+        let call = "import json,sys\ng={'__name__':'agents'}\nexec(sys.argv[1],g)\nprint(json.dumps(g['codex_names']()))";
+        let out = std::process::Command::new("python3")
+            .args(["-c", call, AGENTS_PY])
+            .env("HOME", &home)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            r#"{"t-1": "Review the test plan"}"#
+        );
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn a_home_without_codex_has_no_tasks() {
+        let home = std::env::temp_dir().join(format!("sheepy-no-codex-{}", std::process::id()));
+        std::fs::create_dir_all(&home).unwrap();
+        let out = std::process::Command::new("python3")
+            .args(["-c", AGENTS_PY, "codex-tasks"])
+            .env("HOME", &home)
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            r#"{"sessions": []}"#
+        );
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]

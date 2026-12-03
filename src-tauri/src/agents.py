@@ -16,7 +16,7 @@
 #   python3 agents.py codex-models <codex path>
 #                                       -> {"models": [{slug, name, efforts, effort}], "default": slug}
 import glob, json, os, re, subprocess, sys, time
-from datetime import datetime
+from datetime import datetime, timezone
 
 HOME = os.path.expanduser("~/.codex/sessions")
 
@@ -181,6 +181,114 @@ def app_of(chain, procs):
     return None
 
 
+def codex_db():
+    """Codex's state database (~/.codex/state_<n>.sqlite, the newest), or None."""
+    dbs = glob.glob(os.path.expanduser("~/.codex/state_*.sqlite"))
+    num = lambda p: int(re.sub(r"\D", "", os.path.basename(p)) or 0)
+    return max(dbs, key=num) if dbs else None
+
+
+def codex_tasks(limit=200):
+    """Codex's own list of its tasks, as its agents view shows them: the ones
+    not archived, the newest first, without the helpers it starts itself
+    (guardian reviews, sub-agents: their source is a JSON object). Each
+    { session, name, project, last_ts (ms), file, model, effort }. Read only;
+    an older Codex without some columns, or none at all, gives what it has."""
+    path = codex_db()
+    if not path:
+        return codex_tasks_from_files(limit)
+    try:
+        import sqlite3
+        con = sqlite3.connect("file:%s?mode=ro" % path, uri=True, timeout=2)
+        con.row_factory = sqlite3.Row
+        rows = con.execute("select * from threads where archived = 0 order by updated_at desc limit ?", (limit * 2,)).fetchall()
+        con.close()
+    except Exception:
+        # An old SQLite can't read Codex's database (its indexes need 3.8).
+        return codex_tasks_from_files(limit)
+    out = []
+    for r in rows:
+        d = dict(r)
+        if str(d.get("source") or "").startswith("{"):
+            continue
+        name = next((d[k] for k in ("name", "title") if isinstance(d.get(k), str) and d[k].strip()), None)
+        last = max(d.get("recency_at_ms") or 0, d.get("updated_at_ms") or 0, (d.get("updated_at") or 0) * 1000)
+        out.append({"agent": "codex", "session": d.get("id"), "name": name, "first": d.get("first_user_message") or None,
+                    "project": d.get("cwd"), "last_ts": last, "file": d.get("rollout_path"),
+                    "model": d.get("model"), "effort": d.get("reasoning_effort")})
+    out.sort(key=lambda t: -t["last_ts"])
+    return out[:limit]
+
+
+def epoch_ms(iso):
+    """'2026-12-02T19:59:11.099Z' (any fraction) as ms since 1970, or 0."""
+    try:
+        return int(datetime.strptime(str(iso)[:19], "%Y-%m-%dT%H:%M:%S").replace(tzinfo=timezone.utc).timestamp() * 1000)
+    except Exception:
+        return 0
+
+
+def codex_tasks_from_files(limit=200):
+    """Codex's tasks without its database: its session index for names (the
+    latest name of each wins), its session files for the rest. Archived ones
+    are moved out of sessions/, so they aren't found; its helpers' files say
+    so (their source is an object). Unnamed ones are listed too."""
+    names, stamps = {}, {}
+    try:
+        with open(os.path.expanduser("~/.codex/session_index.jsonl")) as f:
+            for line in f:
+                try:
+                    d = json.loads(line)
+                except Exception:
+                    continue
+                if d.get("id"):
+                    if d.get("thread_name"):
+                        names[d["id"]] = d["thread_name"]
+                    stamps[d["id"]] = max(stamps.get(d["id"], 0), epoch_ms(d.get("updated_at")))
+    except Exception:
+        pass
+    files = []
+    for p in glob.glob(os.path.join(HOME, "*", "*", "*", "rollout-*.jsonl")):
+        m = re.search(r"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$", p)
+        if not m:
+            continue
+        try:
+            mtime = int(os.path.getmtime(p) * 1000)
+        except OSError:
+            continue
+        files.append((max(mtime, stamps.get(m.group(1), 0)), m.group(1), p))
+    files.sort(reverse=True)
+    out = []
+    for last, sid, p in files:
+        meta = meta_of(p) or {}
+        if isinstance(meta.get("source"), dict):
+            continue
+        out.append({"agent": "codex", "session": sid, "name": names.get(sid), "first": None if sid in names else "Untitled task",
+                    "project": meta.get("cwd"), "last_ts": last, "file": p, "model": None, "effort": None})
+        if len(out) >= limit:
+            break
+    return out
+
+
+def codex_names():
+    """Codex's names for its tasks, by id: its database, else its session index."""
+    names = {t["session"]: t["name"] for t in codex_tasks(500) if t["name"]}
+    if names:
+        return names
+    try:
+        with open(os.path.expanduser("~/.codex/session_index.jsonl")) as f:
+            for line in f:
+                try:
+                    d = json.loads(line)
+                except Exception:
+                    continue
+                if d.get("id") and d.get("thread_name"):
+                    names[d["id"]] = d["thread_name"]
+    except Exception:
+        pass
+    return names
+
+
 def discover():
     procs = processes()
     found = []
@@ -201,7 +309,9 @@ def discover():
         found.append({"agent": "claude", "pid": pid, "ancestors": chain, "cwd": d.get("cwd"),
                       "session": sid, "log": max(logs, key=os.path.getmtime) if logs else None,
                       "title": d.get("name"), "status": d.get("status"), "app": app})
-    # Codex: interactive codex processes (on a terminal), the outermost one.
+    # Codex: interactive codex processes (on a terminal), the outermost one,
+    # named as Codex names the task.
+    names = None
     for pid, (ppid, tty, name) in procs.items():
         if not name.startswith("codex") or tty in ("?", "??", "-", ""):
             continue
@@ -210,8 +320,11 @@ def discover():
             continue
         log = locate(pid)
         meta = meta_of(log) if log else None
+        sid = (meta or {}).get("id")
+        if sid and names is None:
+            names = codex_names()
         found.append({"agent": "codex", "pid": pid, "ancestors": chain, "cwd": (meta or {}).get("cwd") or cwd_of(pid),
-                      "session": (meta or {}).get("id"), "log": log, "title": None, "status": None,
+                      "session": sid, "log": log, "title": (names or {}).get(sid), "status": None,
                       "app": app_of(chain, procs)})
     return found
 
@@ -261,6 +374,13 @@ if __name__ == "__main__":
         print(json.dumps({"models": codex_models(sys.argv[2]) if len(sys.argv) > 2 else [], "default": codex_default()}))
     elif mode == "discover":
         print(json.dumps({"sessions": discover()}))
+    elif mode == "codex-tasks":
+        # Running ones carry `live` ({ pid, ancestors }), as encontra's sessions do.
+        running = {s["session"]: {"pid": s["pid"], "ancestors": s["ancestors"]} for s in discover() if s["agent"] == "codex" and s["session"]}
+        tasks = codex_tasks()
+        for t in tasks:
+            t["live"] = running.get(t["session"])
+        print(json.dumps({"sessions": tasks}))
     elif mode == "models":
         for pid in rest:
             path = locate(pid)

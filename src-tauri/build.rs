@@ -19,6 +19,7 @@ const COMMANDS: &[&str] = &[
     "machine_add",
     "machine_login",
     "discover",
+    "codex_tasks",
     "take_over",
     "end_outside",
     "models",
