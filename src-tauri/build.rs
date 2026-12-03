@@ -9,6 +9,7 @@ const COMMANDS: &[&str] = &[
     "keys",
     "interrupt",
     "screen",
+    "asks",
     "locate",
     "subagents",
     "page",

@@ -118,3 +118,22 @@ test("a free-text field that already has something typed is emptied first", () =
   assert.equal(typedIn(empty, 2), "");
   assert.deepEqual(toFreeText(empty, 2), ["down", "down"]);
 });
+
+test("a permission prompt's dashed rules aren't in its text: they part the command from the rest", () => {
+  const screen = fs.readFileSync(new URL("./fixtures/permission-unsure.txt", import.meta.url), "utf8");
+  const q = parsePrompt(screen);
+  assert.doesNotMatch(q.question, /╌/);
+  assert.deepEqual(q.question.split("\n\n"), [
+    "Bash command Loop over specs and print each file/line pair",
+    'cd /tmp/w/out && for spec in a:1,2 b:3; do f=${spec%%:*}; for l in ${${spec#*:}//,/ }; do echo "$f $l"; done; done',
+    "Claude Code can't be sure it read this command the way the shell will, so it can't rule out a dangerous removal. Read the command, and don't go ahead if you can't tell what it does. ⚠ Claude Code will automatically block this request in 2:00, to avoid holding up an unattended session Do you want to proceed?",
+  ]);
+  assert.ok(q.lines.every((l) => !/╌/.test(l)));
+});
+
+test("a Codex approval: the question starts after the conversation's last item, not at the screen's top", () => {
+  const q = parsePrompt(fs.readFileSync(new URL("./fixtures/codex-approval.txt", import.meta.url), "utf8"));
+  assert.equal(q.lines[0], "Would you like to run the following command?");
+  assert.doesNotMatch(q.question, /OpenAI Codex|To get started|Run exactly|Show details/);
+  assert.deepEqual(q.options.map((o) => o.slice(0, 20)), ["Yes, proceed (y)", "Yes, and don't ask a", "No, and tell Codex w"]);
+});

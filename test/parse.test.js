@@ -113,3 +113,22 @@ test("a Codex turn that failed shows its error, without the URL and request id",
   assert.equal(t.entries.length, n);
   assert.equal(codexError(""), "The turn failed");
 });
+
+import { commandOf } from "../src/lib/parse.js";
+test("a tool call keeps its whole command, Claude Code's and Codex's, for permission prompts", () => {
+  const multi = "cd /srv && \\\n  for f in a b; do echo ${f%%:*}; done";
+  const claude = feed([assistant([{ type: "tool_use", id: "tu1", name: "Bash", input: { command: multi, description: "Loop" } }])]);
+  const item = claude.entries[0].items[0];
+  assert.equal(item.command, multi);
+  assert.equal(item.summary, "Loop");
+
+  const codex = new Transcript("codex");
+  const cmd = 'for spec in a:1; do f=${spec%%:*}; echo "$f"; done';
+  codex.feed(line({ type: "response_item", payload: { type: "function_call", name: "exec_command", call_id: "c1", arguments: JSON.stringify({ cmd, justification: "Write files" }) } }), 0);
+  assert.equal(codex.entries[0].items[0].command, cmd);
+
+  assert.equal(commandOf({ command: ["git", "status"] }), "git status");
+  assert.equal(commandOf({ file_path: "/a" }), null);
+  assert.equal(commandOf("not json"), null);
+  assert.equal(commandOf(null), null);
+});

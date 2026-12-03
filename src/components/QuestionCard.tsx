@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { core } from "../lib/core";
 import { parsePrompt, choose, clean, freeTextOption, typedIn, toFreeText } from "../lib/prompt.js";
+import { askOnScreen, describeAsk, promptNotes } from "../lib/asks.js";
 import { Markdown } from "./Markdown";
 
 // The agent is waiting on a menu (a question it asked, a permission): its
@@ -12,7 +13,22 @@ import { Markdown } from "./Markdown";
 // field here: Enter moves the agent's selection to that option (arrow keys
 // only, no Enter there, which would submit it empty), empties what's already
 // typed there, then types the answer and presses Enter once.
-export function QuestionCard({ address, transcript }: { address: string; transcript: any; version?: number }) {
+//
+// A permission prompt of a Claude Code session Sheepy started is shown from
+// the request Claude Code filed for it (lib/asks.js): its command exactly,
+// not read back off the screen. Without one, from the screen as before.
+// A question as the terminal shows it: plain text, never Markdown (a command's
+// `*` and `_` stay), its paragraphs apart, a "$ command" as code.
+function ScreenText({ text }: { text: string }) {
+  return (
+    <div className="ask">
+      {text.split("\n\n").map((p, i) => (/^\$\s/.test(p) ? <pre key={i} className="ask-code">{p.replace(/^\$\s+/, "")}</pre> : <p key={i} className="ask-line">{p}</p>))}
+    </div>
+  );
+}
+
+export function QuestionCard({ address, transcript, machine = null, session = null }:
+  { address: string; transcript: any; version?: number; machine?: string | null; session?: string | null }) {
   const [screen, setScreen] = useState<string | null>(null);
   const [typing, setTyping] = useState<number | null>(null);
   const [answer, setAnswer] = useState("");
@@ -32,6 +48,30 @@ export function QuestionCard({ address, transcript }: { address: string; transcr
 
   const q: any = screen ? parsePrompt(screen) : null;
   const items = (transcript?.entries ?? []).flatMap((e: any) => (e.kind === "tools" ? e.items : []));
+  // The requests filed for this session, read again when the prompt changes;
+  // the hook can file a request a moment after the prompt shows.
+  const [asks, setAsks] = useState<{ tool: string; input: any }[]>([]);
+  const latest = useRef<any>(null);
+  latest.current = q;
+  const promptKey = q ? q.question : "";
+  useEffect(() => {
+    if (!session || !promptKey) return;
+    let alive = true;
+    let tries = 0;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const fetch = () => core.asks(machine, session).then((r) => {
+      if (!alive) return;
+      setAsks(r ?? []);
+      if (!askOnScreen(r, latest.current) && ++tries < 5) timer = setTimeout(fetch, 1000);
+    }).catch(() => {});
+    fetch();
+    return () => { alive = false; clearTimeout(timer); };
+  }, [session, machine, promptKey]);
+  // A command waiting in the log (Codex's exec_command, Claude Code's Bash)
+  // says it exactly too, for sessions the hook doesn't reach.
+  const pending = items.filter((i: any) => i.result == null && i.command).map((i: any) => ({ tool: "Bash", input: { command: i.command } }));
+  const req: any = q ? askOnScreen([...pending, ...asks], q) : null;
+  const said = req ? describeAsk(req) : null;
   const ask = [...items].reverse().find((i: any) => i.name === "AskUserQuestion" && i.result == null && i.questions?.length);
   const norm = (x: string) => (x ?? "").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
   const question = ask ? (ask.questions.find((x: any) => q && norm(q.question).includes(norm(x.question).slice(0, 40))) ?? null) : null;
@@ -70,7 +110,13 @@ export function QuestionCard({ address, transcript }: { address: string; transcr
         )}
       </div>
       {question?.header && <div className="chip">{question.header}</div>}
-      {(question?.question || q?.question) && <Markdown text={question?.question ?? q!.question} />}
+      {said ? (
+        <div className="ask">
+          <div className="ask-title">{said.title}{said.note && <span className="ask-note"> · {said.note}</span>}</div>
+          <pre className="ask-code">{said.code}</pre>
+          {promptNotes(q, req).map((l, i) => <p key={i} className="ask-line">{l}</p>)}
+        </div>
+      ) : question?.question ? <Markdown text={question.question} /> : q?.question ? <ScreenText text={q.question} /> : null}
       {q && (() => { const freeAt = freeTextOption(q.options); return (
         <div className="choices">
           {q.options.map((o: string, n: number) => {

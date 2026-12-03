@@ -63,3 +63,33 @@ describe("find in a conversation", () => {
     await waitFor(() => expect(painted.has("sheepy-find")).toBe(false));
   });
 });
+
+describe("the person's own messages", () => {
+  const COMMAND = 'for spec in a:1,2; do f=${spec%%:*}; for l in ${${spec#*:}//,/ }; do echo "$f"; done; done\n# **not bold**\n_still_ as typed';
+
+  async function open(text: string) {
+    serve();
+    render(<App />);
+    fireEvent.click(await within(document.querySelector("aside.sidebar") as HTMLElement).findByText("Fix checkout"));
+    await waitFor(() => expect(callsOf("follow").length).toBe(1));
+    emit("log", { id: "session:t1", first: true, from: 0, to: 100, lines: [{ at: 0, line: line("user", text) }] });
+    await waitFor(() => expect(document.querySelector(".bubble .plain")).toBeTruthy());
+    return document.querySelector(".bubble .plain") as HTMLElement;
+  }
+
+  it("show exactly as typed: no Markdown, line breaks kept", async () => {
+    const plain = await open(COMMAND);
+    expect(plain.textContent).toBe(COMMAND);
+    expect(document.querySelector(".bubble em, .bubble strong, .bubble h1")).toBeNull();
+  });
+
+  it("mark what's searched for where the window can't highlight it", async () => {
+    delete (globalThis as any).Highlight;
+    delete (globalThis as any).CSS;
+    const plain = await open("Fix the *checkout* timeout");
+    fireEvent.click(screen.getByTitle("Find in this conversation (⌘F)"));
+    fireEvent.change(screen.getByPlaceholderText("Find in this conversation"), { target: { value: "checkout" } });
+    await waitFor(() => expect([...plain.querySelectorAll("mark")].map((m) => m.textContent)).toEqual(["checkout"]));
+    expect(plain.textContent).toBe("Fix the *checkout* timeout");
+  });
+});

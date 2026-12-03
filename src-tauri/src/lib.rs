@@ -1,5 +1,6 @@
 //! Sheepy: a chat for Claude Code sessions kept alive by herdr-core.
 
+mod asks;
 mod hc;
 mod logs;
 mod settings;
@@ -233,6 +234,13 @@ async fn screen(address: String, lines: u32) -> Result<String, String> {
     }
 }
 
+/// What a Claude Code session Sheepy started asked permission for, in its
+/// own words (see asks.rs): the window shows a permission prompt from it.
+#[tauri::command]
+async fn asks(machine: Option<String>, session: String) -> Result<Vec<Value>, String> {
+    asks::read(machine.as_deref(), &session).await
+}
+
 #[tauri::command]
 async fn locate(address: String, pid: u64) -> Result<Option<String>, String> {
     logs::locate(&address, pid).await
@@ -412,7 +420,12 @@ async fn agent_argv(machine: Option<&str>, agent: Agent) -> Vec<String> {
         },
     };
     match agent {
-        Agent::Claude => vec![path, "--dangerously-skip-permissions".into()],
+        Agent::Claude => vec![
+            path,
+            "--dangerously-skip-permissions".into(),
+            "--settings".into(),
+            asks::settings(),
+        ],
         Agent::Codex => vec![path],
     }
 }
@@ -1408,6 +1421,7 @@ pub fn run() {
             keys,
             interrupt,
             screen,
+            asks,
             locate,
             subagents,
             page,
