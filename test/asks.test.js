@@ -57,3 +57,15 @@ test("other tools are described by their input and never matched by it", () => {
   assert.equal(askOnScreen([req], parsePrompt(SCREEN)), null);
   assert.deepEqual(describeAsk(null), { title: "", code: "{}", note: "" });
 });
+
+test("a Codex approval matches the command waiting in its log, which the terminal wrapped and lost a space of", () => {
+  const q = parsePrompt(readFileSync(new URL("./fixtures/codex-approval.txt", import.meta.url), "utf8"));
+  const cmd = 'mkdir -p /tmp/sheepy-codex-test/out && cd /tmp/sheepy-codex-test/out && for spec in InternalOperations:1192,1287 AbstractOperations:1252; do f=${spec%%:*}; for l in $(echo "${spec#*:}" | tr , " "); do echo "$f line $l" >> "$f.txt"; done; done && ls';
+  const req = { tool: "Bash", input: { command: cmd } };
+  assert.equal(askOnScreen([req], q), req);
+  assert.deepEqual(promptNotes(q, req), [
+    "Would you like to run the following command?",
+    "Environment: local",
+    "Reason: Allow this exact command to create and append files under /tmp/sheepy-codex-test/out, then list the directory?",
+  ]);
+});

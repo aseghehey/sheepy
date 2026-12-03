@@ -540,3 +540,7 @@ kbd { display: inline-block; min-width: 18px; padding: 0 4px; margin-right: 2px;
 .ask-note { font-weight: 400; color: var(--muted); }
 .ask-code { background: var(--code-bg); border-radius: 10px; padding: 10px 12px; margin: 0 0 8px; max-height: 260px; overflow: auto; white-space: pre-wrap; word-break: break-word; font: 12.5px/1.5 ui-monospace, "SF Mono", Menlo, monospace; }
 .ask-line { margin: 4px 0; }
+
+/* The person's own messages, exactly as typed. */
+.bubble .plain { white-space: pre-wrap; overflow-wrap: anywhere; }
+.bubble .plain mark { background: color-mix(in srgb, var(--mine-fg) 30%, transparent); color: inherit; border-radius: 3px; }

@@ -5,6 +5,9 @@ const MARKER = /^(\s*)([❯›>])\s+/;
 const NUMBER = /^\s*\d+[.)]\s+/;
 const HINT = /(Enter to (confirm|select)|Esc to (cancel|exit)|↑\/↓|to navigate)/i;
 const RULE = /^\s*[─━—\-▔▁═]{8,}\s*$/;
+// The dashed rules Claude Code draws around a command inside a prompt: not
+// where the question starts (RULE), just drawing, left out of its text.
+const DASHED = /^\s*[╌╍┄┅┈┉─━—\-▔▁═]{8,}\s*$/;
 
 // A menu waiting at the bottom of the screen: its hint line ("Enter to confirm ·
 // Esc to cancel") is among the last lines. "form" when ←/→ change its values,
@@ -82,8 +85,19 @@ export function parsePrompt(screen) {
   // without a progress row (kept as `steps`).
   let top = first;
   while (top > 0 && !RULE.test(lines[top - 1])) top--;
+  // Without a rule above it (Codex draws none), the question starts after the
+  // last item of the conversation on the screen (• or ⏺), not at its top.
+  if (top === 0 || !RULE.test(lines[top - 1])) {
+    const item = lines.slice(0, first).findLastIndex((l) => /^\s*[•⏺]\s/.test(l));
+    if (item >= 0) {
+      // The item goes on to the next blank line ("+ Show details").
+      top = item + 1;
+      while (top < first && lines[top].trim()) top++;
+    }
+  }
   let steps = null;
-  const above = lines.slice(top, first).filter((l) => {
+  // A dashed rule becomes a paragraph break: the command it frames stays apart.
+  const above = lines.slice(top, first).map((l) => (DASHED.test(l) ? "" : l)).filter((l) => {
     const st = stepsOf(l);
     if (st) { steps = st; return false; }
     return true;

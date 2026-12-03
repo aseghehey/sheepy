@@ -32,6 +32,16 @@ function fromDataUrl(url) {
 }
 
 // A one-line description of a tool call's input.
+/** The shell command a tool call runs, in full: Claude Code's `command`, Codex's `cmd`. */
+export function commandOf(input) {
+  let v = input;
+  if (typeof v === "string") { try { v = JSON.parse(v); } catch { return null; } }
+  const c = v?.command ?? v?.cmd;
+  if (typeof c === "string" && c) return c;
+  if (Array.isArray(c) && c.length && c.every((x) => typeof x === "string")) return c.join(" ");
+  return null;
+}
+
 export function summarize(input) {
   let v = input;
   if (typeof v === "string") { try { v = JSON.parse(v); } catch { return v.split("\n")[0]; } }
@@ -159,6 +169,10 @@ export class Transcript {
     // with descriptions), so the chat can show it properly rather than as the
     // terminal draws it.
     if (name === "AskUserQuestion" && Array.isArray(input?.questions)) item.questions = input.questions;
+    // A command in full (the summary is its first line): a permission prompt
+    // about it shows it from here, exactly (lib/asks.js).
+    const command = commandOf(input);
+    if (command) item.command = command;
     group.items.push(item);
     if (id) this.tools.set(id, item);
   }

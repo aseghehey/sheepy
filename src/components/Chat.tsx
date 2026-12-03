@@ -14,7 +14,7 @@ import { Confirm, type ConfirmRequest } from "./Confirm";
 import { viewStyle } from "../lib/view.js";
 import { QuoteLayer, AnnotationTray, useAnnotations } from "./Annotations";
 import { findEntries, queryWords, step } from "../lib/findin.js";
-import { markWords } from "../lib/find.js";
+import { markWords, matchRanges } from "../lib/find.js";
 import { queuedView, stillPending } from "../lib/queue.js";
 
 type Entry = any;
@@ -105,6 +105,24 @@ function ToolGroup({ items, subagents, onOpenSubagent }: { items: any[]; subagen
   );
 }
 
+/**
+ * What the person wrote, exactly as typed: no Markdown, so `*`, `_` and `#`
+ * in a pasted command stay as they are. `words` are marked where the window
+ * can't highlight a search itself.
+ */
+function PlainText({ text, words }: { text: string; words?: string[] }) {
+  const ranges = (words?.length ? matchRanges(text, words) : []) as [number, number][];
+  const parts: React.ReactNode[] = [];
+  let at = 0;
+  ranges.forEach(([a, b], i) => {
+    if (a > at) parts.push(text.slice(at, a));
+    parts.push(<mark key={i}>{text.slice(a, b)}</mark>);
+    at = b;
+  });
+  parts.push(text.slice(at));
+  return <div className="plain">{parts}</div>;
+}
+
 /** Copies a whole message (its text as written, Markdown included). */
 function CopyMessage({ text, side }: { text: string; side: "mine" | "theirs" }) {
   const [copied, setCopied] = useState(false);
@@ -125,7 +143,7 @@ function EntryView({ e, subagents, onOpenSubagent, words }: { e: Entry; subagent
       return (
         <div className="msg-row mine">
           <div className={`bubble ${e.command ? "command" : ""}`}>
-            {e.text && (e.command ? <code>{e.text}</code> : <Markdown text={mark(e.text)} />)}
+            {e.text && (e.command ? <code>{e.text}</code> : <PlainText text={e.text} words={words} />)}
             {(e.images ?? []).map((im: any, i: number) => <img key={i} className="msg-img" src={`data:image/${im.ext ?? "png"};base64,${im.data}`} />)}
           </div>
           {e.text && <CopyMessage text={e.text} side="mine" />}
@@ -461,7 +479,7 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, view, setView, m
                   <div key={m.id} className="entry">
                     <div className="msg-row mine">
                       <div className={`bubble queued ${m.state}`}>
-                        <Markdown text={m.text} />
+                        <PlainText text={m.text} />
                         <div className="queued-tag">
                           {m.state === "queued" ? <>◷ Queued · sends when {agentName} is ready</> : <>Sending…</>}
                         </div>
