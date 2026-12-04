@@ -1,0 +1,69 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { helperOf, withHelperStates, helperMachines, readEvents, NO_EVENTS, answerFor } from "../src/lib/helper.js";
+
+const term = (address, labels = {}, extra = {}) => ({ address, state: "live", labels, foreground: { name: "Python" }, agent: null, status: null, title: "", ...extra });
+
+test("a helper's terminal is known by its labels; others aren't", () => {
+  assert.deepEqual(helperOf(term("t1", { "sheepy.helper": "6b133875abcd", "sheepy.agent": "codex" })), { key: "6b133875abcd", agent: "codex" });
+  assert.deepEqual(helperOf(term("t1", { "sheepy.helper": "6b133875abcd" })), { key: "6b133875abcd", agent: "claude" });
+  assert.equal(helperOf(term("t1", { "sheepy.helper": "../etc" })), null);
+  assert.equal(helperOf(term("t1")), null);
+  assert.equal(helperOf(null), null);
+});
+
+test("a helper's state becomes its terminal's status, title and details", () => {
+  const ts = [
+    term("devdesk/t2", { "sheepy.helper": "aaaa1111", "sheepy.agent": "claude", "sheepy.title": "Fix checkout" }),
+    term("t3", { "sheepy.helper": "bbbb2222", "sheepy.agent": "codex" }),
+    term("t4", {}, { agent: "claude", title: "plain" }),
+  ];
+  const got = withHelperStates(ts, {
+    devdesk: [{ key: "aaaa1111", state: "waiting", session: "s1", log: "/l/s1.jsonl", model: "opus" }],
+    "": [{ key: "bbbb2222", state: "working", title: "Run tests" }],
+  });
+  assert.deepEqual(got[0].status, { app: "claude", state: "blocked" });
+  assert.equal(got[0].title, "Fix checkout");
+  assert.equal(got[0].agent, "claude");
+  assert.deepEqual(got[0].helper, { key: "aaaa1111", agent: "claude", session: "s1", log: "/l/s1.jsonl", model: "opus", effort: null, state: "waiting" });
+  assert.equal(got[1].status.state, "working");
+  assert.equal(got[1].title, "Run tests");
+  assert.equal(got[2], ts[2], "other terminals as they were");
+  assert.equal(withHelperStates([ts[1]], {})[0].status.state, "idle", "no state yet: idle");
+  assert.deepEqual(helperMachines(ts), ["devdesk", ""]);
+});
+
+test("events: questions waiting until answered, commands, the queue, the latest error, the session", () => {
+  let s = readEvents(NO_EVENTS, [
+    { t: "ready", session: null },
+    { t: "commands", commands: [{ name: "model", help: "Set the model", argumentHint: "" }, { name: "" }] },
+    { t: "session", session: "s1", log: "/l/s1.jsonl" },
+    { t: "ask", id: "r1", tool: "Bash", input: { command: "rm -f x" }, suggestions: [{ type: "addRules" }] },
+    { t: "ask", id: "r2", tool: "AskUserQuestion", input: { questions: [] } },
+    { t: "error", text: "rate limited" },
+  ]);
+  assert.deepEqual(s.asks.map((a) => a.id), ["r1", "r2"]);
+  assert.deepEqual(s.commands, [{ name: "model", help: "Set the model", args: undefined }]);
+  assert.equal(s.session, "s1");
+  assert.equal(s.log, "/l/s1.jsonl");
+  assert.equal(s.error, "rate limited");
+  s = readEvents(s, [{ t: "asked", id: "r1" }, { t: "ask", id: "r2", tool: "AskUserQuestion" }, { t: "status", state: "working" }, { t: "queue", texts: ["next"] }]);
+  assert.deepEqual(s.asks.map((a) => a.id), ["r2"], "answered ones go, a repeat isn't added");
+  assert.equal(s.error, null, "working again clears the error");
+  assert.deepEqual(s.queue, ["next"]);
+  assert.deepEqual(readEvents(s, [{ t: "exit", code: 0 }]).asks, []);
+  assert.deepEqual(readEvents(NO_EVENTS, [null, "x", { t: "nope" }]), NO_EVENTS);
+});
+
+test("answers as the helper passes them on: Claude Code's and Codex's", () => {
+  const bash = { id: "r1", tool: "Bash", kind: null, input: { command: "ls" }, suggestions: [{ type: "addRules", rules: [] }] };
+  assert.deepEqual(answerFor(bash, "allow"), { id: "r1", behavior: "allow" });
+  assert.deepEqual(answerFor(bash, "always"), { id: "r1", behavior: "allow", updatedPermissions: bash.suggestions });
+  assert.deepEqual(answerFor(bash, "deny"), { id: "r1", behavior: "deny" });
+  const q = { id: "r2", tool: "AskUserQuestion", kind: null, input: { questions: [{ question: "Which?" }] }, suggestions: [] };
+  assert.deepEqual(answerFor(q, "allow", { "Which?": "S" }), { id: "r2", behavior: "allow", updatedInput: { questions: [{ question: "Which?" }], answers: { "Which?": "S" } } });
+  const codex = { id: 7, tool: "Bash", kind: "item/commandExecution/requestApproval", input: {}, suggestions: [] };
+  assert.deepEqual(answerFor(codex, "allow"), { id: 7, behavior: "allow", decision: "accept" });
+  assert.deepEqual(answerFor(codex, "always"), { id: 7, behavior: "allow", decision: "acceptForSession" });
+  assert.deepEqual(answerFor(codex, "deny"), { id: 7, behavior: "deny", decision: "decline" });
+});

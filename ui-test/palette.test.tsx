@@ -81,8 +81,20 @@ describe("the new session palette", () => {
     key(input, "Enter");
     await waitFor(() => expect(onStarted).toHaveBeenCalledWith("devdesk/t9", "shop"));
     expect(onDone).toHaveBeenCalled();
-    expect(callsOf("new_session")[0]).toEqual({ machine: "devdesk", folder: "~/code/shop", group: null, model: "opus[1m]", effort: "xhigh", create: false, agent: "claude" });
+    expect(callsOf("new_session")[0]).toEqual({ machine: "devdesk", folder: "~/code/shop", group: null, model: "opus[1m]", effort: "xhigh", create: false, agent: "claude", structured: true });
     expect(localStorage.getItem("new.folder:devdesk")).toBe("~/code/shop");
+  });
+
+  it("runs the agent in Sheepy's chat unless a terminal is chosen, and remembers which", async () => {
+    serveFolders();
+    handlers.new_session = () => "devdesk/t9";
+    const { input } = open();
+    fireEvent.change(screen.getByLabelText("Runs in"), { target: { value: "terminal" } });
+    type(input, "~/code/shop/");
+    await screen.findByText("Start in ~/code/shop");
+    key(input, "Enter");
+    await waitFor(() => expect(callsOf("new_session")[0].structured).toBe(false));
+    expect(localStorage.getItem("new.runs")).toBe("terminal");
   });
 
   it("creates a missing folder when that's what Enter offers", async () => {

@@ -393,8 +393,12 @@ pub fn unfollow(follows: &Follows, id: &str) {
 async fn plain_tail(emit: &impl Fn(Value), id: &str, on: Option<&str>, file: &str) {
     const START: u64 = 4 * 1024 * 1024;
     let size = |out: &hc::Out| out.stdout.trim().parse::<u64>().unwrap_or(0);
-    let Ok(out) = hc::sh(on, r#"wc -c < "$1""#, &[file], 30).await else {
-        return;
+    // A file that isn't there yet (a session's helper starting) is waited for.
+    let out = loop {
+        match hc::sh(on, r#"wc -c < "$1""#, &[file], 30).await {
+            Ok(out) if out.ok() => break out,
+            Ok(_) | Err(_) => tokio::time::sleep(std::time::Duration::from_secs(2)).await,
+        }
     };
     let mut offset = size(&out).saturating_sub(START);
     let mut first = true;
