@@ -4,13 +4,19 @@ import { ErrorBoundary } from "./components/ErrorBoundary";
 import App from "./App";
 import "./styles.css";
 import { parseView } from "./lib/view.js";
+import { themeCss } from "./lib/themes.js";
 import { error as logError } from "@tauri-apps/plugin-log";
 
 // The window's own errors go to the log file too (Show logs in ⌘K).
 window.addEventListener("error", (e) => { logError(`window: ${e.message} at ${e.filename}:${e.lineno}`).catch(() => {}); });
 window.addEventListener("unhandledrejection", (e) => { logError(`window: unhandled ${String(e.reason?.stack ?? e.reason)}`).catch(() => {}); });
 
-// Light, dark, or as the Mac is set: before the first frame, so it doesn't flash.
+// Light, dark, or as the Mac is set, or a colour theme: before the first
+// frame, so it doesn't flash. The themes' colours come from lib/themes.js.
+const themes = document.createElement("style");
+themes.id = "sheepy-themes";
+themes.textContent = themeCss();
+document.head.appendChild(themes);
 document.documentElement.dataset.theme = parseView(localStorage.getItem("view")).theme;
 
 // Development only: draw the window to a PNG when Sheepy's Rust side asks

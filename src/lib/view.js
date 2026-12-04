@@ -1,3 +1,4 @@
+import { PALETTES } from "./themes.js";
 // How the conversation is drawn: font, column width, zoom. Kept in
 // localStorage; anything stored that isn't a known choice falls back to the
 // default. Tested in test/view.test.js.
@@ -19,9 +20,10 @@ export const WIDTHS = [
 export const ZOOMS = [0.8, 0.9, 1, 1.1, 1.25, 1.5, 1.75];
 
 export const THEMES = [
-  { id: "system", label: "System" },
-  { id: "light", label: "Light" },
-  { id: "dark", label: "Dark" },
+  { id: "system", label: "System", family: "Sheepy" },
+  { id: "light", label: "Light", family: "Sheepy" },
+  { id: "dark", label: "Dark", family: "Sheepy" },
+  ...PALETTES.map((p) => ({ id: p.id, label: p.family === p.label || p.label.startsWith(p.family) ? p.label : `${p.family} ${p.label}`, family: p.family })),
 ];
 
 export const DEFAULT_VIEW = { font: "system", width: "medium", zoom: 1, theme: "system", sidebar: true, sidebarWidth: 280, groupBy: "folder" };
