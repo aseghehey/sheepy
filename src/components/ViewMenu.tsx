@@ -58,17 +58,10 @@ export function ViewMenu({ view, setView }: { view: View; setView: (c: Partial<V
             ))}
           </div>
           <div className="pop-heading">Appearance</div>
-          <div className="seg">
-            {THEMES.filter((t) => t.family === "Sheepy").map((t) => (
-              <button key={t.id} className={view.theme === t.id ? "on" : ""} onClick={() => setView({ theme: t.id })}>{t.label}</button>
-            ))}
-          </div>
           <span className="select pop-select">
-            <select aria-label="Theme" value={THEMES.some((t) => t.id === view.theme && t.family !== "Sheepy") ? view.theme : ""}
-              onChange={(e) => setView({ theme: e.target.value || "system" })}>
-              <option value="">Sheepy's own</option>
-              {[...new Set(THEMES.filter((t) => t.family !== "Sheepy").map((t) => t.family))].map((family) => (
-                <optgroup key={family} label={family}>
+            <select aria-label="Theme" value={view.theme} onChange={(e) => setView({ theme: e.target.value })}>
+              {[...new Set(THEMES.map((t) => t.family))].map((family) => (
+                <optgroup key={family} label={family === "Sheepy" ? "Sheepy" : family}>
                   {THEMES.filter((t) => t.family === family).map((t) => <option key={t.id} value={t.id}>{t.label}</option>)}
                 </optgroup>
               ))}

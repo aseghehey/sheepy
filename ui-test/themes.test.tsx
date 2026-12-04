@@ -10,17 +10,19 @@ function Harness() {
 }
 
 describe("colour themes", () => {
-  it("are offered by family beside Sheepy's own, and applied to the window", async () => {
+  it("are all in one dropdown, Sheepy's own first, by family, and applied to the window", async () => {
     render(<Harness />);
     fireEvent.click(screen.getByTitle("Font, width, appearance, sidebar and zoom"));
     const pick = screen.getByLabelText("Theme") as HTMLSelectElement;
-    expect([...pick.querySelectorAll("optgroup")].map((g) => g.label)).toEqual(["Catppuccin", "Nord", "Gruvbox", "Solarized", "Tokyo Night", "Rosé Pine", "Dracula"]);
+    expect([...pick.querySelectorAll("optgroup")].map((g) => g.label)).toEqual(["Sheepy", "Catppuccin", "Nord", "Gruvbox", "Solarized", "Tokyo Night", "Rosé Pine", "Dracula"]);
+    expect([...pick.querySelectorAll('optgroup[label="Sheepy"] option')].map((o) => o.textContent)).toEqual(["System", "Light", "Dark"]);
+    expect(pick.value).toBe("system");
     fireEvent.change(pick, { target: { value: "mocha" } });
     await waitFor(() => expect(document.documentElement.dataset.theme).toBe("mocha"));
     expect(pick.value).toBe("mocha");
-    fireEvent.click(screen.getByText("Dark"));
+    fireEvent.change(pick, { target: { value: "dark" } });
     await waitFor(() => expect(document.documentElement.dataset.theme).toBe("dark"));
-    expect(pick.value).toBe("");
+    expect(pick.value).toBe("dark");
     expect(JSON.parse(localStorage.getItem("view") ?? "{}").theme).toBe("dark");
   });
 
