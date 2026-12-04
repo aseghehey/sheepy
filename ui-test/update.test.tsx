@@ -25,6 +25,25 @@ describe("updates", () => {
     expect(callsOf("update_install").length).toBe(1);
   });
 
+  it("shows what's new in the release before updating, and nothing to show without notes", async () => {
+    base();
+    handlers.update_check = () => ({ current: "0.2.2", latest: "v0.2.3", newer: true, notes: "## What's new\n\n- Slash commands work.\n- Themes." });
+    render(<App />);
+    fireEvent.click(await screen.findByText("What's new"));
+    expect(screen.getByText("Slash commands work.")).toBeTruthy();
+    expect(screen.getByText("Themes.")).toBeTruthy();
+    fireEvent.click(screen.getByText("Hide what's new"));
+    expect(screen.queryByText("Themes.")).toBeNull();
+  });
+
+  it("offers no notes when the release has none", async () => {
+    base();
+    handlers.update_check = () => ({ current: "0.2.2", latest: "v0.2.3", newer: true, notes: null });
+    render(<App />);
+    expect(await screen.findByText("Sheepy 0.2.3 is available.")).toBeTruthy();
+    expect(screen.queryByText("What's new")).toBeNull();
+  });
+
   it("says why an update failed, and can try again", async () => {
     base();
     handlers.update_check = () => ({ current: "0.1.0", latest: "v0.2.0", newer: true });

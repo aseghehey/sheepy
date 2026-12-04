@@ -288,8 +288,8 @@ pub fn newer(latest: &str, current: &str) -> bool {
     }
 }
 
-/// The latest release's tag, from GitHub (no account needed).
-pub async fn latest_release() -> Result<String, String> {
+/// The latest release's tag and its notes, from GitHub (no account needed).
+pub async fn latest_release() -> Result<(String, Option<String>), String> {
     let run = tokio::process::Command::new("curl")
         .args([
             "-fsSL",
@@ -310,10 +310,18 @@ pub async fn latest_release() -> Result<String, String> {
     }
     let v: Value = serde_json::from_slice(&out.stdout)
         .map_err(|_| "GitHub answered something unexpected".to_string())?;
-    v.get("tag_name")
+    let tag = v
+        .get("tag_name")
         .and_then(Value::as_str)
         .map(String::from)
-        .ok_or("no release yet".into())
+        .ok_or("no release yet".to_string())?;
+    let notes = v
+        .get("body")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|b| !b.is_empty())
+        .map(String::from);
+    Ok((tag, notes))
 }
 
 /// The folder the running Sheepy.app is in, when it's an installed app

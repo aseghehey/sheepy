@@ -57,7 +57,7 @@ export const core = {
     invoke<{ path: string; text: string; exists: boolean }>("agent_settings_read", { machine, agent }),
   agentSettingsWrite: (machine: string | null, agent: "claude" | "codex", text: string) =>
     invoke<string>("agent_settings_write", { machine, agent, text }),
-  updateCheck: () => invoke<{ current: string; latest: string | null; newer: boolean }>("update_check"),
+  updateCheck: () => invoke<{ current: string; latest: string | null; newer: boolean; notes?: string | null }>("update_check"),
   updateInstall: () => invoke<void>("update_install"),
   prewarm: (machine: string | null) => invoke<string[]>("prewarm", { machine }),
   ensureEncontra: (machine: string | null) => invoke<string | null>("ensure_encontra", { machine }),

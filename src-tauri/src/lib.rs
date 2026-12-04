@@ -748,9 +748,9 @@ async fn update_check(app: AppHandle) -> Result<Value, String> {
     if cfg!(debug_assertions) {
         return Ok(serde_json::json!({ "current": current, "latest": null, "newer": false }));
     }
-    let latest = setup::latest_release().await?;
+    let (latest, notes) = setup::latest_release().await?;
     let newer = setup::newer(&latest, &current);
-    Ok(serde_json::json!({ "current": current, "latest": latest, "newer": newer }))
+    Ok(serde_json::json!({ "current": current, "latest": latest, "newer": newer, "notes": notes }))
 }
 
 /// Installs the latest release over this Sheepy, then restarts into it.
