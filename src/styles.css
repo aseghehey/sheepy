@@ -562,3 +562,6 @@ kbd { display: inline-block; min-width: 18px; padding: 0 4px; margin-right: 2px;
 .window-head .add, .host-head .add { display: inline-flex; align-items: center; justify-content: center; flex: none; }
 .row-x { align-items: center; justify-content: center; }
 .row:hover .row-x { display: inline-flex; }
+
+/* The person's own messages keep their line breaks (Markdown would join them). */
+.md.typed p, .md.typed li { white-space: pre-wrap; overflow-wrap: anywhere; }

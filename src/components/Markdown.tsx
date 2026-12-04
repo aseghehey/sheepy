@@ -38,13 +38,25 @@ function CodeBlock({ children }: { children?: ReactNode }) {
   );
 }
 
+// What the person typed, shown as they typed it: lists, code, links, quotes
+// and tables are drawn, but nothing that would change their characters. No
+// emphasis (a command's `*` and `_` stay), no headings from `#`, no
+// backslash escapes or entities, no indented code, no images or rules.
+const AS_TYPED = ["attention", "headingAtx", "setextUnderline", "codeIndented", "htmlFlow", "htmlText", "thematicBreak",
+  "characterEscape", "characterReference", "hardBreakEscape", "definition", "labelStartImage", "strikethrough"];
+function asTyped(this: any) {
+  const data = this.data();
+  (data.micromarkExtensions ??= []).push({ disable: { null: AS_TYPED } });
+}
+
 // A message's Markdown. No raw HTML (react-markdown leaves it out), so what an
 // agent or a tool printed can't run anything here; links open in the browser.
-export const Markdown = memo(function Markdown({ text }: { text: string }) {
+// `typed`: the person's own message (asTyped), its line breaks kept.
+export const Markdown = memo(function Markdown({ text, typed = false }: { text: string; typed?: boolean }) {
   return (
-    <div className="md">
+    <div className={typed ? "md typed" : "md"}>
       <ReactMarkdown
-        remarkPlugins={[remarkGfm]}
+        remarkPlugins={typed ? [[remarkGfm, { singleTilde: false }], asTyped] : [remarkGfm]}
         rehypePlugins={[[rehypeHighlight, { detect: false, ignoreMissing: true }]]}
         components={{
           pre: ({ children }) => <CodeBlock>{children}</CodeBlock>,
