@@ -1,0 +1,49 @@
+▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔
+  Settings  Status   Config   Usage   Stats
+
+  ╭──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+  │ ⌕ Search settings…                                                                                                                                                                               │
+  ╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+  ❯ Auto-compact                                on
+    Idle compaction                             on
+    Continue automatically at usage limit       on
+    Switch models when a message is flagged     Switch automatically ›
+    Show tips                                   on
+    Reduce motion                               off
+    Thinking mode                               on
+    Thinking can't be turned off for Opus
+    Session recap                               on
+    Rewind code (checkpoints)                   on
+    Dynamic workflows                           on
+    Ultracode keyword trigger                   on
+    Dynamic workflow size                       medium (default)
+    Verbose output                              off
+    Terminal progress bar                       on
+    Show turn duration                          on
+    Time format                                 auto ›
+    Default permission mode                     Auto
+    Worktree base ref                           fresh
+    Use auto mode during plan                   on
+    Respect .gitignore in file picker           on
+    Skip the /copy picker                       off
+    Copy on select                              on
+    Auto-scroll                                 on
+    Open agents view by default                 off
+    ← opens agents                              on
+    Auto-update channel                         disabled (set by env: DISABLE_AUTOUPDATER) ›
+    Theme                                       Dark mode ›
+    Local notifications                         Auto
+    Output style                                Concise ›
+    Language                                    Default (English) ›
+    Editor mode                                 normal
+    Question auto-continue timeout              never
+    Show last response in external editor       off
+    Show PR status footer                       on
+    Model                                       claude-opus-5-5[1m] ›
+    Auto-connect to IDE (external terminal)     off
+    Claude in Chrome enabled by default         off
+    Dialog expiry                               default
+    Messages from your other sessions           default ›
+    Project instructions · cc-plugin-agents-md  claude-md-or-agents-md ›
+
+  ↓ to navigate · ↑ to switch tabs · Esc to go back

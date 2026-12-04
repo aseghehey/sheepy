@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { core } from "../lib/core";
-import { parsePrompt, choose, clean, freeTextOption, typedIn, toFreeText, menuAtBottom, menuHint, hintKeys, menuPanel } from "../lib/prompt.js";
+import { parsePrompt, choose, clean, freeTextOption, typedIn, toFreeText, menuAtBottom, menuHint, hintKeys, menuPanel, settingsRows, settingsKeys } from "../lib/prompt.js";
 import { askOnScreen, describeAsk, promptNotes } from "../lib/asks.js";
 import { Markdown } from "./Markdown";
 
@@ -107,6 +107,7 @@ export function QuestionCard({ address, transcript, machine = null, session = nu
   const ask = [...items].reverse().find((i: any) => i.name === "AskUserQuestion" && i.result == null && i.questions?.length);
   const norm = (x: string) => (x ?? "").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
   const question = ask ? (ask.questions.find((x: any) => q && norm(q.question).includes(norm(x.question).slice(0, 40))) ?? null) : null;
+  const settings: { name: string; value: string; more: boolean; note: boolean }[] | null = q && !question ? settingsRows(q.options) : null;
 
   const keys = async (k: string[]) => {
     setError(null);
@@ -150,7 +151,26 @@ export function QuestionCard({ address, transcript, machine = null, session = nu
         </div>
       ) : question?.question ? <Markdown text={question.question} /> : q?.question ? <ScreenText text={q.question} /> : null}
       {panel && <pre className="menu-panel">{panel}</pre>}
-      {q && (() => { const freeAt = freeTextOption(q.options); return (
+      {q && settings && !watch && (
+        // The agent waits on something (a permission, a question) and a
+        // settings panel was opened over it: what it waits on is under it.
+        <div className="banner">Claude Code's settings are open on top of what the agent is waiting for. Close them (Esc) to see it and answer.</div>
+      )}
+      {q && settings && (
+        // A settings list (/config): each setting and its value; a click goes
+        // to it and presses Enter (toggles it, or opens its own list). In a
+        // menu with actions of its own (/model's "s"), it only goes to it.
+        <div className="settings-menu" role="list">
+          {settings.map((r, n) => (
+            <button key={n} role="listitem" className={`setting ${n === q.selected ? "on" : ""} ${r.note ? "note" : ""}`} disabled={busy || r.note}
+              onClick={() => { const k = settingsKeys(settings, q.selected, n); if (k) keys(pickOnly ? k.slice(0, -1) : k); }}>
+              <span className="setting-name">{r.name}</span>
+              {!r.note && <span className="setting-value">{r.value}{r.more ? " ›" : ""}</span>}
+            </button>
+          ))}
+        </div>
+      )}
+      {q && !settings && (() => { const freeAt = freeTextOption(q.options); return (
         <div className="choices">
           {q.options.map((o: string, n: number) => {
             const opt = question?.options?.[n];

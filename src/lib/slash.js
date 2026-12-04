@@ -59,3 +59,22 @@ export function slashMatches(agent, text) {
 
 /** A slash command: what's sent opens the agent's own menu or runs its command, not a message. */
 export const isSlash = (text) => /^\/[\w:-]+(\s|$)/.test(String(text ?? "").trim());
+
+/**
+ * Why a slash command can't be sent as typed, or null. The agents complete
+ * a name on Enter: "/con" runs /config, a lone "/" whatever their list has
+ * first. So "/" and the start of one of their commands aren't sent; a whole
+ * name, or one they don't list here (a skill, a custom command), is.
+ * @param {"claude" | "codex"} agent
+ * @param {string} text
+ */
+export function unfinishedSlash(agent, text) {
+  const m = /^\/([\w:-]*)(\s|$)/.exec(String(text ?? "").trim());
+  if (!m) return null;
+  const name = m[1].toLowerCase();
+  const all = SLASH[agent] ?? SLASH.claude;
+  if (all.some((c) => c.name === name)) return null;
+  if (name && !all.some((c) => c.name.startsWith(name))) return null;
+  return name ? `“/${name}” isn't a whole command: the agent would run whichever one it completes it to. Pick one below, or type its full name.`
+    : "Type a command's name after the /, or pick one below.";
+}

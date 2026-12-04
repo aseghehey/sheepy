@@ -168,3 +168,19 @@ test("a long list's scroll marks aren't choices, and Codex's menus start below i
   assert.equal(parsePrompt(fixture("codex-model")).question, "Select Model and Effort");
   assert.equal(parsePrompt(fixture("codex-permissions")).options.length, 4);
 });
+
+import { settingsRows, settingsKeys } from "../src/lib/prompt.js";
+test("a settings list (/config) is read as settings and their values; its notes can't be picked", () => {
+  const q = parsePrompt(fixture("claude-config"));
+  assert.equal(q.question, "Settings  Status   Config   Usage   Stats\n\n⌕ Search settings…");
+  assert.ok(q.lines.every((l) => !/[╭╰]/.test(l)), "no box edges");
+  const rows = settingsRows(q.options);
+  assert.deepEqual(rows[0], { name: "Auto-compact", value: "on", more: false, note: false });
+  assert.deepEqual(rows[3], { name: "Switch models when a message is flagged", value: "Switch automatically", more: true, note: false });
+  assert.deepEqual(rows[7], { name: "Thinking can't be turned off for Opus", value: "", more: false, note: true });
+  // To "Session recap" (row 8) from the first: seven steps, the note skipped.
+  assert.deepEqual(settingsKeys(rows, 0, 8), [...Array(7).fill("down"), "enter"]);
+  assert.equal(settingsKeys(rows, 0, 7), null, "a note isn't picked");
+  assert.equal(settingsRows(parsePrompt(fixture("codex-permissions")).options), null, "a few choices aren't settings");
+  assert.equal(settingsRows(["Yes", "No", "Maybe", "Later", "Never", "Always"]), null);
+});

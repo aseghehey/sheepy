@@ -3,7 +3,7 @@ import { core } from "../lib/core";
 import { annotationMessage } from "../lib/anno.js";
 import { parsePrompt, freeTextOption, toFreeText } from "../lib/prompt.js";
 import type { Anno } from "./Annotations";
-import { slashMatches } from "../lib/slash.js";
+import { slashMatches, unfinishedSlash } from "../lib/slash.js";
 import { continueList, indentList, toggleMark, pasteLink, applyEdit } from "../lib/editing.js";
 
 // The message box: Enter sends, Shift+Enter starts a new line, Escape (or
@@ -80,6 +80,9 @@ export function Composer({ agent = "claude", agentName = "Claude", address, work
     // Queued annotations go with it: each quote and its comment, then what's typed.
     const message = typed ?? (annos.length ? annotationMessage(annos, text) : text.trim());
     if (!message || sending) return;
+    // Never half a command: the agent would complete it to one of its own.
+    const unfinished = annos.length ? null : unfinishedSlash(agent, message);
+    if (unfinished) { setError(unfinished); setHidden(false); return; }
     setSending(true);
     setError(null);
     try {
