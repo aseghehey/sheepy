@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { core } from "../lib/core";
-import { parsePrompt, choose, clean, freeTextOption, typedIn, toFreeText } from "../lib/prompt.js";
+import { parsePrompt, choose, clean, freeTextOption, typedIn, toFreeText, menuAtBottom, menuHint, hintKeys, menuPanel } from "../lib/prompt.js";
 import { askOnScreen, describeAsk, promptNotes } from "../lib/asks.js";
 import { Markdown } from "./Markdown";
 
@@ -17,6 +17,12 @@ import { Markdown } from "./Markdown";
 // A permission prompt of a Claude Code session Sheepy started is shown from
 // the request Claude Code filed for it (lib/asks.js): its command exactly,
 // not read back off the screen. Without one, from the screen as before.
+//
+// `watch`: a menu the person opened with a slash command (/model, /effort,
+// /status), which the agent doesn't report as waiting: shown while it's on
+// the screen, its choices as buttons or, without choices (a slider, a
+// panel), as drawn; the keys its hint line names as buttons either way.
+// `onGone` once it's closed (or never opened).
 // A question as the terminal shows it: plain text, never Markdown (a command's
 // `*` and `_` stay), its paragraphs apart, a "$ command" as code.
 function ScreenText({ text }: { text: string }) {
@@ -27,8 +33,12 @@ function ScreenText({ text }: { text: string }) {
   );
 }
 
-export function QuestionCard({ address, transcript, machine = null, session = null }:
-  { address: string; transcript: any; version?: number; machine?: string | null; session?: string | null }) {
+// Keys a panel names inside it ("Tab to toggle"), besides its hint line's.
+const panelKeys = (panel: string) => hintKeys([...panel.matchAll(/\b(Tab|Space)\s+to\s+\w+/gi)].map((m) => m[0]).join(" · "));
+const MOVES = new Set(["enter", "esc", "left", "right", "up", "down"]);
+
+export function QuestionCard({ address, transcript, machine = null, session = null, watch = false, onGone }:
+  { address: string; transcript: any; version?: number; machine?: string | null; session?: string | null; watch?: boolean; onGone?: () => void }) {
   const [screen, setScreen] = useState<string | null>(null);
   const [typing, setTyping] = useState<number | null>(null);
   const [answer, setAnswer] = useState("");
@@ -36,17 +46,39 @@ export function QuestionCard({ address, transcript, machine = null, session = nu
   const [error, setError] = useState<string | null>(null);
   const field = useRef<HTMLTextAreaElement>(null);
 
+  const [reads, setReads] = useState(0);
   const read = () => core.screen(address, 60).then(setScreen).catch(() => {});
   useEffect(() => {
     let alive = true;
-    const tick = () => core.screen(address, 60).then((s) => alive && setScreen(s)).catch(() => {});
+    const tick = () => core.screen(address, 60).then((s) => { if (alive) { setScreen(s); setReads((r) => r + 1); } }).catch(() => {});
     tick();
-    const t = setInterval(tick, 1500);
+    const t = setInterval(tick, watch ? 700 : 1500);
     return () => { alive = false; clearInterval(t); };
-  }, [address]);
+  }, [address, watch]);
   useEffect(() => { if (typing != null) field.current?.focus(); }, [typing]);
 
-  const q: any = screen ? parsePrompt(screen) : null;
+  // A watched menu counts only while it's at the bottom of the screen: the
+  // agent's input box isn't one.
+  const atBottom = screen ? menuAtBottom(screen) : null;
+  const q: any = screen && (!watch || atBottom) ? parsePrompt(screen) : null;
+  const panel = !q && atBottom && screen ? menuPanel(screen) : null;
+  const offered = (() => {
+    const all = [...hintKeys(q || panel ? menuHint(screen) : null), ...(panel ? panelKeys(panel) : [])];
+    const seen = new Set<string>();
+    return all.filter((b) => { const k = b.keys.join(" "); if (seen.has(k)) return false; seen.add(k); return true; });
+  })();
+  // A menu with its own actions on the highlighted choice ("s to use this
+  // session only"): a click only highlights it, the action is a button.
+  const pickOnly = watch && offered.some((b) => !MOVES.has(b.keys[0]));
+  // Closed (two reads without it), or never opened (about four seconds).
+  const seenMenu = useRef(false);
+  const misses = useRef(0);
+  useEffect(() => {
+    if (!watch || !reads) return;
+    if (atBottom) { seenMenu.current = true; misses.current = 0; return; }
+    misses.current += 1;
+    if ((seenMenu.current && misses.current >= 2) || misses.current >= 6) onGone?.();
+  }, [reads, watch]);
   const items = (transcript?.entries ?? []).flatMap((e: any) => (e.kind === "tools" ? e.items : []));
   // The requests filed for this session, read again when the prompt changes;
   // the hook can file a request a moment after the prompt shows.
@@ -98,11 +130,11 @@ export function QuestionCard({ address, transcript, machine = null, session = nu
 
   // Only a real question: a menu on the screen, or one the agent asked in the
   // log that's waiting for its answer. Never the terminal's raw screen.
-  if (!q && !question) return null;
+  if (!q && !question && !panel) return null;
   return (
     <div className="question">
       <div className="question-head">
-        <span>The agent is asking</span>
+        <span>{watch ? "The agent's menu" : "The agent is asking"}</span>
         {q?.steps && (
           <span className="steps">
             {q.steps.map((st: any, i: number) => <span key={i} className={`step ${st.done ? "done" : ""}`}>{st.done ? "✓ " : ""}{st.label}</span>)}
@@ -117,14 +149,17 @@ export function QuestionCard({ address, transcript, machine = null, session = nu
           {promptNotes(q, req).map((l, i) => <p key={i} className="ask-line">{l}</p>)}
         </div>
       ) : question?.question ? <Markdown text={question.question} /> : q?.question ? <ScreenText text={q.question} /> : null}
+      {panel && <pre className="menu-panel">{panel}</pre>}
       {q && (() => { const freeAt = freeTextOption(q.options); return (
         <div className="choices">
           {q.options.map((o: string, n: number) => {
             const opt = question?.options?.[n];
             const free = n === freeAt;
             const draft = free ? typedIn(q, n) : "";
-            const label = free ? "Type something" : opt?.label ?? clean(o);
-            const desc = free ? (draft ? `Typed so far: ${draft}` : "Your own answer") : opt?.description ?? q.details?.[n] ?? "";
+            // A choice drawn as columns ("Sonnet    Sonnet 5.5 · Efficient…"): its name, then the rest.
+            const [name, ...rest] = clean(o).split(/\s{2,}/);
+            const label = free ? "Type something" : opt?.label ?? (q.details?.[n] ? clean(o) : name);
+            const desc = free ? (draft ? `Typed so far: ${draft}` : "Your own answer") : opt?.description ?? (q.details?.[n] || rest.join(" · "));
             if (free && typing === n) {
               return (
                 <div key={n} className="choice on typing">
@@ -144,7 +179,7 @@ export function QuestionCard({ address, transcript, machine = null, session = nu
             }
             return (
               <button key={n} className={`choice ${n === q.selected ? "on" : ""}`} disabled={busy}
-                onClick={() => (free ? (setTyping(n), setAnswer(draft)) : keys(choose(q.selected, n)))}>
+                onClick={() => (free ? (setTyping(n), setAnswer(draft)) : keys(pickOnly ? choose(q.selected, n).slice(0, -1) : choose(q.selected, n)))}>
                 <span className="choice-n">{n + 1}</span>
                 <span className="choice-body">
                   <span className="choice-label">{label}</span>
@@ -158,7 +193,8 @@ export function QuestionCard({ address, transcript, machine = null, session = nu
       {error && <div className="banner">{error}</div>}
       <div className="question-keys">
         {q?.steps && <><button onClick={() => keys(["left"])} title="The previous part">← Back</button><button onClick={() => keys(["right"])} title="The next part">Next →</button></>}
-        <button onClick={() => keys(["esc"])}>Esc</button>
+        {offered.map((b) => <button key={b.keys.join(" ")} title={b.title} onClick={() => keys(b.keys)}>{b.label}</button>)}
+        {!offered.some((b) => b.keys[0] === "esc") && <button onClick={() => keys(["esc"])}>Esc</button>}
       </div>
     </div>
   );

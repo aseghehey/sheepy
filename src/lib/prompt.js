@@ -3,7 +3,9 @@
 
 const MARKER = /^(\s*)([❯›>])\s+/;
 const NUMBER = /^\s*\d+[.)]\s+/;
-const HINT = /(Enter to (confirm|select)|Esc to (cancel|exit)|↑\/↓|to navigate)/i;
+// A menu's hint line: Claude Code's "Enter to confirm · Esc to cancel",
+// Codex's "enter select · esc back", "Press enter to confirm or esc to cancel".
+const HINT = /(Enter (to )?(confirm|select|save|submit)|Esc (to )?(cancel|exit|back|close)|↑\/↓|to navigate)/i;
 const RULE = /^\s*[─━—\-▔▁═]{8,}\s*$/;
 // The dashed rules Claude Code draws around a command inside a prompt: not
 // where the question starts (RULE), just drawing, left out of its text.
@@ -50,8 +52,10 @@ export function parsePrompt(screen) {
   // Unselected options sit where the marker's text starts; deeper lines continue one.
   const indent = MARKER.exec(lines[at])[0].length;
   const depth = (l) => l.length - l.trimStart().length;
-  const isOption = (l) => MARKER.test(l) || (l.trim() && depth(l) === indent && !HINT.test(l) && !RULE.test(l));
-  const continues = (l) => l.trim() && depth(l) > indent && !HINT.test(l) && !RULE.test(l);
+  // A long list's scroll marks ("↑ 2 more", "↓") aren't choices.
+  const SCROLL = /^\s*[↑↓](\s+\d+\s+more)?\s*$/;
+  const isOption = (l) => MARKER.test(l) || (l.trim() && depth(l) === indent && !HINT.test(l) && !RULE.test(l) && !SCROLL.test(l));
+  const continues = (l) => l.trim() && depth(l) > indent && !HINT.test(l) && !RULE.test(l) && !SCROLL.test(l);
 
   let first = at;
   while (first > 0 && (isOption(lines[first - 1]) || continues(lines[first - 1]))) first--;
@@ -72,7 +76,7 @@ export function parsePrompt(screen) {
   for (let i = first; i <= last; i++) take(i);
   // Numbered options can go on past a rule line ("4. Chat about this").
   for (let i = last + 1; i < lines.length; i++) {
-    if (RULE.test(lines[i]) || !lines[i].trim()) continue;
+    if (RULE.test(lines[i]) || !lines[i].trim() || SCROLL.test(lines[i])) continue;
     const n = /^\s*(?:[❯›>]\s+)?(\d+)[.)]\s+/.exec(lines[i]);
     if (!n || Number(n[1]) !== options.length + 1) break;
     if (MARKER.test(lines[i])) selected = options.length;
@@ -93,11 +97,21 @@ export function parsePrompt(screen) {
       // The item goes on to the next blank line ("+ Show details").
       top = item + 1;
       while (top < first && lines[top].trim()) top++;
+    } else {
+      // Nothing marks where it starts: Codex draws its menus and prompts
+      // below a run of blank lines (its parts are one blank line apart), so
+      // it starts after the last run of three or more.
+      let blanks = 0;
+      for (let i = first - 1; i >= 0; i--) {
+        if (lines[i].trim()) { if (blanks >= 3) { top = i + 1 + blanks; break; } blanks = 0; }
+        else blanks += 1;
+      }
     }
   }
   let steps = null;
   // A dashed rule becomes a paragraph break: the command it frames stays apart.
   const above = lines.slice(top, first).map((l) => (DASHED.test(l) ? "" : l)).filter((l) => {
+    if (/^\s*[↑↓](\s+\d+\s+more)?\s*$/.test(l)) return false;
     const st = stepsOf(l);
     if (st) { steps = st; return false; }
     return true;
@@ -152,4 +166,73 @@ export function toFreeText(q, i) {
 // An option whose answer is the person's own words: "Type something.", "Other".
 export function isTypeOption(label) {
   return /^(type something|other|something else)\b/i.test(String(label ?? "").replace(/^\d+[.)]\s*/, "").trim());
+}
+
+// The hint line of the menu at the bottom of the screen, or null.
+export function menuHint(screen) {
+  const lines = (screen ?? "").split("\n").filter((l) => l.trim());
+  return lines.slice(-4).reverse().find((l) => HINT.test(l))?.trim() ?? null;
+}
+
+const KEY_NAMES = { enter: "enter", return: "enter", esc: "esc", escape: "esc", tab: "tab", space: "space", "shift+tab": "shift+tab" };
+const ARROWS = { "←/→": [["left", "←"], ["right", "→"]], "↑/↓": [["up", "↑"], ["down", "↓"]], "←": [["left", "←"]], "→": [["right", "→"]], "↑": [["up", "↑"]], "↓": [["down", "↓"]] };
+
+/**
+ * The keys a menu's hint line offers, as buttons: [{ keys, label }] in its
+ * order. "←/→ to adjust" gives ← and →, "s to use this session only" gives
+ * s, "Enter to save" gives Enter (labelled Save), Codex's "esc back" gives
+ * Esc. Moving up and down is left out: the choices are clicked.
+ */
+export function hintKeys(hint) {
+  const out = [];
+  const parts = String(hint ?? "").replace(/^press\s+/i, "").split(/\s+·\s+|\s+or\s+|,\s+/);
+  for (const raw of parts) {
+    const m = /^\s*(?:press\s+)?(\S+?)\s+(?:to\s+)?(.+?)\s*$/i.exec(raw);
+    if (!m) continue;
+    const [, token, what] = m;
+    const action = what.replace(/^to\s+/i, "");
+    const label = action.charAt(0).toUpperCase() + action.slice(1);
+    const arrows = ARROWS[token];
+    if (arrows) {
+      if (token.includes("↑") || token.includes("↓")) continue;
+      for (const [k, glyph] of arrows) out.push({ keys: [k], label: glyph, title: label });
+      continue;
+    }
+    const named = KEY_NAMES[token.toLowerCase()];
+    if (named) { out.push({ keys: [named], label, title: token }); continue; }
+    if (/^[a-z0-9]$/i.test(token)) out.push({ keys: [token.toLowerCase()], label, title: `${token} key` });
+  }
+  const seen = new Set();
+  return out.filter((b) => { const k = b.keys.join(" "); if (seen.has(k)) return false; seen.add(k); return true; });
+}
+
+/**
+ * A menu at the bottom of the screen without choices to pick (a slider, a
+ * panel): its lines as drawn, from its top (the last rule line above it) to
+ * its hint, their common indent taken off. null without a menu there.
+ */
+export function menuPanel(screen) {
+  const lines = (screen ?? "").split("\n");
+  while (lines.length && !lines[lines.length - 1].trim()) lines.pop();
+  const hintAt = lines.findLastIndex((l) => HINT.test(l));
+  if (hintAt < 0 || lines.length - hintAt > 4) return null;
+  let top = hintAt;
+  while (top > 0 && !RULE.test(lines[top - 1]) && !/^\s*▔{8,}\s*$/.test(lines[top - 1])) top--;
+  const body = lines.slice(top, hintAt);
+  while (body.length && !body[0].trim()) body.shift();
+  while (body.length && !body[body.length - 1].trim()) body.pop();
+  if (!body.length) return null;
+  // Each paragraph loses its own indent: a slider drawn far right of its
+  // title keeps its shape, without the gap.
+  const out = [];
+  let para = [];
+  const flush = () => {
+    if (!para.length) return;
+    const indent = Math.min(...para.map((l) => l.length - l.trimStart().length));
+    out.push(para.map((l) => l.slice(indent).replace(/\s+$/, "")).join("\n"));
+    para = [];
+  };
+  for (const l of body) { if (l.trim()) para.push(l); else flush(); }
+  flush();
+  return out.join("\n\n");
 }

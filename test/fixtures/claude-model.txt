@@ -1,0 +1,117 @@
+
+ ▐▛███▛█   Claude Code v2.1.330
+▝▜██████▀  Opus 5.5 with high effort · Cloud provider
+ ▝▝   ▝▝   /private/tmp/sheepy-slash
+
+
+❯ /effort
+  ⎿  Cancelled
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔
+  Select model
+  Your pick is the default for new sessions. For other models, use --model.
+    ↑ 2 more
+    3.  Auto model router (1M context)  Model router for long sessions · Experimental
+    4.  Fable                           Fable 5 · Most capable for your hardest and longest-running tasks
+    5.  Haiku                           Haiku 5.5 · Fastest for quick answers
+    6.  Sonnet                          Sonnet 5.5 · Efficient for routine tasks
+    7.  Sonnet (1M context)             Sonnet 5.5 for long sessions
+    8.  Sonnet 5                        Sonnet 5 · Previous Sonnet version
+    9.  Sonnet 4.6                      Sonnet 4.6 · Previous Sonnet version
+    10. Sonnet 4.6 (1M context)         Sonnet 4.6 for long sessions
+    11. Opus (1M context)               Opus 5.5 · Recommended · Best for everyday, complex tasks
+  ❯ 12. Opus ✔                          Opus 5.5 at 200K context
+    ↓ 6 more
+
+  ● High effort ←/→ to adjust
+
+  s to use this session only · Enter to save · Esc to cancel

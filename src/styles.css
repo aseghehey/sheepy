@@ -544,3 +544,14 @@ kbd { display: inline-block; min-width: 18px; padding: 0 4px; margin-right: 2px;
 /* The person's own messages, exactly as typed. */
 .bubble .plain { white-space: pre-wrap; overflow-wrap: anywhere; }
 .bubble .plain mark { background: color-mix(in srgb, var(--mine-fg) 30%, transparent); color: inherit; border-radius: 3px; }
+
+/* Slash commands suggested as "/" is typed (Composer). */
+.slash-list { max-width: calc(var(--col) - 40px); width: calc(100% - 40px); margin: 0 auto 6px; zoom: var(--zoom); max-height: 260px; overflow-y: auto; border: 1px solid var(--border); border-radius: 12px; background: var(--card); padding: 4px; box-shadow: 0 6px 24px rgba(0, 0, 0, 0.08); }
+.slash-item { display: flex; align-items: baseline; gap: 8px; width: 100%; text-align: left; padding: 6px 10px; border-radius: 8px; }
+.slash-item.on, .slash-item:hover { background: var(--hover); }
+.slash-name { font: 600 13px/1.4 ui-monospace, "SF Mono", Menlo, monospace; }
+.slash-args { font: 12px/1.4 ui-monospace, "SF Mono", Menlo, monospace; color: var(--muted); }
+.slash-help { margin-left: auto; color: var(--muted); font-size: 12.5px; text-align: right; }
+
+/* A menu without choices to pick (a slider, a panel), as the agent draws it. */
+.menu-panel { background: var(--code-bg); border-radius: 10px; padding: 10px 12px; margin: 4px 0 8px; overflow-x: auto; font: 12px/1.45 ui-monospace, "SF Mono", Menlo, monospace; }
