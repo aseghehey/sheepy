@@ -25,7 +25,8 @@ const taken = (recent, t) => recent.some((r) => r === t || (t.length >= 12 && r.
  */
 export function queuedView(pending, entries, queue, busy = true) {
   const recent = (entries ?? []).slice(-30).filter((e) => e.kind === "user").map((e) => norm(e.text));
-  const inQueue = busy ? (queue ?? []).filter((q) => !OWN.test(String(q ?? "").trimStart())).map(norm).filter(Boolean) : [];
+  // In the queue, as its records say, and not already in the conversation.
+  const inQueue = busy ? (queue ?? []).filter((q) => !OWN.test(String(q ?? "").trimStart())).map(norm).filter((t) => t && !taken(recent, t)) : [];
   const out = [];
   const shown = new Set();
   for (const text of inQueue) {
