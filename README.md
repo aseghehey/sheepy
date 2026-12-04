@@ -132,6 +132,18 @@ when that's newer (bump it there for a minor or major release). `install.sh`
 installs it and the app's updater offers it. **Run workflow** in the
 Actions tab releases now the same way; a `v*` tag releases that tag.
 
+Every release has notes (`scripts/release-notes.mjs`): what's new, taken
+from the **Release notes** section of each pull request merged since the
+previous release, then the pull requests and the full changelog. Sheepy's
+update bar shows them ("What's new"). Write that section for people using
+Sheepy, a bullet or two per change; a pull request without one is listed
+by its title:
+
+```md
+## Release notes
+- Slash commands work: /model, /effort and /status show their menus here.
+```
+
 ## Tests
 
 ```sh

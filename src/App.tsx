@@ -12,6 +12,7 @@ import { isUnread, markRead, markUnread, noticeNew, parseSeen } from "./lib/unre
 import { elsewhere } from "./lib/elsewhere.js";
 import { setupNeeds } from "./lib/setup.js";
 import { Setup } from "./components/Setup";
+import { Markdown } from "./components/Markdown";
 import { AgentSettings } from "./components/AgentSettings";
 import type { Machine } from "./lib/core";
 
@@ -74,13 +75,15 @@ export default function App() {
   }, []);
   // A newer release on GitHub: offered, installed with one click (the same
   // checksum-checked installer), and restarted into. Asked at start and
-  // every 6 hours; "Later" hides that version until the next one.
-  const [release, setRelease] = useState<{ latest: string; state: "offer" | "updating" | "failed"; error?: string } | null>(null);
+  // every 6 hours; "Later" hides that version until the next one. "What's
+  // new" shows the release's notes.
+  const [release, setRelease] = useState<{ latest: string; notes?: string | null; state: "offer" | "updating" | "failed"; error?: string } | null>(null);
+  const [notesOpen, setNotesOpen] = useState(false);
   useEffect(() => {
     const check = () => core.updateCheck()
       .then((r) => {
         if (!r?.newer || !r.latest || localStorage.getItem("update.later") === r.latest) return;
-        setRelease((x) => (x?.state === "updating" ? x : { latest: r.latest!, state: "offer" }));
+        setRelease((x) => (x?.state === "updating" ? x : { latest: r.latest!, notes: r.notes ?? null, state: "offer" }));
       })
       .catch(() => {});
     check();
@@ -233,7 +236,9 @@ export default function App() {
             : release.state === "failed" ? `Couldn't update: ${release.error}`
             : `Sheepy ${release.latest.replace(/^v/, "")} is available.`}
           {release.state !== "updating" && <button onClick={update}>{release.state === "failed" ? "Try again" : "Update"}</button>}
+          {release.notes && <button className="link" aria-expanded={notesOpen} onClick={() => setNotesOpen(!notesOpen)}>{notesOpen ? "Hide what's new" : "What's new"}</button>}
           {release.state !== "updating" && <button className="link" onClick={() => { localStorage.setItem("update.later", release.latest); setRelease(null); }}>Later</button>}
+          {notesOpen && release.notes && <div className="update-notes"><Markdown text={release.notes} /></div>}
         </div>
       )}
       {settings && <AgentSettings machines={reachable} onClose={() => setSettings(false)} />}

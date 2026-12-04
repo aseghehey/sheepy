@@ -8,6 +8,10 @@
 #   committed.
 # - "Run workflow" (Actions tab): the same, now.
 # - A v* tag: that tag, as it is.
+#
+# Its notes (scripts/release-notes.mjs): what's new, from the "Release
+# notes" section of each pull request merged since the previous release
+# (its title when it has none), then the pull requests and the changelog.
 name: Release
 on:
   schedule:
@@ -27,6 +31,7 @@ jobs:
       tag: ${{ steps.v.outputs.tag }}
       version: ${{ steps.v.outputs.version }}
       release: ${{ steps.v.outputs.release }}
+      previous: ${{ steps.v.outputs.previous }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -40,6 +45,7 @@ jobs:
             tag="${GITHUB_REF_NAME}"
             release=true
             gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 && release=false
+            latest=$(gh release list --repo "$GITHUB_REPOSITORY" --json tagName -q '.[].tagName' 2>/dev/null | grep -vx "$tag" | head -1 || true)
           else
             latest=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName -q .tagName 2>/dev/null || echo "")
             base=$(jq -r .version src-tauri/tauri.conf.json)
@@ -67,6 +73,7 @@ jobs:
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           echo "version=${tag#v}" >> "$GITHUB_OUTPUT"
           echo "release=$release" >> "$GITHUB_OUTPUT"
+          echo "previous=${latest:-}" >> "$GITHUB_OUTPUT"
           echo "tag $tag, release $release"
   app:
     needs: version
@@ -96,6 +103,14 @@ jobs:
           ditto -c -k --keepParent Sheepy.app "$GITHUB_WORKSPACE/Sheepy-aarch64.zip"
           cd "$GITHUB_WORKSPACE"
           shasum -a 256 Sheepy-aarch64.zip > Sheepy-aarch64.zip.sha256
+      - name: Release notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PREV: ${{ needs.version.outputs.previous }}
+          TAG: ${{ needs.version.outputs.tag }}
+          SHA: ${{ github.sha }}
+        run: node scripts/release-notes.mjs > notes.md && cat notes.md
       - uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ needs.version.outputs.tag }}
@@ -103,4 +118,4 @@ jobs:
           files: |
             Sheepy-aarch64.zip
             Sheepy-aarch64.zip.sha256
-          generate_release_notes: true
+          body_path: notes.md
