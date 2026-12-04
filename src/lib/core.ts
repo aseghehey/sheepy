@@ -85,7 +85,9 @@ export const core = {
   restartSession: (address: string, log: string, model: string | null = null, effort: string | null = null) =>
     invoke<string>("restart_session", { address, log, model, effort }),
   logDir: () => invoke<string>("log_dir"),
-  restart: () => invoke<void>("restart"),
+  // A development build runs under its dev server, which quitting stops: a
+  // new copy would have nothing to load. It reloads its window instead.
+  restart: () => (import.meta.env.DEV ? Promise.resolve(window.location.reload()) : invoke<void>("restart")),
   refreshNow: () => invoke<void>("refresh_now"),
   newerInstalled: () => invoke<boolean>("newer_installed"),
   onTerminals: (fn: (f: Facts) => void): Promise<UnlistenFn> => listen<Facts>("terminals", (e) => fn(e.payload)),
