@@ -133,6 +133,12 @@ export class Transcript {
     // Other tag-wrapped injections (task notifications, environment context).
     if (/^<([a-z_-]+)[^>]*>[\s\S]*<\/\1>$/.test(text)) return;
     if (!text && !images.length) return;
+    // A message of the person's in the conversation is no longer queued,
+    // whatever the queue's records said (they drift over a long session: a
+    // "dequeue" doesn't say which it took, and some are never recorded).
+    const taken = text.replace(/\s+/g, " ").trim();
+    const at = this.queue.findIndex((q) => String(q ?? "").replace(/<\/?pasted_content[^>]*>/g, " ").replace(/\s+/g, " ").trim() === taken);
+    if (at >= 0) this.queue.splice(at, 1);
     this.push({ kind: "user", text, images });
   }
 
@@ -205,7 +211,8 @@ export class Transcript {
       const text = typeof d.content === "string" ? d.content : "";
       if (d.operation === "enqueue") this.queue.push(text);
       else if (d.operation === "dequeue") this.queue.shift();
-      else if (d.operation === "remove") { const i = this.queue.indexOf(text); this.queue.splice(i >= 0 ? i : 0, 1); }
+      // A removal of something not here (queued in a part of the log not read) takes nothing else.
+      else if (d.operation === "remove") { const i = this.queue.indexOf(text); if (i >= 0) this.queue.splice(i, 1); }
       else if (d.operation === "popAll") this.queue = [];
       return;
     }
