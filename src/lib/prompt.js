@@ -7,9 +7,10 @@ const NUMBER = /^\s*\d+[.)]\s+/;
 // Codex's "enter select · esc back", "Press enter to confirm or esc to cancel".
 const HINT = /(Enter (to )?(confirm|select|save|submit)|Esc (to )?(cancel|exit|back|close)|↑\/↓|to navigate)/i;
 const RULE = /^\s*[─━—\-▔▁═]{8,}\s*$/;
-// The dashed rules Claude Code draws around a command inside a prompt: not
-// where the question starts (RULE), just drawing, left out of its text.
-const DASHED = /^\s*[╌╍┄┅┈┉─━—\-▔▁═]{8,}\s*$/;
+// Drawing inside a prompt: the dashed rules around a command, a search
+// field's box edges ("╭────╮"). Not where the question starts (RULE), left
+// out of its text.
+const DASHED = /^\s*[╭╮╰╯┌┐└┘╌╍┄┅┈┉─━—\-▔▁═]{8,}\s*$/;
 
 // A menu waiting at the bottom of the screen: its hint line ("Enter to confirm ·
 // Esc to cancel") is among the last lines. "form" when ←/→ change its values,
@@ -235,4 +236,33 @@ export function menuPanel(screen) {
   for (const l of body) { if (l.trim()) para.push(l); else flush(); }
   flush();
   return out.join("\n\n");
+}
+
+/**
+ * A settings list (Claude Code's /config): choices drawn as a name and its
+ * value in columns ("Auto-compact      on", "Theme   Dark mode ›"). Its rows,
+ * [{ name, value, more, note }] (`more`: the value opens a list of its own;
+ * `note`: a line without a value, which can't be picked), or null when the
+ * choices aren't that: fewer than six, or mostly without a value.
+ */
+export function settingsRows(options) {
+  const rows = (options ?? []).map((o) => {
+    const [name, ...rest] = clean(String(o)).replace(/ ✓$/, "").split(/\s{2,}/);
+    const value = rest.join(" ").trim();
+    return { name: name.trim(), value: value.replace(/\s*›$/, ""), more: /›$/.test(value), note: !value };
+  });
+  if (rows.length < 6 || rows.filter((r) => !r.note).length < rows.length * 0.6) return null;
+  return rows;
+}
+
+/**
+ * The keys from the highlighted row to row `to` of a settings list, then
+ * Enter: notes are skipped, as the agent skips them.
+ */
+export function settingsKeys(rows, from, to) {
+  const pickable = rows.map((r, i) => (r.note ? -1 : i)).filter((i) => i >= 0);
+  const a = Math.max(0, pickable.indexOf(from));
+  const b = pickable.indexOf(to);
+  if (b < 0) return null;
+  return choose(a, b);
 }

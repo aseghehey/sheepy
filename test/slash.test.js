@@ -25,3 +25,16 @@ test("tells a slash command from a message", () => {
   assert.equal(isSlash("see /model"), false);
   assert.equal(isSlash("/"), false);
 });
+
+import { unfinishedSlash } from "../src/lib/slash.js";
+test("half a command isn't sent: the agent would complete it to one of its own", () => {
+  assert.match(unfinishedSlash("claude", "/"), /Type a command's name/);
+  assert.match(unfinishedSlash("claude", "/con"), /“\/con” isn't a whole command/);
+  assert.match(unfinishedSlash("claude", "/effor high"), /“\/effor”/);
+  assert.match(unfinishedSlash("codex", "/perm"), /“\/perm”/);
+  assert.equal(unfinishedSlash("claude", "/config"), null);
+  assert.equal(unfinishedSlash("claude", "/effort high"), null);
+  assert.equal(unfinishedSlash("claude", "/my-skill do it"), null, "a name it doesn't list goes as typed");
+  assert.equal(unfinishedSlash("claude", "/tmp/x is the folder"), null, "a path isn't a command");
+  assert.equal(unfinishedSlash("claude", "fix it"), null);
+});

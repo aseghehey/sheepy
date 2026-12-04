@@ -128,3 +128,38 @@ describe("in a conversation", () => {
     expect(screen.queryByText(/Queued|Sending…/)).toBeNull();
   });
 });
+
+import claudeConfig from "../test/fixtures/claude-config.txt?raw";
+describe("a settings panel", () => {
+  it("/config: settings and their values in rows, a click goes there and presses Enter, the card stays in bounds", async () => {
+    handlers.screen = () => claudeConfig;
+    const { container } = render(<QuestionCard address="t1" transcript={null} watch />);
+    expect(await screen.findByText("Session recap")).toBeTruthy();
+    expect(container.querySelectorAll(".setting").length).toBe(41);
+    expect((screen.getByText("Thinking can't be turned off for Opus").closest("button") as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.click(screen.getByText("Session recap"));
+    await waitFor(() => expect(callsOf("keys")[0].keys).toEqual([...Array(7).fill("down"), "enter"]));
+    expect(container.textContent).not.toMatch(/╭|╰/);
+    expect(screen.queryByText(/settings are open on top/)).toBeNull();
+  });
+
+  it("over a prompt the agent waits on, says so instead of passing the settings off as its question", async () => {
+    handlers.screen = () => claudeConfig;
+    render(<QuestionCard address="t1" transcript={null} />);
+    expect(await screen.findByText(/Claude Code's settings are open on top of what the agent is waiting for/)).toBeTruthy();
+  });
+});
+
+describe("half a command", () => {
+  it("isn't sent: a lone / or the start of a command name says why and keeps it", async () => {
+    render(<Composer agent="claude" address="t1" working={false} />);
+    const box = screen.getByPlaceholderText("Message Claude") as HTMLTextAreaElement;
+    fireEvent.change(box, { target: { value: "/con" } });
+    fireEvent.keyDown(box, { key: "Escape" });
+    fireEvent.keyDown(box, { key: "Enter" });
+    expect(await screen.findByText(/“\/con” isn't a whole command/)).toBeTruthy();
+    expect(box.value).toBe("/con");
+    expect(screen.getByRole("listbox", { name: "Slash commands" })).toBeTruthy();
+    expect(callsOf("send")).toEqual([]);
+  });
+});
