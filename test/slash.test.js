@@ -1,0 +1,27 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { slashMatches, isSlash, SLASH } from "../src/lib/slash.js";
+
+test("suggests the agent's commands while a name is typed after /", () => {
+  assert.deepEqual(slashMatches("claude", "/").map((c) => c.name), SLASH.claude.map((c) => c.name));
+  assert.deepEqual(slashMatches("claude", "/mo").map((c) => c.name), ["model", "memory"]);
+  assert.deepEqual(slashMatches("claude", "/st").map((c) => c.name), ["status", "cost", "output-style"]);
+  assert.deepEqual(slashMatches("codex", "/per").map((c) => c.name), ["permissions"]);
+  assert.ok(!slashMatches("codex", "/").some((c) => c.name === "effort"), "Codex has no /effort");
+});
+
+test("suggests nothing once there's a space, or for a message", () => {
+  assert.deepEqual(slashMatches("claude", "/model "), []);
+  assert.deepEqual(slashMatches("claude", "fix /model"), []);
+  assert.deepEqual(slashMatches("claude", ""), []);
+  assert.deepEqual(slashMatches("claude", "/zzz"), []);
+});
+
+test("tells a slash command from a message", () => {
+  assert.equal(isSlash("/effort"), true);
+  assert.equal(isSlash("  /model sonnet"), true);
+  assert.equal(isSlash("/my-skill:run do it"), true);
+  assert.equal(isSlash("/tmp/x is the folder"), false);
+  assert.equal(isSlash("see /model"), false);
+  assert.equal(isSlash("/"), false);
+});

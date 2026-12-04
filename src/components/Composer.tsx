@@ -3,17 +3,26 @@ import { core } from "../lib/core";
 import { annotationMessage } from "../lib/anno.js";
 import { parsePrompt, freeTextOption, toFreeText } from "../lib/prompt.js";
 import type { Anno } from "./Annotations";
+import { slashMatches } from "../lib/slash.js";
 
 // The message box: Enter sends, Shift+Enter starts a new line, Escape (or
 // Stop) interrupts a working agent. What's typed and not sent is kept per
 // session. It's a plain text area: the Mac's own editing, spelling, Look Up,
 // Services and right-click menu come with it.
-export function Composer({ agentName = "Claude", address, working, blocked = false, annos = [], onSentAnnos, onSent }: { agentName?: string; address: string; working: boolean; blocked?: boolean; annos?: Anno[]; onSentAnnos?: () => void; onSent?: (text: string, working: boolean) => void }) {
+//
+// Typing "/" suggests the agent's slash commands: ↑/↓ pick one, Enter runs it
+// (or, for one that needs more, fills it in), Tab fills it in, Esc hides the
+// list. Anything typed is still sent as it is.
+export function Composer({ agent = "claude", agentName = "Claude", address, working, blocked = false, annos = [], onSentAnnos, onSent }: { agent?: "claude" | "codex"; agentName?: string; address: string; working: boolean; blocked?: boolean; annos?: Anno[]; onSentAnnos?: () => void; onSent?: (text: string, working: boolean) => void }) {
   const key = `draft:${address}`;
   const [text, setText] = useState(() => localStorage.getItem(key) ?? "");
   const [error, setError] = useState<string | null>(null);
   const [sending, setSending] = useState(false);
   const box = useRef<HTMLTextAreaElement>(null);
+  const [pick, setPick] = useState(0);
+  const [hidden, setHidden] = useState(false);
+  useEffect(() => { setPick(0); setHidden(false); }, [text]);
+  const suggestions = hidden || annos.length ? [] : slashMatches(agent, text);
 
   useEffect(() => {
     if (text.trim()) localStorage.setItem(key, text);
@@ -35,9 +44,15 @@ export function Composer({ agentName = "Claude", address, working, blocked = fal
 
   useEffect(() => { box.current?.focus(); }, [address]);
 
-  const send = async () => {
+  // A suggested command: run it, or fill it in when it needs more (`<name>`).
+  const choose = (c: { name: string; args?: string }, fill = false) => {
+    if (fill || c.args?.startsWith("<")) { setText(`/${c.name} `); box.current?.focus(); return; }
+    send(`/${c.name}`);
+  };
+
+  const send = async (typed?: string) => {
     // Queued annotations go with it: each quote and its comment, then what's typed.
-    const message = annos.length ? annotationMessage(annos, text) : text.trim();
+    const message = typed ?? (annos.length ? annotationMessage(annos, text) : text.trim());
     if (!message || sending) return;
     setSending(true);
     setError(null);
@@ -79,6 +94,17 @@ export function Composer({ agentName = "Claude", address, working, blocked = fal
   return (
     <div className="composer-wrap">
       {error && <div className="banner">{error}</div>}
+      {suggestions.length > 0 && (
+        <div className="slash-list" role="listbox" aria-label="Slash commands">
+          {suggestions.map((c, i) => (
+            <button key={c.name} role="option" aria-selected={i === pick} className={`slash-item ${i === pick ? "on" : ""}`}
+              onMouseDown={(e) => e.preventDefault()} onClick={() => choose(c)}>
+              <span className="slash-name">/{c.name}</span>{c.args && <span className="slash-args">{c.args}</span>}
+              <span className="slash-help">{c.help}</span>
+            </button>
+          ))}
+        </div>
+      )}
       <div className="composer">
         <textarea
           ref={box}
@@ -89,6 +115,12 @@ export function Composer({ agentName = "Claude", address, working, blocked = fal
           onChange={(e) => setText(e.target.value)}
           onKeyDown={(e) => {
             if (e.nativeEvent.isComposing) return;
+            if (suggestions.length) {
+              const move = e.key === "ArrowDown" ? 1 : e.key === "ArrowUp" ? -1 : 0;
+              if (move) { e.preventDefault(); setPick((p) => (p + move + suggestions.length) % suggestions.length); return; }
+              if (e.key === "Tab" || (e.key === "Enter" && !e.shiftKey)) { e.preventDefault(); choose(suggestions[pick] ?? suggestions[0], e.key === "Tab"); return; }
+              if (e.key === "Escape") { e.preventDefault(); setHidden(true); return; }
+            }
             if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); send(); }
             else if (e.key === "Escape" && working) { e.preventDefault(); stop(); }
           }}
@@ -96,7 +128,7 @@ export function Composer({ agentName = "Claude", address, working, blocked = fal
         {working && !text.trim() && !annos.length ? (
           <button className="send stop" title="Stop (Esc)" onClick={stop}>■</button>
         ) : (
-          <button className="send" title="Send (Enter)" disabled={(!text.trim() && !annos.length) || sending} onClick={send}>↑</button>
+          <button className="send" title="Send (Enter)" disabled={(!text.trim() && !annos.length) || sending} onClick={() => send()}>↑</button>
         )}
       </div>
     </div>

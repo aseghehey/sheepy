@@ -7,6 +7,7 @@ import { statusOf, activityOf, subagentRow, agentOf, lockedElsewhere, sessionOfL
 import { Markdown, copyToClipboard } from "./Markdown";
 import { Composer } from "./Composer";
 import { QuestionCard } from "./QuestionCard";
+import { isSlash } from "../lib/slash.js";
 import { ModelMenu, type Shown } from "./ModelMenu";
 import { StatusDot, type Target } from "./Sidebar";
 import { ViewMenu, type View } from "./ViewMenu";
@@ -331,6 +332,9 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, view, setView, m
     return () => { alive = false; clearInterval(t); };
   }, [agent, isSub, ext, target.address, pending.length > 0, locked, resumed, Boolean(terminal)]);
   const thisSession = sessionOfLog(file);
+  // A menu the person opened with a slash command, shown until it closes.
+  const [menuOpen, setMenuOpen] = useState(false);
+  useEffect(() => setMenuOpen(false), [target.address]);
   const otherCopy = outside.find((x) => x.session && x.session === thisSession) ?? null;
   const [unlocking, setUnlocking] = useState<string | null>(null);
   const unlock = async (endOther: boolean) => {
@@ -505,11 +509,15 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, view, setView, m
       {!isSub && terminal && (
         <>
           {status === "working" && <div className="activity" role="status" aria-live="polite"><span className="spinner" aria-hidden="true" /> {activityOf(terminal) ?? "Working…"}</div>}
-          {status === "blocked" && <QuestionCard address={target.address} transcript={transcript} version={version}
-            machine={machine} session={agent === "claude" ? thisSession : null} />}
+          {(status === "blocked" || menuOpen) && <QuestionCard address={target.address} transcript={transcript} version={version}
+            machine={machine} session={agent === "claude" ? thisSession : null}
+            watch={status !== "blocked"} onGone={() => setMenuOpen(false)} />}
           <AnnotationTray {...notes} />
-          <Composer agentName={agentName} address={target.address} working={status === "working"} blocked={status === "blocked"} annos={notes.annos} onSentAnnos={notes.clear}
+          <Composer agent={agent} agentName={agentName} address={target.address} working={status === "working"} blocked={status === "blocked"} annos={notes.annos} onSentAnnos={notes.clear}
             onSent={(text, busy) => {
+              // A slash command opens the agent's own menu or runs its command:
+              // the menu is shown here, and it isn't a message to queue.
+              if (isSlash(text)) { setMenuOpen(true); return; }
               setPending((p) => [...p, { id: `${Date.now()}`, text, at: Date.now(), working: busy }]);
               setTimeout(() => list.current?.scrollTo({ top: Number.MAX_SAFE_INTEGER, behavior: "smooth" }), 50);
             }} />

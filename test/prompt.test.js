@@ -137,3 +137,34 @@ test("a Codex approval: the question starts after the conversation's last item, 
   assert.doesNotMatch(q.question, /OpenAI Codex|To get started|Run exactly|Show details/);
   assert.deepEqual(q.options.map((o) => o.slice(0, 20)), ["Yes, proceed (y)", "Yes, and don't ask a", "No, and tell Codex w"]);
 });
+
+import { hintKeys, menuHint, menuPanel } from "../src/lib/prompt.js";
+const fixture = (name) => fs.readFileSync(new URL(`./fixtures/${name}.txt`, import.meta.url), "utf8");
+
+test("a menu's hint line gives its keys as buttons, Claude Code's and Codex's", () => {
+  const keys = (h) => hintKeys(h).map((b) => [b.keys.join("+"), b.label]);
+  assert.deepEqual(keys("←/→ to adjust · s to use this session only · Enter to save · Esc to cancel"),
+    [["left", "←"], ["right", "→"], ["s", "Use this session only"], ["enter", "Save"], ["esc", "Cancel"]]);
+  assert.deepEqual(keys("enter select · esc back"), [["enter", "Select"], ["esc", "Back"]]);
+  assert.deepEqual(keys("Press enter to confirm or esc to cancel"), [["enter", "Confirm"], ["esc", "Cancel"]]);
+  assert.deepEqual(keys("Enter to select · ↑/↓ to navigate · Esc to cancel"), [["enter", "Select"], ["esc", "Cancel"]]);
+  assert.deepEqual(keys(null), []);
+  assert.equal(menuHint(fixture("codex-model")), "enter select · esc back");
+});
+
+test("a slider or panel is shown as drawn, each paragraph without its own indent", () => {
+  const effort = menuPanel(fixture("claude-effort"));
+  assert.match(effort, /^Effort\n\nFaster {20,}Smarter\n─+▲─+/);
+  assert.match(effort, /low {3,}medium {3,}high/);
+  assert.match(menuPanel(fixture("claude-status")), /^Settings {2}Status/);
+  assert.equal(menuPanel("just output\n$ "), null);
+});
+
+test("a long list's scroll marks aren't choices, and Codex's menus start below its welcome text", () => {
+  const model = parsePrompt(fixture("claude-model"));
+  assert.ok(model.options.every((o) => !/more$|^[↑↓]/.test(o)));
+  assert.doesNotMatch(model.question, /more/);
+  assert.equal(model.options[model.selected].split(/\s{2,}/)[0], "Opus ✔");
+  assert.equal(parsePrompt(fixture("codex-model")).question, "Select Model and Effort");
+  assert.equal(parsePrompt(fixture("codex-permissions")).options.length, 4);
+});
