@@ -43,15 +43,17 @@ export const SLASH = {
 /**
  * The commands to suggest for what's typed: only while it's "/" and a name
  * (no space yet), the ones starting with it first, then the ones containing
- * it. [] otherwise.
+ * it. [] otherwise. `list`: the agent's own, when it said (a session Sheepy's
+ * helper runs: skills and custom commands too), else Sheepy's.
  * @param {"claude" | "codex"} agent
  * @param {string} text
+ * @param {SlashCommand[] | null} [list]
  */
-export function slashMatches(agent, text) {
+export function slashMatches(agent, text, list = null) {
   const m = /^\/([\w:-]*)$/.exec(String(text ?? ""));
   if (!m) return [];
   const q = m[1].toLowerCase();
-  const all = SLASH[agent] ?? SLASH.claude;
+  const all = list?.length ? list : SLASH[agent] ?? SLASH.claude;
   const starts = all.filter((c) => c.name.startsWith(q));
   const has = all.filter((c) => !c.name.startsWith(q) && c.name.includes(q));
   return [...starts, ...has];
@@ -67,12 +69,13 @@ export const isSlash = (text) => /^\/[\w:-]+(\s|$)/.test(String(text ?? "").trim
  * name, or one they don't list here (a skill, a custom command), is.
  * @param {"claude" | "codex"} agent
  * @param {string} text
+ * @param {SlashCommand[] | null} [list] the agent's own commands, when it said
  */
-export function unfinishedSlash(agent, text) {
+export function unfinishedSlash(agent, text, list = null) {
   const m = /^\/([\w:-]*)(\s|$)/.exec(String(text ?? "").trim());
   if (!m) return null;
   const name = m[1].toLowerCase();
-  const all = SLASH[agent] ?? SLASH.claude;
+  const all = list?.length ? list : SLASH[agent] ?? SLASH.claude;
   if (all.some((c) => c.name === name)) return null;
   if (name && !all.some((c) => c.name.startsWith(name))) return null;
   return name ? `“/${name}” isn't a whole command: the agent would run whichever one it completes it to. Pick one below, or type its full name.`

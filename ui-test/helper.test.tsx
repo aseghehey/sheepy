@@ -1,0 +1,106 @@
+// Sessions Sheepy's helper runs through the agent's own protocol: their
+// status, what they ask, sending, the model, and moving to a terminal.
+import { describe, expect, it } from "vitest";
+import { render, screen, fireEvent, waitFor, within } from "@testing-library/react";
+import App from "../src/App";
+import { handlers, emit, callsOf } from "./tauri";
+
+const KEY = "6b133875abcd";
+const LOG = "/h/.claude/projects/-srv-shop/s1.jsonl";
+const helperTerm = { address: "devdesk/t7", state: "live", agent: null, title: "", status: null,
+  labels: { "sheepy.helper": KEY, "sheepy.agent": "claude", "sheepy.title": "Fix checkout", "sheepy.group": "Shop" },
+  foreground: { name: "Python", pid: 70, cwd: "/srv/shop" } };
+
+function serve(state = "waiting") {
+  handlers.terminals = () => ({ terminals: [helperTerm] });
+  handlers.machines = () => ({ machines: [{ name: "devdesk", state: "connected" }] });
+  handlers.ssh_hosts = () => [];
+  handlers.models = () => [];
+  handlers.discover = () => ({ sessions: [] });
+  handlers.agent_states = () => [{ key: KEY, state, session: "s1", log: LOG, model: "claude-opus-5-5", effort: "high" }];
+  handlers.agent_events = () => `/h/.sheepy/agents/${KEY}/events.jsonl`;
+  handlers.agent_command = () => null;
+}
+const side = () => within(document.querySelector("aside.sidebar") as HTMLElement);
+const events = (...es: any[]) => emit("log", { id: `agent:devdesk:${KEY}`, first: true, from: 0, to: 10, lines: es.map((e, i) => ({ at: i, line: JSON.stringify(e) })) });
+
+async function openIt() {
+  render(<App />);
+  fireEvent.click(await side().findByText("Fix checkout"));
+  await waitFor(() => expect(callsOf("follow").some((f) => f.file === `/h/.sheepy/agents/${KEY}/events.jsonl` && f.plain === true)).toBe(true));
+  await waitFor(() => expect(callsOf("follow").some((f) => f.file === LOG)).toBe(true));
+}
+
+describe("a session Sheepy's helper runs", () => {
+  it("is listed by its name, waiting when its agent asks, its log read from the helper", async () => {
+    serve("waiting");
+    await openIt();
+    await waitFor(() => expect(document.querySelector("aside.sidebar .row .dot-blocked")).toBeTruthy());
+    expect(callsOf("locate")).toEqual([]);
+  });
+
+  it("shows what the agent asks from its request, and answers through the helper", async () => {
+    serve("waiting");
+    await openIt();
+    events({ t: "ready" }, { t: "ask", id: "r1", tool: "Bash", input: { command: "for f in ${a%%:*}; do echo; done", description: "Loop" }, suggestions: [{ type: "addRules" }] });
+    expect(await screen.findByText("Run a command")).toBeTruthy();
+    expect(document.querySelector("pre.ask-code")!.textContent).toBe("for f in ${a%%:*}; do echo; done");
+    fireEvent.click(screen.getByText("Allow and don't ask again"));
+    await waitFor(() => expect(callsOf("agent_command").slice(-1)[0]).toEqual({ machine: "devdesk", key: KEY,
+      command: { c: "answer", id: "r1", behavior: "allow", updatedPermissions: [{ type: "addRules" }] } }));
+    events({ t: "ask", id: "r1", tool: "Bash", input: { command: "x" } }, { t: "asked", id: "r1" });
+    await waitFor(() => expect(screen.queryByText("Run a command")).toBeNull());
+  });
+
+  it("answers Claude Code's question with the chosen option", async () => {
+    serve("waiting");
+    await openIt();
+    events({ t: "ask", id: "r2", tool: "AskUserQuestion", input: { questions: [{ question: "Which size?", header: "Size", options: [{ label: "S", description: "Small" }, { label: "L" }] }] } });
+    fireEvent.click(await screen.findByText("Small"));
+    await waitFor(() => expect(callsOf("agent_command").slice(-1)[0]!.command).toEqual({ c: "answer", id: "r2", behavior: "allow",
+      updatedInput: { questions: [{ question: "Which size?", header: "Size", options: [{ label: "S", description: "Small" }, { label: "L" }] }], answers: { "Which size?": "S" } } }));
+  });
+
+  it("sends messages, stops, and changes the model through the helper, with the agent's own commands to suggest", async () => {
+    serve("idle");
+    await openIt();
+    events({ t: "commands", commands: [{ name: "review-pr", help: "Review a pull request" }] });
+    const box = await screen.findByPlaceholderText("Message Claude");
+    fireEvent.change(box, { target: { value: "/rev" } });
+    expect(await screen.findByText("/review-pr")).toBeTruthy();
+    fireEvent.change(box, { target: { value: "Fix the tests" } });
+    fireEvent.keyDown(box, { key: "Enter" });
+    await waitFor(() => expect(callsOf("agent_command").slice(-1)[0]!.command).toEqual({ c: "send", text: "Fix the tests" }));
+    expect(callsOf("send")).toEqual([]);
+    fireEvent.change(screen.getByLabelText("Model"), { target: { value: "sonnet" } });
+    await waitFor(() => expect(callsOf("agent_command").slice(-1)[0]!.command).toEqual({ c: "model", model: "sonnet" }));
+    fireEvent.change(screen.getByLabelText("Effort"), { target: { value: "low" } });
+    await waitFor(() => expect(callsOf("agent_command").slice(-1)[0]!.command).toEqual({ c: "send", text: "/effort low" }));
+  });
+
+  it("opens in a terminal of its own: the same conversation, folder and group", async () => {
+    serve("idle");
+    handlers.agent_to_terminal = () => "devdesk/t8";
+    await openIt();
+    fireEvent.click(await screen.findByText("Open in terminal"));
+    await waitFor(() => expect(callsOf("agent_to_terminal")[0]).toEqual({ address: "devdesk/t7", key: KEY, agent: "claude", session: "s1", cwd: "/srv/shop", title: "Fix checkout", group: "Shop" }));
+  });
+});
+
+describe("a session in a terminal", () => {
+  it("moves to Sheepy's chat: the agent there stops, its conversation goes on through a helper", async () => {
+    handlers.terminals = () => ({ terminals: [{ address: "t1", state: "live", agent: "claude", title: "Tune cache", labels: {},
+      foreground: { name: "claude", pid: 7, cwd: "/srv/api" }, status: { state: "idle" } }] });
+    handlers.machines = () => ({ machines: [] });
+    handlers.ssh_hosts = () => [];
+    handlers.models = () => [];
+    handlers.discover = () => ({ sessions: [] });
+    handlers.locate = () => "/h/.claude/projects/-srv-api/0412402d-2239-43de-b2a4-2e360538da88.jsonl";
+    handlers.agent_from_terminal = () => "t9";
+    render(<App />);
+    fireEvent.click(await side().findByText("Tune cache"));
+    fireEvent.click(await screen.findByText("Chat here"));
+    await waitFor(() => expect(callsOf("agent_from_terminal")[0]).toEqual({ address: "t1", pid: 7, agent: "claude",
+      session: "0412402d-2239-43de-b2a4-2e360538da88", cwd: "/srv/api", title: "Tune cache", group: null }));
+  });
+});

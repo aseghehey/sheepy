@@ -76,8 +76,16 @@ export const core = {
     invoke<{ pid: number; model: string | null; effort: string | null; at: string | null }[]>("models", { machine, pids }),
   machineStats: (machine: string | null) => invoke<string>("machine_stats", { machine }),
   setGroup: (address: string, group: string) => invoke<void>("set_group", { address, group }),
-  newSession: (machine: string | null, folder: string | null, group: string | null, model: string | null = null, effort: string | null = null, create = false, agent: "claude" | "codex" = "claude") =>
-    invoke<string>("new_session", { machine, folder, group, model, effort, create, agent }),
+  newSession: (machine: string | null, folder: string | null, group: string | null, model: string | null = null, effort: string | null = null, create = false, agent: "claude" | "codex" = "claude", structured = false) =>
+    invoke<string>("new_session", { machine, folder, group, model, effort, create, agent, structured }),
+  // Sessions run through the agent's own protocol (src-tauri/src/agentd.rs).
+  agentCommand: (machine: string | null, key: string, command: Record<string, unknown>) => invoke<void>("agent_command", { machine, key, command }),
+  agentStates: (machine: string | null) => invoke<any[]>("agent_states", { machine }),
+  agentEvents: (machine: string | null, key: string) => invoke<string>("agent_events", { machine, key }),
+  agentToTerminal: (address: string, key: string, agent: string, session: string, cwd: string, title: string | null, group: string | null) =>
+    invoke<string>("agent_to_terminal", { address, key, agent, session, cwd, title, group }),
+  agentFromTerminal: (address: string, pid: number, agent: string, session: string, cwd: string, title: string | null, group: string | null) =>
+    invoke<string>("agent_from_terminal", { address, pid, agent, session, cwd, title, group }),
   listDirs: (machine: string | null, folder: string) =>
     invoke<{ state: "dir" | "missing" | "file" | "denied"; path: string; dirs: string[] }>("list_dirs", { machine, folder }),
   sshHosts: () => invoke<string[]>("ssh_hosts"),

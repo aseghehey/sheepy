@@ -20,7 +20,13 @@ import { continueList, indentList, toggleMark, pasteLink, applyEdit } from "../l
 // make the selection bold, italic or code (again: back), and a web address
 // pasted over selected text makes a link. They edit as typing would, so ⌘Z
 // undoes them.
-export function Composer({ agent = "claude", agentName = "Claude", address, working, blocked = false, annos = [], onSentAnnos, onSent }: { agent?: "claude" | "codex"; agentName?: string; address: string; working: boolean; blocked?: boolean; annos?: Anno[]; onSentAnnos?: () => void; onSent?: (text: string, working: boolean) => void }) {
+// `sendVia` and `stopVia`: a session Sheepy's helper runs takes messages and
+// interruptions through it; `commands`: that agent's own slash commands.
+export function Composer({ agent = "claude", agentName = "Claude", address, working, blocked = false, annos = [], onSentAnnos, onSent, sendVia, stopVia, commands = null }: {
+  agent?: "claude" | "codex"; agentName?: string; address: string; working: boolean; blocked?: boolean; annos?: Anno[];
+  onSentAnnos?: () => void; onSent?: (text: string, working: boolean) => void;
+  sendVia?: (text: string) => Promise<void>; stopVia?: () => Promise<void>; commands?: { name: string; help: string; args?: string }[] | null;
+}) {
   const key = `draft:${address}`;
   const [text, setText] = useState(() => localStorage.getItem(key) ?? "");
   const [error, setError] = useState<string | null>(null);
@@ -29,7 +35,7 @@ export function Composer({ agent = "claude", agentName = "Claude", address, work
   const [pick, setPick] = useState(0);
   const [hidden, setHidden] = useState(false);
   useEffect(() => { setPick(0); setHidden(false); }, [text]);
-  const suggestions = hidden || annos.length ? [] : slashMatches(agent, text);
+  const suggestions = hidden || annos.length ? [] : slashMatches(agent, text, commands);
 
   // An edit to the text, made the way typing makes it (the Mac's undo keeps
   // it); where the editor can't, the text is set and the selection after.
@@ -81,16 +87,19 @@ export function Composer({ agent = "claude", agentName = "Claude", address, work
     const message = typed ?? (annos.length ? annotationMessage(annos, text) : text.trim());
     if (!message || sending) return;
     // Never half a command: the agent would complete it to one of its own.
-    const unfinished = annos.length ? null : unfinishedSlash(agent, message);
+    const unfinished = annos.length ? null : unfinishedSlash(agent, message, commands);
     if (unfinished) { setError(unfinished); setHidden(false); return; }
     setSending(true);
     setError(null);
     try {
-      try {
-        await core.send(address, message);
-      } catch (e) {
-        if (!String(e).startsWith("blocked:")) throw e;
-        await answerWith(message);
+      if (sendVia) await sendVia(message);
+      else {
+        try {
+          await core.send(address, message);
+        } catch (e) {
+          if (!String(e).startsWith("blocked:")) throw e;
+          await answerWith(message);
+        }
       }
       setText("");
       onSent?.(message, working);
@@ -118,7 +127,7 @@ export function Composer({ agent = "claude", agentName = "Claude", address, work
     await core.send(address, message, true);
   };
 
-  const stop = () => core.interrupt(address).catch((e) => setError(String(e)));
+  const stop = () => (stopVia ? stopVia() : core.interrupt(address)).catch((e) => setError(String(e)));
 
   return (
     <div className="composer-wrap">

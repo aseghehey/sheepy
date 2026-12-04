@@ -584,3 +584,12 @@ kbd { display: inline-block; min-width: 18px; padding: 0 4px; margin-right: 2px;
 .setting-name { flex: 1; min-width: 0; }
 .setting-value { color: var(--muted); text-align: right; max-width: 50%; overflow-wrap: anywhere; }
 .setting.note { color: var(--muted); font-size: 12px; font-style: italic; cursor: default; }
+
+/* What a helper session's agent asks (AskCard). */
+.question-keys button.primary { background: var(--mine); color: var(--mine-fg); }
+.ask-plan { max-height: 40vh; overflow-y: auto; margin: 4px 0 8px; padding: 8px 12px; border: 1px solid var(--border); border-radius: 10px; }
+.ask-question + .ask-question { margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--border); }
+.choice-own { width: 100%; padding: 7px 10px; border-radius: 10px; border: 1px solid var(--border); background: var(--bg); color: var(--fg); font: inherit; font-size: 13px; }
+
+/* Header buttons with words (Open in terminal, Chat here). */
+.head-btn.text { width: auto; padding: 0 10px; font-weight: 500; font-size: 12.5px; white-space: nowrap; }

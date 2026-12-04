@@ -71,6 +71,9 @@ export function NewSessionPalette({ hosts, initial, folders, groups, onDone, onS
   const cxChosen = cxList.find((m) => m.slug === cxModel);
   const cxEfforts: string[] = cxChosen?.efforts ?? [...new Set(cxList.flatMap((m) => m.efforts))];
   const [effort, setEffort] = useState(() => localStorage.getItem("new.effort") ?? "");
+  // Where the agent runs: Sheepy's chat, through its own protocol (a helper;
+  // the default), or its own screen in a terminal.
+  const [runs, setRuns] = useState<"chat" | "terminal">(() => (localStorage.getItem("new.runs") === "terminal" ? "terminal" : "chat"));
   const [sel, setSel] = useState(0);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -120,8 +123,9 @@ export function NewSessionPalette({ hosts, initial, folders, groups, onDone, onS
       // A Codex model or effort only when it's one Codex offers on this host.
       const cxM = cxList.some((m) => m.slug === cxModel) ? cxModel : null;
       const cxE = cxEffort && cxEfforts.includes(cxEffort) ? cxEffort : null;
-      const address = await core.newSession(machine || null, target, group || null, claude ? model || null : cxM, claude ? effort || null : cxE, create, agent);
+      const address = await core.newSession(machine || null, target, group || null, claude ? model || null : cxM, claude ? effort || null : cxE, create, agent, runs === "chat");
       localStorage.setItem("new.agent", agent);
+      localStorage.setItem("new.runs", runs);
       if (!claude) { localStorage.setItem("new.codex.model", cxModel); localStorage.setItem("new.codex.effort", cxEffort); }
       localStorage.setItem(folderKey(machine), target);
       localStorage.setItem("new.model", model);
@@ -176,6 +180,12 @@ export function NewSessionPalette({ hosts, initial, folders, groups, onDone, onS
             <span className="select"><select value={agent} disabled={busy} onChange={(e) => setAgent(e.target.value === "codex" ? "codex" : "claude")}>
               <option value="claude">Claude Code</option>
               <option value="codex">Codex</option>
+            </select></span>
+          </label>
+          <label title="Sheepy's chat runs the agent through its own protocol: its questions and settings come to Sheepy as they are. A terminal runs its own screen; either can move to the other later.">Runs in
+            <span className="select"><select aria-label="Runs in" value={runs} disabled={busy} onChange={(e) => setRuns(e.target.value === "terminal" ? "terminal" : "chat")}>
+              <option value="chat">Sheepy's chat</option>
+              <option value="terminal">A terminal</option>
             </select></span>
           </label>
           <label>Host
