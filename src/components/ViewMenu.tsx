@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { FONTS, WIDTHS, ZOOMS, THEMES, parseView, stepZoom, isSidebarKey, DEFAULT_VIEW } from "../lib/view.js";
+import { FONTS, WIDTHS, ZOOMS, THEMES, GROUPINGS, parseView, stepZoom, isSidebarKey, DEFAULT_VIEW } from "../lib/view.js";
 
 export type View = typeof DEFAULT_VIEW;
 
@@ -42,7 +42,7 @@ export function ViewMenu({ view, setView }: { view: View; setView: (c: Partial<V
   }, [open]);
   return (
     <div className="view-menu" ref={box}>
-      <button className={`head-btn ${open ? "on" : ""}`} title="Font, width and zoom" onClick={() => setOpen(!open)}>Aa</button>
+      <button className={`head-btn ${open ? "on" : ""}`} title="Font, width, appearance, sidebar and zoom" onClick={() => setOpen(!open)}>Aa</button>
       {open && (
         <div className="popover">
           <div className="pop-heading">Font</div>
@@ -61,6 +61,12 @@ export function ViewMenu({ view, setView }: { view: View; setView: (c: Partial<V
           <div className="seg">
             {THEMES.map((t) => (
               <button key={t.id} className={view.theme === t.id ? "on" : ""} onClick={() => setView({ theme: t.id })}>{t.label}</button>
+            ))}
+          </div>
+          <div className="pop-heading">Sidebar</div>
+          <div className="seg">
+            {GROUPINGS.map((g) => (
+              <button key={g.id} className={view.groupBy === g.id ? "on" : ""} onClick={() => setView({ groupBy: g.id })}>{g.id === "folder" ? "By folder" : "Newest first"}</button>
             ))}
           </div>
           <div className="pop-heading">Zoom</div>

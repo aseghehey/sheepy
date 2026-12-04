@@ -37,22 +37,6 @@ test("where: space and tab", () => {
   assert.deepEqual(whereOf(term("t", { labels: { where: "solo" } })), { where: "solo", space: "solo", tab: "solo" });
 });
 
-test("sessions grouped by window, the window as urgent as its most urgent session", () => {
-  const list = windows([
-    term("vps/t10", { labels: { where: "dms / Library work", "herdr.tab": "tb1" }, status: { state: "done" } }),
-    term("vps/t2", { labels: { where: "dms / Library work", "herdr.tab": "tb1" }, status: { state: "blocked" } }),
-    term("vps/t3", { labels: { where: "infra / Deploy", "herdr.tab": "tb2" } }),
-    { address: "vps/t4", state: "live", foreground: { name: "zsh" } },
-    term("t5", { labels: { where: "dms / Library work", "herdr.tab": "tb1" } }),
-  ]);
-  assert.deepEqual(list.map((w) => [w.id, w.name, w.status, w.sessions.map((s) => s.address)]), [
-    ["vps:tb1", "Library work", "blocked", ["vps/t2", "vps/t10"]],
-    ["vps:tb2", "Deploy", "done", ["vps/t3"]],
-    ["local:tb1", "Library work", "done", ["t5"]],
-  ]);
-  assert.equal(list[0].machine, "vps");
-  assert.equal(list[2].machine, null);
-});
 
 test("sub-agent rows from their metadata", () => {
   assert.deepEqual(subagentRow({ id: "a9d536708fe67e8ab", file: "/x.jsonl", mtime: 5, meta: { description: "Inventory the reviews", agentType: "general-purpose", finished: true, toolUseId: "toolu_1" } }),
@@ -77,19 +61,6 @@ test("an update without a terminal list keeps the one from before", () => {
 
 import { cleanGroup, GROUP_LABEL } from "../src/lib/sessions.js";
 
-test("a session the person moved into a group is listed there on its host, whatever its Herdr window", () => {
-  const list = windows([
-    term("vps/t1", { labels: { where: "dms / Library work", "herdr.tab": "tb1", [GROUP_LABEL]: "  Release   week " } }),
-    term("t2", { labels: { where: "infra / Deploy", "herdr.tab": "tb2", [GROUP_LABEL]: "Release week" } }),
-    term("vps/t3", { labels: { where: "dms / Library work", "herdr.tab": "tb1" } }),
-  ]);
-  assert.deepEqual(list.map((w) => [w.id, w.name, w.own, w.sessions.map((s) => s.address)]), [
-    ["vps:group:Release week", "Release week", true, ["vps/t1"]],
-    ["local:group:Release week", "Release week", true, ["t2"]],
-    ["vps:tb1", "Library work", false, ["vps/t3"]],
-  ]);
-  assert.equal(list[0].machine, "vps", "a group belongs to its host");
-});
 
 test("group names are kept as one tidy line", () => {
   assert.equal(cleanGroup("  a\n b  "), "a b");
@@ -97,16 +68,6 @@ test("group names are kept as one tidy line", () => {
   assert.equal(cleanGroup(null), "");
 });
 
-test("a group named like a Herdr window joins that window", () => {
-  const list = windows([
-    term("vps/t1", { labels: { where: "dms / Library work", "herdr.tab": "tb1" } }),
-    term("vps/t9", { labels: { [GROUP_LABEL]: "Library work" }, status: { state: "blocked" } }),
-  ]);
-  assert.equal(list.length, 1);
-  assert.equal(list[0].id, "vps:tb1");
-  assert.deepEqual(list[0].sessions.map((s) => s.address), ["vps/t1", "vps/t9"]);
-  assert.equal(list[0].status, "blocked");
-});
 
 import { agentOf, hosts, AGENTS } from "../src/lib/sessions.js";
 
@@ -121,9 +82,9 @@ test("Claude Code, Codex and Kiro terminals are all agents", () => {
 
 test("groups under their host, this computer first, hosts without sessions listed", () => {
   const h = hosts([
-    term("vps/t1", { labels: { where: "dms / A", "herdr.tab": "tb1" } }),
-    term("t2", { labels: { where: "x / B", "herdr.tab": "tb2" }, status: { state: "blocked" } }),
-    term("alpha/t3", { labels: { where: "y / C", "herdr.tab": "tb3" } }),
+    term("vps/t1", { foreground: { name: "claude", cwd: "/w/A" } }),
+    term("t2", { foreground: { name: "claude", cwd: "/w/B" }, status: { state: "blocked" } }),
+    term("alpha/t3", { foreground: { name: "claude", cwd: "/w/C" } }),
   ], [{ name: "vps", state: "connected" }, { name: "zeta", state: "unreachable" }]);
   assert.deepEqual(h.map((x) => [x.name, x.groups.map((g) => g.name)]), [
     ["This computer", ["B"]], ["alpha", ["C"]], ["vps", ["A"]], ["zeta", []],
@@ -215,4 +176,49 @@ test("a conversation's id from its log's name", () => {
   assert.equal(sessionOfLog("/h/.claude/projects/-w/0412402d-2239-43de-b2a4-2e360538da88.jsonl"), "0412402d-2239-43de-b2a4-2e360538da88");
   assert.equal(sessionOfLog("/tmp/notes.txt"), null);
   assert.equal(sessionOfLog(null), null);
+});
+
+test("sessions grouped by folder, the latest active first, a group as urgent as its most urgent session", () => {
+  const list = windows([
+    term("vps/t10", { foreground: { name: "claude", cwd: "/srv/dms" }, status: { state: "done" }, status_ms: 100 }),
+    term("vps/t2", { foreground: { name: "claude", cwd: "/srv/dms" }, status: { state: "blocked" }, status_ms: 300 }),
+    term("vps/t3", { foreground: { name: "claude", cwd: "/srv/infra" }, status: { state: "idle" }, status_ms: 200, labels: { where: "Resumed / Deploy" } }),
+    { address: "vps/t4", state: "live", foreground: { name: "zsh", cwd: "/srv/dms" } },
+    term("t5", { foreground: { name: "claude", cwd: "/srv/dms" }, status: { state: "idle" }, status_ms: 50 }),
+  ]);
+  assert.deepEqual(list.map((w) => [w.id, w.name, w.folder, w.status, w.sessions.map((s) => s.address)]), [
+    ["vps:folder:/srv/dms", "dms", "/srv/dms", "blocked", ["vps/t2", "vps/t10"]],
+    ["vps:folder:/srv/infra", "infra", "/srv/infra", "idle", ["vps/t3"]],
+    ["local:folder:/srv/dms", "dms", "/srv/dms", "idle", ["t5"]],
+  ]);
+  assert.equal(list[0].machine, "vps");
+  assert.equal(list[0].last, 300);
+});
+
+test("the person's own groups stay, whatever the folder; \"Ungrouped\" is none", () => {
+  const list = windows([
+    term("vps/t1", { foreground: { name: "claude", cwd: "/srv/dms" }, labels: { [GROUP_LABEL]: "  Release   week " }, status_ms: 10 }),
+    term("t2", { foreground: { name: "claude", cwd: "/srv/infra" }, labels: { [GROUP_LABEL]: "Release week" }, status_ms: 20 }),
+    term("vps/t3", { foreground: { name: "claude", cwd: "/srv/dms" }, labels: { [GROUP_LABEL]: "Ungrouped" }, status_ms: 5 }),
+  ]);
+  assert.deepEqual(list.map((w) => [w.id, w.name, w.own, w.sessions.map((s) => s.address)]), [
+    ["local:group:Release week", "Release week", true, ["t2"]],
+    ["vps:group:Release week", "Release week", true, ["vps/t1"]],
+    ["vps:folder:/srv/dms", "dms", false, ["vps/t3"]],
+  ]);
+});
+
+test("folders of the same name on a host are told apart; one list when not grouping by folder", () => {
+  const ts = [
+    term("t1", { foreground: { name: "claude", cwd: "/w/dms/src" }, status_ms: 3 }),
+    term("t2", { foreground: { name: "claude", cwd: "/w/infra/src" }, status_ms: 2 }),
+    term("t3", { foreground: { name: "claude", cwd: null }, cwd: null, status_ms: 1 }),
+    term("t4", { foreground: { name: "claude", cwd: "/w/x" }, labels: { [GROUP_LABEL]: "Mine" }, status_ms: 0 }),
+  ];
+  assert.deepEqual(windows(ts).map((w) => w.name), ["src · dms", "src · infra", "~", "Mine"]);
+  const flat = windows(ts, { byFolder: false });
+  assert.deepEqual(flat.map((w) => [w.id, w.name, w.sessions.map((s) => s.address)]), [
+    ["local:all", "Sessions", ["t1", "t2", "t3"]],
+    ["local:group:Mine", "Mine", ["t4"]],
+  ]);
 });

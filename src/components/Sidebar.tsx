@@ -9,6 +9,7 @@ import { core, machineOf } from "../lib/core";
 import { subagentRow, visibleSubagents, orderGroups, moveGroup } from "../lib/sessions.js";
 import { Machines, useHealth, Health } from "./Machines";
 import { Confirm, type ConfirmRequest } from "./Confirm";
+import { PlusIcon, CloseIcon, SearchIcon, SidebarIcon, SlidersIcon, MailIcon, MailOpenIcon } from "./icons";
 
 export type Target =
   | { kind: "session"; address: string; title: string; jump?: { offset: number; words: string }; resumed?: boolean }
@@ -16,7 +17,8 @@ export type Target =
   | { kind: "external"; address: string; machine: string | null; pid: number; file: string; agent: string; title: string; app: string | null; cwd: string; session: string; duplicate?: boolean };
 
 interface Session { address: string; title: string; status: string; activity: string | null; machine: string | null; cwd?: string | null; terminal?: any; agent?: string }
-interface Win { id: string; name: string; space: string; machine: string | null; status: string; sessions: Session[] }
+// A group: the person's own (`own`), a folder's (`folder`), or all of a host's (neither).
+interface Win { id: string; name: string; machine: string | null; status: string; own?: boolean; folder?: string | null; sessions: Session[] }
 
 export function StatusDot({ status }: { status: string }) {
   return <span className={`dot dot-${status}`} title={status} />;
@@ -185,7 +187,9 @@ export function Sidebar({ hosts, target, logs, onSelect, onRegroup, unread = () 
   const group = (h: Host, w: Win) => {
     const open = !folded.has(w.id);
     const first = w.sessions[0];
-    const canDrop = dragging && dragging.machine === h.machine;
+    // Into the person's own group; back to its folder's (or the one list) out of one.
+    const canDrop = dragging && dragging.machine === h.machine && !w.sessions.some((s) => s.address === dragging.address)
+      && (w.own || w.folder == null || dragging.cwd === w.folder);
     const canReorder = draggingGroup && draggingGroup.host === h.id && draggingGroup.id !== w.id;
     const sessions = w.sessions.filter((s) => !closed.has(s.address));
     if (!sessions.length && w.sessions.length) return null;
@@ -196,7 +200,7 @@ export function Sidebar({ hosts, target, logs, onSelect, onRegroup, unread = () 
         onDrop={(e) => {
           e.preventDefault(); setOver(null);
           if (canReorder) reorder(h, draggingGroup!.id, w.id);
-          else if (canDrop) move(dragging!.address, w.name);
+          else if (canDrop) move(dragging!.address, w.own ? w.name : "");
         }}>
         <div className="window-head">
           {renaming?.id === w.id ? (
@@ -206,7 +210,7 @@ export function Sidebar({ hosts, target, logs, onSelect, onRegroup, unread = () 
               onBlur={() => setRenaming(null)} />
           ) : (
             <button className="window-toggle" onClick={() => toggle(w.id)} onDoubleClick={() => setRenaming({ id: w.id, name: w.name })}
-              title="Double-click to rename · drag to reorder" draggable
+              title={w.own ? "Double-click to rename · drag to reorder" : `${w.folder || "Every session on this host, newest first"} · double-click to make it a group of your own · drag to reorder`} draggable
               onDragStart={(e) => { e.dataTransfer.setData("text/plain", w.id); e.dataTransfer.effectAllowed = "move"; setDraggingGroup({ host: h.id, id: w.id }); }}
               onDragEnd={() => { setDraggingGroup(null); setOver(null); }}>
               <span className={`chev ${open ? "open" : ""}`}>›</span>
@@ -216,9 +220,9 @@ export function Sidebar({ hosts, target, logs, onSelect, onRegroup, unread = () 
             </button>
           )}
           <button className="add" title={`New session in ${w.name}`}
-            onClick={() => setStarting({ machine: h.machine, folder: first?.cwd ?? "", group: w.name })}>+</button>
+            onClick={() => setStarting({ machine: h.machine, folder: first?.cwd ?? "", group: w.own ? w.name : "" })}><PlusIcon size={13} /></button>
           <button className="add close" title={`Close every session in ${w.name}…`}
-            onClick={() => closeSessions(w.sessions, `the group “${w.name}”`)}>×</button>
+            onClick={() => closeSessions(w.sessions, `the group “${w.name}”`)}><CloseIcon size={12} /></button>
         </div>
         {open && sessions.map((s) => {
           const on = target?.address === s.address;
@@ -237,21 +241,12 @@ export function Sidebar({ hosts, target, logs, onSelect, onRegroup, unread = () 
                 {!isClosing && (onMarkRead || onMarkUnread) && (
                   <span className="row-x row-mark" title={isNew ? "Mark as read" : "Mark as unread"} aria-label={isNew ? "Mark as read" : "Mark as unread"}
                     {...pressable(() => { if (isNew) onMarkRead?.([s.address]); else onMarkUnread?.(s.address); })}>
-                    {isNew ? (
-                      // Mark as read: an opened envelope.
-                      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                        <path d="M3 10.5 12 4l9 6.5V19a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 19z" /><path d="m3 10.5 9 6 9-6" />
-                      </svg>
-                    ) : (
-                      // Mark as unread: a closed envelope.
-                      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                        <rect x="3" y="5.5" width="18" height="13" rx="1.5" /><path d="m3.5 6.5 8.5 6.5 8.5-6.5" />
-                      </svg>
-                    )}
+                    {/* Mark as read: an opened envelope; as unread: a closed one. */}
+                    {isNew ? <MailOpenIcon size={13} /> : <MailIcon size={13} />}
                   </span>
                 )}
                 <span className="row-x" title="Close this session…" aria-label={`Close ${s.title}`}
-                  {...pressable(() => closeSessions([s], `“${s.title}”`))}>×</span>
+                  {...pressable(() => closeSessions([s], `“${s.title}”`))}><CloseIcon size={11} /></span>
               </button>
               {on && logs[s.address] && s.agent !== "codex" && <SubAgents session={s} file={logs[s.address]} target={target} onSelect={onSelect} />}
             </div>
@@ -270,17 +265,11 @@ export function Sidebar({ hosts, target, logs, onSelect, onRegroup, unread = () 
       <div className="sidebar-head" data-tauri-drag-region>
         <span style={{ flex: 1 }} data-tauri-drag-region />
         {onHide && (
-          <button className="head-btn" title="Hide sidebar (⌃⌘S)" aria-label="Hide sidebar" onClick={onHide}>
-            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><rect x="3" y="4" width="18" height="16" rx="2.5" /><path d="M9 4v16" /></svg>
-          </button>
+          <button className="head-btn" title="Hide sidebar (⌃⌘S)" aria-label="Hide sidebar" onClick={onHide}><SidebarIcon /></button>
         )}
-        <button className="head-btn" title="Agent settings" aria-label="Agent settings" onClick={() => window.dispatchEvent(new Event("sheepy:agent-settings"))}>
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M4 6h10M18 6h2M4 12h4M12 12h8M4 18h12M20 18h0" /><circle cx="16" cy="6" r="2" /><circle cx="10" cy="12" r="2" /><circle cx="18" cy="18" r="2" /></svg>
-        </button>
-        <button className="head-btn" title="New session" onClick={() => setStarting({ machine: null, folder: "", group: "" })}>+</button>
-        <button className="head-btn" title="Search conversations (⌘⇧F)" onClick={() => window.dispatchEvent(new KeyboardEvent("keydown", { key: "f", metaKey: true, shiftKey: true }))}>
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round"><circle cx="11" cy="11" r="7" /><path d="m20 20-3.5-3.5" /></svg>
-        </button>
+        <button className="head-btn" title="Agent settings" aria-label="Agent settings" onClick={() => window.dispatchEvent(new Event("sheepy:agent-settings"))}><SlidersIcon /></button>
+        <button className="head-btn" title="New session" aria-label="New session" onClick={() => setStarting({ machine: null, folder: "", group: "" })}><PlusIcon /></button>
+        <button className="head-btn" title="Search conversations (⌘⇧F)" aria-label="Search conversations" onClick={() => window.dispatchEvent(new KeyboardEvent("keydown", { key: "f", metaKey: true, shiftKey: true }))}><SearchIcon /></button>
       </div>
       {error && <div className="banner">herdr-core: {error}</div>}
       {moveError && <div className="banner">{moveError}</div>}
@@ -314,7 +303,7 @@ export function Sidebar({ hosts, target, logs, onSelect, onRegroup, unread = () 
                   {!open && h.status !== "idle" && <StatusDot status={h.status} />}
                 </button>
                 <button className="add" title={`New session on ${h.name}`}
-                  onClick={() => setStarting({ machine: h.machine, folder: "", group: "" })}>+</button>
+                  onClick={() => setStarting({ machine: h.machine, folder: "", group: "" })}><PlusIcon size={13} /></button>
                 {hoverHost?.id === h.id && st === "connected" && (
                   <div className="health-card" role="tooltip" style={{ left: hoverHost.left, top: hoverHost.top }}>
                     <Health s={health[h.machine ?? ""] as any} />

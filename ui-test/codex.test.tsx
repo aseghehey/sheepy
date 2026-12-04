@@ -31,9 +31,9 @@ describe("Codex sessions", () => {
     serve();
     render(<App />);
     const side = within(document.querySelector("aside.sidebar") as HTMLElement);
-    expect(await side.findByText("api")).toBeTruthy();
+    expect(await side.findByText("api", { selector: ".row .label" })).toBeTruthy();
     expect(side.queryByText("GPT-5.6 Sol · high")).toBeNull();
-    fireEvent.click(side.getByText("api"));
+    fireEvent.click(side.getByText("api", { selector: ".row .label" }));
     await waitFor(() => expect(callsOf("follow").length).toBe(1));
     expect(callsOf("follow")[0]).toMatchObject({ file: LOG, plain: false });
     emit("log", { id: "session:t2", first: true, lines, from: 0, to: 700 });
@@ -95,7 +95,7 @@ describe("Codex sessions", () => {
     handlers.terminals = () => ({ terminals: [{ ...codexTerm, status: { app: "codex", state: "error" } }] });
     render(<App />);
     const side = within(document.querySelector("aside.sidebar") as HTMLElement);
-    fireEvent.click(await side.findByText("api"));
+    fireEvent.click(await side.findByText("api", { selector: ".row .label" }));
     await waitFor(() => expect(callsOf("follow").length).toBe(1));
     emit("log", { id: "session:t2", first: true, from: 0, to: 300, lines: [
       { at: 0, line: JSON.stringify({ type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: "hi" }] } }) },
@@ -125,8 +125,8 @@ describe("a Codex conversation locked to another copy", () => {
     render(<App />);
     const side = within(document.querySelector("aside.sidebar") as HTMLElement);
     // Sheepy's own row (the groups come before the sessions outside Sheepy).
-    await waitFor(() => expect(side.getAllByText("api").length).toBe(2));
-    fireEvent.click(side.getAllByText("api")[0]);
+    await waitFor(() => expect(side.getAllByText("api", { selector: ".row .label" }).length).toBe(2));
+    fireEvent.click(side.getAllByText("api", { selector: ".row .label" })[0]);
     await waitFor(() => expect(callsOf("follow").length).toBeGreaterThan(0));
     expect(callsOf("follow")[0]).toMatchObject({ plain: false });
     const box = await screen.findByPlaceholderText("Message Codex");
