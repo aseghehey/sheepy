@@ -69,40 +69,54 @@ export function whereOf(t) {
 
 const RANK = { blocked: 3, error: 3, working: 2, done: 1, idle: 0 };
 
+// A folder's group's name: its last part ("~" for none).
+const folderName = (cwd) => String(cwd ?? "").split("/").filter(Boolean).pop() ?? "~";
+
 /**
- * [{ id, name, space, machine, status, sessions: [{ address, title, status, activity, machine, terminal }] }]
- * Windows in the order their first session appears; within a window, sessions
- * by address. A window's status is its most urgent session's.
+ * The sidebar's groups: [{ id, name, folder, machine, own, status, last,
+ * sessions: [{ address, title, status, activity, machine, agent, cwd, last, terminal }] }].
+ *
+ * A session the person put in a group of their own is in it; the rest are
+ * grouped by their folder (`byFolder`, the default), or all in one list.
+ * Within a group, the latest active first (`last`: when its status last
+ * changed); groups too. Two folders with the same name on a host are told
+ * apart by the folder above them. A group's status is its most urgent
+ * session's.
  */
-export function windows(terminals) {
+export function windows(terminals, { byFolder = true } = {}) {
   const groups = new Map();
   for (const t of terminals ?? []) {
     const agent = agentOf(t);
     // Claude Code and Codex (Kiro comes later).
     if (agent !== "claude" && agent !== "codex") continue;
-    const w = whereOf(t);
     const machine = t.address.includes("/") ? t.address.split("/")[0] : null;
-    const own = cleanGroup(t.labels?.[GROUP_LABEL]);
-    // Groups are a host's: the person's own, or the Herdr window it's in.
-    const id = own ? `${machine ?? "local"}:group:${own}` : `${machine ?? "local"}:${t.labels?.["herdr.tab"] ?? w.where}`;
-    if (!groups.has(id)) groups.set(id, { id, name: own || w.tab, space: own ? null : w.space, machine, own: Boolean(own), status: "idle", sessions: [] });
+    const host = machine ?? "local";
+    // "Ungrouped" was a group's name for none.
+    const label = cleanGroup(t.labels?.[GROUP_LABEL]);
+    const own = label === "Ungrouped" ? "" : label;
+    const cwd = t.foreground?.cwd ?? t.cwd ?? null;
+    const [id, name, folder] = own ? [`${host}:group:${own}`, own, null]
+      : byFolder ? [`${host}:folder:${cwd ?? ""}`, folderName(cwd), cwd ?? ""]
+      : [`${host}:all`, "Sessions", null];
+    if (!groups.has(id)) groups.set(id, { id, name, folder, machine, own: Boolean(own), status: "idle", last: 0, sessions: [] });
     const g = groups.get(id);
-    const s = { address: t.address, title: sessionTitle(t), status: statusOf(t), activity: activityOf(t), machine, agent, cwd: t.foreground?.cwd ?? t.cwd ?? null, terminal: t };
+    const last = Number(t.status_ms ?? t.created_ms ?? 0) || 0;
+    const s = { address: t.address, title: sessionTitle(t), status: statusOf(t), activity: activityOf(t), machine, agent, cwd, last, terminal: t };
     g.sessions.push(s);
+    g.last = Math.max(g.last, last);
     if (RANK[s.status] > RANK[g.status]) g.status = s.status;
   }
-  // A group the person named like a Herdr window is that window (so a
-  // session started in or moved to a window joins it).
-  for (const [id, g] of [...groups]) {
-    if (!g.own) continue;
-    const win = [...groups.values()].find((w) => !w.own && w.machine === g.machine && w.name === g.name);
-    if (!win) continue;
-    win.sessions.push(...g.sessions);
-    if (RANK[g.status] > RANK[win.status]) win.status = g.status;
-    groups.delete(id);
+  const list = [...groups.values()];
+  // Same-named folders on one host: "src · dms" and "src · infra".
+  const base = new Map(list.map((g) => [g, g.name]));
+  for (const g of list) {
+    if (g.folder == null) continue;
+    const twin = list.some((o) => o !== g && o.folder != null && o.machine === g.machine && base.get(o) === base.get(g));
+    if (twin) g.name = `${base.get(g)} · ${folderName(g.folder.split("/").slice(0, -1).join("/"))}`;
   }
-  for (const g of groups.values()) g.sessions.sort((a, b) => a.address.localeCompare(b.address, undefined, { numeric: true }));
-  return [...groups.values()];
+  const byLast = (a, b) => b.last - a.last;
+  for (const g of list) g.sessions.sort((a, b) => byLast(a, b) || a.address.localeCompare(b.address, undefined, { numeric: true }));
+  return list.sort((a, b) => byLast(a, b) || a.name.localeCompare(b.name));
 }
 
 /** A sub-agent's row: what it was asked to do, its type, whether it finished. */
@@ -139,9 +153,10 @@ export function mergeFacts(prev, next) {
  * The groups under their host: [{ id, name, machine, status, groups }], this
  * computer first, then the other machines by name. `machines`: every machine
  * herdr-core reaches, so a host with no sessions is still listed.
+ * `options`: windows' ({ byFolder }).
  */
-export function hosts(terminals, machines = []) {
-  const list = windows(terminals);
+export function hosts(terminals, machines = [], options = {}) {
+  const list = windows(terminals, options);
   const byHost = new Map([[null, []]]);
   for (const m of machines ?? []) if (m?.name && !byHost.has(m.name)) byHost.set(m.name, []);
   for (const g of list) {

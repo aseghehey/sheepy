@@ -109,7 +109,7 @@ export default function App() {
       core.refreshNow().catch(() => {});
     }
   };
-  const list = useMemo(() => hosts(withMoves(facts?.terminals ?? [], moves), machines), [facts, moves, machines]);
+  const list = useMemo(() => hosts(withMoves(facts?.terminals ?? [], moves), machines, { byFolder: view.groupBy !== "none" }), [facts, moves, machines, view.groupBy]);
   // Each session's model and effort, from its log (and changes made here).
   const models = useModels(facts?.terminals ?? []);
   const terminal = target ? (facts?.terminals ?? []).find((t) => t.address === target.address) ?? null : null;

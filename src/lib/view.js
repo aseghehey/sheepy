@@ -24,7 +24,13 @@ export const THEMES = [
   { id: "dark", label: "Dark" },
 ];
 
-export const DEFAULT_VIEW = { font: "system", width: "medium", zoom: 1, theme: "system", sidebar: true, sidebarWidth: 280 };
+export const DEFAULT_VIEW = { font: "system", width: "medium", zoom: 1, theme: "system", sidebar: true, sidebarWidth: 280, groupBy: "folder" };
+
+/** How the sidebar lists sessions outside the person's own groups. */
+export const GROUPINGS = [
+  { id: "folder", label: "Grouped by folder" },
+  { id: "none", label: "One list, newest first" },
+];
 
 /** How narrow and how wide the sidebar can be dragged. */
 export const SIDEBAR_MIN = 200;
@@ -49,6 +55,7 @@ export function parseView(stored) {
     theme: THEMES.some((t) => t.id === v.theme) ? v.theme : DEFAULT_VIEW.theme,
     sidebar: typeof v.sidebar === "boolean" ? v.sidebar : DEFAULT_VIEW.sidebar,
     sidebarWidth: v.sidebarWidth == null ? DEFAULT_VIEW.sidebarWidth : clampSidebar(v.sidebarWidth),
+    groupBy: GROUPINGS.some((g) => g.id === v.groupBy) ? v.groupBy : DEFAULT_VIEW.groupBy,
   };
 }
 

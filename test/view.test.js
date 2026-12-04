@@ -3,8 +3,10 @@ import assert from "node:assert/strict";
 import { parseView, viewStyle, stepZoom, DEFAULT_VIEW } from "../src/lib/view.js";
 
 test("a stored view comes back, unknown values as defaults", () => {
-  assert.deepEqual(parseView('{"font":"serif","width":"wide","zoom":1.25,"theme":"light"}'), { font: "serif", width: "wide", zoom: 1.25, theme: "light", sidebar: true, sidebarWidth: 280 });
+  assert.deepEqual(parseView('{"font":"serif","width":"wide","zoom":1.25,"theme":"light"}'), { font: "serif", width: "wide", zoom: 1.25, theme: "light", sidebar: true, sidebarWidth: 280, groupBy: "folder" });
   assert.equal(parseView('{"theme":"neon"}').theme, "system");
+  assert.equal(parseView('{"groupBy":"none"}').groupBy, "none");
+  assert.equal(parseView('{"groupBy":"tabs"}').groupBy, "folder");
   assert.deepEqual(parseView('{"font":"comic","width":"huge","zoom":3}'), DEFAULT_VIEW);
   for (const bad of [null, "", "{", "7", '"x"']) assert.deepEqual(parseView(bad), DEFAULT_VIEW);
 });

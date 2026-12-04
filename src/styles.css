@@ -555,3 +555,10 @@ kbd { display: inline-block; min-width: 18px; padding: 0 4px; margin-right: 2px;
 
 /* A menu without choices to pick (a slider, a panel), as the agent draws it. */
 .menu-panel { background: var(--code-bg); border-radius: 10px; padding: 10px 12px; margin: 4px 0 8px; overflow-x: auto; font: 12px/1.45 ui-monospace, "SF Mono", Menlo, monospace; }
+
+/* Icon buttons alike: square, the icon centred, evenly spaced. */
+.sidebar-head { gap: 2px; }
+.sidebar-head .head-btn { width: 28px; min-width: 28px; padding: 0; display: inline-flex; align-items: center; justify-content: center; }
+.window-head .add, .host-head .add { display: inline-flex; align-items: center; justify-content: center; flex: none; }
+.row-x { align-items: center; justify-content: center; }
+.row:hover .row-x { display: inline-flex; }
