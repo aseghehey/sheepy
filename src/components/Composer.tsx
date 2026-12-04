@@ -4,6 +4,7 @@ import { annotationMessage } from "../lib/anno.js";
 import { parsePrompt, freeTextOption, toFreeText } from "../lib/prompt.js";
 import type { Anno } from "./Annotations";
 import { slashMatches } from "../lib/slash.js";
+import { continueList, indentList, toggleMark, pasteLink, applyEdit } from "../lib/editing.js";
 
 // The message box: Enter sends, Shift+Enter starts a new line, Escape (or
 // Stop) interrupts a working agent. What's typed and not sent is kept per
@@ -13,6 +14,12 @@ import { slashMatches } from "../lib/slash.js";
 // Typing "/" suggests the agent's slash commands: ↑/↓ pick one, Enter runs it
 // (or, for one that needs more, fills it in), Tab fills it in, Esc hides the
 // list. Anything typed is still sent as it is.
+//
+// Markdown shortcuts (lib/editing.js): Shift+Enter continues a list (an
+// empty item ends it), Tab and Shift+Tab indent list items, ⌘B, ⌘I and ⌘E
+// make the selection bold, italic or code (again: back), and a web address
+// pasted over selected text makes a link. They edit as typing would, so ⌘Z
+// undoes them.
 export function Composer({ agent = "claude", agentName = "Claude", address, working, blocked = false, annos = [], onSentAnnos, onSent }: { agent?: "claude" | "codex"; agentName?: string; address: string; working: boolean; blocked?: boolean; annos?: Anno[]; onSentAnnos?: () => void; onSent?: (text: string, working: boolean) => void }) {
   const key = `draft:${address}`;
   const [text, setText] = useState(() => localStorage.getItem(key) ?? "");
@@ -23,6 +30,25 @@ export function Composer({ agent = "claude", agentName = "Claude", address, work
   const [hidden, setHidden] = useState(false);
   useEffect(() => { setPick(0); setHidden(false); }, [text]);
   const suggestions = hidden || annos.length ? [] : slashMatches(agent, text);
+
+  // An edit to the text, made the way typing makes it (the Mac's undo keeps
+  // it); where the editor can't, the text is set and the selection after.
+  const pendingSel = useRef<[number, number] | null>(null);
+  const apply = (e: { from: number; to: number; insert: string; start: number; end: number }) => {
+    const el = box.current;
+    if (!el) return;
+    el.focus();
+    el.setSelectionRange(e.from, e.to);
+    const done = typeof document.execCommand === "function"
+      && (e.insert ? document.execCommand("insertText", false, e.insert) : e.from === e.to || document.execCommand("delete"));
+    if (done) { el.setSelectionRange(e.start, e.end); return; }
+    pendingSel.current = [e.start, e.end];
+    setText(applyEdit(el.value, e));
+  };
+  useLayoutEffect(() => {
+    const sel = pendingSel.current;
+    if (sel && box.current) { box.current.setSelectionRange(sel[0], sel[1]); pendingSel.current = null; }
+  }, [text]);
 
   useEffect(() => {
     if (text.trim()) localStorage.setItem(key, text);
@@ -113,6 +139,11 @@ export function Composer({ agent = "claude", agentName = "Claude", address, work
           placeholder={blocked ? "Answer the question above, or type your own answer" : working ? `Message ${agentName} (it's queued until ${agentName} is ready)` : `Message ${agentName}`}
           spellCheck
           onChange={(e) => setText(e.target.value)}
+          onPaste={(e) => {
+            const el = e.currentTarget;
+            const edit = pasteLink(el.value, el.selectionStart, el.selectionEnd, e.clipboardData.getData("text/plain"));
+            if (edit) { e.preventDefault(); apply(edit); }
+          }}
           onKeyDown={(e) => {
             if (e.nativeEvent.isComposing) return;
             if (suggestions.length) {
@@ -121,7 +152,15 @@ export function Composer({ agent = "claude", agentName = "Claude", address, work
               if (e.key === "Tab" || (e.key === "Enter" && !e.shiftKey)) { e.preventDefault(); choose(suggestions[pick] ?? suggestions[0], e.key === "Tab"); return; }
               if (e.key === "Escape") { e.preventDefault(); setHidden(true); return; }
             }
-            if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); send(); }
+            if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); send(); return; }
+            const el = e.currentTarget;
+            const [a, b] = [el.selectionStart, el.selectionEnd];
+            const edit = e.key === "Enter" && e.shiftKey && a === b ? continueList(el.value, a)
+              : e.key === "Tab" && !e.metaKey && !e.altKey ? indentList(el.value, a, b, e.shiftKey ? -1 : 1)
+              : e.metaKey && !e.shiftKey && !e.altKey && ["b", "i", "e"].includes(e.key.toLowerCase())
+                ? toggleMark(el.value, a, b, { b: "**", i: "_", e: "`" }[e.key.toLowerCase() as "b" | "i" | "e"])
+              : null;
+            if (edit) { e.preventDefault(); apply(edit); }
             else if (e.key === "Escape" && working) { e.preventDefault(); stop(); }
           }}
         />

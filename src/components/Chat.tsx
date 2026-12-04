@@ -144,7 +144,7 @@ function EntryView({ e, subagents, onOpenSubagent, words }: { e: Entry; subagent
       return (
         <div className="msg-row mine">
           <div className={`bubble ${e.command ? "command" : ""}`}>
-            {e.text && (e.command ? <code>{e.text}</code> : <PlainText text={e.text} words={words} />)}
+            {e.text && (e.command ? <code>{e.text}</code> : words?.length ? <PlainText text={e.text} words={words} /> : <Markdown text={e.text} typed />)}
             {(e.images ?? []).map((im: any, i: number) => <img key={i} className="msg-img" src={`data:image/${im.ext ?? "png"};base64,${im.data}`} />)}
           </div>
           {e.text && <CopyMessage text={e.text} side="mine" />}
@@ -483,7 +483,7 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, view, setView, m
                   <div key={m.id} className="entry">
                     <div className="msg-row mine">
                       <div className={`bubble queued ${m.state}`}>
-                        <PlainText text={m.text} />
+                        <Markdown text={m.text} typed />
                         <div className="queued-tag">
                           {m.state === "queued" ? <>◷ Queued · sends when {agentName} is ready</> : <>Sending…</>}
                         </div>
