@@ -10,7 +10,8 @@
 #                          messages), session (its id and log, once known),
 #                          status, ask, asked, commands, queue, notice, error, exit
 #   <dir>/state            the latest of it, for the sidebar: agent, state,
-#                          session, log, model, effort, title, pid, updated
+#                          session, log, model, effort, title, turns (finished,
+#                          for unread), pid, updated
 #
 # The conversation itself is the agent's own log (Claude Code's
 # ~/.claude/projects/…/<id>.jsonl, Codex's rollout): Sheepy reads it as
@@ -32,7 +33,7 @@ class Helper:
         self.agent = agent
         self.lock = threading.Lock()
         self.state = {"agent": agent, "state": "starting", "session": None, "log": None, "model": None,
-                      "effort": None, "title": None, "pid": os.getpid(), "updated": 0}
+                      "effort": None, "title": None, "turns": 0, "pid": os.getpid(), "updated": 0}
         os.makedirs(os.path.join(folder, "inbox"), exist_ok=True)
         open(os.path.join(folder, "events.jsonl"), "a").close()
 
@@ -90,6 +91,60 @@ def claude_log(session):
     return hits[0] if hits else None
 
 
+def log_names(log):
+    """A Claude Code log's name for its session, and its first message: the
+    name the person gave (/rename, --name) or Claude Code's own title."""
+    named, title, first = None, None, None
+    try:
+        with open(log) as f:
+            for line in f:
+                if '"custom-title"' not in line and '"ai-title"' not in line and (first or '"type":"user"' not in line.replace(" ", "")):
+                    continue
+                try:
+                    d = json.loads(line)
+                except ValueError:
+                    continue
+                if d.get("type") == "custom-title" and d.get("customTitle"):
+                    named = d["customTitle"]
+                elif d.get("type") == "ai-title" and d.get("aiTitle"):
+                    title = d["aiTitle"]
+                elif d.get("type") == "user" and not first and not d.get("isMeta"):
+                    c = (d.get("message") or {}).get("content")
+                    text = c if isinstance(c, str) else " ".join(b.get("text", "") for b in c or [] if isinstance(b, dict) and b.get("type") == "text")
+                    if text and not text.lstrip().startswith(("<", "/")):
+                        first = text
+    except OSError:
+        pass
+    return named, title, first
+
+
+TITLE_ASK = ("Write a title of two to six words for a coding session that starts with the request below: "
+             "what it's about, in plain words, like a short task name. Reply with the title only, "
+             "no quotes and no full stop.\n\n")
+
+
+def make_title(program, cwd, first):
+    """A short title for a session from its first message, by a small, fast
+    model, saved nowhere (Claude Code titles its own sessions this way)."""
+    try:
+        out = subprocess.run([program, "-p", "--no-session-persistence", "--model", "haiku", "--output-format", "text",
+                              TITLE_ASK + first[:2000]], cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                             stderr=subprocess.DEVNULL, universal_newlines=True, timeout=60)
+    except Exception:
+        return None
+    line = (out.stdout or "").strip().splitlines()[0].strip().strip('"\'`*#. ') if (out.stdout or "").strip() else ""
+    return line[:60] or None
+
+
+def short(text, n=48):
+    """A first message cut to a title's length, at a word."""
+    text = " ".join(str(text).split())
+    if len(text) <= n:
+        return text
+    cut = text[:n].rsplit(" ", 1)[0]
+    return (cut or text[:n]) + "…"
+
+
 def run_claude(h, cwd, program, resume, model, effort):
     argv = [program, "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
             "--permission-prompt-tool", "stdio", "--dangerously-skip-permissions"]
@@ -118,6 +173,34 @@ def run_claude(h, cwd, program, resume, model, effort):
 
     init = control("initialize", hooks=None)
     h.set(state="starting", session=resume, model=model, effort=effort)
+    naming = {"named": False, "asked": False, "done": False}
+
+    def name_it():
+        """The session's title: the person's name for it, else Claude Code's,
+        else one made from its first message (once), shown meanwhile cut short."""
+        log = h.state.get("log")
+        if naming["named"] or naming["done"] or not log:
+            return
+        named, title, first = log_names(log)
+        if named:
+            naming["named"] = naming["done"] = True
+            h.set(title=named)
+            return
+        if title:
+            naming["done"] = True
+            h.set(title=title)
+            return
+        if first and not h.state.get("title"):
+            h.set(title=short(first))
+        if first and not naming["asked"]:
+            naming["asked"] = True
+
+            def ask():
+                t = make_title(program, cwd, first)
+                if t and not naming["named"]:
+                    naming["done"] = True
+                    h.set(title=t)
+            threading.Thread(target=ask, daemon=True).start()
 
     def read():
         for line in p.stdout:
@@ -142,7 +225,10 @@ def run_claude(h, cwd, program, resume, model, effort):
                 r = m.get("response") or {}
                 if r.get("request_id") == init and r.get("subtype") == "success":
                     h.set(state="idle")
-                    h.emit("ready", session=resume, log=claude_log(resume) if resume else None, model=model)
+                    if resume:
+                        h.set(log=claude_log(resume))
+                        name_it()
+                    h.emit("ready", session=resume, log=h.state.get("log"), model=model)
                     cmds = (r.get("response") or {}).get("commands") or []
                     h.emit("commands", commands=[{"name": c.get("name"), "help": c.get("description"), "args": c.get("argumentHint")} for c in cmds])
                 elif r.get("subtype") == "error":
@@ -168,7 +254,8 @@ def run_claude(h, cwd, program, resume, model, effort):
             elif t == "result":
                 if m.get("is_error"):
                     h.emit("error", text=m.get("result") or m.get("subtype") or "the turn failed")
-                h.set(state="idle")
+                h.set(state="idle", turns=h.state.get("turns", 0) + 1)
+                name_it()
         h.emit("exit", code=p.wait())
 
     def errors():
@@ -188,6 +275,9 @@ def run_claude(h, cwd, program, resume, model, effort):
         try:
             if c == "send":
                 content = cmd.get("text") or ""
+                if content.startswith("/rename ") and content[8:].strip():
+                    naming["named"] = True
+                    h.set(title=content[8:].strip())
                 if cmd.get("images"):
                     content = [{"type": "text", "text": content}] + [
                         {"type": "image", "source": {"type": "base64", "media_type": "image/%s" % i.get("ext", "png"), "data": i["data"]}}
@@ -348,7 +438,7 @@ def run_codex(h, cwd, program, resume, model, effort):
                 turn[0] = None
                 if t.get("status") == "failed":
                     h.emit("error", text=((t.get("error") or {}).get("message")) or "the turn failed")
-                h.set(state="idle")
+                h.set(state="idle", turns=h.state.get("turns", 0) + 1)
                 next_turn()
             elif method == "thread/name/updated":
                 h.set(title=par.get("threadName") or par.get("name"))

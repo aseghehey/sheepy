@@ -194,9 +194,9 @@ export default function App() {
   // Read and unread: which sessions changed since the person last looked.
   const [seen, setSeen] = useState(() => parseSeen(localStorage.getItem("seen")));
   // Each session's turn count, so a reply after the last look counts however its status settles.
-  const turns = useMemo(() => Object.fromEntries((facts?.terminals ?? []).map((t) => [t.address, t.turn])), [facts]);
+  const turns = useMemo(() => Object.fromEntries(terms.map((t: any) => [t.address, t.turn])), [terms]);
   useEffect(() => { localStorage.setItem("seen", JSON.stringify(seen)); }, [seen]);
-  useEffect(() => { setSeen((s) => noticeNew(s, facts?.terminals ?? [])); }, [facts]);
+  useEffect(() => { setSeen((s) => noticeNew(s, terms)); }, [terms]);
   // The open session is being read: when it's opened, and as it changes
   // while the window has the person's attention.
   useEffect(() => {

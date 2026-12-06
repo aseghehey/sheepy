@@ -29,11 +29,16 @@ export function withHelperStates(terminals, states) {
     if (!h) return t;
     const machine = t.address.includes("/") ? t.address.split("/")[0] : "";
     const s = (states?.[machine] ?? []).find((x) => x?.key === h.key) ?? null;
-    const title = t.labels?.["sheepy.title"] || s?.title || "";
+    // Its name: the helper's (the person's, Claude Code's, or one it made),
+    // else the one it was moved with, else "New session" until its first message.
+    const title = s?.title || t.labels?.["sheepy.title"] || "New session";
     return {
       ...t,
       agent: h.agent,
-      title: title || t.title,
+      title,
+      // Finished turns and when its state last changed: what unread goes by.
+      turn: Number.isFinite(s?.turns) ? s.turns : t.turn,
+      status_ms: s?.updated || t.status_ms,
       status: { app: h.agent, state: STATUS[s?.state] ?? "idle" },
       helper: { ...h, session: s?.session ?? null, log: s?.log ?? null, model: s?.model ?? null, effort: s?.effort ?? null, state: s?.state ?? null },
     };

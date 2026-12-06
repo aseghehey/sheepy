@@ -22,10 +22,13 @@ import { continueList, indentList, toggleMark, pasteLink, applyEdit } from "../l
 // undoes them.
 // `sendVia` and `stopVia`: a session Sheepy's helper runs takes messages and
 // interruptions through it; `commands`: that agent's own slash commands.
-export function Composer({ agent = "claude", agentName = "Claude", address, working, blocked = false, annos = [], onSentAnnos, onSent, sendVia, stopVia, commands = null }: {
+// `local`: commands Sheepy answers itself (in its chat, /status and the
+// like): true when it took the text.
+export function Composer({ agent = "claude", agentName = "Claude", address, working, blocked = false, annos = [], onSentAnnos, onSent, sendVia, stopVia, commands = null, local }: {
   agent?: "claude" | "codex"; agentName?: string; address: string; working: boolean; blocked?: boolean; annos?: Anno[];
   onSentAnnos?: () => void; onSent?: (text: string, working: boolean) => void;
   sendVia?: (text: string) => Promise<void>; stopVia?: () => Promise<void>; commands?: { name: string; help: string; args?: string }[] | null;
+  local?: (text: string) => boolean;
 }) {
   const key = `draft:${address}`;
   const [text, setText] = useState(() => localStorage.getItem(key) ?? "");
@@ -86,6 +89,7 @@ export function Composer({ agent = "claude", agentName = "Claude", address, work
     // Queued annotations go with it: each quote and its comment, then what's typed.
     const message = typed ?? (annos.length ? annotationMessage(annos, text) : text.trim());
     if (!message || sending) return;
+    if (!annos.length && local?.(message)) { setText(""); return; }
     // Never half a command: the agent would complete it to one of its own.
     const unfinished = annos.length ? null : unfinishedSlash(agent, message, commands);
     if (unfinished) { setError(unfinished); setHidden(false); return; }

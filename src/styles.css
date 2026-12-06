@@ -593,3 +593,10 @@ kbd { display: inline-block; min-width: 18px; padding: 0 4px; margin-right: 2px;
 
 /* Header buttons with words (Open in terminal, Chat here). */
 .head-btn.text { width: auto; padding: 0 10px; font-weight: 500; font-size: 12.5px; white-space: nowrap; }
+
+/* /status in the chat. */
+.status-rows { margin: 4px 0 6px; display: grid; gap: 0; border: 1px solid var(--border); border-radius: 10px; overflow: hidden; }
+.status-row { display: flex; gap: 12px; padding: 6px 12px; border-top: 1px solid var(--border); font-size: 13px; }
+.status-row:first-child { border-top: 0; }
+.status-row dt { width: 130px; flex: none; color: var(--muted); }
+.status-row dd { margin: 0; min-width: 0; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }

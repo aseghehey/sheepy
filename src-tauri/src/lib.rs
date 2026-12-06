@@ -911,6 +911,37 @@ async fn resume(
     title: Option<String>,
     agent: Option<String>,
 ) -> Result<String, String> {
+    let kind = Agent::parse(agent.as_deref())?;
+    // Claude Code: in Sheepy's chat first, in a terminal when that can't start.
+    if kind == Agent::Claude && valid_session_id(&session) {
+        match start_helper(machine.as_deref(), &project, None, kind, &session, None).await {
+            Ok((address, key)) => match agentd::wait_ready(machine.as_deref(), &key, 20).await {
+                Ok(()) => return Ok(address),
+                Err(e) => {
+                    log::warn!("{address}: {e}; resuming in a terminal");
+                    let _ = hc::run(&["kill", &address]).await;
+                    let _ = hc::run(&["rm", &address]).await;
+                }
+            },
+            Err(e) => log::warn!("the chat couldn't start ({e}); resuming in a terminal"),
+        }
+    }
+    resume_in_terminal(machine, project, session, title, agent).await
+}
+
+/// A conversation's id as the agents make them: letters, digits, dashes.
+fn valid_session_id(s: &str) -> bool {
+    !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+}
+
+/// Resumes a session in a terminal of its own (its agent's own screen).
+async fn resume_in_terminal(
+    machine: Option<String>,
+    project: String,
+    session: String,
+    title: Option<String>,
+    agent: Option<String>,
+) -> Result<String, String> {
     let agent = Agent::parse(agent.as_deref())?;
     if session.is_empty()
         || !session
@@ -981,7 +1012,10 @@ async fn new_session(
     structured: Option<bool>,
 ) -> Result<String, String> {
     let agent = Agent::parse(agent.as_deref())?;
-    let structured = structured.unwrap_or(false);
+    // Claude Code starts in Sheepy's chat unless asked otherwise, and falls
+    // back to a terminal when the chat can't start there. Codex starts in a
+    // terminal for now.
+    let structured = structured.unwrap_or(agent == Agent::Claude);
     let flags = match agent {
         Agent::Claude => launch_flags(model.as_deref(), effort.as_deref())?,
         Agent::Codex => codex_flags(model.as_deref(), effort.as_deref())?,
@@ -1079,6 +1113,12 @@ async fn new_session(
             format!("sheepy.group={}", g.chars().take(60).collect::<String>()),
         ]);
     }
+    let mut terminal_args = args.clone();
+    terminal_args.push("--".into());
+    terminal_args.extend(program.clone());
+    terminal_args.extend(flags);
+    let mut in_chat = false;
+    let mut address = None;
     if structured {
         // Through the agent's own protocol (agentd): the helper runs it.
         // Without --keep: when the helper ends, so does its terminal.
@@ -1094,21 +1134,40 @@ async fn new_session(
             model.as_deref(),
             effort.as_deref(),
         ));
-    } else {
-        args.push("--".into());
-        args.extend(program);
-        args.extend(flags);
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        match hc::run(&refs)
+            .await
+            .and_then(|out| started(&out, machine.as_deref(), folder.as_deref()))
+        {
+            Ok(a) => match agentd::wait_ready(machine.as_deref(), &key, 20).await {
+                Ok(()) => {
+                    in_chat = true;
+                    address = Some(a);
+                }
+                Err(e) => {
+                    log::warn!("{a}: {e}; starting it in a terminal");
+                    let _ = hc::run(&["kill", &a]).await;
+                    let _ = hc::run(&["rm", &a]).await;
+                }
+            },
+            Err(e) => log::warn!("the chat couldn't start ({e}); starting it in a terminal"),
+        }
     }
-    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    let out = hc::run(&refs).await?;
-    let address = started(&out, machine.as_deref(), folder.as_deref())?;
+    let address = match address {
+        Some(a) => a,
+        None => {
+            let refs: Vec<&str> = terminal_args.iter().map(String::as_str).collect();
+            let out = hc::run(&refs).await?;
+            started(&out, machine.as_deref(), folder.as_deref())?
+        }
+    };
     log::info!(
         "started {address} on {} in {} ({} ms: folder and program {looked} ms)",
         machine.as_deref().unwrap_or("this computer"),
         folder.as_deref().unwrap_or("~"),
         t0.elapsed().as_millis()
     );
-    if agent == Agent::Claude && !structured {
+    if agent == Agent::Claude && !in_chat {
         tauri::async_runtime::spawn(trust_folder(address.clone()));
     }
     Ok(address)
@@ -1133,7 +1192,7 @@ async fn start_helper(
     agent: Agent,
     session: &str,
     title: Option<&str>,
-) -> Result<String, String> {
+) -> Result<(String, String), String> {
     let program = agent_argv(machine, agent).await;
     let key = agentd::new_key();
     let mut args: Vec<String> = vec![
@@ -1172,7 +1231,7 @@ async fn start_helper(
     ));
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let out = hc::run(&refs).await?;
-    started(&out, machine, None)
+    Ok((started(&out, machine, None)?, key))
 }
 
 /// A command for the helper running a session (send, answer, interrupt,
@@ -1211,7 +1270,7 @@ async fn agent_to_terminal(
     let machine = address.split_once('/').map(|(m, _)| m.to_string());
     agentd::stop(machine.as_deref(), &key).await?;
     let _ = hc::run(&["rm", &address]).await;
-    let new = resume(machine.clone(), cwd, session, title, Some(agent)).await?;
+    let new = resume_in_terminal(machine.clone(), cwd, session, title, Some(agent)).await?;
     if let Some(g) = group.filter(|g| !g.trim().is_empty()) {
         let _ = set_group(new.clone(), g).await;
     }
@@ -1251,7 +1310,7 @@ async fn agent_from_terminal(
         _ => return Err(format!("couldn't stop it: {}", out.stderr.trim())),
     }
     let _ = hc::run(&["rm", &address]).await;
-    let new = start_helper(
+    let (new, _) = start_helper(
         machine.as_deref(),
         &cwd,
         group.as_deref(),

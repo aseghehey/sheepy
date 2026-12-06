@@ -14,22 +14,27 @@ test("a helper's terminal is known by its labels; others aren't", () => {
 
 test("a helper's state becomes its terminal's status, title and details", () => {
   const ts = [
-    term("devdesk/t2", { "sheepy.helper": "aaaa1111", "sheepy.agent": "claude", "sheepy.title": "Fix checkout" }),
+    term("devdesk/t2", { "sheepy.helper": "aaaa1111", "sheepy.agent": "claude", "sheepy.title": "Fix checkout" }, { turn: 0 }),
     term("t3", { "sheepy.helper": "bbbb2222", "sheepy.agent": "codex" }),
     term("t4", {}, { agent: "claude", title: "plain" }),
   ];
   const got = withHelperStates(ts, {
-    devdesk: [{ key: "aaaa1111", state: "waiting", session: "s1", log: "/l/s1.jsonl", model: "opus" }],
+    devdesk: [{ key: "aaaa1111", state: "waiting", session: "s1", log: "/l/s1.jsonl", model: "opus", turns: 3, updated: 99 }],
     "": [{ key: "bbbb2222", state: "working", title: "Run tests" }],
   });
   assert.deepEqual(got[0].status, { app: "claude", state: "blocked" });
-  assert.equal(got[0].title, "Fix checkout");
+  assert.equal(got[0].title, "Fix checkout", "the name it was moved with, until the helper has one");
+  assert.equal(got[0].turn, 3, "finished turns, for unread");
+  assert.equal(got[0].status_ms, 99);
   assert.equal(got[0].agent, "claude");
   assert.deepEqual(got[0].helper, { key: "aaaa1111", agent: "claude", session: "s1", log: "/l/s1.jsonl", model: "opus", effort: null, state: "waiting" });
   assert.equal(got[1].status.state, "working");
   assert.equal(got[1].title, "Run tests");
   assert.equal(got[2], ts[2], "other terminals as they were");
   assert.equal(withHelperStates([ts[1]], {})[0].status.state, "idle", "no state yet: idle");
+  assert.equal(withHelperStates([ts[1]], {})[0].title, "New session");
+  assert.equal(withHelperStates([ts[0]], { devdesk: [{ key: "aaaa1111", title: "Checkout timeout with large carts" }] })[0].title,
+    "Checkout timeout with large carts", "the helper's name wins");
   assert.deepEqual(helperMachines(ts), ["devdesk", ""]);
 });
 

@@ -222,3 +222,8 @@ test("folders of the same name on a host are told apart; one list when not group
     ["local:group:Mine", "Mine", ["t4"]],
   ]);
 });
+
+test("a title without the folder some end with", () => {
+  assert.equal(sessionTitle(term("t", { title: "Respond to greeting | aseghey", foreground: { name: "claude", cwd: "/home/aseghey" } })), "Respond to greeting");
+  assert.equal(sessionTitle(term("t", { title: "A | B", foreground: { name: "claude", cwd: "/home/me" } })), "A | B");
+});

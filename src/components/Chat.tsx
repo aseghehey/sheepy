@@ -19,6 +19,7 @@ import { markWords, matchRanges } from "../lib/find.js";
 import { queuedView, stillPending } from "../lib/queue.js";
 import { readEvents, NO_EVENTS } from "../lib/helper.js";
 import { AskCard } from "./AskCard";
+import { StatusCard, contextText } from "./StatusCard";
 
 type Entry = any;
 
@@ -438,6 +439,22 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, view, setView, m
   // Moving the conversation between Sheepy's chat (a helper) and a terminal
   // of its own: one runs it at a time (lib: agent_to_terminal / agent_from_terminal).
   const [moving, setMoving] = useState<string | null>(null);
+  // In Sheepy's chat, the agent's screen-only commands are Sheepy's own:
+  // /status a card, /config Agent settings, a bare /model or /effort its menu.
+  const [statusOpen, setStatusOpen] = useState(false);
+  useEffect(() => setStatusOpen(false), [target.address]);
+  const localCommand = (text: string) => {
+    const t = text.trim();
+    if (t === "/status") { setStatusOpen(true); return true; }
+    if (t === "/config") { window.dispatchEvent(new Event("sheepy:agent-settings")); return true; }
+    if (t === "/model" || t === "/effort") {
+      const box = document.querySelector<HTMLSelectElement>(`.chat-head select[aria-label="${t === "/model" ? "Model" : "Effort"}"]`);
+      box?.focus();
+      try { (box as any)?.showPicker?.(); } catch { /* not where the window can */ }
+      return true;
+    }
+    return false;
+  };
   const group = (terminal as any)?.labels?.["sheepy.group"] || null;
   const cwdHere = terminal?.foreground?.cwd ?? (terminal as any)?.cwd ?? "";
   const moveToTerminal = async () => {
@@ -596,11 +613,17 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, view, setView, m
             machine={machine} session={agent === "claude" ? thisSession : null}
             watch={status !== "blocked"} onGone={() => setMenuOpen(false)} />}
           {helper && helped.error && <div className="banner" role="alert">{helped.error}</div>}
+          {helper && statusOpen && <StatusCard onClose={() => setStatusOpen(false)} rows={[
+            ["Session", title], ["Session ID", helper.session ?? helped.session], ["Model", model.model ?? helper.model], ["Effort", model.effort ?? helper.effort],
+            ["Permissions", transcript?.mode ?? null], ["Folder", cwdHere], ["Machine", machine ?? "This computer"],
+            ["Context", contextText(transcript?.context)], ["Agent", agent === "codex" ? "Codex" : "Claude Code"],
+          ]} />}
           <AnnotationTray {...notes} />
           <Composer agent={agent} agentName={agentName} address={target.address}
             sendVia={helper ? (text) => tell({ c: "send", text }) : undefined}
             stopVia={helper ? () => tell({ c: "interrupt" }) : undefined}
-            commands={helper ? helped.commands : null} working={status === "working"} blocked={status === "blocked"} annos={notes.annos} onSentAnnos={notes.clear}
+            commands={helper ? helped.commands : null}
+            local={helper ? localCommand : undefined} working={status === "working"} blocked={status === "blocked"} annos={notes.annos} onSentAnnos={notes.clear}
             onSent={(text, busy) => {
               // A slash command opens the agent's own menu or runs its command:
               // the menu is shown here, and it isn't a message to queue.

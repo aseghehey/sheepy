@@ -195,6 +195,27 @@ pub async fn stop(machine: Option<&str>, key: &str) -> Result<(), String> {
     Err("the session didn't stop in 20 s".into())
 }
 
+/// Waits up to `secs` for the helper of `key` to take messages. An error
+/// when it stopped (no agent there, say) or didn't get going: the session
+/// then starts in a terminal instead.
+pub async fn wait_ready(machine: Option<&str>, key: &str, secs: u64) -> Result<(), String> {
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+    while std::time::Instant::now() < until {
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        let all = states(machine).await.unwrap_or_default();
+        let state = all
+            .iter()
+            .find(|s| s.get("key").and_then(Value::as_str) == Some(key))
+            .and_then(|s| s.get("state").and_then(Value::as_str).map(String::from));
+        match state.as_deref() {
+            Some("idle" | "working" | "waiting") => return Ok(()),
+            Some("exited") => return Err("the chat stopped as it started".into()),
+            _ => {}
+        }
+    }
+    Err(format!("the chat didn't start in {secs} s"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

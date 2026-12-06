@@ -78,6 +78,26 @@ describe("a session Sheepy's helper runs", () => {
     await waitFor(() => expect(callsOf("agent_command").slice(-1)[0]!.command).toEqual({ c: "send", text: "/effort low" }));
   });
 
+  it("answers the agent's screen-only commands itself: /status as a card, /config as Agent settings", async () => {
+    serve("idle");
+    await openIt();
+    const box = await screen.findByPlaceholderText("Message Claude");
+    fireEvent.change(box, { target: { value: "/status" } });
+    fireEvent.keyDown(box, { key: "Escape" });
+    fireEvent.keyDown(box, { key: "Enter" });
+    const card = await screen.findByRole("dialog", { name: "Session status" });
+    expect(within(card).getByText("s1")).toBeTruthy();
+    expect(within(card).getByText("/srv/shop")).toBeTruthy();
+    expect(within(card).getByText("devdesk")).toBeTruthy();
+    let opened = 0;
+    window.addEventListener("sheepy:agent-settings", () => opened++);
+    fireEvent.change(box, { target: { value: "/config" } });
+    fireEvent.keyDown(box, { key: "Escape" });
+    fireEvent.keyDown(box, { key: "Enter" });
+    expect(opened).toBe(1);
+    expect(callsOf("agent_command").filter((c) => c.command.c === "send")).toEqual([]);
+  });
+
   it("opens in a terminal of its own: the same conversation, folder and group", async () => {
     serve("idle");
     handlers.agent_to_terminal = () => "devdesk/t8";
