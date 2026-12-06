@@ -100,4 +100,10 @@ export const core = {
   newerInstalled: () => invoke<boolean>("newer_installed"),
   onTerminals: (fn: (f: Facts) => void): Promise<UnlistenFn> => listen<Facts>("terminals", (e) => fn(e.payload)),
   onLog: (fn: (e: LogEvent) => void): Promise<UnlistenFn> => listen<LogEvent>("log", (e) => fn(e.payload)),
+  // A session's own terminal screen (src-tauri/src/pty.rs).
+  terminalOpen: (id: string, address: string, cols: number, rows: number) => invoke<void>("terminal_open", { id, address, cols, rows }),
+  terminalInput: (id: string, data: string) => invoke<void>("terminal_input", { id, data }),
+  terminalResize: (id: string, cols: number, rows: number) => invoke<void>("terminal_resize", { id, cols, rows }),
+  terminalClose: (id: string) => invoke<void>("terminal_close", { id }),
+  onPty: (fn: (e: { id: string; data?: string; exit?: boolean }) => void): Promise<UnlistenFn> => listen<any>("pty", (e) => fn(e.payload)),
 };

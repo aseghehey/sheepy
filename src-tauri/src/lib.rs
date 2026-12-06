@@ -4,6 +4,7 @@ mod agentd;
 mod asks;
 mod hc;
 mod logs;
+mod pty;
 mod settings;
 mod setup;
 
@@ -1646,6 +1647,7 @@ pub fn run() {
         )
         .manage(logs::Follows::default())
         .manage(Latest::default())
+        .manage(pty::Ptys::default())
         .setup(|app| {
             watch_terminals(app.handle().clone());
             refresh_terminals(app.handle().clone());
@@ -1678,6 +1680,10 @@ pub fn run() {
             agent_events,
             agent_to_terminal,
             agent_from_terminal,
+            pty::terminal_open,
+            pty::terminal_input,
+            pty::terminal_resize,
+            pty::terminal_close,
             take_over,
             end_outside,
             codex_models,
@@ -1748,7 +1754,8 @@ mod tests {
         let list = &src[at + "tauri::generate_handler![".len()..];
         let registered: std::collections::BTreeSet<String> = list[..list.find(']').unwrap()]
             .split(',')
-            .map(|c| c.trim().to_string())
+            // A command in a module of its own (pty::terminal_open) is called by its name.
+            .map(|c| c.trim().rsplit("::").next().unwrap_or("").to_string())
             .filter(|c| !c.is_empty())
             .collect();
         let build = include_str!("../build.rs");

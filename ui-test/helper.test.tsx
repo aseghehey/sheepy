@@ -98,12 +98,13 @@ describe("a session Sheepy's helper runs", () => {
     expect(callsOf("agent_command").filter((c) => c.command.c === "send")).toEqual([]);
   });
 
-  it("opens in a terminal of its own: the same conversation, folder and group", async () => {
+  it("opens in a terminal of its own, on the terminal's screen: the same conversation, folder and group", async () => {
     serve("idle");
     handlers.agent_to_terminal = () => "devdesk/t8";
     await openIt();
     fireEvent.click(await screen.findByText("Open in terminal"));
     await waitFor(() => expect(callsOf("agent_to_terminal")[0]).toEqual({ address: "devdesk/t7", key: KEY, agent: "claude", session: "s1", cwd: "/srv/shop", title: "Fix checkout", group: "Shop" }));
+    await waitFor(() => expect(localStorage.getItem("view.term:devdesk/t8")).toBe("1"));
   });
 });
 

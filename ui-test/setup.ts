@@ -44,3 +44,20 @@ afterEach(() => {
   reset();
   localStorage.clear();
 });
+
+// xterm.js draws on a canvas jsdom lacks: a stand-in that records what's
+// written and lets a test type (ui-test/terminal.test.tsx).
+vi.mock("@xterm/xterm", () => {
+  class Terminal {
+    static last: any = null;
+    cols = 80; rows = 24; written: string[] = []; typed: ((d: string) => void) | null = null;
+    constructor() { (Terminal as any).last = this; (globalThis as any).__term = this; }
+    loadAddon() {} open() {} focus() {} dispose() {}
+    write(d: any) { this.written.push(typeof d === "string" ? d : new TextDecoder().decode(d)); }
+    onData(fn: (d: string) => void) { this.typed = fn; return { dispose() {} }; }
+  }
+  return { Terminal };
+});
+vi.mock("@xterm/addon-fit", () => ({ FitAddon: class { fit() {} } }));
+vi.mock("@xterm/xterm/css/xterm.css", () => ({}));
+if (!(globalThis as any).ResizeObserver) (globalThis as any).ResizeObserver = class { observe() {} disconnect() {} };

@@ -600,3 +600,12 @@ kbd { display: inline-block; min-width: 18px; padding: 0 4px; margin-right: 2px;
 .status-row:first-child { border-top: 0; }
 .status-row dt { width: 130px; flex: none; color: var(--muted); }
 .status-row dd { margin: 0; min-width: 0; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+
+/* A session's own terminal screen (TerminalView). */
+.terminal-view { flex: 1; min-height: 0; display: flex; flex-direction: column; background: var(--bg); }
+.terminal-screen { flex: 1; min-height: 0; padding: 8px 10px; }
+.terminal-screen .xterm { height: 100%; }
+.terminal-ended { padding: 6px 12px; color: var(--muted); font-size: 12.5px; border-top: 1px solid var(--border); }
+.view-switch { display: inline-flex; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; }
+.view-switch button { padding: 3px 10px; font-size: 12px; color: var(--muted); }
+.view-switch button.on { background: var(--hover); color: var(--fg); font-weight: 600; }

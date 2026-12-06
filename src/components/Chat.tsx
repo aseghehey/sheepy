@@ -20,6 +20,7 @@ import { queuedView, stillPending } from "../lib/queue.js";
 import { readEvents, NO_EVENTS } from "../lib/helper.js";
 import { AskCard } from "./AskCard";
 import { StatusCard, contextText } from "./StatusCard";
+import { TerminalView } from "./TerminalView";
 
 type Entry = any;
 
@@ -439,6 +440,14 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, view, setView, m
   // Moving the conversation between Sheepy's chat (a helper) and a terminal
   // of its own: one runs it at a time (lib: agent_to_terminal / agent_from_terminal).
   const [moving, setMoving] = useState<string | null>(null);
+  // A session in a terminal shows its conversation (read from its log) or the
+  // terminal itself, the agent's own screen: the person's choice, kept per session.
+  const canTerminal = !helper && !isSub && !ext && Boolean(terminal);
+  const termKey = `view.term:${target.address}`;
+  const [termView, setTermViewState] = useState(false);
+  useEffect(() => setTermViewState(localStorage.getItem(termKey) === "1"), [termKey]);
+  const setTermView = (on: boolean) => { setTermViewState(on); if (on) localStorage.setItem(termKey, "1"); else localStorage.removeItem(termKey); };
+  const showTerminal = canTerminal && termView;
   // In Sheepy's chat, the agent's screen-only commands are Sheepy's own:
   // /status a card, /config Agent settings, a bare /model or /effort its menu.
   const [statusOpen, setStatusOpen] = useState(false);
@@ -463,6 +472,8 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, view, setView, m
     setMoving("Opening in a terminal…");
     try {
       const address = await core.agentToTerminal(target.address, helper.key, helper.agent, session, cwdHere, title, group);
+      // It opens on the terminal itself: that's what was asked for.
+      localStorage.setItem(`view.term:${address}`, "1");
       core.refreshNow().catch(() => {});
       onOpenSubagent({ kind: "session", address, title, resumed: true });
     } catch (e) { setRenameError(String(e)); } finally { setMoving(null); }
@@ -505,6 +516,12 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, view, setView, m
             {moving ?? "Open in terminal"}
           </button>
         )}
+        {canTerminal && (
+          <div className="view-switch" role="group" aria-label="Show">
+            <button className={termView ? "" : "on"} aria-pressed={!termView} onClick={() => setTermView(false)} title="The conversation, read from its log">Chat</button>
+            <button className={termView ? "on" : ""} aria-pressed={termView} onClick={() => setTermView(true)} title="The agent's own screen, live: type into it here">Terminal</button>
+          </div>
+        )}
         {!helper && !isSub && !ext && file && pid && thisSession && (
           <button className="head-btn text" disabled={moving !== null} onClick={() => moveToChat()}
             title="Carry this conversation on in Sheepy's chat, through the agent's own protocol; its terminal closes">
@@ -545,7 +562,7 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, view, setView, m
           {truncated && <span className="find-note">Searches what's loaded</span>}
         </div>
       )}
-      <div className="conversation" ref={conv}>
+      {showTerminal ? <TerminalView address={target.address} /> : (<div className="conversation" ref={conv}>
         {!isSub && !ext && <QuoteLayer root={conv} onAdd={notes.add} />}
         {(locateError || error || renameError) && <div className="banner">{error ?? locateError ?? renameError}</div>}
         {loading && file && <div className="hint center">Loading…</div>}
@@ -603,8 +620,8 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, view, setView, m
         {!atBottom && (
           <button className="to-latest" onClick={() => list.current?.scrollToIndex({ index: entries.length - 1, behavior: "smooth", align: "end" })}>↓ Latest</button>
         )}
-      </div>
-      {!isSub && terminal && (
+      </div>)}
+      {!isSub && terminal && !showTerminal && (
         <>
           {status === "working" && <div className="activity" role="status" aria-live="polite"><span className="spinner" aria-hidden="true" /> {activityOf(terminal) ?? "Working…"}</div>}
           {helper ? (helped.asks[0] && <AskCard key={String(helped.asks[0].id)} ask={helped.asks[0]} agentName={agentName}
