@@ -38,6 +38,9 @@ describe("a session Sheepy's helper runs", () => {
     await openIt();
     await waitFor(() => expect(document.querySelector("aside.sidebar .row .dot-blocked")).toBeTruthy());
     expect(callsOf("locate")).toEqual([]);
+    const sub = document.querySelector(".chat-head .chat-sub") as HTMLElement;
+    expect(sub.textContent).toBe("devdesk · shop");
+    expect(sub.title).toBe("/srv/shop");
   });
 
   it("shows what the agent asks from its request, and answers through the helper", async () => {

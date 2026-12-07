@@ -503,7 +503,13 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, view, setView, m
           <div className={`chat-title ${isSub || ext || agent !== "claude" ? "" : "editable"}`} title={isSub || ext || agent !== "claude" ? undefined : "Double-click to rename the session"}
             onDoubleClick={() => { if (!isSub && !ext && agent === "claude") { setNewName(title); setRenaming(true); } }}>{title}</div>
         )}
-        <div className="chat-sub" style={{ flex: 1 }}>{isSub ? "sub-agent" : ext ? [ext.app ?? "Running elsewhere", machine ?? "this computer", ext.cwd.replace(/^\/(local\/)?home\/[^/]+/, "~")].filter(Boolean).join(" · ") : [machine ?? "this computer", terminal?.foreground?.cwd?.replace(/^\/(local\/)?home\/[^/]+/, "~")].filter(Boolean).join(" · ")}</div>
+        {/* Where it runs, briefly: the machine and the folder's name; the full path on hover. */}
+        {(() => {
+          const full = (ext ? ext.cwd : terminal?.foreground?.cwd ?? "") || "";
+          const folder = full.split("/").filter(Boolean).pop() ?? "";
+          const sub = isSub ? "sub-agent" : [ext ? ext.app ?? "Running elsewhere" : null, machine ?? "this computer", folder].filter(Boolean).join(" · ");
+          return <div className="chat-sub" style={{ flex: 1 }} title={full ? full.replace(/^\/(local\/)?home\/[^/]+/, "~") : undefined}>{sub}</div>;
+        })()}
         {!isSub && !ext && <ModelMenu address={target.address} machine={machine} agent={agent} status={status}
           shown={helper && !model.model ? { model: helper.model, effort: helper.effort, pending: false, id: helper.model } : model}
           onChanged={onModelChanged} onRestart={file && !helper ? restartWithEffort : undefined}

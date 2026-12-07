@@ -25,11 +25,24 @@ if (import.meta.env.DEV) {
   Promise.all([import("@tauri-apps/api/event"), import("@tauri-apps/api/core"), import("html-to-image")]).then(([ev, core, h2i]) => {
     ev.listen("snapshot", async () => {
       let data: string;
+      // Scrolled lists are drawn from their top: shown where they're scrolled
+      // to, by moving their content up instead, for the picture.
+      const moved = [...document.querySelectorAll<HTMLElement>("[data-virtuoso-scroller], .sidebar-list")].map((el) => {
+        const top = el.scrollTop;
+        const inner = el.firstElementChild as HTMLElement | null;
+        if (!top || !inner) return null;
+        const before = inner.style.transform;
+        inner.style.transform = `translateY(${-top}px)`;
+        el.scrollTop = 0;
+        return () => { inner.style.transform = before; el.scrollTop = top; };
+      });
       try {
         data = await h2i.toPng(document.body, { pixelRatio: 1, backgroundColor: getComputedStyle(document.documentElement).getPropertyValue("--bg") || "#fff" });
       } catch (e) {
         console.warn("SNAPSHOT failed", String((e as any)?.message ?? e), (e as any)?.target?.src ?? "");
         return;
+      } finally {
+        moved.forEach((undo) => undo?.());
       }
       await core.invoke("save_snapshot", { data });
       const entries = [...document.querySelectorAll(".entry")];
