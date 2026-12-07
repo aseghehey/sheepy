@@ -282,7 +282,8 @@ export function Sidebar({ hosts, target, logs, onSelect, onRegroup, unread = () 
         </ErrorBoundary>
       )}
       <div className="sidebar-list">
-        {hosts.every((h) => !h.groups.length) && !error && <div className="hint">No Claude Code sessions yet. Start one with +.</div>}
+        {/* Said once: nowhere has a session yet, or under the one machine that has none. */}
+        {hosts.every((h) => !h.groups.length) && !error && <div className="hint">No sessions yet. Start one with +.</div>}
         {hosts.map((h) => {
           const open = !folded.has(h.id);
           const st = stateOf(h.machine);
@@ -311,7 +312,7 @@ export function Sidebar({ hosts, target, logs, onSelect, onRegroup, unread = () 
                 </div>
               )}
               {open && orderGroups(h.groups, order[h.id]).map((w: Win) => group(h, w))}
-              {open && !h.groups.length && <div className="hint indent">No sessions</div>}
+              {open && !h.groups.length && !hosts.every((x) => !x.groups.length) && <div className="hint indent">No sessions</div>}
               {open && (elsewhere[h.machine ?? ""] ?? []).length > 0 && (() => {
                 // Sessions running outside Sheepy on this host: shown unless folded.
                 const list = elsewhere[h.machine ?? ""];

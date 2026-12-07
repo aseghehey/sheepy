@@ -192,9 +192,10 @@ function EntryView({ e, subagents, onOpenSubagent, words }: { e: Entry; subagent
   }
 }
 
-export function Chat({ target, terminal, onLog, onOpenSubagent, view, setView, model, onModelChanged, outside = [] }: {
+export function Chat({ target, terminal, onLog, onOpenSubagent, view, setView, model, onModelChanged, outside = [], ended = null }: {
   target: Target; terminal: Terminal | null;
   outside?: any[];
+  ended?: { session: string; machine: string | null; agent: "claude" | "codex"; cwd: string; title: string | null; group: string | null } | null;
   model: Shown; onModelChanged: (c: { model?: string; effort?: string }) => void;
   onLog: (address: string, file: string) => void; onOpenSubagent: (t: Target) => void;
   view: View; setView: (c: Partial<View>) => void;
@@ -537,6 +538,20 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, view, setView, m
       </header>
       <Confirm request={confirmRestart} onClose={() => setConfirmRestart(null)} />
       {restarting && <div className="banner info">Restarting the session…</div>}
+      {ended && (
+        <div className="banner info ended-bar" role="status">
+          <span>This session isn't running any more: its machine or herdr-core restarted, or it was quit. Its conversation is kept.</span>
+          <button className="primary" disabled={moving !== null} onClick={async () => {
+            setMoving("Resuming…");
+            try {
+              const address = await core.resume(ended.machine, ended.cwd, ended.session, ended.title ?? undefined, ended.agent);
+              if (ended.group) await core.setGroup(address, ended.group).catch(() => {});
+              core.refreshNow().catch(() => {});
+              onOpenSubagent({ kind: "session", address, title: ended.title ?? title, resumed: true });
+            } catch (e) { setRenameError(String(e)); } finally { setMoving(null); }
+          }}>{moving ?? "Resume"}</button>
+        </div>
+      )}
       {resumed && !isSub && !ext && (!file || loading) && (
         <div className="banner info" role="status">Resuming the conversation… a long one can take a moment to load.</div>
       )}

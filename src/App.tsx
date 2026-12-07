@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { core, type Facts } from "./lib/core";
-import { hosts, mergeFacts, withMoves, pendingMoves } from "./lib/sessions.js";
-import { withHelperStates, helperMachines } from "./lib/helper.js";
+import { hosts, mergeFacts, withMoves, pendingMoves, agentOf } from "./lib/sessions.js";
+import { withHelperStates, helperMachines, helperOf, outdatedHelpers } from "./lib/helper.js";
 import { openSessions, remember, forget, toReopen } from "./lib/revive.js";
 import { Sidebar, type Target } from "./components/Sidebar";
 import { Chat } from "./components/Chat";
@@ -128,6 +128,30 @@ export default function App() {
     return () => { alive = false; clearInterval(t); };
   }, [helperHosts]);
   const terms = useMemo(() => withHelperStates(facts?.terminals ?? [], helperStates), [facts, helperStates]);
+  // Once per machine: the folders of helpers that ended are cleared.
+  const cleaned = useRef(new Set<string>());
+  useEffect(() => {
+    for (const m of Object.keys(helperStates)) {
+      if (cleaned.current.has(m)) continue;
+      cleaned.current.add(m);
+      const running = (facts?.terminals ?? []).filter((t: any) => t.state === "live" && (t.address.includes("/") ? t.address.split("/")[0] : "") === m)
+        .map((t: any) => helperOf(t)?.key).filter(Boolean) as string[];
+      core.agentClean(m || null, running).catch(() => {});
+    }
+  }, [helperStates]);
+  // Sessions on an older helper (Sheepy was updated) move to this one's
+  // once idle: the same conversation, folder, group and name.
+  const updating = useRef(new Set<string>());
+  useEffect(() => {
+    for (const t of outdatedHelpers(terms)) {
+      const h = (t as any).helper;
+      if (updating.current.has(h.key)) continue;
+      updating.current.add(h.key);
+      core.agentRestart(t.address, h.key, h.agent, h.session, t.foreground?.cwd ?? (t as any).cwd ?? "", t.title || null, (t as any).labels?.["sheepy.group"] || null)
+        .then((address) => { setTarget((x) => (x && x.address === t.address ? { ...x, address } : x)); core.refreshNow().catch(() => {}); })
+        .catch((e) => console.warn("couldn't update", t.address, e));
+    }
+  }, [terms]);
   const list = useMemo(() => hosts(withMoves(terms, moves), machines, { byFolder: view.groupBy !== "none" }), [terms, moves, machines, view.groupBy]);
   // Each session's model and effort, from its log (and changes made here).
   const models = useModels(facts?.terminals ?? []);
@@ -341,6 +365,9 @@ export default function App() {
             model={models.shown(target.address)}
             onModelChanged={(c) => { models.changed(target.address, c); setTimeout(models.read, 1500); }}
             outside={(outside[target.kind === "external" ? target.machine ?? "" : (target.address.includes("/") ? target.address.split("/")[0] : "")] ?? [])}
+            // A session that's no longer running there (its terminal gone, or a
+            // shell now): what Sheepy remembered of it, to resume it.
+            ended={target.kind === "session" && facts && !(terminal && agentOf(terminal)) ? Object.values(memory).find((m: any) => m.address === target.address) ?? null : null}
           />
           </ErrorBoundary>
         ) : (

@@ -82,6 +82,9 @@ export const core = {
   agentCommand: (machine: string | null, key: string, command: Record<string, unknown>) => invoke<void>("agent_command", { machine, key, command }),
   agentStates: (machine: string | null) => invoke<any[]>("agent_states", { machine }),
   agentEvents: (machine: string | null, key: string) => invoke<string>("agent_events", { machine, key }),
+  agentClean: (machine: string | null, running: string[]) => invoke<string[]>("agent_clean", { machine, running }),
+  agentRestart: (address: string, key: string, agent: string, session: string, cwd: string, title: string | null, group: string | null) =>
+    invoke<string>("agent_restart", { address, key, agent, session, cwd, title, group }),
   agentToTerminal: (address: string, key: string, agent: string, session: string, cwd: string, title: string | null, group: string | null) =>
     invoke<string>("agent_to_terminal", { address, key, agent, session, cwd, title, group }),
   agentFromTerminal: (address: string, pid: number, agent: string, session: string, cwd: string, title: string | null, group: string | null) =>

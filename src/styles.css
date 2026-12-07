@@ -628,3 +628,8 @@ kbd { display: inline-block; min-width: 18px; padding: 0 4px; margin-right: 2px;
 .dot { width: 7px; height: 7px; border-width: 0; }
 .subagents-head { text-transform: none; letter-spacing: 0; font-weight: 500; font-size: 12px; }
 .window.elsewhere .window-toggle { color: var(--dim); }
+
+/* An ended session: said, with Resume. */
+.ended-bar { display: flex; align-items: center; gap: 12px; }
+.ended-bar span { flex: 1; }
+.ended-bar .primary { padding: 4px 12px; border-radius: 8px; background: var(--mine); color: var(--mine-fg); font-weight: 600; }

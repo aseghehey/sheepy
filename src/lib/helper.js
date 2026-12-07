@@ -4,6 +4,9 @@
 // in test/helper.test.js.
 
 const KEY = "sheepy.helper";
+
+/** The helper this Sheepy comes with (sheepy_agent.py VERSION): older ones are restarted on it. */
+export const HELPER_VERSION = 2;
 const AGENT = "sheepy.agent";
 
 /** A helper's terminal: { key, agent }, or null for any other. */
@@ -40,7 +43,7 @@ export function withHelperStates(terminals, states) {
       turn: Number.isFinite(s?.turns) ? s.turns : t.turn,
       status_ms: s?.updated || t.status_ms,
       status: { app: h.agent, state: STATUS[s?.state] ?? "idle" },
-      helper: { ...h, session: s?.session ?? null, log: s?.log ?? null, model: s?.model ?? null, effort: s?.effort ?? null, state: s?.state ?? null },
+      helper: { ...h, session: s?.session ?? null, log: s?.log ?? null, model: s?.model ?? null, effort: s?.effort ?? null, state: s?.state ?? null, version: s ? (s.version ?? 1) : null },
     };
   });
 }
@@ -97,4 +100,13 @@ export function answerFor(ask, choice, answers = null) {
   if (allow && answers) out.updatedInput = { ...ask.input, answers };
   if (choice === "always" && ask.suggestions?.length) out.updatedPermissions = ask.suggestions;
   return out;
+}
+
+/**
+ * The helper sessions to restart on this Sheepy's helper: an older one's,
+ * idle (never while it works or asks), with a conversation to resume.
+ */
+export function outdatedHelpers(terms) {
+  return (terms ?? []).filter((t) => t?.state === "live" && t.helper && t.helper.version != null
+    && t.helper.version < HELPER_VERSION && t.helper.state === "idle" && t.helper.session);
 }

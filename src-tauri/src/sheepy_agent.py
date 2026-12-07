@@ -25,6 +25,9 @@
 import glob, json, os, subprocess, sys, threading, time
 
 POLL = 0.15
+# This helper's version, in its state: Sheepy restarts an idle session's
+# helper on its own when it's older (src/lib/helper.js HELPER_VERSION).
+VERSION = 2
 
 
 class Helper:
@@ -33,7 +36,7 @@ class Helper:
         self.agent = agent
         self.lock = threading.Lock()
         self.state = {"agent": agent, "state": "starting", "session": None, "log": None, "model": None,
-                      "effort": None, "title": None, "turns": 0, "pid": os.getpid(), "updated": 0}
+                      "effort": None, "title": None, "turns": 0, "pid": os.getpid(), "updated": 0, "version": VERSION}
         os.makedirs(os.path.join(folder, "inbox"), exist_ok=True)
         open(os.path.join(folder, "events.jsonl"), "a").close()
 

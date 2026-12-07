@@ -4,6 +4,7 @@ import { describe, expect, it } from "vitest";
 import { render, screen, fireEvent, waitFor, within } from "@testing-library/react";
 import App from "../src/App";
 import { handlers, emit, callsOf } from "./tauri";
+import { HELPER_VERSION } from "../src/lib/helper.js";
 
 const KEY = "6b133875abcd";
 const LOG = "/h/.claude/projects/-srv-shop/s1.jsonl";
@@ -17,7 +18,7 @@ function serve(state = "waiting") {
   handlers.ssh_hosts = () => [];
   handlers.models = () => [];
   handlers.discover = () => ({ sessions: [] });
-  handlers.agent_states = () => [{ key: KEY, state, session: "s1", log: LOG, model: "claude-opus-5-5", effort: "high" }];
+  handlers.agent_states = () => [{ key: KEY, state, session: "s1", log: LOG, model: "claude-opus-5-5", effort: "high", version: HELPER_VERSION }];
   handlers.agent_events = () => `/h/.sheepy/agents/${KEY}/events.jsonl`;
   handlers.agent_command = () => null;
 }
@@ -105,6 +106,18 @@ describe("a session Sheepy's helper runs", () => {
     fireEvent.click(await screen.findByText("Open in terminal"));
     await waitFor(() => expect(callsOf("agent_to_terminal")[0]).toEqual({ address: "devdesk/t7", key: KEY, agent: "claude", session: "s1", cwd: "/srv/shop", title: "Fix checkout", group: "Shop" }));
     await waitFor(() => expect(localStorage.getItem("view.term:devdesk/t8")).toBe("1"));
+  });
+});
+
+describe("keeping helpers current", () => {
+  it("clears ended helpers' folders once, and moves an idle session on an older helper to this one", async () => {
+    serve("idle");
+    handlers.agent_states = () => [{ key: KEY, state: "idle", session: "s1", log: LOG, version: 1, title: "Fix checkout" }];
+    handlers.agent_clean = () => [];
+    handlers.agent_restart = () => "devdesk/t8";
+    render(<App />);
+    await waitFor(() => expect(callsOf("agent_clean")).toEqual([{ machine: "devdesk", running: [KEY] }]));
+    await waitFor(() => expect(callsOf("agent_restart")).toEqual([{ address: "devdesk/t7", key: KEY, agent: "claude", session: "s1", cwd: "/srv/shop", title: "Fix checkout", group: "Shop" }]));
   });
 });
 

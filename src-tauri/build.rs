@@ -26,6 +26,8 @@ const COMMANDS: &[&str] = &[
     "agent_events",
     "agent_to_terminal",
     "agent_from_terminal",
+    "agent_clean",
+    "agent_restart",
     "terminal_open",
     "terminal_input",
     "terminal_resize",
