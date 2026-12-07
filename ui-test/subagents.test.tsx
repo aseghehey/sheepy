@@ -27,15 +27,17 @@ async function openSession() {
 }
 
 describe("sub-agents in the sidebar", () => {
-  it("are folded to the running ones, with counts", async () => {
+  it("are hidden until listed: only the counts, running ones too", async () => {
     serve([agent(1, false), agent(2, true), agent(3, true), agent(4, false)]);
     const head = await openSession();
     expect(head.closest("button")!.getAttribute("aria-expanded")).toBe("false");
     expect(side().getByText("4 sub-agents")).toBeTruthy();
     expect(side().getByText("2 running")).toBeTruthy();
+    expect(side().queryByText("Task 1")).toBeNull();
+    expect(side().queryByText("Task 4")).toBeNull();
+    fireEvent.click(head);
     expect(side().getByText("Task 1")).toBeTruthy();
-    expect(side().getByText("Task 4")).toBeTruthy();
-    expect(side().queryByText("Task 2")).toBeNull();
+    expect(side().getByText("Task 2")).toBeTruthy();
   });
 
   it("expand to the newest, all on asking, and fold again, remembered per session", async () => {
