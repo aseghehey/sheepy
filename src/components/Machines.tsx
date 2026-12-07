@@ -3,7 +3,6 @@ import { core } from "../lib/core";
 import { parseStats, level, duration, gb, alertsFor } from "../lib/stats.js";
 import { sendNotification, isPermissionGranted, requestPermission } from "@tauri-apps/plugin-notification";
 
-const WORDS: Record<string, string> = { connected: "connected", connecting: "connecting…", unreachable: "can't reach it", login: "needs you to log in" };
 const EVERY = 60000;
 
 type Stats = { [k: string]: any; disks: { mount: string; size: number; used: number }[]; at: number };
@@ -62,10 +61,10 @@ export function Health({ s }: { s: Stats | { error: string } | undefined }) {
   );
 }
 
-// Adding a machine by how ssh reaches it, and how to log in again to one
-// that needs it (a password or a code, in a terminal). The machines
-// themselves, with their health on hover, are the sidebar's host headers.
-export function Machines({ live }: { live: { name: string; state: string }[] }) {
+// Adding a machine by how ssh reaches it. The machines themselves, with
+// their health on hover and what one needs to reconnect, are the sidebar's
+// host headers.
+export function Machines() {
   const [adding, setAdding] = useState(false);
   const [target, setTarget] = useState("");
   const [busy, setBusy] = useState(false);
@@ -83,14 +82,9 @@ export function Machines({ live }: { live: { name: string; state: string }[] }) 
       setBusy(false);
     }
   };
-  const needLogin = live.filter((m) => !["connected", "connecting"].includes(m.state));
   return (
     <div className="machines">
-      {needLogin.map((m) => (
-        <div key={`fix-${m.name}`} className="hint">
-          {m.name}: {WORDS[m.state] ?? m.state}. To reconnect, run in a terminal: <code>herdr-core machine login {m.name}</code>
-        </div>
-      ))}
+      {/* A machine that needs a login or is out of reach says so under its own name in the list. */}
       {adding ? (
         <form className="machine-add" onSubmit={(e) => { e.preventDefault(); add(); }} onKeyDown={(e) => { if (e.key === "Escape") setAdding(false); }}>
           <input autoFocus value={target} placeholder="ssh host, e.g. my-server or me@10.0.0.7" onChange={(e) => setTarget(e.target.value)} disabled={busy} />

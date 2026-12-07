@@ -117,8 +117,9 @@ describe("reconnecting a machine that needs a login", () => {
     handlers.models = () => [];
     handlers.machine_login = () => "devdesk is connected again";
     render(<App />);
-    expect(await screen.findByText(/devdesk needs a login/)).toBeTruthy();
-    expect(screen.getByText("vps is unreachable")).toBeTruthy();
+    // Said under each machine's name in the sidebar.
+    expect(await screen.findByText(/Needs a login: refresh your credentials/)).toBeTruthy();
+    expect(screen.getByText("Out of reach (unreachable)")).toBeTruthy();
     expect(screen.getAllByText("Reconnect").length).toBe(1);
     fireEvent.click(screen.getByText("Reconnect"));
     expect(await screen.findByText("devdesk is connected again")).toBeTruthy();

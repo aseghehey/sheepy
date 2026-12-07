@@ -609,3 +609,22 @@ kbd { display: inline-block; min-width: 18px; padding: 0 4px; margin-right: 2px;
 .view-switch { display: inline-flex; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; }
 .view-switch button { padding: 3px 10px; font-size: 12px; color: var(--muted); }
 .view-switch button.on { background: var(--hover); color: var(--fg); font-weight: 600; }
+
+/* A calmer sidebar: hosts and groups as quiet labels, one sign per row. */
+.sidebar-list { padding: 4px 10px 16px; }
+.host { margin-top: 14px; }
+.host:first-child { margin-top: 4px; }
+.host-toggle { text-transform: none; letter-spacing: 0; font-size: 12px; font-weight: 600; color: var(--dim); height: 26px; }
+.host-note { margin: 2px 8px 6px 26px; font-size: 12px; color: var(--blocked); line-height: 1.4; }
+.host .window { margin-left: 4px; margin-top: 4px; }
+.window-toggle { font-size: 12px; font-weight: 500; color: var(--muted); height: 26px; }
+.window-toggle .count:not(.unread-count) { opacity: 0; transition: opacity 0.12s; }
+.window-head:hover .window-toggle .count { opacity: 1; }
+.count.unread-count { font-size: 10.5px; padding: 0 5px; line-height: 15px; }
+.row { height: 30px; padding-left: 18px; gap: 9px; color: var(--fg); }
+.row.on { background: var(--selected); }
+.row.unread .label { font-weight: 600; }
+.dot-space { width: 8px; flex: none; }
+.dot { width: 7px; height: 7px; border-width: 0; }
+.subagents-head { text-transform: none; letter-spacing: 0; font-weight: 500; font-size: 12px; }
+.window.elsewhere .window-toggle { color: var(--dim); }
