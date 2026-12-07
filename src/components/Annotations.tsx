@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 
 export interface Anno { id: string; quote: string; comment: string }
 
@@ -35,6 +36,33 @@ export function QuoteLayer({ root, onAdd }: { root: React.RefObject<HTMLElement 
   const [composing, setComposing] = useState<Picked | null>(null);
   const [comment, setComment] = useState("");
   const box = useRef<HTMLTextAreaElement>(null);
+  // Where the comment box is: by the highlight at first, kept inside the
+  // window by its real size, moved by dragging its top strip.
+  const frame = useRef<HTMLDivElement>(null);
+  const [at, setAt] = useState<{ left: number; top: number } | null>(null);
+  const inside = (left: number, top: number) => {
+    const w = frame.current?.offsetWidth ?? 360, h = frame.current?.offsetHeight ?? 160;
+    return { left: Math.max(8, Math.min(left, window.innerWidth - w - 8)), top: Math.max(8, Math.min(top, window.innerHeight - h - 8)) };
+  };
+  useLayoutEffect(() => {
+    if (!composing) return setAt(null);
+    setAt(inside(composing.x - 160, composing.y + 8));
+  }, [composing]);
+  useEffect(() => {
+    if (!composing) return;
+    const keep = () => setAt((p) => (p ? inside(p.left, p.top) : p));
+    window.addEventListener("resize", keep);
+    return () => window.removeEventListener("resize", keep);
+  }, [composing]);
+  const drag = (e: React.MouseEvent) => {
+    if (e.button !== 0 || !at) return;
+    e.preventDefault();
+    const dx = e.clientX - at.left, dy = e.clientY - at.top;
+    const move = (m: MouseEvent) => setAt(inside(m.clientX - dx, m.clientY - dy));
+    const up = () => { window.removeEventListener("mousemove", move); window.removeEventListener("mouseup", up); };
+    window.addEventListener("mousemove", move);
+    window.addEventListener("mouseup", up);
+  };
 
   useEffect(() => {
     const read = () => {
@@ -76,7 +104,9 @@ export function QuoteLayer({ root, onAdd }: { root: React.RefObject<HTMLElement 
   };
 
   const clamp = (x: number, w: number) => Math.max(8, Math.min(x, window.innerWidth - w - 8));
-  return (
+  // Drawn at the window's top level: inside the conversation its fixed
+  // place would be scaled by the conversation's zoom, off where it belongs.
+  return createPortal(
     <>
       {picked && !composing && (
         <button className="quote-pill" style={{ left: clamp(picked.x + 4, 44), top: picked.y + 4 }}
@@ -86,7 +116,11 @@ export function QuoteLayer({ root, onAdd }: { root: React.RefObject<HTMLElement 
         </button>
       )}
       {composing && (
-        <div className="quote-box" style={{ left: clamp(composing.x - 160, 360), top: Math.min(composing.y + 8, window.innerHeight - 200) }}>
+        <div ref={frame} className="quote-box" role="dialog" aria-label="Comment on the quote"
+          style={{ left: at?.left ?? clamp(composing.x - 160, 360), top: at?.top ?? Math.min(composing.y + 8, window.innerHeight - 200) }}>
+          <div className="quote-grip" onMouseDown={drag} title="Drag to move">
+            <span>Quote</span>
+          </div>
           <div className="quote-text">{composing.text}</div>
           <textarea ref={box} rows={2} value={comment} placeholder="Comment (optional)" spellCheck
             onChange={(e) => setComment(e.target.value)}
@@ -102,7 +136,8 @@ export function QuoteLayer({ root, onAdd }: { root: React.RefObject<HTMLElement 
           </div>
         </div>
       )}
-    </>
+    </>,
+    document.body,
   );
 }
 
