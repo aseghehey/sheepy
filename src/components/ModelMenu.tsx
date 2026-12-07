@@ -114,7 +114,7 @@ export function ModelMenu({ address, machine = null, agent = "claude", status, s
 
 /** Codex's models on a machine, asked once per machine while Sheepy runs. */
 const codexCache = new Map<string, Promise<{ slug: string; name: string; efforts: string[] }[]>>();
-function codexModelsOf(machine: string | null) {
+export function codexModelsOf(machine: string | null) {
   const key = machine ?? "";
   if (!codexCache.has(key)) {
     const p = core.codexModels(machine).then((r) => (Array.isArray(r?.models) ? r.models : []));

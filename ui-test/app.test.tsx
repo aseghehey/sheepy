@@ -30,11 +30,13 @@ describe("the window", () => {
     expect(screen.getByText("Router work")).toBeTruthy();
     expect(screen.getByText("Shop")).toBeTruthy();
     expect(screen.getByText("devdesk")).toBeTruthy();
-    // Model and effort aren't in the sidebar; the conversation's header has them.
+    // Model and effort are in neither the sidebar nor the header: /model, /effort and /status have them.
     await waitFor(() => expect(callsOf("models").length).toBeGreaterThan(0));
     expect(screen.queryByText("Opus 5.5 · high")).toBeNull();
     fireEvent.click(screen.getByText("Fix checkout"));
-    await waitFor(() => expect((screen.getByLabelText("Effort") as HTMLSelectElement).value).toBe("high"));
+    expect(await screen.findByPlaceholderText(/Message Claude/)).toBeTruthy();
+    expect(screen.queryByLabelText("Model")).toBeNull();
+    expect(screen.queryByLabelText("Effort")).toBeNull();
   });
 
   it("still draws when a session has only just started (no status yet)", async () => {
