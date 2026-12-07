@@ -85,3 +85,14 @@ test("only an idle session on an older helper is moved to this one", () => {
   const got = outdatedHelpers([t("a", "idle", 1), t("b", "working", 1), t("c", "idle", HELPER_VERSION), t("d", "idle", 1, null), t("e", "idle", null), t("f", "waiting", 1)]);
   assert.deepEqual(got.map((x) => x.address), ["a"]);
 });
+
+test("Codex's questions are answered by each question's id; an MCP server's request accepted or declined", () => {
+  const q = { id: 9, tool: "AskUserQuestion", kind: "item/tool/requestUserInput", suggestions: [],
+    input: { questions: [{ id: "size", question: "Which size?", options: [{ label: "S" }] }, { id: "why", question: "Why?" }] } };
+  assert.deepEqual(answerFor(q, "allow", { "Which size?": "S", "Why?": "smaller is faster" }),
+    { id: 9, behavior: "allow", result: { answers: { size: { answers: ["S"] }, why: { answers: ["smaller is faster"] } } } });
+  assert.deepEqual(answerFor(q, "deny"), { id: 9, behavior: "deny", result: { answers: {} } });
+  const mcp = { id: 3, tool: "Question", kind: "mcpServer/elicitation/request", input: {}, suggestions: [] };
+  assert.deepEqual(answerFor(mcp, "allow"), { id: 3, behavior: "allow", result: { action: "accept", content: {} } });
+  assert.deepEqual(answerFor(mcp, "deny"), { id: 3, behavior: "deny", result: { action: "decline" } });
+});

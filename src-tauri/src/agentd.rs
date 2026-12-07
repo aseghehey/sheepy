@@ -276,6 +276,33 @@ mod tests {
         let _ = std::fs::remove_dir_all(&home);
     }
 
+    /// The helper writes any event, whatever its fields are called (Codex's
+    /// asks have a "kind"), and its state with its version.
+    #[test]
+    fn the_helper_writes_events_whatever_their_fields() {
+        let dir = std::env::temp_dir().join(format!("sheepy-helper-emit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let call = "import sys\ng={'__name__':'h'}\nexec(sys.argv[1],g)\nh=g['Helper'](sys.argv[2],'codex')\nh.emit('ask',id=7,kind='item/commandExecution/requestApproval',t2=1)\nh.set(state='idle')";
+        let out = Command::new("python3")
+            .args(["-c", call, HELPER, dir.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let events = std::fs::read_to_string(dir.join("events.jsonl")).unwrap();
+        assert!(
+            events.contains("\"kind\": \"item/commandExecution/requestApproval\""),
+            "{events}"
+        );
+        assert!(events.contains("\"t\": \"ask\""), "{events}");
+        let state = std::fs::read_to_string(dir.join("state")).unwrap();
+        assert!(state.contains("\"version\": "), "{state}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn keys_are_hex_and_checked() {
         let k = new_key();

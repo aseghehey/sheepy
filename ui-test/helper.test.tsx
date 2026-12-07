@@ -109,6 +109,51 @@ describe("a session Sheepy's helper runs", () => {
   });
 });
 
+describe("a Codex session in the chat", () => {
+  const codexTerm = { ...helperTerm, labels: { ...helperTerm.labels, "sheepy.agent": "codex" } };
+  function serveCodex(state = "waiting") {
+    serve(state);
+    handlers.terminals = () => ({ terminals: [codexTerm] });
+    handlers.codex_models = () => ({ models: [] });
+  }
+
+  it("answers Codex's question by its id, a secret one hidden as it's typed", async () => {
+    serveCodex();
+    await openIt();
+    events({ t: "ask", id: 9, tool: "AskUserQuestion", kind: "item/tool/requestUserInput", input: { questions: [
+      { id: "size", header: "Size", question: "Which size?", options: [{ label: "S", description: "Small" }] },
+      { id: "token", header: "Token", question: "Your token?", options: null, isSecret: true },
+    ] } });
+    fireEvent.click(await screen.findByText("Small"));
+    const secret = screen.getByPlaceholderText("Your answer") as HTMLInputElement;
+    expect(secret.type).toBe("password");
+    fireEvent.change(secret, { target: { value: "abc" } });
+    fireEvent.click(screen.getByText("Send the answers"));
+    await waitFor(() => expect(callsOf("agent_command").slice(-1)[0].command).toEqual({ c: "answer", id: 9, behavior: "allow",
+      result: { answers: { size: { answers: ["S"] }, token: { answers: ["abc"] } } } }));
+  });
+
+  it("shows the files a change touches, and allows it for the session", async () => {
+    serveCodex();
+    await openIt();
+    events({ t: "ask", id: 4, tool: "Edit", kind: "item/fileChange/requestApproval", input: { files: ["src/a.rs", "src/b.rs"], reason: "Fix the parser" } });
+    expect(await screen.findByText("Change files")).toBeTruthy();
+    expect(document.querySelector("pre.ask-code")!.textContent).toBe("src/a.rs\nsrc/b.rs");
+    expect(screen.getByText("Fix the parser")).toBeTruthy();
+    fireEvent.click(screen.getByText("Allow for this session"));
+    await waitFor(() => expect(callsOf("agent_command").slice(-1)[0].command).toEqual({ c: "answer", id: 4, behavior: "allow", decision: "acceptForSession" }));
+  });
+
+  it("suggests only the commands that work in the chat", async () => {
+    serveCodex("idle");
+    await openIt();
+    const box = await screen.findByPlaceholderText("Message Codex");
+    fireEvent.change(box, { target: { value: "/" } });
+    const names = [...document.querySelectorAll(".slash-name")].map((e) => e.textContent);
+    expect(names).toEqual(["/compact", "/model", "/status", "/config"]);
+  });
+});
+
 describe("keeping helpers current", () => {
   it("clears ended helpers' folders once, and moves an idle session on an older helper to this one", async () => {
     serve("idle");

@@ -69,14 +69,16 @@ function codexAsk(ask: Ask) {
   const command = Array.isArray(i.command) ? i.command.join(" ") : i.command;
   if (ask.tool === "Bash") return { title: "Run a command", code: String(command ?? ""), note: i.cwd ? `in ${i.cwd}` : "" };
   if (ask.tool === "Edit") {
-    const files = Object.keys(i.changes ?? i.fileChanges ?? {});
+    const files: string[] = Array.isArray(i.files) ? i.files : Object.keys(i.changes ?? i.fileChanges ?? {});
     return { title: files.length === 1 ? "Change a file" : "Change files", code: files.join("\n"), note: "" };
   }
   if (ask.tool === "Permissions") return { title: "Allow more", code: JSON.stringify(i.permissions ?? i, null, 2), note: "" };
+  if (ask.kind === "mcpServer/elicitation/request") return { title: `${i.serverName ?? "An MCP server"} is asking`, code: String(i.message ?? ""), note: "" };
   return { title: ask.tool, code: JSON.stringify(i, null, 2), note: "" };
 }
 
-type Question = { question: string; header?: string; multiSelect?: boolean; options?: { label: string; description?: string }[] };
+// Claude Code's AskUserQuestion; Codex's questions have an id, and may be secret.
+type Question = { question: string; header?: string; multiSelect?: boolean; isSecret?: boolean; options?: { label: string; description?: string }[] | null };
 
 // Claude Code's questions: each answered in turn, then sent at once.
 function Questions({ ask, head, busy, error, onDone, onSkip }: {
@@ -111,7 +113,7 @@ function Questions({ ask, head, busy, error, onDone, onSkip }: {
                 </button>
               );
             })}
-            <input className="choice-own" placeholder="Or your own answer" value={own[q.question] ?? ""} disabled={busy}
+            <input className="choice-own" type={q.isSecret ? "password" : "text"} placeholder={q.options?.length ? "Or your own answer" : "Your answer"} value={own[q.question] ?? ""} disabled={busy}
               onChange={(e) => setOwn((x) => ({ ...x, [q.question]: e.target.value }))}
               onKeyDown={(e) => { if (e.key === "Enter" && complete) { e.preventDefault(); submit(); } }} />
           </div>

@@ -913,8 +913,8 @@ async fn resume(
     agent: Option<String>,
 ) -> Result<String, String> {
     let kind = Agent::parse(agent.as_deref())?;
-    // Claude Code: in Sheepy's chat first, in a terminal when that can't start.
-    if kind == Agent::Claude && valid_session_id(&session) {
+    // In Sheepy's chat first, in a terminal when that can't start.
+    if valid_session_id(&session) {
         match start_helper(machine.as_deref(), &project, None, kind, &session, None).await {
             Ok((address, key)) => match agentd::wait_ready(machine.as_deref(), &key, 20).await {
                 Ok(()) => return Ok(address),
@@ -1013,10 +1013,9 @@ async fn new_session(
     structured: Option<bool>,
 ) -> Result<String, String> {
     let agent = Agent::parse(agent.as_deref())?;
-    // Claude Code starts in Sheepy's chat unless asked otherwise, and falls
-    // back to a terminal when the chat can't start there. Codex starts in a
-    // terminal for now.
-    let structured = structured.unwrap_or(agent == Agent::Claude);
+    // Sessions start in Sheepy's chat unless asked otherwise, and fall back
+    // to a terminal when the chat can't start there.
+    let structured = structured.unwrap_or(true);
     let flags = match agent {
         Agent::Claude => launch_flags(model.as_deref(), effort.as_deref())?,
         Agent::Codex => codex_flags(model.as_deref(), effort.as_deref())?,

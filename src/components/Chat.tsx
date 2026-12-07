@@ -7,7 +7,7 @@ import { statusOf, activityOf, subagentRow, agentOf, lockedElsewhere, sessionOfL
 import { Markdown, copyToClipboard } from "./Markdown";
 import { Composer } from "./Composer";
 import { QuestionCard } from "./QuestionCard";
-import { isSlash } from "../lib/slash.js";
+import { isSlash, CODEX_IN_CHAT } from "../lib/slash.js";
 import { ModelMenu, type Shown } from "./ModelMenu";
 import { StatusDot, type Target } from "./Sidebar";
 import { ViewMenu, type View } from "./ViewMenu";
@@ -654,7 +654,7 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, view, setView, m
           <Composer agent={agent} agentName={agentName} address={target.address}
             sendVia={helper ? (text) => tell({ c: "send", text }) : undefined}
             stopVia={helper ? () => tell({ c: "interrupt" }) : undefined}
-            commands={helper ? helped.commands : null}
+            commands={helper ? helped.commands ?? (agent === "codex" ? CODEX_IN_CHAT : null) : null}
             local={helper ? localCommand : undefined} working={status === "working"} blocked={status === "blocked"} annos={notes.annos} onSentAnnos={notes.clear}
             onSent={(text, busy) => {
               // A slash command opens the agent's own menu or runs its command:
