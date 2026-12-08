@@ -48,3 +48,9 @@ test("once the agent is idle, a sent message still shown goes after 15 s", () =>
   assert.deepEqual(stillPending(pending, [], 100000, false).map((p) => p.id), ["a"]);
   assert.deepEqual(stillPending(pending, [], 100000, true).map((p) => p.id), ["a", "b"]);
 });
+
+test("a message already in the conversation isn't queued, whatever the log's queue still says", () => {
+  const entries = [{ kind: "user", text: "could the bullet points become a narrative paragraph" }];
+  const view = queuedView([], entries, ["could the bullet points become a narrative paragraph", "Even the scope part"], true);
+  assert.deepEqual(view.map((v) => v.text), ["Even the scope part"]);
+});

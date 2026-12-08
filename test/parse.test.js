@@ -132,3 +132,16 @@ test("a tool call keeps its whole command, Claude Code's and Codex's, for permis
   assert.equal(commandOf("not json"), null);
   assert.equal(commandOf(null), null);
 });
+
+test("the queue doesn't drift: a message taken is out of it, though a dequeue took a stale notification instead", () => {
+  const op = (operation, content) => line({ type: "queue-operation", operation, ...(content == null ? {} : { content }) });
+  const t = feed([
+    op("enqueue", "<task-notification><task-id>old</task-id></task-notification>"), // never recorded as taken
+    op("enqueue", "could the bullet points become a narrative paragraph"),
+    op("dequeue"), // took the person's message, but says nothing: the stale one goes
+    user("could the bullet points become a narrative paragraph"),
+    op("enqueue", "Even the scope part"),
+    op("remove", "something queued before this log was read"),
+  ]);
+  assert.deepEqual(t.queue, ["Even the scope part"]);
+});
