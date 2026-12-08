@@ -102,7 +102,7 @@ describe("the Aa menu", () => {
     serve();
     render(<App />);
     fireEvent.click(await side().findByText("Fix checkout"));
-    await screen.findByLabelText("Model");
+    await screen.findByPlaceholderText(/Message Claude/);
     fireEvent.keyDown(window, { key: "k", metaKey: true });
     fireEvent.click(await screen.findByText("Output style: Learning"));
     await waitFor(() => expect(callsOf("send").slice(-1)[0]).toEqual({ address: "t1", text: "/output-style Learning", force: false }));

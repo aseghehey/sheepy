@@ -8,7 +8,8 @@ import { Markdown, copyToClipboard } from "./Markdown";
 import { Composer } from "./Composer";
 import { QuestionCard } from "./QuestionCard";
 import { isSlash, CODEX_IN_CHAT } from "../lib/slash.js";
-import { ModelMenu, type Shown } from "./ModelMenu";
+import { type Shown } from "./ModelMenu";
+import { PickCard } from "./PickCard";
 import { StatusDot, type Target } from "./Sidebar";
 import { ViewMenu, type View } from "./ViewMenu";
 import { Confirm, type ConfirmRequest } from "./Confirm";
@@ -18,6 +19,7 @@ import { findEntries, queryWords, step } from "../lib/findin.js";
 import { markWords, matchRanges } from "../lib/find.js";
 import { queuedView, stillPending } from "../lib/queue.js";
 import { readEvents, NO_EVENTS } from "../lib/helper.js";
+import { plainError } from "../lib/errors.js";
 import { AskCard } from "./AskCard";
 import { StatusCard, contextText } from "./StatusCard";
 import { TerminalView } from "./TerminalView";
@@ -64,7 +66,7 @@ function useTranscript(id: string, machine: string | null, file: string | null, 
     let alive = true;
     const off = core.onLog((e) => {
       if (!alive || e.id !== id) return;
-      if (e.error) return setState((s) => ({ ...s, loading: false, error: String(e.error) }));
+      if (e.error) return setState((s) => ({ ...s, loading: false, error: plainError(e.error) }));
       if (e.reset || e.first) { t.current = new Transcript(kind, { sidechain }); raw.current = []; }
       for (const l of e.lines ?? []) { t.current.feed(l.line, l.at); raw.current.push(l); }
       if (e.first) { fromRef.current = e.from ?? 0; setState({ loading: false, error: null, truncated: Boolean(e.truncated), from: e.from ?? 0, earlier: false }); }
@@ -73,7 +75,7 @@ function useTranscript(id: string, machine: string | null, file: string | null, 
     });
     // A sub-agent's log is read as it is (encontra's pages leave out side
     // chains); a session's own, Claude Code's or Codex's, through encontra.
-    core.follow(id, machine, file, sidechain).catch((err) => setState((s) => ({ ...s, loading: false, error: String(err) })));
+    core.follow(id, machine, file, sidechain).catch((err) => setState((s) => ({ ...s, loading: false, error: plainError(err) })));
     return () => { alive = false; off.then((u) => u()); core.unfollow(id); };
   }, [id, machine, file, sidechain, kind]);
 
@@ -347,7 +349,7 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, view, setView, m
       const address = await core.restartSession(target.address, file, null, effort);
       core.refreshNow().catch(() => {});
       onOpenSubagent({ kind: "session", address, title, resumed: true });
-    } catch (e) { setRenameError(String(e)); } finally { setRestarting(false); }
+    } catch (e) { setRenameError(plainError(e)); } finally { setRestarting(false); }
   };
   const askRestart = () => {
     if (isSub || !file) return;
@@ -386,7 +388,7 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, view, setView, m
       if (endOther && otherCopy) await core.endOutside(machine, otherCopy.pid, otherCopy.agent);
       await core.keys(target.address, ["r"]);
       setTimeout(() => core.screen(target.address, 0).then((scr) => setLocked(lockedElsewhere(scr))).catch(() => {}), 1500);
-    } catch (e) { setRenameError(String(e)); } finally { setUnlocking(null); }
+    } catch (e) { setRenameError(plainError(e)); } finally { setUnlocking(null); }
   };
 
   // ⌘K's commands for the open Claude Code session (its output style).
@@ -394,21 +396,12 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, view, setView, m
     const run = (e: Event) => {
       const text = (e as CustomEvent<string>).detail;
       if (isSub || ext || agent !== "claude" || typeof text !== "string") return;
-      (helper ? tell({ c: "send", text }) : core.send(target.address, text)).catch((err) => setRenameError(String(err).replace(/^blocked: /, "")));
+      (helper ? tell({ c: "send", text }) : core.send(target.address, text)).catch((err) => setRenameError(plainError(String(err).replace(/^blocked: /, ""))));
     };
     window.addEventListener("sheepy:session-command", run);
     return () => window.removeEventListener("sheepy:session-command", run);
   }, [target.address, isSub, ext, agent]);
-  // Codex takes a new effort only as it starts: restart it with that effort, after asking.
-  const restartWithEffort = (effort: string) => {
-    if (isSub || ext || !file) return;
-    setConfirmRestart({
-      title: `Restart with ${effort} effort?`,
-      body: `Codex changes its reasoning effort only when it starts, so this restarts the session with ${effort} effort. The conversation continues where it was.${status === "working" ? " It's working now: restarting stops what it's doing." : ""}`,
-      action: "Restart",
-      run: () => doRestart(effort),
-    });
-  };
+
   useEffect(() => {
     window.addEventListener("sheepy:restart-session", askRestart);
     return () => window.removeEventListener("sheepy:restart-session", askRestart);
@@ -435,7 +428,7 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, view, setView, m
       else await core.send(target.address, `/rename ${name}`);
       setRenameError(null);
       if (transcript) { transcript.title = name; transcript.named = true; }
-    } catch (e) { setRenameError(String(e)); }
+    } catch (e) { setRenameError(plainError(e)); }
   };
 
   // Moving the conversation between Sheepy's chat (a helper) and a terminal
@@ -452,15 +445,26 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, view, setView, m
   // In Sheepy's chat, the agent's screen-only commands are Sheepy's own:
   // /status a card, /config Agent settings, a bare /model or /effort its menu.
   const [statusOpen, setStatusOpen] = useState(false);
-  useEffect(() => setStatusOpen(false), [target.address]);
+  const [picking, setPicking] = useState<"model" | "effort" | null>(null);
+  useEffect(() => { setStatusOpen(false); setPicking(null); }, [target.address]);
+  // The model and effort, changed through the helper (both live).
+  const applyModel = async (c: { model?: string; effort?: string }) => {
+    if (c.model) await tell({ c: "model", model: c.model });
+    else if (agent === "codex") await tell({ c: "effort", effort: c.effort });
+    else await tell({ c: "send", text: `/effort ${c.effort}` });
+    onModelChanged(c);
+  };
+  const shownNow = helper && !model.model ? { model: helper.model, effort: helper.effort } : { model: model.id ?? model.model, effort: model.effort };
   const localCommand = (text: string) => {
     const t = text.trim();
     if (t === "/status") { setStatusOpen(true); return true; }
     if (t === "/config") { window.dispatchEvent(new Event("sheepy:agent-settings")); return true; }
-    if (t === "/model" || t === "/effort") {
-      const box = document.querySelector<HTMLSelectElement>(`.chat-head select[aria-label="${t === "/model" ? "Model" : "Effort"}"]`);
-      box?.focus();
-      try { (box as any)?.showPicker?.(); } catch { /* not where the window can */ }
+    // /model and /effort: their choices as a card; with a name, that one.
+    const m = /^\/(model|effort)(?:\s+(\S+))?$/.exec(t);
+    if (m) {
+      const what = m[1] as "model" | "effort";
+      if (m[2]) applyModel(what === "model" ? { model: m[2] } : { effort: m[2] }).catch((e) => setRenameError(plainError(e)));
+      else setPicking(what);
       return true;
     }
     return false;
@@ -477,7 +481,7 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, view, setView, m
       localStorage.setItem(`view.term:${address}`, "1");
       core.refreshNow().catch(() => {});
       onOpenSubagent({ kind: "session", address, title, resumed: true });
-    } catch (e) { setRenameError(String(e)); } finally { setMoving(null); }
+    } catch (e) { setRenameError(plainError(e)); } finally { setMoving(null); }
   };
   const moveToChat = async () => {
     if (!pid || !thisSession) return;
@@ -486,7 +490,7 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, view, setView, m
       const address = await core.agentFromTerminal(target.address, pid, agent, thisSession, cwdHere, title, group);
       core.refreshNow().catch(() => {});
       onOpenSubagent({ kind: "session", address, title });
-    } catch (e) { setRenameError(String(e)); } finally { setMoving(null); }
+    } catch (e) { setRenameError(plainError(e)); } finally { setMoving(null); }
   };
 
   return (
@@ -510,10 +514,6 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, view, setView, m
           const sub = isSub ? "sub-agent" : [ext ? ext.app ?? "Running elsewhere" : null, machine ?? "this computer", folder].filter(Boolean).join(" · ");
           return <div className="chat-sub" style={{ flex: 1 }} title={full ? full.replace(/^\/(local\/)?home\/[^/]+/, "~") : undefined}>{sub}</div>;
         })()}
-        {!isSub && !ext && <ModelMenu address={target.address} machine={machine} agent={agent} status={status}
-          shown={helper && !model.model ? { model: helper.model, effort: helper.effort, pending: false, id: helper.model } : model}
-          onChanged={onModelChanged} onRestart={file && !helper ? restartWithEffort : undefined}
-          apply={helper ? (c) => (c.model ? tell({ c: "model", model: c.model }) : agent === "codex" ? tell({ c: "effort", effort: c.effort }) : tell({ c: "send", text: `/effort ${c.effort}` })) : undefined} />}
         <button className={`head-btn ${finding ? "on" : ""}`} title="Find in this conversation (⌘F)" onClick={() => { setFinding(!finding); setTimeout(() => findBox.current?.focus(), 0); }}>
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round"><circle cx="11" cy="11" r="7" /><path d="m20 20-3.5-3.5" /></svg>
         </button>
@@ -554,7 +554,7 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, view, setView, m
               if (ended.group) await core.setGroup(address, ended.group).catch(() => {});
               core.refreshNow().catch(() => {});
               onOpenSubagent({ kind: "session", address, title: ended.title ?? title, resumed: true });
-            } catch (e) { setRenameError(String(e)); } finally { setMoving(null); }
+            } catch (e) { setRenameError(plainError(e)); } finally { setMoving(null); }
           }}>{moving ?? "Resume"}</button>
         </div>
       )}
@@ -651,6 +651,8 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, view, setView, m
             machine={machine} session={agent === "claude" ? thisSession : null}
             watch={status !== "blocked"} onGone={() => setMenuOpen(false)} />}
           {helper && helped.error && <div className="banner" role="alert">{helped.error}</div>}
+          {helper && picking && <PickCard what={picking} agent={agent} machine={machine} current={shownNow}
+            onPick={applyModel} onClose={() => setPicking(null)} />}
           {helper && statusOpen && <StatusCard onClose={() => setStatusOpen(false)} rows={[
             ["Session", title], ["Session ID", helper.session ?? helped.session], ["Model", model.model ?? helper.model], ["Effort", model.effort ?? helper.effort],
             ["Permissions", transcript?.mode ?? null], ["Folder", cwdHere], ["Machine", machine ?? "This computer"],

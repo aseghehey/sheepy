@@ -76,10 +76,18 @@ describe("a session Sheepy's helper runs", () => {
     fireEvent.keyDown(box, { key: "Enter" });
     await waitFor(() => expect(callsOf("agent_command").slice(-1)[0]!.command).toEqual({ c: "send", text: "Fix the tests" }));
     expect(callsOf("send")).toEqual([]);
-    fireEvent.change(screen.getByLabelText("Model"), { target: { value: "sonnet" } });
+    // No dropdowns in the header: /model shows the choices, /effort with a level sets it.
+    expect(screen.queryByLabelText("Model")).toBeNull();
+    const say = (text: string) => { fireEvent.change(box, { target: { value: text } }); fireEvent.keyDown(box, { key: "Escape" }); fireEvent.keyDown(box, { key: "Enter" }); };
+    say("/model");
+    const card = await screen.findByRole("dialog", { name: "Choose the model" });
+    fireEvent.click(within(card).getByText("Sonnet"));
     await waitFor(() => expect(callsOf("agent_command").slice(-1)[0]!.command).toEqual({ c: "model", model: "sonnet" }));
-    fireEvent.change(screen.getByLabelText("Effort"), { target: { value: "low" } });
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Choose the model" })).toBeNull());
+    say("/effort low");
     await waitFor(() => expect(callsOf("agent_command").slice(-1)[0]!.command).toEqual({ c: "send", text: "/effort low" }));
+    say("/effort");
+    expect(await screen.findByRole("dialog", { name: "Choose the effort" })).toBeTruthy();
   });
 
   it("answers the agent's screen-only commands itself: /status as a card, /config as Agent settings", async () => {
@@ -154,6 +162,19 @@ describe("a Codex session in the chat", () => {
     fireEvent.change(box, { target: { value: "/" } });
     const names = [...document.querySelectorAll(".slash-name")].map((e) => e.textContent);
     expect(names).toEqual(["/compact", "/model", "/status", "/config"]);
+  });
+});
+
+describe("a conversation's reading errors", () => {
+  it("read as words, and go once reading works again, with nothing new to show", async () => {
+    serve("idle");
+    await openIt();
+    emit("log", { id: "session:devdesk/t7", first: true, from: 0, to: 0, lines: [] });
+    emit("log", { id: "session:devdesk/t7", error: '{"error":{"hint":"check, then retry","kind":"unavailable","message":"lost the line to devdesk during the call"}}' });
+    expect(await screen.findByText("Lost the line to devdesk during the call (check, then retry).")).toBeTruthy();
+    expect(screen.queryByText(/"kind"/)).toBeNull();
+    emit("log", { id: "session:devdesk/t7", ok: true });
+    await waitFor(() => expect(screen.queryByText(/Lost the line to devdesk/)).toBeNull());
   });
 });
 

@@ -306,11 +306,22 @@ pub fn follow(
 ) {
     let task_id = id.clone();
     let handle = tauri::async_runtime::spawn(async move {
+        // After an error, the first good read says so ("ok"), so the window
+        // takes the error away even when there's nothing new to show.
+        let failed = std::sync::atomic::AtomicBool::new(false);
         let emit = |v: Value| {
             if let Some(e) = v.get("error") {
                 log::warn!("reading {}: {}", task_id, e);
+                failed.store(true, std::sync::atomic::Ordering::Relaxed);
+            } else {
+                failed.store(false, std::sync::atomic::Ordering::Relaxed);
             }
             let _ = app.emit("log", v);
+        };
+        let ok = || {
+            if failed.load(std::sync::atomic::Ordering::Relaxed) {
+                emit(json!({ "id": task_id, "ok": true }));
+            }
         };
         let on = on.as_deref();
         if plain {
@@ -355,6 +366,7 @@ pub fn follow(
                         break;
                     }
                     Ok(Some(f)) if f.get("lines").is_some() => {
+                        ok();
                         let to = f["to"].as_u64().unwrap_or(offset);
                         if f["lines"].as_array().is_some_and(|l| !l.is_empty()) {
                             emit(
@@ -402,11 +414,16 @@ async fn plain_tail(emit: &impl Fn(Value), id: &str, on: Option<&str>, file: &st
     };
     let mut offset = size(&out).saturating_sub(START);
     let mut first = true;
+    let mut failed = false;
     loop {
         let from = (offset + 1).to_string();
         match hc::sh(on, r#"tail -c "+$2" "$1""#, &[file, &from], 30).await {
             Ok(out) if out.ok() => {
                 let (lines, next) = split_lines(&out.stdout, offset, first && offset > 0);
+                if failed && !first && lines.is_empty() {
+                    emit(json!({ "id": id, "ok": true }));
+                }
+                failed = false;
                 if first || !lines.is_empty() {
                     emit(
                         json!({ "id": id, "first": first, "lines": lines, "from": offset, "to": next, "truncated": first && offset > 0 }),
@@ -415,8 +432,14 @@ async fn plain_tail(emit: &impl Fn(Value), id: &str, on: Option<&str>, file: &st
                 first = false;
                 offset = next;
             }
-            Ok(out) => emit(json!({ "id": id, "error": out.stderr.trim() })),
-            Err(e) => emit(json!({ "id": id, "error": e })),
+            Ok(out) => {
+                failed = true;
+                emit(json!({ "id": id, "error": out.stderr.trim() }))
+            }
+            Err(e) => {
+                failed = true;
+                emit(json!({ "id": id, "error": e }))
+            }
         }
         tokio::time::sleep(std::time::Duration::from_secs(2)).await;
     }

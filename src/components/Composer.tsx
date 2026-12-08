@@ -4,6 +4,7 @@ import { annotationMessage } from "../lib/anno.js";
 import { parsePrompt, freeTextOption, toFreeText } from "../lib/prompt.js";
 import type { Anno } from "./Annotations";
 import { slashMatches, unfinishedSlash } from "../lib/slash.js";
+import { plainError } from "../lib/errors.js";
 import { continueList, indentList, toggleMark, pasteLink, applyEdit } from "../lib/editing.js";
 
 // The message box: Enter sends, Shift+Enter starts a new line, Escape (or
@@ -109,7 +110,7 @@ export function Composer({ agent = "claude", agentName = "Claude", address, work
       onSent?.(message, working);
       if (annos.length) onSentAnnos?.();
     } catch (e) {
-      setError(String(e).replace(/^blocked: /, ""));
+      setError(plainError(String(e).replace(/^blocked: /, "")));
     } finally {
       setSending(false);
       box.current?.focus();
@@ -131,7 +132,7 @@ export function Composer({ agent = "claude", agentName = "Claude", address, work
     await core.send(address, message, true);
   };
 
-  const stop = () => (stopVia ? stopVia() : core.interrupt(address)).catch((e) => setError(String(e)));
+  const stop = () => (stopVia ? stopVia() : core.interrupt(address)).catch((e) => setError(plainError(e)));
 
   return (
     <div className="composer-wrap">
