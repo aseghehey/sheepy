@@ -28,12 +28,13 @@ const heads = () => [...document.querySelectorAll("aside.sidebar .window-toggle 
 const rows = () => [...document.querySelectorAll("aside.sidebar .row .label")].map((e) => e.textContent);
 
 describe("the sidebar's groups", () => {
-  it("are the person's own and each folder's, the latest active first, without resumed sessions' own groups", async () => {
+  it("are the person's own and each folder's, in an order that stays put, without resumed sessions' own groups", async () => {
     serve();
     render(<App />);
     await waitFor(() => expect(rows()).toContain("Fix checkout"));
-    expect(heads()).toEqual(["api", "shop", "Release week", "old"]);
-    expect(rows()).toEqual(["Add health check", "Tune cache", "Fix checkout", "Cut the release", "Old work"]);
+    // The person's own first, then folders by name; sessions as they started (here, by address).
+    expect(heads()).toEqual(["Release week", "api", "old", "shop"]);
+    expect(rows()).toEqual(["Cut the release", "Add health check", "Old work", "Fix checkout", "Tune cache"]);
     expect(heads()).not.toContain("Resumed");
   });
 

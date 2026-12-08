@@ -178,52 +178,69 @@ test("a conversation's id from its log's name", () => {
   assert.equal(sessionOfLog(null), null);
 });
 
-test("sessions grouped by folder, the latest active first, a group as urgent as its most urgent session", () => {
-  const list = windows([
-    term("vps/t10", { foreground: { name: "claude", cwd: "/srv/dms" }, status: { state: "done" }, status_ms: 100 }),
-    term("vps/t2", { foreground: { name: "claude", cwd: "/srv/dms" }, status: { state: "blocked" }, status_ms: 300 }),
-    term("vps/t3", { foreground: { name: "claude", cwd: "/srv/infra" }, status: { state: "idle" }, status_ms: 200, labels: { where: "Resumed / Deploy" } }),
-    { address: "vps/t4", state: "live", foreground: { name: "zsh", cwd: "/srv/dms" } },
-    term("t5", { foreground: { name: "claude", cwd: "/srv/dms" }, status: { state: "idle" }, status_ms: 50 }),
-  ]);
-  assert.deepEqual(list.map((w) => [w.id, w.name, w.folder, w.status, w.sessions.map((s) => s.address)]), [
-    ["vps:folder:/srv/dms", "dms", "/srv/dms", "blocked", ["vps/t2", "vps/t10"]],
-    ["vps:folder:/srv/infra", "infra", "/srv/infra", "idle", ["vps/t3"]],
-    ["local:folder:/srv/dms", "dms", "/srv/dms", "idle", ["t5"]],
-  ]);
-  assert.equal(list[0].machine, "vps");
-  assert.equal(list[0].last, 300);
+
+
+
+test("a title without the folder some end with", () => {
+  assert.equal(sessionTitle(term("t", { title: "Respond to greeting | aseghey", foreground: { name: "claude", cwd: "/home/aseghey" } })), "Respond to greeting");
+  assert.equal(sessionTitle(term("t", { title: "A | B", foreground: { name: "claude", cwd: "/home/me" } })), "A | B");
 });
 
-test("the person's own groups stay, whatever the folder; \"Ungrouped\" is none", () => {
+test("by folder: groups by name, sessions in the order they started; a group as urgent as its most urgent session", () => {
+  const list = windows([
+    term("vps/t10", { foreground: { name: "claude", cwd: "/srv/dms" }, status: { state: "done" }, status_ms: 100, created_ms: 2 }),
+    term("vps/t2", { foreground: { name: "claude", cwd: "/srv/dms" }, status: { state: "blocked" }, status_ms: 300, created_ms: 1 }),
+    term("vps/t3", { foreground: { name: "claude", cwd: "/srv/infra" }, status: { state: "idle" }, status_ms: 900, created_ms: 3, labels: { where: "Resumed / Deploy" } }),
+    { address: "vps/t4", state: "live", foreground: { name: "zsh", cwd: "/srv/dms" } },
+    term("t5", { foreground: { name: "claude", cwd: "/srv/api" }, status: { state: "idle" }, status_ms: 50, created_ms: 9 }),
+  ]);
+  assert.deepEqual(list.map((w) => [w.id, w.name, w.folder, w.status, w.sessions.map((s) => s.address)]), [
+    ["local:folder:/srv/api", "api", "/srv/api", "idle", ["t5"]],
+    ["vps:folder:/srv/dms", "dms", "/srv/dms", "blocked", ["vps/t2", "vps/t10"]],
+    ["vps:folder:/srv/infra", "infra", "/srv/infra", "idle", ["vps/t3"]],
+  ]);
+  assert.equal(list[1].machine, "vps");
+});
+
+test("by folder, nothing moves when a session gets busy or a new one starts (it goes at the end)", () => {
+  const ts = [
+    term("t1", { foreground: { name: "claude", cwd: "/w/b" }, status_ms: 1, created_ms: 1 }),
+    term("t2", { foreground: { name: "claude", cwd: "/w/b" }, status_ms: 2, created_ms: 2 }),
+    term("t3", { foreground: { name: "claude", cwd: "/w/a" }, status_ms: 3, created_ms: 3 }),
+  ];
+  const order = (l) => l.flatMap((w) => [w.name, ...w.sessions.map((s) => s.address)]);
+  const before = order(windows(ts));
+  assert.deepEqual(before, ["a", "t3", "b", "t1", "t2"]);
+  const busier = ts.map((t) => (t.address === "t1" ? { ...t, status_ms: 999, status: { state: "working" } } : t));
+  assert.deepEqual(order(windows(busier)), before, "a busy one stays where it was");
+  const more = [...ts, term("t4", { foreground: { name: "claude", cwd: "/w/b" }, status_ms: 0, created_ms: 4 })];
+  assert.deepEqual(order(windows(more)), ["a", "t3", "b", "t1", "t2", "t4"]);
+});
+
+test("the person's own groups stay, first, whatever the folder; \"Ungrouped\" is none", () => {
   const list = windows([
     term("vps/t1", { foreground: { name: "claude", cwd: "/srv/dms" }, labels: { [GROUP_LABEL]: "  Release   week " }, status_ms: 10 }),
     term("t2", { foreground: { name: "claude", cwd: "/srv/infra" }, labels: { [GROUP_LABEL]: "Release week" }, status_ms: 20 }),
     term("vps/t3", { foreground: { name: "claude", cwd: "/srv/dms" }, labels: { [GROUP_LABEL]: "Ungrouped" }, status_ms: 5 }),
   ]);
   assert.deepEqual(list.map((w) => [w.id, w.name, w.own, w.sessions.map((s) => s.address)]), [
-    ["local:group:Release week", "Release week", true, ["t2"]],
     ["vps:group:Release week", "Release week", true, ["vps/t1"]],
+    ["local:group:Release week", "Release week", true, ["t2"]],
     ["vps:folder:/srv/dms", "dms", false, ["vps/t3"]],
   ]);
 });
 
-test("folders of the same name on a host are told apart; one list when not grouping by folder", () => {
+test("folders of the same name on a host are told apart; one list, newest first, when not grouping by folder", () => {
   const ts = [
     term("t1", { foreground: { name: "claude", cwd: "/w/dms/src" }, status_ms: 3 }),
     term("t2", { foreground: { name: "claude", cwd: "/w/infra/src" }, status_ms: 2 }),
     term("t3", { foreground: { name: "claude", cwd: null }, cwd: null, status_ms: 1 }),
     term("t4", { foreground: { name: "claude", cwd: "/w/x" }, labels: { [GROUP_LABEL]: "Mine" }, status_ms: 0 }),
   ];
-  assert.deepEqual(windows(ts).map((w) => w.name), ["src · dms", "src · infra", "~", "Mine"]);
+  assert.deepEqual(windows(ts).map((w) => w.name), ["Mine", "~", "src · dms", "src · infra"]);
   const flat = windows(ts, { byFolder: false });
   assert.deepEqual(flat.map((w) => [w.id, w.name, w.sessions.map((s) => s.address)]), [
     ["local:all", "Sessions", ["t1", "t2", "t3"]],
     ["local:group:Mine", "Mine", ["t4"]],
   ]);
-});
-
-test("a title without the folder some end with", () => {
-  assert.equal(sessionTitle(term("t", { title: "Respond to greeting | aseghey", foreground: { name: "claude", cwd: "/home/aseghey" } })), "Respond to greeting");
-  assert.equal(sessionTitle(term("t", { title: "A | B", foreground: { name: "claude", cwd: "/home/me" } })), "A | B");
 });
