@@ -81,8 +81,9 @@ const folderName = (cwd) => String(cwd ?? "").split("/").filter(Boolean).pop() ?
  *
  * A session the person put in a group of their own is in it; the rest are
  * grouped by their folder (`byFolder`, the default), or all in one list.
- * Within a group, the latest active first (`last`: when its status last
- * changed); groups too. Two folders with the same name on a host are told
+ * By folder, an order that stays put: groups by name (the person's own
+ * first), sessions in the order they started. In one list, the latest
+ * active first (`last`: when its status last changed), groups too. Two folders with the same name on a host are told
  * apart by the folder above them. A group's status is its most urgent
  * session's.
  */
@@ -117,8 +118,18 @@ export function windows(terminals, { byFolder = true } = {}) {
     const twin = list.some((o) => o !== g && o.folder != null && o.machine === g.machine && base.get(o) === base.get(g));
     if (twin) g.name = `${base.get(g)} · ${folderName(g.folder.split("/").slice(0, -1).join("/"))}`;
   }
+  const byAddress = (a, b) => a.address.localeCompare(b.address, undefined, { numeric: true });
+  if (byFolder) {
+    // By folder: an order that stays put. Groups by name (the person's own
+    // first), sessions in the order they started, a new one at the end:
+    // nothing moves when a session gets busy.
+    const started = (x) => Number(x.terminal?.created_ms ?? 0) || 0;
+    for (const g of list) g.sessions.sort((a, b) => started(a) - started(b) || byAddress(a, b));
+    return list.sort((a, b) => Number(b.own) - Number(a.own) || a.name.localeCompare(b.name, undefined, { sensitivity: "base", numeric: true }));
+  }
+  // One list, newest first: by when each last changed, as that's what it's for.
   const byLast = (a, b) => b.last - a.last;
-  for (const g of list) g.sessions.sort((a, b) => byLast(a, b) || a.address.localeCompare(b.address, undefined, { numeric: true }));
+  for (const g of list) g.sessions.sort((a, b) => byLast(a, b) || byAddress(a, b));
   return list.sort((a, b) => byLast(a, b) || a.name.localeCompare(b.name));
 }
 
