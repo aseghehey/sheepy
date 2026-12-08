@@ -37,6 +37,23 @@ describe("the sidebar's groups", () => {
     expect(heads()).not.toContain("Resumed");
   });
 
+  it("show one sign per row: a dot only while a session works or needs you", async () => {
+    serve();
+    handlers.terminals = () => ({ terminals: [
+      { ...t("t1", "/w/shop", 100, {}, "Idle one"), status: { state: "idle" } },
+      { ...t("t2", "/w/shop", 90, {}, "Done one"), status: { state: "done" } },
+      { ...t("t3", "/w/shop", 80, {}, "Busy one"), status: { state: "working" } },
+      { ...t("t4", "/w/shop", 70, {}, "Asking one"), status: { state: "blocked" } },
+    ] });
+    render(<App />);
+    await waitFor(() => expect(rows()).toContain("Asking one"));
+    const dotOf = (name: string) => screen.getByText(name, { selector: ".row .label" }).closest(".row")!.querySelector(".dot");
+    expect(dotOf("Idle one")).toBeNull();
+    expect(dotOf("Done one")).toBeNull();
+    expect(dotOf("Busy one")!.className).toContain("dot-working");
+    expect(dotOf("Asking one")!.className).toContain("dot-blocked");
+  });
+
   it("can be one list, newest first, the person's own groups kept", async () => {
     serve();
     render(<App />);

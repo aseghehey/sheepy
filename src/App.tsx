@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { core, type Facts } from "./lib/core";
 import { hosts, mergeFacts, withMoves, pendingMoves } from "./lib/sessions.js";
 import { withHelperStates, helperMachines } from "./lib/helper.js";
+import { openSessions, remember, forget, toReopen } from "./lib/revive.js";
 import { Sidebar, type Target } from "./components/Sidebar";
 import { Chat } from "./components/Chat";
 import { ErrorBoundary } from "./components/ErrorBoundary";
@@ -185,6 +186,48 @@ export default function App() {
     window.addEventListener("focus", look);
     return () => { alive = false; clearInterval(t); window.removeEventListener("focus", look); };
   }, [reachable.join(",")]);
+  // Sessions that end without being closed (the machine or herdr-core
+  // restarting) come back (lib/revive.js): what's open is remembered, and on
+  // each machine, once its sessions and discovery are known, the ones no
+  // longer running anywhere are reopened, in the chat, in their folder and group.
+  const [memory, setMemory] = useState<Record<string, any>>(() => { try { return JSON.parse(localStorage.getItem("open.sessions") ?? "{}"); } catch { return {}; } });
+  const openNow = useMemo(() => openSessions(terms, logs, found), [terms, logs, found]);
+  useEffect(() => {
+    if (!facts) return;
+    setMemory((m) => { const next = remember(m, openNow); localStorage.setItem("open.sessions", JSON.stringify(next)); return next; });
+  }, [openNow]);
+  const reopened = useRef(new Set<string>());
+  useEffect(() => {
+    if (!facts) return;
+    const withHelpers = new Set(helperMachines(facts.terminals ?? []));
+    for (const m of reachable) {
+      const key = m ?? "";
+      if (reopened.current.has(key) || !(key in found) || (withHelpers.has(key) && !(key in helperStates))) continue;
+      reopened.current.add(key);
+      const list = toReopen(memory, openNow, m, (found[key] ?? []).map((x: any) => x?.session).filter(Boolean));
+      if (!list.length) continue;
+      const id = `reopen:${key}`;
+      const where = m ?? "this computer";
+      setNotices((n) => [...n, { id, text: `Reopening ${list.length} session${list.length === 1 ? "" : "s"} on ${where} that ended…`, failed: false }]);
+      (async () => {
+        let done = 0;
+        const queue = [...list];
+        const work = async () => {
+          for (let s = queue.shift(); s; s = queue.shift()) {
+            try {
+              const address = await core.resume(m, s.cwd ?? "", s.session, s.title ?? undefined, s.agent);
+              if (s.group) await core.setGroup(address, s.group).catch(() => {});
+              done += 1;
+            } catch (e) { console.warn("couldn't reopen", s.session, e); }
+          }
+        };
+        await Promise.all([work(), work(), work()]);
+        core.refreshNow().catch(() => {});
+        setNotices((n) => [...n.filter((x) => x.id !== id), { id, text: done === list.length ? `Reopened ${done} session${done === 1 ? "" : "s"} on ${where}.` : `Reopened ${done} of ${list.length} sessions on ${where}; the rest are in Archived (⌘⇧F).`, failed: done < list.length }]);
+        if (done === list.length) setTimeout(() => setNotices((n) => n.filter((x) => x.id !== id)), 8000);
+      })();
+    }
+  }, [facts, found, reachable.join(","), helperStates]);
   const outside = useMemo(() => {
     const out: Record<string, any[]> = {};
     for (const [m, list] of Object.entries(found)) out[m] = elsewhere(list, m || null, terms);
@@ -271,7 +314,11 @@ export default function App() {
         elsewhere={outside}
         onMarkRead={(addresses) => setSeen((s) => markRead(s, addresses, Date.now(), turns))}
         onMarkUnread={(address) => setSeen((s) => markUnread(s, address))}
-        onClosed={(addresses) => setTarget((t) => (t && addresses.includes(t.address) ? null : t))}
+        onClosed={(addresses) => {
+          setTarget((t) => (t && addresses.includes(t.address) ? null : t));
+          // Closed on purpose: not to be reopened.
+          setMemory((m) => { const next = forget(m, addresses); localStorage.setItem("open.sessions", JSON.stringify(next)); return next; });
+        }}
         error={coreError}
         machines={machines}
         hidden={!view.sidebar}

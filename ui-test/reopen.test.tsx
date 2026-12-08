@@ -1,0 +1,54 @@
+// Sessions that ended without being closed (a restart) come back.
+import { describe, expect, it } from "vitest";
+import { render, screen, waitFor } from "@testing-library/react";
+import App from "../src/App";
+import { handlers, callsOf } from "./tauri";
+
+function base(terminals: any[] = []) {
+  handlers.terminals = () => ({ terminals });
+  handlers.machines = () => ({ machines: [{ name: "devdesk", state: "connected" }] });
+  handlers.ssh_hosts = () => [];
+  handlers.models = () => [];
+  handlers.discover = () => ({ sessions: [] });
+  handlers.resume = ({ session }: any) => `devdesk/n-${session}`;
+  handlers.set_group = () => null;
+}
+const remembered = (extra: Record<string, any> = {}) => localStorage.setItem("open.sessions", JSON.stringify({
+  s1: { session: "s1", machine: "devdesk", agent: "claude", address: "devdesk/t2", cwd: "/srv/shop", title: "Fix checkout", group: "Shop", seen: Date.now() },
+  s2: { session: "s2", machine: "devdesk", agent: "claude", address: "devdesk/t3", cwd: "/srv/api", title: "Tune cache", group: null, seen: Date.now() },
+  ...extra,
+}));
+
+describe("sessions that ended without being closed", () => {
+  it("are reopened in their folder, with their name and group, and it's said", async () => {
+    base();
+    remembered();
+    render(<App />);
+    await waitFor(() => expect(callsOf("resume").length).toBe(2));
+    expect(callsOf("resume")).toContainEqual({ machine: "devdesk", project: "/srv/shop", session: "s1", title: "Fix checkout", agent: "claude" });
+    await waitFor(() => expect(callsOf("set_group")).toEqual([{ address: "devdesk/n-s1", group: "Shop" }]));
+    expect(await screen.findByText("Reopened 2 sessions on devdesk.")).toBeTruthy();
+  });
+
+  it("aren't reopened when still open in Sheepy or running somewhere else", async () => {
+    base([{ address: "devdesk/t9", state: "live", agent: null, title: "", status: null, foreground: { name: "Python", pid: 70, cwd: "/srv/shop" },
+      labels: { "sheepy.helper": "6b133875abcd", "sheepy.agent": "claude" } }]);
+    handlers.agent_states = () => [{ key: "6b133875abcd", state: "idle", session: "s1" }];
+    handlers.discover = () => ({ sessions: [{ agent: "claude", pid: 900, ancestors: [1], session: "s2", cwd: "/srv/api", log: "/l", app: "iTerm" }] });
+    remembered();
+    render(<App />);
+    await waitFor(() => expect(callsOf("discover").length).toBeGreaterThan(0));
+    await new Promise((r) => setTimeout(r, 300));
+    expect(callsOf("resume")).toEqual([]);
+  });
+
+  it("aren't reopened once closed on purpose", async () => {
+    base();
+    remembered();
+    localStorage.setItem("open.sessions", JSON.stringify({}));
+    render(<App />);
+    await waitFor(() => expect(callsOf("discover").length).toBeGreaterThan(0));
+    await new Promise((r) => setTimeout(r, 300));
+    expect(callsOf("resume")).toEqual([]);
+  });
+});

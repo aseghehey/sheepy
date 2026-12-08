@@ -63,8 +63,8 @@ function SubAgents({ session, file, target, onSelect }: { session: Session; file
       <button className="row sub subagents-head" aria-expanded={open} onClick={() => setOpen(!open)}
         title={open ? "Collapse sub-agents" : "Expand sub-agents"}>
         <span className={`chev ${open ? "open" : ""}`}>›</span>
-        <span className="label">Sub-agents</span>
-        <span className="meta">{running ? `${running} running · ${total}` : total}</span>
+        <span className="label">{total === 1 ? "1 sub-agent" : `${total} sub-agents`}</span>
+        {running > 0 && <span className="meta">{running} running</span>}
       </button>
       {shown.map((r) => {
         const on = current === r.id;
@@ -100,7 +100,6 @@ export function Sidebar({ hosts, target, logs, onSelect, onRegroup, unread = () 
 }) {
   const [resizing, setResizing] = useState(false);
   const [folded, toggle] = useFolded();
-  const down = machines.filter((m) => m.state !== "connected");
   const stateOf = (name: string | null) => (name === null ? "connected" : machines.find((m) => m.name === name)?.state ?? "unknown");
   const health = useHealth(hosts.filter((h) => stateOf(h.machine) === "connected").map((h) => h.machine));
   // The health card beside a host's name, placed in the window (the list
@@ -235,7 +234,8 @@ export function Sidebar({ hosts, target, logs, onSelect, onRegroup, unread = () 
                 onDragStart={(e) => { e.dataTransfer.setData("text/plain", s.address); e.dataTransfer.effectAllowed = "move"; setDragging(s); }}
                 onDragEnd={() => { setDragging(null); setOver(null); }}
                 onClick={() => onSelect({ kind: "session", address: s.address, title: s.title })}>
-                <StatusDot status={s.status} />
+                {/* One sign per row: a dot only while it works or needs you; unread is bold. */}
+                {s.status === "working" || s.status === "blocked" || s.status === "error" ? <StatusDot status={s.status} /> : <span className="dot-space" aria-hidden="true" />}
                 <span className="label">{isClosing ? `Closing ${s.title}…` : s.title}</span>
                 {isNew && <span className="unread-dot" aria-label="Unread" />}
                 {!isClosing && (onMarkRead || onMarkUnread) && (
@@ -273,11 +273,6 @@ export function Sidebar({ hosts, target, logs, onSelect, onRegroup, unread = () 
       </div>
       {error && <div className="banner">herdr-core: {error}</div>}
       {moveError && <div className="banner">{moveError}</div>}
-      {down.map((m) => (
-        <div key={m.name} className="banner">
-          {m.state === "needs_login" ? <>{m.name} needs a login. Refresh your credentials, then <Reconnect machine={m.name} onConnected={() => core.refreshNow().catch(() => {})} /></> : <>{m.name} is {m.state}</>}
-        </div>
-      ))}
       {starting && (
         <ErrorBoundary label="new session form">
         <NewSessionPalette hosts={choices} initial={starting} folders={folders}
@@ -298,7 +293,7 @@ export function Sidebar({ hosts, target, logs, onSelect, onRegroup, unread = () 
                 onMouseLeave={() => setHoverHost((x) => (x?.id === h.id ? null : x))}>
                 <button className="host-toggle" onClick={() => toggle(h.id)}>
                   <span className={`chev ${open ? "open" : ""}`}>›</span>
-                  <span className={`dot ${st === "connected" ? "dot-done" : st === "connecting" ? "dot-working" : "dot-blocked"}`} />
+                  {st !== "connected" && <span className={`dot ${st === "connecting" ? "dot-working" : "dot-blocked"}`} title={st} />}
                   <span className="label">{h.name}</span>
                   {!open && h.status !== "idle" && <StatusDot status={h.status} />}
                 </button>
@@ -310,6 +305,11 @@ export function Sidebar({ hosts, target, logs, onSelect, onRegroup, unread = () 
                   </div>
                 )}
               </div>
+              {h.machine && st !== "connected" && st !== "connecting" && (
+                <div className="host-note">
+                  {st === "needs_login" ? <>Needs a login: refresh your credentials, then <Reconnect machine={h.machine} onConnected={() => core.refreshNow().catch(() => {})} /></> : <>Out of reach ({st})</>}
+                </div>
+              )}
               {open && orderGroups(h.groups, order[h.id]).map((w: Win) => group(h, w))}
               {open && !h.groups.length && <div className="hint indent">No sessions</div>}
               {open && (elsewhere[h.machine ?? ""] ?? []).length > 0 && (() => {
@@ -356,7 +356,7 @@ export function Sidebar({ hosts, target, logs, onSelect, onRegroup, unread = () 
           </form>
         )}
       </div>
-      <Machines live={machines} />
+      <Machines />
       <Confirm request={confirm} onClose={() => setConfirm(null)} />
     </aside>
   );
