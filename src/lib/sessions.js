@@ -53,8 +53,11 @@ export function activityOf(t) {
 
 /** A session's name: its terminal's title (Claude Code sets it from the session's name), else its folder's last part. */
 export function sessionTitle(t) {
-  // Status glyphs off, but not a path's leading ~ or /.
-  const title = (t?.title ?? "").replace(/^[^\p{L}\p{N}\p{Ps}\p{Pi}~/]+/u, "").trim();
+  // Status glyphs off, but not a path's leading ~ or /; nor the folder some
+  // titles end with ("Respond to greeting | me").
+  const cwd0 = String(t?.foreground?.cwd ?? t?.cwd ?? "").split("/").filter(Boolean).pop() ?? "";
+  let title = (t?.title ?? "").replace(/^[^\p{L}\p{N}\p{Ps}\p{Pi}~/]+/u, "").trim();
+  if (cwd0 && title.endsWith(` | ${cwd0}`)) title = title.slice(0, -(cwd0.length + 3)).trim();
   if (title && !/^[~/]/.test(title) && title.toLowerCase() !== "claude" && title.toLowerCase() !== "claude code") return title;
   const cwd = t?.foreground?.cwd ?? t?.cwd ?? "";
   return cwd.split("/").filter(Boolean).pop() ?? t?.address ?? "Session";

@@ -17,10 +17,37 @@ import { QuoteLayer, AnnotationTray, useAnnotations } from "./Annotations";
 import { findEntries, queryWords, step } from "../lib/findin.js";
 import { markWords, matchRanges } from "../lib/find.js";
 import { queuedView, stillPending } from "../lib/queue.js";
+import { readEvents, NO_EVENTS } from "../lib/helper.js";
+import { AskCard } from "./AskCard";
+import { StatusCard, contextText } from "./StatusCard";
+import { TerminalView } from "./TerminalView";
 
 type Entry = any;
 
 /** Follows a log: its transcript, re-read when the log is rewritten. */
+/**
+ * What the helper running a session says (lib/helper.js readEvents): what
+ * it asks, its slash commands, its queue, its latest error, its session and
+ * log. Its events file is followed like a log.
+ */
+function useHelperEvents(machine: string | null, key: string | null) {
+  const [state, setState] = useState<ReturnType<typeof readEvents>>(NO_EVENTS as ReturnType<typeof readEvents>);
+  useEffect(() => {
+    setState(NO_EVENTS as ReturnType<typeof readEvents>);
+    if (!key) return;
+    const id = `agent:${machine ?? ""}:${key}`;
+    let alive = true;
+    const off = core.onLog((e) => {
+      if (!alive || e.id !== id || !Array.isArray(e.lines)) return;
+      const events = e.lines.map((l: any) => { try { return JSON.parse(l.line); } catch { return null; } });
+      setState((s) => readEvents(e.first ? NO_EVENTS : s, events));
+    });
+    core.agentEvents(machine, key).then((file) => { if (alive) core.follow(id, machine, file, true); }).catch(() => {});
+    return () => { alive = false; off.then((u) => u()); core.unfollow(id); };
+  }, [machine, key]);
+  return state;
+}
+
 function useTranscript(id: string, machine: string | null, file: string | null, sidechain: boolean, kind: "claude" | "codex" = "claude") {
   const t = useRef<any>(null);
   // Every line read so far, oldest first: rebuilding the transcript with
@@ -178,12 +205,27 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, view, setView, m
   const isSub = target.kind === "subagent";
   const pid = terminal?.foreground?.pid ?? null;
 
+  // A session Sheepy's helper runs (lib/helper.js): its agent through its own
+  // protocol. Its log and what it asks come from the helper.
+  const helper: { key: string; agent: "claude" | "codex"; session: string | null; log: string | null; model: string | null; effort: string | null } | null =
+    !isSub && !ext ? (terminal as any)?.helper ?? null : null;
+  const helped = useHelperEvents(machine, helper?.key ?? null);
+  const helperLog = helper ? helper.log ?? helped.log : null;
+  const tell = (command: Record<string, unknown>) => core.agentCommand(machine, helper!.key, command);
+
   // A session's log: found from its Claude Code process (again if that changes).
   const [file, setFile] = useState<string | null>(isSub || ext ? (target as any).file : null);
   const [locateError, setLocateError] = useState<string | null>(null);
   const [waitingForLog, setWaitingForLog] = useState(false);
   useEffect(() => {
     if (isSub || ext) return setFile((target as any).file);
+    // A helper's session: its log as the helper says (none before its first message).
+    if (helper) {
+      setFile(helperLog);
+      setWaitingForLog(!helperLog);
+      if (helperLog) onLog(target.address, helperLog);
+      return;
+    }
     if (!pid) return;
     // Claude Code writes a session's log with its first message: until then
     // there's none to find, so look again every two seconds.
@@ -200,7 +242,7 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, view, setView, m
     setWaitingForLog(false);
     look();
     return () => { alive = false; clearTimeout(timer); };
-  }, [target.address, pid, isSub]);
+  }, [target.address, pid, isSub, Boolean(helper), helperLog]);
 
   const followId = isSub ? `sub:${target.address}:${target.id}` : ext ? `ext:${target.address}` : `session:${target.address}`;
   // Which agent this is: Claude Code (sub-agents are Claude's) or Codex.
@@ -351,7 +393,7 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, view, setView, m
     const run = (e: Event) => {
       const text = (e as CustomEvent<string>).detail;
       if (isSub || ext || agent !== "claude" || typeof text !== "string") return;
-      core.send(target.address, text).catch((err) => setRenameError(String(err).replace(/^blocked: /, "")));
+      (helper ? tell({ c: "send", text }) : core.send(target.address, text)).catch((err) => setRenameError(String(err).replace(/^blocked: /, "")));
     };
     window.addEventListener("sheepy:session-command", run);
     return () => window.removeEventListener("sheepy:session-command", run);
@@ -388,10 +430,62 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, view, setView, m
     if (!name || name === title) return;
     if (status === "blocked") return setRenameError("The agent is waiting for an answer; rename the session once it has one.");
     try {
-      await core.send(target.address, `/rename ${name}`);
+      if (helper) await tell({ c: "send", text: `/rename ${name}` });
+      else await core.send(target.address, `/rename ${name}`);
       setRenameError(null);
       if (transcript) { transcript.title = name; transcript.named = true; }
     } catch (e) { setRenameError(String(e)); }
+  };
+
+  // Moving the conversation between Sheepy's chat (a helper) and a terminal
+  // of its own: one runs it at a time (lib: agent_to_terminal / agent_from_terminal).
+  const [moving, setMoving] = useState<string | null>(null);
+  // A session in a terminal shows its conversation (read from its log) or the
+  // terminal itself, the agent's own screen: the person's choice, kept per session.
+  const canTerminal = !helper && !isSub && !ext && Boolean(terminal);
+  const termKey = `view.term:${target.address}`;
+  const [termView, setTermViewState] = useState(false);
+  useEffect(() => setTermViewState(localStorage.getItem(termKey) === "1"), [termKey]);
+  const setTermView = (on: boolean) => { setTermViewState(on); if (on) localStorage.setItem(termKey, "1"); else localStorage.removeItem(termKey); };
+  const showTerminal = canTerminal && termView;
+  // In Sheepy's chat, the agent's screen-only commands are Sheepy's own:
+  // /status a card, /config Agent settings, a bare /model or /effort its menu.
+  const [statusOpen, setStatusOpen] = useState(false);
+  useEffect(() => setStatusOpen(false), [target.address]);
+  const localCommand = (text: string) => {
+    const t = text.trim();
+    if (t === "/status") { setStatusOpen(true); return true; }
+    if (t === "/config") { window.dispatchEvent(new Event("sheepy:agent-settings")); return true; }
+    if (t === "/model" || t === "/effort") {
+      const box = document.querySelector<HTMLSelectElement>(`.chat-head select[aria-label="${t === "/model" ? "Model" : "Effort"}"]`);
+      box?.focus();
+      try { (box as any)?.showPicker?.(); } catch { /* not where the window can */ }
+      return true;
+    }
+    return false;
+  };
+  const group = (terminal as any)?.labels?.["sheepy.group"] || null;
+  const cwdHere = terminal?.foreground?.cwd ?? (terminal as any)?.cwd ?? "";
+  const moveToTerminal = async () => {
+    const session = helper?.session ?? helped.session;
+    if (!helper || !session) return;
+    setMoving("Opening in a terminal…");
+    try {
+      const address = await core.agentToTerminal(target.address, helper.key, helper.agent, session, cwdHere, title, group);
+      // It opens on the terminal itself: that's what was asked for.
+      localStorage.setItem(`view.term:${address}`, "1");
+      core.refreshNow().catch(() => {});
+      onOpenSubagent({ kind: "session", address, title, resumed: true });
+    } catch (e) { setRenameError(String(e)); } finally { setMoving(null); }
+  };
+  const moveToChat = async () => {
+    if (!pid || !thisSession) return;
+    setMoving("Moving to Sheepy's chat…");
+    try {
+      const address = await core.agentFromTerminal(target.address, pid, agent, thisSession, cwdHere, title, group);
+      core.refreshNow().catch(() => {});
+      onOpenSubagent({ kind: "session", address, title });
+    } catch (e) { setRenameError(String(e)); } finally { setMoving(null); }
   };
 
   return (
@@ -409,11 +503,32 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, view, setView, m
             onDoubleClick={() => { if (!isSub && !ext && agent === "claude") { setNewName(title); setRenaming(true); } }}>{title}</div>
         )}
         <div className="chat-sub" style={{ flex: 1 }}>{isSub ? "sub-agent" : ext ? [ext.app ?? "Running elsewhere", machine ?? "this computer", ext.cwd.replace(/^\/(local\/)?home\/[^/]+/, "~")].filter(Boolean).join(" · ") : [machine ?? "this computer", terminal?.foreground?.cwd?.replace(/^\/(local\/)?home\/[^/]+/, "~")].filter(Boolean).join(" · ")}</div>
-        {!isSub && !ext && <ModelMenu address={target.address} machine={machine} agent={agent} status={status} shown={model} onChanged={onModelChanged} onRestart={file ? restartWithEffort : undefined} />}
+        {!isSub && !ext && <ModelMenu address={target.address} machine={machine} agent={agent} status={status}
+          shown={helper && !model.model ? { model: helper.model, effort: helper.effort, pending: false, id: helper.model } : model}
+          onChanged={onModelChanged} onRestart={file && !helper ? restartWithEffort : undefined}
+          apply={helper ? (c) => (c.model ? tell({ c: "model", model: c.model }) : agent === "codex" ? tell({ c: "effort", effort: c.effort }) : tell({ c: "send", text: `/effort ${c.effort}` })) : undefined} />}
         <button className={`head-btn ${finding ? "on" : ""}`} title="Find in this conversation (⌘F)" onClick={() => { setFinding(!finding); setTimeout(() => findBox.current?.focus(), 0); }}>
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round"><circle cx="11" cy="11" r="7" /><path d="m20 20-3.5-3.5" /></svg>
         </button>
-        {!isSub && !ext && file && (
+        {helper && (helper.session ?? helped.session) && (
+          <button className="head-btn text" disabled={moving !== null} onClick={() => moveToTerminal()}
+            title="Carry this conversation on in a terminal of its own (Claude Code's or Codex's own screen); Sheepy's chat stops running it">
+            {moving ?? "Open in terminal"}
+          </button>
+        )}
+        {canTerminal && (
+          <div className="view-switch" role="group" aria-label="Show">
+            <button className={termView ? "" : "on"} aria-pressed={!termView} onClick={() => setTermView(false)} title="The conversation, read from its log">Chat</button>
+            <button className={termView ? "on" : ""} aria-pressed={termView} onClick={() => setTermView(true)} title="The agent's own screen, live: type into it here">Terminal</button>
+          </div>
+        )}
+        {!helper && !isSub && !ext && file && pid && thisSession && (
+          <button className="head-btn text" disabled={moving !== null} onClick={() => moveToChat()}
+            title="Carry this conversation on in Sheepy's chat, through the agent's own protocol; its terminal closes">
+            {moving ?? "Chat here"}
+          </button>
+        )}
+        {!isSub && !ext && file && !helper && (
           <button className="head-btn" title={`Restart this session (${agent === "codex" ? "Codex" : "Claude Code"} again, same conversation)`} disabled={restarting} onClick={askRestart}>
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round"><path d="M21 12a9 9 0 1 1-3-6.7L21 8" /><path d="M21 3v5h-5" /></svg>
           </button>
@@ -447,7 +562,7 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, view, setView, m
           {truncated && <span className="find-note">Searches what's loaded</span>}
         </div>
       )}
-      <div className="conversation" ref={conv}>
+      {showTerminal ? <TerminalView address={target.address} /> : (<div className="conversation" ref={conv}>
         {!isSub && !ext && <QuoteLayer root={conv} onAdd={notes.add} />}
         {(locateError || error || renameError) && <div className="banner">{error ?? locateError ?? renameError}</div>}
         {loading && file && <div className="hint center">Loading…</div>}
@@ -505,19 +620,31 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, view, setView, m
         {!atBottom && (
           <button className="to-latest" onClick={() => list.current?.scrollToIndex({ index: entries.length - 1, behavior: "smooth", align: "end" })}>↓ Latest</button>
         )}
-      </div>
-      {!isSub && terminal && (
+      </div>)}
+      {!isSub && terminal && !showTerminal && (
         <>
           {status === "working" && <div className="activity" role="status" aria-live="polite"><span className="spinner" aria-hidden="true" /> {activityOf(terminal) ?? "Working…"}</div>}
-          {(status === "blocked" || menuOpen) && <QuestionCard address={target.address} transcript={transcript} version={version}
+          {helper ? (helped.asks[0] && <AskCard key={String(helped.asks[0].id)} ask={helped.asks[0]} agentName={agentName}
+            onAnswer={(a) => tell({ c: "answer", ...a })} />)
+            : (status === "blocked" || menuOpen) && <QuestionCard address={target.address} transcript={transcript} version={version}
             machine={machine} session={agent === "claude" ? thisSession : null}
             watch={status !== "blocked"} onGone={() => setMenuOpen(false)} />}
+          {helper && helped.error && <div className="banner" role="alert">{helped.error}</div>}
+          {helper && statusOpen && <StatusCard onClose={() => setStatusOpen(false)} rows={[
+            ["Session", title], ["Session ID", helper.session ?? helped.session], ["Model", model.model ?? helper.model], ["Effort", model.effort ?? helper.effort],
+            ["Permissions", transcript?.mode ?? null], ["Folder", cwdHere], ["Machine", machine ?? "This computer"],
+            ["Context", contextText(transcript?.context)], ["Agent", agent === "codex" ? "Codex" : "Claude Code"],
+          ]} />}
           <AnnotationTray {...notes} />
-          <Composer agent={agent} agentName={agentName} address={target.address} working={status === "working"} blocked={status === "blocked"} annos={notes.annos} onSentAnnos={notes.clear}
+          <Composer agent={agent} agentName={agentName} address={target.address}
+            sendVia={helper ? (text) => tell({ c: "send", text }) : undefined}
+            stopVia={helper ? () => tell({ c: "interrupt" }) : undefined}
+            commands={helper ? helped.commands : null}
+            local={helper ? localCommand : undefined} working={status === "working"} blocked={status === "blocked"} annos={notes.annos} onSentAnnos={notes.clear}
             onSent={(text, busy) => {
               // A slash command opens the agent's own menu or runs its command:
               // the menu is shown here, and it isn't a message to queue.
-              if (isSlash(text)) { setMenuOpen(true); return; }
+              if (isSlash(text)) { if (!helper) setMenuOpen(true); return; }
               setPending((p) => [...p, { id: `${Date.now()}`, text, at: Date.now(), working: busy }]);
               setTimeout(() => list.current?.scrollTo({ top: Number.MAX_SAFE_INTEGER, behavior: "smooth" }), 50);
             }} />

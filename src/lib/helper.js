@@ -1,0 +1,100 @@
+// Sessions whose agent Sheepy's helper runs through the agent's own protocol
+// (src-tauri/src/sheepy_agent.py): how a terminal is known as one, its state
+// as the sidebar shows it, and what its events say. Plain functions, tested
+// in test/helper.test.js.
+
+const KEY = "sheepy.helper";
+const AGENT = "sheepy.agent";
+
+/** A helper's terminal: { key, agent }, or null for any other. */
+export function helperOf(t) {
+  const key = t?.labels?.[KEY];
+  if (!key || !/^[0-9a-f]{8,48}$/.test(key)) return null;
+  const agent = t.labels[AGENT] === "codex" ? "codex" : "claude";
+  return { key, agent };
+}
+
+// The helper's state as a terminal's status: waiting is asking.
+const STATUS = { working: "working", starting: "working", waiting: "blocked", idle: "idle", exited: "idle" };
+
+/**
+ * The terminals, a helper's with what its state says: its status (working,
+ * blocked when it asks, idle), its title, and `helper` (its key, agent,
+ * session, log, model, effort). `states`: { [machine or ""]: [state, …] }
+ * as agent_states gives them.
+ */
+export function withHelperStates(terminals, states) {
+  return (terminals ?? []).map((t) => {
+    const h = helperOf(t);
+    if (!h) return t;
+    const machine = t.address.includes("/") ? t.address.split("/")[0] : "";
+    const s = (states?.[machine] ?? []).find((x) => x?.key === h.key) ?? null;
+    // Its name: the helper's (the person's, Claude Code's, or one it made),
+    // else the one it was moved with, else "New session" until its first message.
+    const title = s?.title || t.labels?.["sheepy.title"] || "New session";
+    return {
+      ...t,
+      agent: h.agent,
+      title,
+      // Finished turns and when its state last changed: what unread goes by.
+      turn: Number.isFinite(s?.turns) ? s.turns : t.turn,
+      status_ms: s?.updated || t.status_ms,
+      status: { app: h.agent, state: STATUS[s?.state] ?? "idle" },
+      helper: { ...h, session: s?.session ?? null, log: s?.log ?? null, model: s?.model ?? null, effort: s?.effort ?? null, state: s?.state ?? null },
+    };
+  });
+}
+
+/** The machines with helpers among the terminals ("" for this computer). */
+export function helperMachines(terminals) {
+  const out = new Set();
+  for (const t of terminals ?? []) {
+    if (t?.state === "live" && helperOf(t)) out.add(t.address.includes("/") ? t.address.split("/")[0] : "");
+  }
+  return [...out];
+}
+
+/**
+ * What a helper's events say so far: { asks, commands, queue, error,
+ * session, log }. `asks`: the questions still waiting, oldest first.
+ * @param {{ asks: any[], commands: any[] | null, queue: string[], error: string | null, session: string | null, log: string | null }} prev
+ * @param {any[]} events
+ */
+export function readEvents(prev, events) {
+  const s = { asks: [...(prev?.asks ?? [])], commands: prev?.commands ?? null, queue: prev?.queue ?? [], error: prev?.error ?? null, session: prev?.session ?? null, log: prev?.log ?? null };
+  for (const e of events ?? []) {
+    if (!e || typeof e !== "object") continue;
+    if (e.t === "ask") { if (!s.asks.some((a) => a.id === e.id)) s.asks.push({ id: e.id, tool: e.tool, kind: e.kind ?? null, input: e.input ?? {}, suggestions: e.suggestions ?? [], reason: e.reason ?? null }); }
+    else if (e.t === "asked") s.asks = s.asks.filter((a) => a.id !== e.id);
+    else if (e.t === "commands") s.commands = (e.commands ?? []).filter((c) => c?.name).map((c) => ({ name: c.name, help: c.help ?? "", args: c.args || undefined }));
+    else if (e.t === "queue") s.queue = e.texts ?? [];
+    else if (e.t === "error") s.error = e.text ?? "Something went wrong";
+    else if (e.t === "session" || e.t === "ready") { if (e.session) s.session = e.session; if (e.log) s.log = e.log; }
+    else if (e.t === "status" && e.state === "working") s.error = null;
+    else if (e.t === "exit") s.asks = [];
+  }
+  return s;
+}
+
+export const NO_EVENTS = { asks: [], commands: null, queue: [], error: null, session: null, log: null };
+
+/**
+ * The answer to a question, as the helper passes it on. `choice`: "allow",
+ * "always" (allow, and the rules the agent suggested, so it doesn't ask
+ * again), or "deny"; `answers` for Claude Code's questions (AskUserQuestion:
+ * { [question]: label }).
+ * @param {{ id: string | number, kind?: string | null, input?: any, suggestions?: any[] }} ask
+ * @param {"allow" | "always" | "deny"} choice
+ * @param {Record<string, string> | null} [answers]
+ */
+export function answerFor(ask, choice, answers = null) {
+  const allow = choice === "allow" || choice === "always";
+  if (ask.kind) {
+    // Codex: its own decisions.
+    return { id: ask.id, behavior: allow ? "allow" : "deny", decision: choice === "always" ? "acceptForSession" : allow ? "accept" : "decline" };
+  }
+  const out = { id: ask.id, behavior: allow ? "allow" : "deny" };
+  if (allow && answers) out.updatedInput = { ...ask.input, answers };
+  if (choice === "always" && ask.suggestions?.length) out.updatedPermissions = ask.suggestions;
+  return out;
+}

@@ -56,10 +56,13 @@ export function useModels(terminals: any[]) {
 // (/model is then also the default for new sessions). Codex: a model goes in
 // as /model (this session only); its effort changes only when it starts, so
 // that restarts the session on the same conversation, after asking.
-export function ModelMenu({ address, machine = null, agent = "claude", status, shown, onChanged, onRestart }: {
+// `apply`: a session Sheepy's helper runs changes its model and effort
+// through the agent's protocol (both live, Codex's effort too).
+export function ModelMenu({ address, machine = null, agent = "claude", status, shown, onChanged, onRestart, apply }: {
   address: string; machine?: string | null; agent?: "claude" | "codex"; status: string; shown: Shown;
   onChanged: (c: { model?: string; effort?: string }) => void;
   onRestart?: (effort: string) => void;
+  apply?: (c: { model?: string; effort?: string }) => Promise<void>;
 }) {
   const [error, setError] = useState<string | null>(null);
   const [codex, setCodex] = useState<{ slug: string; name: string; efforts: string[] }[]>([]);
@@ -72,7 +75,10 @@ export function ModelMenu({ address, machine = null, agent = "claude", status, s
   const ready = status === "idle" || status === "done" || status === "error";
   const send = async (command: string, change: { model?: string; effort?: string }) => {
     setError(null);
-    try { await core.send(address, command); onChanged(change); } catch (e) { setError(String(e).replace(/^blocked: /, "")); }
+    try {
+      if (apply) await apply(change); else await core.send(address, command);
+      onChanged(change);
+    } catch (e) { setError(String(e).replace(/^blocked: /, "")); }
   };
   const busyNote = ready ? undefined : `${agent === "codex" ? "Codex" : "Claude"} is ${status === "blocked" ? "waiting on a question" : "working"}: change these once it's ready`;
 
@@ -91,11 +97,11 @@ export function ModelMenu({ address, machine = null, agent = "claude", status, s
         {!current && <option value="">{shown.model ?? "Model"}</option>}
         {models.map((m) => <option key={m.id} value={m.id}>{m.label}</option>)}
       </select>
-      <select aria-label="Effort" value={shown.effort && efforts.includes(shown.effort) ? shown.effort : ""} disabled={!ready || (agent === "codex" && !onRestart)}
+      <select aria-label="Effort" value={shown.effort && efforts.includes(shown.effort) ? shown.effort : ""} disabled={!ready || (agent === "codex" && !onRestart && !apply)}
         onChange={(e) => {
           const x = e.target.value;
           if (!x) return;
-          if (agent === "codex") onRestart?.(x);
+          if (agent === "codex" && !apply) onRestart?.(x);
           else send(`/effort ${x}`, { effort: x });
         }}>
         {!(shown.effort && efforts.includes(shown.effort)) && <option value="">{shown.effort ?? "Effort"}</option>}

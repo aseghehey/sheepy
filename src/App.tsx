@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { core, type Facts } from "./lib/core";
 import { hosts, mergeFacts, withMoves, pendingMoves } from "./lib/sessions.js";
+import { withHelperStates, helperMachines } from "./lib/helper.js";
 import { Sidebar, type Target } from "./components/Sidebar";
 import { Chat } from "./components/Chat";
 import { ErrorBoundary } from "./components/ErrorBoundary";
@@ -112,10 +113,24 @@ export default function App() {
       core.refreshNow().catch(() => {});
     }
   };
-  const list = useMemo(() => hosts(withMoves(facts?.terminals ?? [], moves), machines, { byFolder: view.groupBy !== "none" }), [facts, moves, machines, view.groupBy]);
+  // Sessions Sheepy's helper runs: their state, read from each machine with
+  // one every few seconds, as their terminals' status (lib/helper.js).
+  const [helperStates, setHelperStates] = useState<Record<string, any[]>>({});
+  const helperHosts = helperMachines(facts?.terminals ?? []).join("\u0000");
+  useEffect(() => {
+    if (!helperHosts) return;
+    let alive = true;
+    const read = () => helperHosts.split("\u0000").forEach((m) => core.agentStates(m || null)
+      .then((l) => { if (alive) setHelperStates((s) => ({ ...s, [m]: l ?? [] })); }).catch(() => {}));
+    read();
+    const t = setInterval(read, 2500);
+    return () => { alive = false; clearInterval(t); };
+  }, [helperHosts]);
+  const terms = useMemo(() => withHelperStates(facts?.terminals ?? [], helperStates), [facts, helperStates]);
+  const list = useMemo(() => hosts(withMoves(terms, moves), machines, { byFolder: view.groupBy !== "none" }), [terms, moves, machines, view.groupBy]);
   // Each session's model and effort, from its log (and changes made here).
   const models = useModels(facts?.terminals ?? []);
-  const terminal = target ? (facts?.terminals ?? []).find((t) => t.address === target.address) ?? null : null;
+  const terminal = target ? terms.find((t: any) => t.address === target.address) ?? null : null;
 
   // Setting up: the setup screen on its own when your computer lacks herdr-core or
   // any agent (or from ⌘K); encontra installed quietly where it's missing.
@@ -172,16 +187,16 @@ export default function App() {
   }, [reachable.join(",")]);
   const outside = useMemo(() => {
     const out: Record<string, any[]> = {};
-    for (const [m, list] of Object.entries(found)) out[m] = elsewhere(list, m || null, facts?.terminals ?? []);
+    for (const [m, list] of Object.entries(found)) out[m] = elsewhere(list, m || null, terms);
     return out;
   }, [found, facts]);
 
   // Read and unread: which sessions changed since the person last looked.
   const [seen, setSeen] = useState(() => parseSeen(localStorage.getItem("seen")));
   // Each session's turn count, so a reply after the last look counts however its status settles.
-  const turns = useMemo(() => Object.fromEntries((facts?.terminals ?? []).map((t) => [t.address, t.turn])), [facts]);
+  const turns = useMemo(() => Object.fromEntries(terms.map((t: any) => [t.address, t.turn])), [terms]);
   useEffect(() => { localStorage.setItem("seen", JSON.stringify(seen)); }, [seen]);
-  useEffect(() => { setSeen((s) => noticeNew(s, facts?.terminals ?? [])); }, [facts]);
+  useEffect(() => { setSeen((s) => noticeNew(s, terms)); }, [terms]);
   // The open session is being read: when it's opened, and as it changes
   // while the window has the person's attention.
   useEffect(() => {

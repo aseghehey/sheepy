@@ -584,3 +584,28 @@ kbd { display: inline-block; min-width: 18px; padding: 0 4px; margin-right: 2px;
 .setting-name { flex: 1; min-width: 0; }
 .setting-value { color: var(--muted); text-align: right; max-width: 50%; overflow-wrap: anywhere; }
 .setting.note { color: var(--muted); font-size: 12px; font-style: italic; cursor: default; }
+
+/* What a helper session's agent asks (AskCard). */
+.question-keys button.primary { background: var(--mine); color: var(--mine-fg); }
+.ask-plan { max-height: 40vh; overflow-y: auto; margin: 4px 0 8px; padding: 8px 12px; border: 1px solid var(--border); border-radius: 10px; }
+.ask-question + .ask-question { margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--border); }
+.choice-own { width: 100%; padding: 7px 10px; border-radius: 10px; border: 1px solid var(--border); background: var(--bg); color: var(--fg); font: inherit; font-size: 13px; }
+
+/* Header buttons with words (Open in terminal, Chat here). */
+.head-btn.text { width: auto; padding: 0 10px; font-weight: 500; font-size: 12.5px; white-space: nowrap; }
+
+/* /status in the chat. */
+.status-rows { margin: 4px 0 6px; display: grid; gap: 0; border: 1px solid var(--border); border-radius: 10px; overflow: hidden; }
+.status-row { display: flex; gap: 12px; padding: 6px 12px; border-top: 1px solid var(--border); font-size: 13px; }
+.status-row:first-child { border-top: 0; }
+.status-row dt { width: 130px; flex: none; color: var(--muted); }
+.status-row dd { margin: 0; min-width: 0; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+
+/* A session's own terminal screen (TerminalView). */
+.terminal-view { flex: 1; min-height: 0; display: flex; flex-direction: column; background: var(--bg); }
+.terminal-screen { flex: 1; min-height: 0; padding: 8px 10px; }
+.terminal-screen .xterm { height: 100%; }
+.terminal-ended { padding: 6px 12px; color: var(--muted); font-size: 12.5px; border-top: 1px solid var(--border); }
+.view-switch { display: inline-flex; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; }
+.view-switch button { padding: 3px 10px; font-size: 12px; color: var(--muted); }
+.view-switch button.on { background: var(--hover); color: var(--fg); font-weight: 600; }

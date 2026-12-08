@@ -24,7 +24,13 @@ document.documentElement.dataset.theme = parseView(localStorage.getItem("view"))
 if (import.meta.env.DEV) {
   Promise.all([import("@tauri-apps/api/event"), import("@tauri-apps/api/core"), import("html-to-image")]).then(([ev, core, h2i]) => {
     ev.listen("snapshot", async () => {
-      const data = await h2i.toPng(document.body, { pixelRatio: 1, backgroundColor: getComputedStyle(document.documentElement).getPropertyValue("--bg") || "#fff" });
+      let data: string;
+      try {
+        data = await h2i.toPng(document.body, { pixelRatio: 1, backgroundColor: getComputedStyle(document.documentElement).getPropertyValue("--bg") || "#fff" });
+      } catch (e) {
+        console.warn("SNAPSHOT failed", String((e as any)?.message ?? e), (e as any)?.target?.src ?? "");
+        return;
+      }
       await core.invoke("save_snapshot", { data });
       const entries = [...document.querySelectorAll(".entry")];
       console.warn("SNAPSHOT entries", entries.length, JSON.stringify(entries.slice(0, 3).map((e) => [e.getBoundingClientRect().top, e.getBoundingClientRect().height, (e as HTMLElement).innerText.slice(0, 80)])),
