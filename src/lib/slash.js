@@ -81,3 +81,11 @@ export function unfinishedSlash(agent, text, list = null) {
   return name ? `“/${name}” isn't a whole command: the agent would run whichever one it completes it to. Pick one below, or type its full name.`
     : "Type a command's name after the /, or pick one below.";
 }
+
+/** Codex's commands that work in Sheepy's chat: its own compaction, and Sheepy's /model, /status, /config. */
+export const CODEX_IN_CHAT = [
+  { name: "compact", help: "Summarize the conversation to free up context" },
+  { name: "model", help: "Choose the model and reasoning effort" },
+  { name: "status", help: "Show the session's settings and status" },
+  { name: "config", help: "Open the agent's settings" },
+];

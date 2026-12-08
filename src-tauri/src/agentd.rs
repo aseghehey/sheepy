@@ -195,6 +195,27 @@ pub async fn stop(machine: Option<&str>, key: &str) -> Result<(), String> {
     Err("the session didn't stop in 20 s".into())
 }
 
+// Removes the folders of helpers that ended: not among the keys still
+// running ($@), and stopped or not heard from in an hour.
+const CLEAN: &str = r#"now=$(date +%s); for d in "$HOME"/.sheepy/agents/*/; do [ -d "$d" ] || continue; k=${d%/}; k=${k##*/}; keep=0; for a in "$@"; do [ "$a" = "$k" ] && keep=1; done; [ $keep = 1 ] && continue; s="$d/state"; if [ ! -f "$s" ] || grep -q '"state": "exited"' "$s" || [ $(( now - $(date -r "$s" +%s 2>/dev/null || stat -c %Y "$s" 2>/dev/null || echo $now) )) -gt 3600 ]; then rm -rf -- "$d" && echo "$k"; fi; done"#;
+
+/// Clears the folders of helpers that ended on `machine`, keeping those of
+/// `running` (the live terminals' keys). The keys cleared.
+pub async fn clean(machine: Option<&str>, running: &[String]) -> Result<Vec<String>, String> {
+    let keys: Vec<&str> = running
+        .iter()
+        .map(String::as_str)
+        .filter(|k| valid_key(k))
+        .collect();
+    let out = hc::sh(machine, CLEAN, &keys, 30).await?;
+    Ok(out
+        .stdout
+        .lines()
+        .map(String::from)
+        .filter(|k| valid_key(k))
+        .collect())
+}
+
 /// Waits up to `secs` for the helper of `key` to take messages. An error
 /// when it stopped (no agent there, say) or didn't get going: the session
 /// then starts in a terminal instead.
@@ -221,6 +242,66 @@ mod tests {
     use super::*;
     use std::io::Write;
     use std::process::{Command, Stdio};
+
+    /// Ended helpers' folders go (stopped, or silent an hour); a running
+    /// one's stays, whatever its state says.
+    #[test]
+    fn ended_helpers_folders_are_cleared() {
+        let home = std::env::temp_dir().join(format!("sheepy-clean-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        for (k, state) in [
+            ("aaaa0001", "exited"),
+            ("aaaa0002", "idle"),
+            ("aaaa0003", "exited"),
+        ] {
+            let d = home.join(".sheepy/agents").join(k);
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join("state"), format!("{{\"state\": \"{state}\"}}")).unwrap();
+        }
+        let out = Command::new("sh")
+            .args(["-c", CLEAN, "sh", "aaaa0003"])
+            .env("HOME", &home)
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "aaaa0001");
+        assert!(!home.join(".sheepy/agents/aaaa0001").exists());
+        assert!(
+            home.join(".sheepy/agents/aaaa0002").exists(),
+            "idle and recent: kept"
+        );
+        assert!(
+            home.join(".sheepy/agents/aaaa0003").exists(),
+            "running: kept"
+        );
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// The helper writes any event, whatever its fields are called (Codex's
+    /// asks have a "kind"), and its state with its version.
+    #[test]
+    fn the_helper_writes_events_whatever_their_fields() {
+        let dir = std::env::temp_dir().join(format!("sheepy-helper-emit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let call = "import sys\ng={'__name__':'h'}\nexec(sys.argv[1],g)\nh=g['Helper'](sys.argv[2],'codex')\nh.emit('ask',id=7,kind='item/commandExecution/requestApproval',t2=1)\nh.set(state='idle')";
+        let out = Command::new("python3")
+            .args(["-c", call, HELPER, dir.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let events = std::fs::read_to_string(dir.join("events.jsonl")).unwrap();
+        assert!(
+            events.contains("\"kind\": \"item/commandExecution/requestApproval\""),
+            "{events}"
+        );
+        assert!(events.contains("\"t\": \"ask\""), "{events}");
+        let state = std::fs::read_to_string(dir.join("state")).unwrap();
+        assert!(state.contains("\"version\": "), "{state}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn keys_are_hex_and_checked() {

@@ -25,6 +25,9 @@
 import glob, json, os, subprocess, sys, threading, time
 
 POLL = 0.15
+# This helper's version, in its state: Sheepy restarts an idle session's
+# helper on its own when it's older (src/lib/helper.js HELPER_VERSION).
+VERSION = 3
 
 
 class Helper:
@@ -33,12 +36,13 @@ class Helper:
         self.agent = agent
         self.lock = threading.Lock()
         self.state = {"agent": agent, "state": "starting", "session": None, "log": None, "model": None,
-                      "effort": None, "title": None, "turns": 0, "pid": os.getpid(), "updated": 0}
+                      "effort": None, "title": None, "turns": 0, "pid": os.getpid(), "updated": 0, "version": VERSION}
         os.makedirs(os.path.join(folder, "inbox"), exist_ok=True)
         open(os.path.join(folder, "events.jsonl"), "a").close()
 
-    def emit(self, kind, **fields):
-        event = dict(fields, t=kind, at=int(time.time() * 1000))
+    def emit(self, event_type, **fields):
+        # Not "kind": an event's fields may have one (Codex's asks do).
+        event = dict(fields, t=event_type, at=int(time.time() * 1000))
         with self.lock:
             with open(os.path.join(self.dir, "events.jsonl"), "a") as f:
                 f.write(json.dumps(event) + "\n")
@@ -344,7 +348,7 @@ CODEX_ASKS = {
     "item/fileChange/requestApproval": "Edit",
     "applyPatchApproval": "Edit",
     "item/permissions/requestApproval": "Permissions",
-    "item/tool/requestUserInput": "Question",
+    "item/tool/requestUserInput": "AskUserQuestion",
     "mcpServer/elicitation/request": "Question",
 }
 
@@ -360,6 +364,8 @@ def run_codex(h, cwd, program, resume, model, effort):
     turn = [None]  # the turn in progress
     queue = []     # messages sent while a turn runs: the next turn's
     settings = {"model": model, "effort": effort}
+    changes = {}   # a proposed change's item id -> the files it touches
+    first = [True]
 
     def write(obj):
         with out_lock:
@@ -395,7 +401,10 @@ def run_codex(h, cwd, program, resume, model, effort):
             if "id" in m and method:  # Codex asks us
                 if method in CODEX_ASKS:
                     asks[m["id"]] = method
-                    par = m.get("params") or {}
+                    par = dict(m.get("params") or {})
+                    # A change to files: which ones, from the item that proposed it.
+                    if CODEX_ASKS[method] == "Edit" and par.get("itemId") in changes:
+                        par["files"] = changes[par["itemId"]]
                     h.emit("ask", id=m["id"], tool=CODEX_ASKS[method], kind=method, input=par,
                            reason=par.get("reason"))
                     h.set(state="waiting")
@@ -430,6 +439,9 @@ def run_codex(h, cwd, program, resume, model, effort):
                     turn[0] = ((res.get("turn") or {}).get("id")) or turn[0]
                 continue
             par = m.get("params") or {}
+            if method == "item/started" and ((par.get("item") or {}).get("type") == "fileChange"):
+                it = par["item"]
+                changes[it.get("id")] = [c.get("path") for c in it.get("changes") or [] if c.get("path")]
             if method == "turn/started":
                 turn[0] = (par.get("turn") or {}).get("id") or turn[0]
                 h.set(state="working")
@@ -465,6 +477,18 @@ def run_codex(h, cwd, program, resume, model, effort):
         try:
             if c == "send":
                 text = cmd.get("text") or ""
+                # Codex's slash commands aren't words to it here: its own requests, or said.
+                if text.startswith("/"):
+                    name = text.split()[0]
+                    if name == "/compact" and thread[0]:
+                        request("thread/compact/start", {"threadId": thread[0]})
+                        h.set(state="working")
+                    else:
+                        h.emit("error", text="Codex's %s isn't available in Sheepy's chat: open the session in a terminal to use it." % name)
+                    continue
+                if first[0] and not h.state.get("title"):
+                    h.set(title=short(text))
+                first[0] = False
                 if turn[0] is None and thread[0] and not queue:
                     start_turn(text)
                 else:

@@ -913,8 +913,8 @@ async fn resume(
     agent: Option<String>,
 ) -> Result<String, String> {
     let kind = Agent::parse(agent.as_deref())?;
-    // Claude Code: in Sheepy's chat first, in a terminal when that can't start.
-    if kind == Agent::Claude && valid_session_id(&session) {
+    // In Sheepy's chat first, in a terminal when that can't start.
+    if valid_session_id(&session) {
         match start_helper(machine.as_deref(), &project, None, kind, &session, None).await {
             Ok((address, key)) => match agentd::wait_ready(machine.as_deref(), &key, 20).await {
                 Ok(()) => return Ok(address),
@@ -1013,10 +1013,9 @@ async fn new_session(
     structured: Option<bool>,
 ) -> Result<String, String> {
     let agent = Agent::parse(agent.as_deref())?;
-    // Claude Code starts in Sheepy's chat unless asked otherwise, and falls
-    // back to a terminal when the chat can't start there. Codex starts in a
-    // terminal for now.
-    let structured = structured.unwrap_or(agent == Agent::Claude);
+    // Sessions start in Sheepy's chat unless asked otherwise, and fall back
+    // to a terminal when the chat can't start there.
+    let structured = structured.unwrap_or(true);
     let flags = match agent {
         Agent::Claude => launch_flags(model.as_deref(), effort.as_deref())?,
         Agent::Codex => codex_flags(model.as_deref(), effort.as_deref())?,
@@ -1246,6 +1245,45 @@ async fn agent_command(machine: Option<String>, key: String, command: Value) -> 
 #[tauri::command]
 async fn agent_states(machine: Option<String>) -> Result<Vec<Value>, String> {
     agentd::states(machine.as_deref()).await
+}
+
+/// Clears the folders of helpers that ended on a machine (`running`: the
+/// keys of its live helper terminals). The keys cleared.
+#[tauri::command]
+async fn agent_clean(machine: Option<String>, running: Vec<String>) -> Result<Vec<String>, String> {
+    agentd::clean(machine.as_deref(), &running).await
+}
+
+/// Restarts a session's helper on this Sheepy's (an update brought a newer
+/// one): the same conversation, folder, group and name. Its new address.
+#[tauri::command]
+async fn agent_restart(
+    address: String,
+    key: String,
+    agent: String,
+    session: String,
+    cwd: String,
+    title: Option<String>,
+    group: Option<String>,
+) -> Result<String, String> {
+    let kind = Agent::parse(Some(&agent))?;
+    if !valid_session_id(&session) {
+        return Err("not a session".into());
+    }
+    let machine = address.split_once('/').map(|(m, _)| m.to_string());
+    agentd::stop(machine.as_deref(), &key).await?;
+    let _ = hc::run(&["rm", &address]).await;
+    let (new, _) = start_helper(
+        machine.as_deref(),
+        &cwd,
+        group.as_deref(),
+        kind,
+        &session,
+        title.as_deref(),
+    )
+    .await?;
+    log::info!("restarted {address}'s helper on this Sheepy's: {new}");
+    Ok(new)
 }
 
 /// Where a helper writes its events, on its machine: followed like a log.
@@ -1680,6 +1718,8 @@ pub fn run() {
             agent_events,
             agent_to_terminal,
             agent_from_terminal,
+            agent_clean,
+            agent_restart,
             pty::terminal_open,
             pty::terminal_input,
             pty::terminal_resize,

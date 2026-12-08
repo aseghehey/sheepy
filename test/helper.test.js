@@ -27,7 +27,7 @@ test("a helper's state becomes its terminal's status, title and details", () => 
   assert.equal(got[0].turn, 3, "finished turns, for unread");
   assert.equal(got[0].status_ms, 99);
   assert.equal(got[0].agent, "claude");
-  assert.deepEqual(got[0].helper, { key: "aaaa1111", agent: "claude", session: "s1", log: "/l/s1.jsonl", model: "opus", effort: null, state: "waiting" });
+  assert.deepEqual(got[0].helper, { key: "aaaa1111", agent: "claude", session: "s1", log: "/l/s1.jsonl", model: "opus", effort: null, state: "waiting", version: 1 });
   assert.equal(got[1].status.state, "working");
   assert.equal(got[1].title, "Run tests");
   assert.equal(got[2], ts[2], "other terminals as they were");
@@ -71,4 +71,28 @@ test("answers as the helper passes them on: Claude Code's and Codex's", () => {
   assert.deepEqual(answerFor(codex, "allow"), { id: 7, behavior: "allow", decision: "accept" });
   assert.deepEqual(answerFor(codex, "always"), { id: 7, behavior: "allow", decision: "acceptForSession" });
   assert.deepEqual(answerFor(codex, "deny"), { id: 7, behavior: "deny", decision: "decline" });
+});
+
+import { readFileSync } from "node:fs";
+import { HELPER_VERSION, outdatedHelpers } from "../src/lib/helper.js";
+test("the helper's version is the one Sheepy expects", () => {
+  const py = readFileSync(new URL("../src-tauri/src/sheepy_agent.py", import.meta.url), "utf8");
+  assert.equal(Number(/^VERSION = (\d+)$/m.exec(py)[1]), HELPER_VERSION);
+});
+
+test("only an idle session on an older helper is moved to this one", () => {
+  const t = (key, state, version, session = "s") => ({ address: key, state: "live", helper: { key, state, version, session } });
+  const got = outdatedHelpers([t("a", "idle", 1), t("b", "working", 1), t("c", "idle", HELPER_VERSION), t("d", "idle", 1, null), t("e", "idle", null), t("f", "waiting", 1)]);
+  assert.deepEqual(got.map((x) => x.address), ["a"]);
+});
+
+test("Codex's questions are answered by each question's id; an MCP server's request accepted or declined", () => {
+  const q = { id: 9, tool: "AskUserQuestion", kind: "item/tool/requestUserInput", suggestions: [],
+    input: { questions: [{ id: "size", question: "Which size?", options: [{ label: "S" }] }, { id: "why", question: "Why?" }] } };
+  assert.deepEqual(answerFor(q, "allow", { "Which size?": "S", "Why?": "smaller is faster" }),
+    { id: 9, behavior: "allow", result: { answers: { size: { answers: ["S"] }, why: { answers: ["smaller is faster"] } } } });
+  assert.deepEqual(answerFor(q, "deny"), { id: 9, behavior: "deny", result: { answers: {} } });
+  const mcp = { id: 3, tool: "Question", kind: "mcpServer/elicitation/request", input: {}, suggestions: [] };
+  assert.deepEqual(answerFor(mcp, "allow"), { id: 3, behavior: "allow", result: { action: "accept", content: {} } });
+  assert.deepEqual(answerFor(mcp, "deny"), { id: 3, behavior: "deny", result: { action: "decline" } });
 });

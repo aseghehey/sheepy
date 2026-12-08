@@ -7,7 +7,7 @@ import { statusOf, activityOf, subagentRow, agentOf, lockedElsewhere, sessionOfL
 import { Markdown, copyToClipboard } from "./Markdown";
 import { Composer } from "./Composer";
 import { QuestionCard } from "./QuestionCard";
-import { isSlash } from "../lib/slash.js";
+import { isSlash, CODEX_IN_CHAT } from "../lib/slash.js";
 import { ModelMenu, type Shown } from "./ModelMenu";
 import { StatusDot, type Target } from "./Sidebar";
 import { ViewMenu, type View } from "./ViewMenu";
@@ -192,9 +192,10 @@ function EntryView({ e, subagents, onOpenSubagent, words }: { e: Entry; subagent
   }
 }
 
-export function Chat({ target, terminal, onLog, onOpenSubagent, view, setView, model, onModelChanged, outside = [] }: {
+export function Chat({ target, terminal, onLog, onOpenSubagent, view, setView, model, onModelChanged, outside = [], ended = null }: {
   target: Target; terminal: Terminal | null;
   outside?: any[];
+  ended?: { session: string; machine: string | null; agent: "claude" | "codex"; cwd: string; title: string | null; group: string | null } | null;
   model: Shown; onModelChanged: (c: { model?: string; effort?: string }) => void;
   onLog: (address: string, file: string) => void; onOpenSubagent: (t: Target) => void;
   view: View; setView: (c: Partial<View>) => void;
@@ -502,7 +503,13 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, view, setView, m
           <div className={`chat-title ${isSub || ext || agent !== "claude" ? "" : "editable"}`} title={isSub || ext || agent !== "claude" ? undefined : "Double-click to rename the session"}
             onDoubleClick={() => { if (!isSub && !ext && agent === "claude") { setNewName(title); setRenaming(true); } }}>{title}</div>
         )}
-        <div className="chat-sub" style={{ flex: 1 }}>{isSub ? "sub-agent" : ext ? [ext.app ?? "Running elsewhere", machine ?? "this computer", ext.cwd.replace(/^\/(local\/)?home\/[^/]+/, "~")].filter(Boolean).join(" · ") : [machine ?? "this computer", terminal?.foreground?.cwd?.replace(/^\/(local\/)?home\/[^/]+/, "~")].filter(Boolean).join(" · ")}</div>
+        {/* Where it runs, briefly: the machine and the folder's name; the full path on hover. */}
+        {(() => {
+          const full = (ext ? ext.cwd : terminal?.foreground?.cwd ?? "") || "";
+          const folder = full.split("/").filter(Boolean).pop() ?? "";
+          const sub = isSub ? "sub-agent" : [ext ? ext.app ?? "Running elsewhere" : null, machine ?? "this computer", folder].filter(Boolean).join(" · ");
+          return <div className="chat-sub" style={{ flex: 1 }} title={full ? full.replace(/^\/(local\/)?home\/[^/]+/, "~") : undefined}>{sub}</div>;
+        })()}
         {!isSub && !ext && <ModelMenu address={target.address} machine={machine} agent={agent} status={status}
           shown={helper && !model.model ? { model: helper.model, effort: helper.effort, pending: false, id: helper.model } : model}
           onChanged={onModelChanged} onRestart={file && !helper ? restartWithEffort : undefined}
@@ -537,6 +544,20 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, view, setView, m
       </header>
       <Confirm request={confirmRestart} onClose={() => setConfirmRestart(null)} />
       {restarting && <div className="banner info">Restarting the session…</div>}
+      {ended && (
+        <div className="banner info ended-bar" role="status">
+          <span>This session isn't running any more: its machine or herdr-core restarted, or it was quit. Its conversation is kept.</span>
+          <button className="primary" disabled={moving !== null} onClick={async () => {
+            setMoving("Resuming…");
+            try {
+              const address = await core.resume(ended.machine, ended.cwd, ended.session, ended.title ?? undefined, ended.agent);
+              if (ended.group) await core.setGroup(address, ended.group).catch(() => {});
+              core.refreshNow().catch(() => {});
+              onOpenSubagent({ kind: "session", address, title: ended.title ?? title, resumed: true });
+            } catch (e) { setRenameError(String(e)); } finally { setMoving(null); }
+          }}>{moving ?? "Resume"}</button>
+        </div>
+      )}
       {resumed && !isSub && !ext && (!file || loading) && (
         <div className="banner info" role="status">Resuming the conversation… a long one can take a moment to load.</div>
       )}
@@ -639,7 +660,7 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, view, setView, m
           <Composer agent={agent} agentName={agentName} address={target.address}
             sendVia={helper ? (text) => tell({ c: "send", text }) : undefined}
             stopVia={helper ? () => tell({ c: "interrupt" }) : undefined}
-            commands={helper ? helped.commands : null}
+            commands={helper ? helped.commands ?? (agent === "codex" ? CODEX_IN_CHAT : null) : null}
             local={helper ? localCommand : undefined} working={status === "working"} blocked={status === "blocked"} annos={notes.annos} onSentAnnos={notes.clear}
             onSent={(text, busy) => {
               // A slash command opens the agent's own menu or runs its command:

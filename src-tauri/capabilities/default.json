@@ -35,6 +35,8 @@
     "allow-agent-events",
     "allow-agent-to-terminal",
     "allow-agent-from-terminal",
+    "allow-agent-clean",
+    "allow-agent-restart",
     "allow-terminal-open",
     "allow-terminal-input",
     "allow-terminal-resize",

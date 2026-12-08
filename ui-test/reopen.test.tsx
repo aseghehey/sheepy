@@ -1,8 +1,8 @@
 // Sessions that ended without being closed (a restart) come back.
 import { describe, expect, it } from "vitest";
-import { render, screen, waitFor } from "@testing-library/react";
+import { render, screen, waitFor, fireEvent } from "@testing-library/react";
 import App from "../src/App";
-import { handlers, callsOf } from "./tauri";
+import { handlers, callsOf, emit } from "./tauri";
 
 function base(terminals: any[] = []) {
   handlers.terminals = () => ({ terminals });
@@ -50,5 +50,26 @@ describe("sessions that ended without being closed", () => {
     await waitFor(() => expect(callsOf("discover").length).toBeGreaterThan(0));
     await new Promise((r) => setTimeout(r, 300));
     expect(callsOf("resume")).toEqual([]);
+  });
+});
+
+describe("a session that ended while open", () => {
+  it("says so on its page, and resumes from there in its folder and group", async () => {
+    handlers.terminals = () => ({ terminals: [{ address: "t1", state: "live", agent: "zsh", title: "", labels: {}, foreground: { name: "zsh", pid: 5, cwd: "/srv/shop" } }] });
+    handlers.machines = () => ({ machines: [] });
+    handlers.ssh_hosts = () => [];
+    handlers.models = () => [];
+    // Running elsewhere for now, so it isn't reopened by itself here.
+    handlers.discover = () => ({ sessions: [{ agent: "claude", pid: 900, ancestors: [1], session: "s1", cwd: "/srv/shop", log: "/l", app: "iTerm" }] });
+    handlers.resume = () => "t7";
+    handlers.set_group = () => null;
+    localStorage.setItem("open.sessions", JSON.stringify({ s1: { session: "s1", machine: null, agent: "claude", address: "t1", cwd: "/srv/shop", title: "Fix checkout", group: "Shop", seen: Date.now() } }));
+    render(<App />);
+    await waitFor(() => expect(callsOf("discover").length).toBeGreaterThan(0));
+    emit("dev-open", "t1");
+    expect(await screen.findByText(/This session isn't running any more/)).toBeTruthy();
+    fireEvent.click(screen.getByText("Resume"));
+    await waitFor(() => expect(callsOf("resume")[0]).toEqual({ machine: null, project: "/srv/shop", session: "s1", title: "Fix checkout", agent: "claude" }));
+    await waitFor(() => expect(callsOf("set_group")).toEqual([{ address: "t7", group: "Shop" }]));
   });
 });

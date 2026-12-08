@@ -4,6 +4,7 @@ import { describe, expect, it } from "vitest";
 import { render, screen, fireEvent, waitFor, within } from "@testing-library/react";
 import App from "../src/App";
 import { handlers, emit, callsOf } from "./tauri";
+import { HELPER_VERSION } from "../src/lib/helper.js";
 
 const KEY = "6b133875abcd";
 const LOG = "/h/.claude/projects/-srv-shop/s1.jsonl";
@@ -17,7 +18,7 @@ function serve(state = "waiting") {
   handlers.ssh_hosts = () => [];
   handlers.models = () => [];
   handlers.discover = () => ({ sessions: [] });
-  handlers.agent_states = () => [{ key: KEY, state, session: "s1", log: LOG, model: "claude-opus-5-5", effort: "high" }];
+  handlers.agent_states = () => [{ key: KEY, state, session: "s1", log: LOG, model: "claude-opus-5-5", effort: "high", version: HELPER_VERSION }];
   handlers.agent_events = () => `/h/.sheepy/agents/${KEY}/events.jsonl`;
   handlers.agent_command = () => null;
 }
@@ -37,6 +38,9 @@ describe("a session Sheepy's helper runs", () => {
     await openIt();
     await waitFor(() => expect(document.querySelector("aside.sidebar .row .dot-blocked")).toBeTruthy());
     expect(callsOf("locate")).toEqual([]);
+    const sub = document.querySelector(".chat-head .chat-sub") as HTMLElement;
+    expect(sub.textContent).toBe("devdesk · shop");
+    expect(sub.title).toBe("/srv/shop");
   });
 
   it("shows what the agent asks from its request, and answers through the helper", async () => {
@@ -105,6 +109,63 @@ describe("a session Sheepy's helper runs", () => {
     fireEvent.click(await screen.findByText("Open in terminal"));
     await waitFor(() => expect(callsOf("agent_to_terminal")[0]).toEqual({ address: "devdesk/t7", key: KEY, agent: "claude", session: "s1", cwd: "/srv/shop", title: "Fix checkout", group: "Shop" }));
     await waitFor(() => expect(localStorage.getItem("view.term:devdesk/t8")).toBe("1"));
+  });
+});
+
+describe("a Codex session in the chat", () => {
+  const codexTerm = { ...helperTerm, labels: { ...helperTerm.labels, "sheepy.agent": "codex" } };
+  function serveCodex(state = "waiting") {
+    serve(state);
+    handlers.terminals = () => ({ terminals: [codexTerm] });
+    handlers.codex_models = () => ({ models: [] });
+  }
+
+  it("answers Codex's question by its id, a secret one hidden as it's typed", async () => {
+    serveCodex();
+    await openIt();
+    events({ t: "ask", id: 9, tool: "AskUserQuestion", kind: "item/tool/requestUserInput", input: { questions: [
+      { id: "size", header: "Size", question: "Which size?", options: [{ label: "S", description: "Small" }] },
+      { id: "token", header: "Token", question: "Your token?", options: null, isSecret: true },
+    ] } });
+    fireEvent.click(await screen.findByText("Small"));
+    const secret = screen.getByPlaceholderText("Your answer") as HTMLInputElement;
+    expect(secret.type).toBe("password");
+    fireEvent.change(secret, { target: { value: "abc" } });
+    fireEvent.click(screen.getByText("Send the answers"));
+    await waitFor(() => expect(callsOf("agent_command").slice(-1)[0].command).toEqual({ c: "answer", id: 9, behavior: "allow",
+      result: { answers: { size: { answers: ["S"] }, token: { answers: ["abc"] } } } }));
+  });
+
+  it("shows the files a change touches, and allows it for the session", async () => {
+    serveCodex();
+    await openIt();
+    events({ t: "ask", id: 4, tool: "Edit", kind: "item/fileChange/requestApproval", input: { files: ["src/a.rs", "src/b.rs"], reason: "Fix the parser" } });
+    expect(await screen.findByText("Change files")).toBeTruthy();
+    expect(document.querySelector("pre.ask-code")!.textContent).toBe("src/a.rs\nsrc/b.rs");
+    expect(screen.getByText("Fix the parser")).toBeTruthy();
+    fireEvent.click(screen.getByText("Allow for this session"));
+    await waitFor(() => expect(callsOf("agent_command").slice(-1)[0].command).toEqual({ c: "answer", id: 4, behavior: "allow", decision: "acceptForSession" }));
+  });
+
+  it("suggests only the commands that work in the chat", async () => {
+    serveCodex("idle");
+    await openIt();
+    const box = await screen.findByPlaceholderText("Message Codex");
+    fireEvent.change(box, { target: { value: "/" } });
+    const names = [...document.querySelectorAll(".slash-name")].map((e) => e.textContent);
+    expect(names).toEqual(["/compact", "/model", "/status", "/config"]);
+  });
+});
+
+describe("keeping helpers current", () => {
+  it("clears ended helpers' folders once, and moves an idle session on an older helper to this one", async () => {
+    serve("idle");
+    handlers.agent_states = () => [{ key: KEY, state: "idle", session: "s1", log: LOG, version: 1, title: "Fix checkout" }];
+    handlers.agent_clean = () => [];
+    handlers.agent_restart = () => "devdesk/t8";
+    render(<App />);
+    await waitFor(() => expect(callsOf("agent_clean")).toEqual([{ machine: "devdesk", running: [KEY] }]));
+    await waitFor(() => expect(callsOf("agent_restart")).toEqual([{ address: "devdesk/t7", key: KEY, agent: "claude", session: "s1", cwd: "/srv/shop", title: "Fix checkout", group: "Shop" }]));
   });
 });
 

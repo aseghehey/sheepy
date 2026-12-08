@@ -628,3 +628,26 @@ kbd { display: inline-block; min-width: 18px; padding: 0 4px; margin-right: 2px;
 .dot { width: 7px; height: 7px; border-width: 0; }
 .subagents-head { text-transform: none; letter-spacing: 0; font-weight: 500; font-size: 12px; }
 .window.elsewhere .window-toggle { color: var(--dim); }
+
+/* An ended session: said, with Resume. */
+.ended-bar { display: flex; align-items: center; gap: 12px; }
+.ended-bar span { flex: 1; }
+.ended-bar .primary { padding: 4px 12px; border-radius: 8px; background: var(--mine); color: var(--mine-fg); font-weight: 600; }
+
+/* The conversation, calmer: cards framed quietly with a coloured edge,
+   choices as outlined rows, notices in the conversation's column. */
+.entry { padding: 8px 28px; }
+.msg-row.theirs .md { line-height: 1.6; }
+.question { border: 1px solid var(--border); border-left: 3px solid var(--blocked); border-radius: 12px; box-shadow: var(--shadow); padding: 14px 18px; }
+.question.status-card { border-left-color: var(--accent); }
+.question-head { font-size: 12px; letter-spacing: 0.01em; margin-bottom: 8px; }
+.choice { background: transparent; border: 1px solid var(--border); padding: 8px 12px; transition: background 0.1s, border-color 0.1s; }
+.choice:hover { background: var(--hover); }
+.choice.on { outline: 0; border-color: var(--accent); background: var(--selected); }
+.question-keys button { border: 1px solid var(--border); background: transparent; }
+.question-keys button:hover { background: var(--hover); }
+.question-keys button.primary { border-color: transparent; }
+.chat > .banner, .chat .banner.ended-bar, .chat .banner.info { max-width: 780px; width: calc(100% - 40px); margin: 8px auto 0; padding: 8px 12px; border-radius: 10px; }
+.banner.info { background: var(--hover); color: var(--fg); }
+.chat-head { gap: 12px; }
+.chat-sub { font-size: 12px; }

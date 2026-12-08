@@ -13,8 +13,8 @@ export function useHealth(names: (string | null)[]) {
   const seen = useRef<Record<string, any>>((() => { try { return JSON.parse(localStorage.getItem("alerted") ?? "{}"); } catch { return {}; } })());
   useEffect(() => {
     let alive = true;
-    const check = async () => {
-      for (const m of names) {
+    // Every machine at once: one that's slow or out of reach doesn't hold up the rest.
+    const check = () => Promise.all(names.map(async (m) => {
         const key = m ?? "";
         try {
           const d = { ...parseStats(await core.machineStats(m)), at: Date.now() };
@@ -28,8 +28,7 @@ export function useHealth(names: (string | null)[]) {
         } catch (e) {
           if (alive) setStats((s) => ({ ...s, [key]: { error: String(e), at: Date.now() } }));
         }
-      }
-    };
+    }));
     check();
     const t = setInterval(check, EVERY);
     return () => { alive = false; clearInterval(t); };
