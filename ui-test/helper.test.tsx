@@ -202,8 +202,29 @@ describe("a session in a terminal", () => {
     handlers.agent_from_terminal = () => "t9";
     render(<App />);
     fireEvent.click(await side().findByText("Tune cache"));
-    fireEvent.click(await screen.findByText("Chat here"));
+    // Not a button beside Chat | Terminal: a command in ⌘K.
+    await waitFor(() => expect(callsOf("locate").length).toBeGreaterThan(0));
+    expect(screen.queryByText("Chat here")).toBeNull();
+    await new Promise((r) => setTimeout(r, 50));
+    fireEvent.keyDown(window, { key: "k", metaKey: true });
+    fireEvent.click(await screen.findByText("Move this session to Sheepy's chat"));
     await waitFor(() => expect(callsOf("agent_from_terminal")[0]).toEqual({ address: "t1", pid: 7, agent: "claude",
       session: "0412402d-2239-43de-b2a4-2e360538da88", cwd: "/srv/api", title: "Tune cache", group: null }));
+  });
+
+  it("asked to move to a terminal, says it's in its terminal already", async () => {
+    handlers.terminals = () => ({ terminals: [{ address: "t1", state: "live", agent: "claude", title: "Tune cache", labels: {},
+      foreground: { name: "claude", pid: 7, cwd: "/srv/api" }, status: { state: "idle" } }] });
+    handlers.machines = () => ({ machines: [] });
+    handlers.ssh_hosts = () => [];
+    handlers.models = () => [];
+    handlers.discover = () => ({ sessions: [] });
+    handlers.locate = () => "/h/.claude/projects/-srv-api/0412402d-2239-43de-b2a4-2e360538da88.jsonl";
+    render(<App />);
+    fireEvent.click(await side().findByText("Tune cache"));
+    await waitFor(() => expect(callsOf("locate").length).toBeGreaterThan(0));
+    window.dispatchEvent(new Event("sheepy:move-to-terminal"));
+    expect(await screen.findByText(/already in its terminal/)).toBeTruthy();
+    expect(callsOf("agent_to_terminal")).toEqual([]);
   });
 });

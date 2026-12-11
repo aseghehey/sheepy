@@ -53,3 +53,13 @@ test("⌘K sets the open session's output style", () => {
   assert.equal(s.title, "Output style: Explanatory");
   assert.deepEqual(s.run, { kind: "session-command", text: "/output-style Explanatory" });
 });
+
+test("moving a session between its terminal and Sheepy's chat is in ⌘K, found by either word", () => {
+  const all = commandList([], {});
+  const chat = all.find((c) => c.id === "move-to-chat");
+  const term = all.find((c) => c.id === "move-to-terminal");
+  assert.deepEqual(chat.run, { kind: "event", name: "sheepy:move-to-chat" });
+  assert.deepEqual(term.run, { kind: "event", name: "sheepy:move-to-terminal" });
+  assert.ok(filterCommands(all, "move chat").some((c) => c.id === "move-to-chat"));
+  assert.ok(filterCommands(all, "terminal").some((c) => c.id === "move-to-terminal"));
+});
