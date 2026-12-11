@@ -16,3 +16,12 @@ test("nothing in the conversation paints over the message box", () => {
   assert.match(bodyOf(".conversation"), /overflow:\s*hidden/);
   assert.match(bodyOf(".composer-wrap"), /z-index:\s*\d/);
 });
+
+test("a table column is never narrower than its longest word: cells break between words, not inside them", () => {
+  // `anywhere` lets a column shrink to one letter ("P r i o r i t y" stacked); `break-word` keeps words whole.
+  const cell = bodyOf("td");
+  assert.match(cell, /overflow-wrap:\s*break-word/);
+  assert.doesNotMatch(cell, /overflow-wrap:\s*anywhere/);
+  assert.match(bodyOf("th"), /overflow-wrap:\s*break-word/);
+  assert.match(bodyOf("table"), /overflow-x:\s*auto/, "a table too wide for the chat scrolls sideways");
+});
