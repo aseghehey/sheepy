@@ -73,3 +73,48 @@ describe("a session that ended while open", () => {
     await waitFor(() => expect(callsOf("set_group")).toEqual([{ address: "t7", group: "Shop" }]));
   });
 });
+
+describe("sessions closed or quit on purpose", () => {
+  const helperTerm = (address: string, key: string, created_ms: number) => ({
+    address, state: "live", agent: null, title: "", status: null, created_ms,
+    foreground: { name: "Python", pid: 70, cwd: "/srv/shop" }, labels: { "sheepy.helper": key, "sheepy.agent": "claude" },
+  });
+  const memory = () => JSON.parse(localStorage.getItem("open.sessions") ?? "{}");
+  function serveTwo() {
+    base([helperTerm("t1", "aaaaaaaaaaaa", 1), helperTerm("t2", "bbbbbbbbbbbb", 2)]);
+    handlers.machines = () => ({ machines: [] });
+    handlers.agent_states = () => [
+      { key: "aaaaaaaaaaaa", state: "idle", session: "s1", title: "Fix checkout" },
+      { key: "bbbbbbbbbbbb", state: "idle", session: "s2", title: "Tune cache" },
+    ];
+    handlers.close_session = () => null;
+    localStorage.setItem("open.sessions", "{}");
+  }
+
+  it("a closed one isn't remembered again while it's still shutting down", async () => {
+    serveTwo();
+    render(<App />);
+    await waitFor(() => expect(Object.keys(memory()).sort()).toEqual(["s1", "s2"]));
+    fireEvent.click(await screen.findByLabelText("Close Fix checkout"));
+    fireEvent.click(await screen.findByText("Close session"));
+    await waitFor(() => expect(callsOf("close_session")).toEqual([{ address: "t1" }]));
+    // herdr-core still lists it for a moment.
+    emit("terminals", { terminals: [helperTerm("t1", "aaaaaaaaaaaa", 1), helperTerm("t2", "bbbbbbbbbbbb", 2)] });
+    await new Promise((r) => setTimeout(r, 200));
+    expect(Object.keys(memory())).toEqual(["s2"]);
+  });
+
+  it("one whose agent quit while herdr-core kept running is forgotten; a restart's aren't", async () => {
+    serveTwo();
+    render(<App />);
+    await waitFor(() => expect(Object.keys(memory()).sort()).toEqual(["s1", "s2"]));
+    // s1 quit (/exit): its terminal went, t2 is still the same terminal.
+    handlers.agent_states = () => [{ key: "bbbbbbbbbbbb", state: "idle", session: "s2", title: "Tune cache" }];
+    emit("terminals", { terminals: [helperTerm("t2", "bbbbbbbbbbbb", 2)] });
+    await waitFor(() => expect(Object.keys(memory())).toEqual(["s2"]));
+    // Then herdr-core restarts: everything goes at once; s2 is kept to bring back.
+    emit("terminals", { terminals: [] });
+    await new Promise((r) => setTimeout(r, 200));
+    expect(Object.keys(memory())).toEqual(["s2"]);
+  });
+});
