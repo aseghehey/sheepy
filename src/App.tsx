@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { core, type Facts } from "./lib/core";
 import { hosts, mergeFacts, withMoves, pendingMoves, agentOf } from "./lib/sessions.js";
 import { withHelperStates, helperMachines, helperOf, outdatedHelpers } from "./lib/helper.js";
-import { openSessions, remember, forget, toReopen, endedOnPurpose } from "./lib/revive.js";
+import { openSessions, observe, missing, settle, holderStale, toReopen, markClosing, closeFailed, fromMemory, applied, recordAt } from "./lib/revive.js";
 import { Sidebar, type Target } from "./components/Sidebar";
 import { Chat } from "./components/Chat";
 import { ErrorBoundary } from "./components/ErrorBoundary";
@@ -212,44 +212,90 @@ export default function App() {
     window.addEventListener("focus", look);
     return () => { alive = false; clearInterval(t); window.removeEventListener("focus", look); };
   }, [reachable.join(",")]);
-  // Sessions that end without being closed (the machine or herdr-core
-  // restarting) come back (lib/revive.js): what's open is remembered, and on
-  // each machine, once its sessions and discovery are known, the ones no
-  // longer running anywhere are reopened, in the chat, in their folder and group.
-  const [memory, setMemory] = useState<Record<string, any>>(() => { try { return JSON.parse(localStorage.getItem("open.sessions") ?? "{}"); } catch { return {}; } });
+  // Sessions lost to a restart (their machine's or herdr-core's) come back;
+  // ones closed in Sheepy or ended on purpose don't (lib/revive.js). Each
+  // session's record and state are kept in SQLite (src-tauri/src/store.rs).
+  const [records, setRecords] = useState<Record<string, any> | null>(null);
+  const recordsNow = useRef<Record<string, any>>({});
+  const commit = (changes: any[]) => {
+    if (!changes.length) return;
+    recordsNow.current = applied(recordsNow.current, changes);
+    setRecords(recordsNow.current);
+    core.storeApply(changes).catch((e) => console.warn("couldn't keep the sessions' states", e));
+  };
+  useEffect(() => {
+    core.storeSessions().then((list) => {
+      recordsNow.current = Object.fromEntries((list ?? []).map((r: any) => [r.session, r]));
+      setRecords(recordsNow.current);
+      // What Sheepy remembered before it kept records.
+      let old = null;
+      try { old = JSON.parse(localStorage.getItem("open.sessions") ?? "null"); } catch { /* unreadable: nothing */ }
+      if (old) { commit(fromMemory(old).filter((c) => !recordsNow.current[c.record.session])); localStorage.removeItem("open.sessions"); }
+    }).catch((e) => { console.warn("couldn't read the sessions' states", e); setRecords({}); });
+  }, []);
+  // Each machine's herdr-core holder id ({ id, at }: read when), every 30 s
+  // and when a missing session needs it.
+  const [holders, setHolders] = useState<Record<string, { id: string; at: number }>>({});
+  const readingHolder = useRef(new Set<string>());
+  const readHolder = (m: string | null) => {
+    const key = m ?? "";
+    if (readingHolder.current.has(key)) return;
+    readingHolder.current.add(key);
+    const at = Date.now();
+    core.herdrHolder(m).then((id) => { if (id) setHolders((h) => ({ ...h, [key]: { id, at } })); })
+      .catch(() => {}).finally(() => readingHolder.current.delete(key));
+  };
+  useEffect(() => {
+    const look = () => reachable.forEach(readHolder);
+    look();
+    const t = setInterval(look, 30000);
+    return () => clearInterval(t);
+  }, [reachable.join(",")]);
   const openNow = useMemo(() => openSessions(terms, logs, found), [terms, logs, found]);
-  // Sessions being closed: still running for a moment, not remembered again.
-  const closing = useRef(new Set<string>());
-  const save = (next: Record<string, any>) => { localStorage.setItem("open.sessions", JSON.stringify(next)); return next; };
+  useEffect(() => { if (facts && records) commit(observe(recordsNow.current, openNow, holders)); }, [openNow, holders, records !== null]);
+  // A machine's sessions are known once discovery and its helpers' states are.
+  const known = (m: string | null) => {
+    const key = m ?? "";
+    return key in found && (!helperMachines(facts?.terminals ?? []).includes(key) || key in helperStates);
+  };
+  const sessionsOf = (list: any[] | undefined) => (list ?? []).map((x: any) => x?.session).filter(Boolean) as string[];
+  // Sessions no longer open, since when (by machine), settled once they've
+  // stayed gone a few seconds and the machine's holder was read after.
+  const since = useRef<Record<string, Record<string, number>>>({});
+  const [tick, setTick] = useState(0);
   useEffect(() => {
-    if (!facts) return;
-    const live = new Set((terms as any[]).filter((t) => t.state === "live").map((t) => t.address as string));
-    for (const a of closing.current) if (!live.has(a)) closing.current.delete(a);
-    setMemory((m) => save(remember(m, openNow, Date.now(), [...closing.current])));
-  }, [openNow]);
-  // A session whose agent quit while its machine's herdr-core kept running
-  // ended on purpose: forgotten, not brought back.
-  const lastTerms = useRef<any[] | null>(null);
-  useEffect(() => {
-    if (!facts) return;
-    const before = lastTerms.current;
-    lastTerms.current = terms;
-    if (!before) return;
-    setMemory((m) => { const gone = endedOnPurpose(m, before, terms); return gone.length ? save(forget(m, gone)) : m; });
-  }, [terms]);
-  const reopened = useRef(new Set<string>());
-  useEffect(() => {
-    if (!facts) return;
-    const withHelpers = new Set(helperMachines(facts.terminals ?? []));
+    if (!facts || !records) return;
+    for (const k of Object.keys(since.current)) if (!reachable.includes(k || null)) delete since.current[k];
+    const liveAgents = (terms as any[]).filter((t) => t.state === "live" && (agentOf(t) === "claude" || agentOf(t) === "codex")).map((t) => t.address as string);
+    let waiting = false;
     for (const m of reachable) {
       const key = m ?? "";
-      if (reopened.current.has(key) || !(key in found) || (withHelpers.has(key) && !(key in helperStates))) continue;
-      reopened.current.add(key);
-      const list = toReopen(memory, openNow, m, (found[key] ?? []).map((x: any) => x?.session).filter(Boolean));
+      if (!known(m)) continue;
+      const gone = missing(recordsNow.current, m, { open: openNow, liveAgents, elsewhere: sessionsOf(found[key]) }, since.current[key]);
+      since.current[key] = gone;
+      if (!Object.keys(gone).length) continue;
+      waiting = true;
+      if (holderStale(gone, holders[key])) readHolder(m);
+      commit(settle(recordsNow.current, m, gone, holders[key]));
+    }
+    if (!waiting) return;
+    const t = setTimeout(() => setTick((n) => n + 1), 2000);
+    return () => clearTimeout(t);
+  }, [facts, openNow, found, helperStates, holders, records, tick, reachable.join(",")]);
+  // The lost ones are reopened, in the chat, in their folder and group (each
+  // tried once a run; one that won't is in Archived).
+  const reopenTried = useRef(new Set<string>());
+  useEffect(() => {
+    if (!facts || !records) return;
+    for (const m of reachable) {
+      if (!known(m)) continue;
+      const list = toReopen(recordsNow.current, m, { tried: [...reopenTried.current], elsewhere: sessionsOf(found[m ?? ""]) });
       if (!list.length) continue;
-      const id = `reopen:${key}`;
+      for (const s of list) reopenTried.current.add(s.session);
+      const id = `reopen:${m ?? ""}:${Date.now()}`;
       const where = m ?? "this computer";
-      setNotices((n) => [...n, { id, text: `Reopening ${list.length} session${list.length === 1 ? "" : "s"} on ${where} that ended…`, failed: false }]);
+      const n = list.length;
+      setNotices((x) => [...x, { id, text: `herdr-core or ${m ? m : "this computer"} restarted: reopening ${n} session${n === 1 ? "" : "s"}…`, failed: false }]);
       (async () => {
         let done = 0;
         const queue = [...list];
@@ -264,11 +310,11 @@ export default function App() {
         };
         await Promise.all([work(), work(), work()]);
         core.refreshNow().catch(() => {});
-        setNotices((n) => [...n.filter((x) => x.id !== id), { id, text: done === list.length ? `Reopened ${done} session${done === 1 ? "" : "s"} on ${where}.` : `Reopened ${done} of ${list.length} sessions on ${where}; the rest are in Archived (⌘⇧F).`, failed: done < list.length }]);
-        if (done === list.length) setTimeout(() => setNotices((n) => n.filter((x) => x.id !== id)), 8000);
+        setNotices((x) => [...x.filter((y) => y.id !== id), { id, text: done === n ? `Reopened ${done} session${done === 1 ? "" : "s"} on ${where}.` : `Reopened ${done} of ${n} sessions on ${where}; the rest are in Archived (⌘⇧F).`, failed: done < n }]);
+        if (done === n) setTimeout(() => setNotices((x) => x.filter((y) => y.id !== id)), 8000);
       })();
     }
-  }, [facts, found, reachable.join(","), helperStates]);
+  }, [records, found, helperStates, reachable.join(",")]);
   const outside = useMemo(() => {
     const out: Record<string, any[]> = {};
     for (const [m, list] of Object.entries(found)) out[m] = elsewhere(list, m || null, terms);
@@ -358,9 +404,9 @@ export default function App() {
         onClosed={(addresses) => {
           setTarget((t) => (t && addresses.includes(t.address) ? null : t));
           // Closed on purpose: not to be reopened.
-          for (const a of addresses) closing.current.add(a);
-          setMemory((m) => save(forget(m, addresses)));
+          commit(markClosing(recordsNow.current, addresses));
         }}
+        onCloseFailed={(addresses, why) => commit(closeFailed(recordsNow.current, addresses, `couldn't be closed: ${why}`))}
         error={coreError}
         machines={machines}
         hidden={!view.sidebar}
@@ -385,7 +431,7 @@ export default function App() {
             outside={(outside[target.kind === "external" ? target.machine ?? "" : (target.address.includes("/") ? target.address.split("/")[0] : "")] ?? [])}
             // A session that's no longer running there (its terminal gone, or a
             // shell now): what Sheepy remembered of it, to resume it.
-            ended={target.kind === "session" && facts && !(terminal && agentOf(terminal)) ? Object.values(memory).find((m: any) => m.address === target.address) ?? null : null}
+            ended={target.kind === "session" && facts && !(terminal && agentOf(terminal)) ? recordAt(records, target.address) : null}
           />
           </ErrorBoundary>
         ) : (
