@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { ChevronIcon } from "./icons";
 import { useFindHighlights, canHighlight } from "./findHighlights";
 import { Virtuoso, type VirtuosoHandle } from "react-virtuoso";
 import { core, machineOf, type Terminal, type SubAgent } from "../lib/core";
@@ -19,6 +20,7 @@ import { findEntries, queryWords, step } from "../lib/findin.js";
 import { markWords, matchRanges } from "../lib/find.js";
 import { queuedView, stillPending } from "../lib/queue.js";
 import { readEvents, NO_EVENTS } from "../lib/helper.js";
+import { toolNames } from "../lib/tools.js";
 import { plainError } from "../lib/errors.js";
 import { AskCard } from "./AskCard";
 import { StatusCard, contextText } from "./StatusCard";
@@ -110,12 +112,12 @@ function useTranscript(id: string, machine: string | null, file: string | null, 
 
 function ToolGroup({ items, subagents, onOpenSubagent }: { items: any[]; subagents: SubAgent[]; onOpenSubagent: (s: SubAgent) => void }) {
   const [open, setOpen] = useState(false);
-  const names = [...new Set(items.map((i) => i.name))].join(", ");
+  const names = toolNames(items);
   return (
     <div className="tools">
-      <button className="tools-head" onClick={() => setOpen(!open)}>
-        <span className={`chev ${open ? "open" : ""}`}>›</span>
-        {items.length} tool call{items.length === 1 ? "" : "s"} · {names}
+      <button className="tools-head" onClick={() => setOpen(!open)} title={[...new Set(items.map((i) => i.name))].join(", ")}>
+        <span className={`chev ${open ? "open" : ""}`}><ChevronIcon /></span>
+        <span className="tools-line">{items.length} tool call{items.length === 1 ? "" : "s"} · {names}</span>
       </button>
       {items.filter((i) => i.name === "Task" || i.name === "Agent").map((i) => {
         const sub = subagents.find((s) => s.meta?.toolUseId === i.id);
@@ -442,6 +444,20 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, view, setView, m
   useEffect(() => setTermViewState(localStorage.getItem(termKey) === "1"), [termKey]);
   const setTermView = (on: boolean) => { setTermViewState(on); if (on) localStorage.setItem(termKey, "1"); else localStorage.removeItem(termKey); };
   const showTerminal = canTerminal && termView;
+  // The message box floats over the conversation's bottom: its height (as
+  // --dock-h on the chat) is the room left under the last message.
+  const chatEl = useRef<HTMLDivElement>(null);
+  const dock = useRef<HTMLDivElement>(null);
+  const docked = !isSub && Boolean(terminal) && !showTerminal;
+  useLayoutEffect(() => {
+    const el = dock.current;
+    const set = (h: number) => chatEl.current?.style.setProperty("--dock-h", `${h}px`);
+    if (!el) { set(0); return; }
+    set(el.offsetHeight);
+    const ro = new ResizeObserver(() => set(el.offsetHeight));
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [docked]);
   // In Sheepy's chat, the agent's screen-only commands are Sheepy's own:
   // /status a card, /config Agent settings, a bare /model or /effort its menu.
   const [statusOpen, setStatusOpen] = useState(false);
@@ -494,7 +510,7 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, view, setView, m
   };
 
   return (
-    <div className="chat" style={viewStyle(view) as React.CSSProperties}>
+    <div className={`chat ${docked ? "docked" : ""}`} ref={chatEl} style={viewStyle(view) as React.CSSProperties}>
       <header className="chat-head" data-tauri-drag-region>
         {isSub ? (
           <button className="back" onClick={() => onOpenSubagent({ kind: "session", address: target.address, title: target.parentTitle })}>‹ {target.parentTitle}</button>
@@ -627,7 +643,7 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, view, setView, m
                     </div>
                   </div>
                 ))}
-                <div style={{ height: 16 }} />
+                <div className="dock-space" />
               </div>
             ),
           }}
@@ -642,8 +658,8 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, view, setView, m
           <button className="to-latest" onClick={() => list.current?.scrollToIndex({ index: entries.length - 1, behavior: "smooth", align: "end" })}>↓ Latest</button>
         )}
       </div>)}
-      {!isSub && terminal && !showTerminal && (
-        <>
+      {docked && terminal && (
+        <div className="dock" ref={dock}>
           {status === "working" && <div className="activity" role="status" aria-live="polite"><span className="spinner" aria-hidden="true" /> {activityOf(terminal) ?? "Working…"}</div>}
           {helper ? (helped.asks[0] && <AskCard key={String(helped.asks[0].id)} ask={helped.asks[0]} agentName={agentName}
             onAnswer={(a) => tell({ c: "answer", ...a })} />)
@@ -671,7 +687,7 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, view, setView, m
               setPending((p) => [...p, { id: `${Date.now()}`, text, at: Date.now(), working: busy }]);
               setTimeout(() => list.current?.scrollTo({ top: Number.MAX_SAFE_INTEGER, behavior: "smooth" }), 50);
             }} />
-        </>
+        </div>
       )}
       {isSub && <div className="readonly">A sub-agent's conversation, read-only.</div>}
       {ext && (

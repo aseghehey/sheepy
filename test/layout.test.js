@@ -16,3 +16,38 @@ test("nothing in the conversation paints over the message box", () => {
   assert.match(bodyOf(".conversation"), /overflow:\s*hidden/);
   assert.match(bodyOf(".composer-wrap"), /z-index:\s*\d/);
 });
+
+test("a table column is never narrower than its longest word: cells break between words, not inside them", () => {
+  // `anywhere` lets a column shrink to one letter ("P r i o r i t y" stacked); `break-word` keeps words whole.
+  const cell = bodyOf("td");
+  assert.match(cell, /overflow-wrap:\s*break-word/);
+  assert.doesNotMatch(cell, /overflow-wrap:\s*anywhere/);
+  assert.match(bodyOf("th"), /overflow-wrap:\s*break-word/);
+  assert.match(bodyOf("table"), /overflow-x:\s*auto/, "a table too wide for the chat scrolls sideways");
+});
+
+test("the window's buttons, the sidebar's buttons and the chat's header share one centre line", () => {
+  const px = (body, prop) => Number((body.match(new RegExp(`(?:^|;|\\s)${prop}:\\s*([\\d.]+)px`, "g")) ?? []).pop()?.match(/([\d.]+)px/)[1]);
+  const line = px(bodyOf(".sidebar-head"), "height") / 2;
+  assert.equal(line, 28);
+  // The panel's top inset plus half the chat header.
+  const main = bodyOf(".main").match(/margin:\s*(\d+)px/g).pop();
+  assert.equal(Number(main.match(/(\d+)px/)[1]) + px(bodyOf(".chat-head"), "height") / 2, line);
+  // The window's buttons (16px high) are centred about 2px above the y they're given.
+  for (const file of ["../src-tauri/tauri.conf.json", "../src-tauri/tauri.dev.conf.json"]) {
+    const win = JSON.parse(readFileSync(new URL(file, import.meta.url), "utf8")).app.windows[0];
+    assert.equal(win.titleBarStyle, "Overlay");
+    assert.ok(Math.abs(win.trafficLightPosition.y - 2.25 - line) <= 0.5, `${file}: the window's buttons on the line`);
+  }
+});
+
+test("the message box floats: the dock is placed over the conversation and the list keeps room for it", () => {
+  assert.match(bodyOf(".dock"), /position:\s*absolute/);
+  assert.match(bodyOf(".dock"), /bottom:\s*0/);
+  assert.match(bodyOf(".dock-space"), /var\(--dock-h/);
+  assert.match(bodyOf(".chat"), /position:\s*relative/);
+});
+
+test("a host's or group's + and × take no room: the counts line up on the right", () => {
+  assert.match(bodyOf(".actions"), /position:\s*absolute/);
+});

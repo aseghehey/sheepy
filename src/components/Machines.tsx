@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { core } from "../lib/core";
+import { PlusIcon } from "./icons";
 import { parseStats, level, duration, gb, alertsFor } from "../lib/stats.js";
 import { sendNotification, isPermissionGranted, requestPermission } from "@tauri-apps/plugin-notification";
 
@@ -95,7 +96,7 @@ export function Machines() {
           <div className="hint">Uses your ssh setup (keys, ~/.ssh/config). herdr-core is installed there if it isn't yet.</div>
         </form>
       ) : (
-        <button className="link add-machine" onClick={() => { setAdding(true); setError(null); }}>+ Add machine</button>
+        <button className="add-machine" onClick={() => { setAdding(true); setError(null); }}><PlusIcon size={13} /> Add machine</button>
       )}
     </div>
   );

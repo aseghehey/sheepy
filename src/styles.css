@@ -117,7 +117,7 @@ button { font: inherit; color: inherit; background: none; border: 0; cursor: poi
 .md code { font: 12.5px ui-monospace, "SF Mono", Menlo, monospace; background: var(--code-bg); border-radius: 5px; padding: 1px 5px; }
 .md pre code { background: none; padding: 0; }
 .md table { border-collapse: collapse; margin: 0.6em 0; display: block; overflow-x: auto; }
-.md th, .md td { border: 1px solid var(--border); padding: 6px 10px; text-align: left; vertical-align: top; }
+.md th, .md td { border: 1px solid var(--border); padding: 6px 10px; text-align: left; vertical-align: top; overflow-wrap: break-word; }
 .md th { background: var(--code-bg); font-weight: 600; }
 .md a { color: var(--accent); text-decoration: none; }
 .md a:hover { text-decoration: underline; }
@@ -666,3 +666,170 @@ kbd { display: inline-block; min-width: 18px; padding: 0 4px; margin-right: 2px;
 .quote-grip { display: flex; align-items: center; margin: -10px -10px 0; padding: 6px 10px; cursor: grab; border-bottom: 1px solid var(--border); color: var(--dim); font-size: 11.5px; font-weight: 600; user-select: none; -webkit-user-select: none; }
 .quote-grip:active { cursor: grabbing; }
 .quote-box { max-width: calc(100vw - 16px); max-height: calc(100vh - 16px); overflow: auto; }
+
+/* ==========================================================================
+   The look. One window chrome (the sidebar's colour) with the conversation
+   on a raised, rounded panel. The window's buttons, the sidebar's buttons
+   and the chat's header share one centre line, 28px from the top (the
+   window's buttons are placed there: trafficLightPosition in tauri.conf.json).
+   The message box floats over the conversation, which scrolls under it.
+   Every colour is drawn from the theme's own variables.
+   ========================================================================== */
+:root {
+  --radius: 12px;
+  --hov: color-mix(in srgb, var(--fg) 5.5%, transparent);
+  --sel: color-mix(in srgb, var(--fg) 9%, transparent);
+  --line: color-mix(in srgb, var(--border) 85%, transparent);
+  --bubble: color-mix(in srgb, var(--fg) 6.5%, var(--bg));
+  --float: 0 0 0 1px var(--line), 0 2px 4px rgba(0, 0, 0, 0.04), 0 10px 30px rgba(0, 0, 0, 0.08);
+}
+html, body, .app { background: var(--sidebar); }
+
+/* Scroll bars: thin and quiet; the sidebar's only while the pointer is on it. */
+::-webkit-scrollbar { width: 11px; height: 11px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb { background-color: color-mix(in srgb, var(--fg) 18%, transparent); border: 3px solid transparent; background-clip: padding-box; border-radius: 10px; }
+::-webkit-scrollbar-thumb:hover { background-color: color-mix(in srgb, var(--fg) 32%, transparent); }
+::-webkit-scrollbar-corner { background: transparent; }
+.sidebar-list::-webkit-scrollbar-thumb { background-color: transparent; }
+.sidebar-list:hover::-webkit-scrollbar-thumb { background-color: color-mix(in srgb, var(--fg) 18%, transparent); }
+
+/* The panel */
+.main { position: relative; margin: 8px 8px 8px 0; border-radius: var(--radius); background: var(--bg); box-shadow: 0 0 0 1px var(--line), 0 1px 3px rgba(0, 0, 0, 0.04); overflow: hidden; }
+.app.no-sidebar .main { margin-left: 8px; }
+.empty { gap: 6px; font-size: 13px; }
+
+/* The sidebar: buttons on the window buttons' line, then one indent grid:
+   hosts and groups have their chevron at 8px and their name at 26px; a
+   session's name starts at 26px too, its sign before it. */
+.sidebar { background: transparent; border-right: 0; }
+.sidebar-head { height: 56px; padding: 0 10px 0 92px; gap: 2px; }
+.sidebar-head .head-btn, .sidebar-show { width: 28px; height: 28px; min-width: 28px; border-radius: 7px; color: var(--muted); }
+.sidebar-show { position: fixed; top: 14px; left: 92px; z-index: 40; display: inline-flex; align-items: center; justify-content: center; padding: 0; }
+.head-btn:hover, .head-btn.on { background: var(--hov); color: var(--fg); }
+.sidebar-list { padding: 0 8px 12px; }
+.host, .host:first-child { margin-top: 0; }
+.host + .host { margin-top: 14px; }
+.host-head, .window-head { position: relative; border-radius: 8px; }
+.host-head:hover, .window-head:hover { background: transparent; }
+.host-toggle, .window-toggle { gap: 6px; height: 28px; padding: 0 8px; border-radius: 8px; }
+.host-toggle { font-size: 11px; font-weight: 600; letter-spacing: 0.04em; text-transform: uppercase; color: var(--dim); }
+.window-toggle { font-size: 13px; font-weight: 500; color: var(--muted); }
+.window-toggle:hover, .host-toggle:hover { background: var(--hov); }
+.host .window, .window { margin: 2px 0 0; }
+.chev { display: inline-flex; align-items: center; justify-content: center; width: 12px; height: 12px; color: var(--dim); transition: transform 0.15s ease; }
+.chev svg { display: block; }
+.window-toggle .count:not(.unread-count) { opacity: 0; }
+.window-head:hover .window-toggle .count:not(.unread-count) { opacity: 1; }
+/* The + and × of a host or group: over the row's right end, on hover only. */
+.host-head .actions, .window-head .actions { position: absolute; right: 4px; top: 50%; transform: translateY(-50%); display: none; gap: 1px; }
+.host-head:hover .actions, .window-head:hover .actions, .host-head:focus-within .actions, .window-head:focus-within .actions { display: inline-flex; }
+.window-head:hover .count, .host-head:hover .host-toggle > :last-child.dot { visibility: hidden; }
+.window-head .add, .host-head .add { width: 22px; height: 22px; border-radius: 6px; opacity: 1; color: var(--dim); }
+.window-head .add:hover, .host-head .add:hover { background: var(--sel); color: var(--fg); }
+.row { height: 30px; padding: 0 8px 0 10px; gap: 9px; border-radius: 8px; font-size: 13.5px; color: var(--fg); }
+.row:hover { background: var(--hov); }
+.row.on, .row.on:hover { background: var(--sel); }
+.row.on .label { font-weight: 500; }
+.row.unread .label { font-weight: 600; }
+.dot-space, .dot { width: 7px; height: 7px; }
+.unread-dot { width: 7px; height: 7px; }
+.count { font-variant-numeric: tabular-nums; }
+.count.unread-count { min-width: 18px; text-align: center; border-radius: 9px; padding: 0 5px; line-height: 17px; font-size: 10.5px; background: var(--accent); color: var(--mine-fg); }
+.row.sub { height: 28px; padding-left: 26px; font-size: 12.5px; color: var(--muted); }
+.subagents-head { color: var(--dim); }
+.host-note { margin: 2px 8px 6px 26px; }
+.hint.indent { padding-left: 26px; }
+.new-group { margin: 6px 0; border-color: var(--line); border-radius: 10px; }
+.machines { border-top: 0; padding: 6px 8px 10px; }
+.add-machine { display: flex; align-items: center; gap: 8px; width: 100%; height: 30px; padding: 0 10px; border-radius: 8px; color: var(--muted); font-size: 13px; font-weight: 500; }
+.add-machine:hover { background: var(--hov); color: var(--fg); }
+.sidebar-resize { right: -5px; width: 8px; }
+.sidebar-resize:hover, .sidebar-resize:focus-visible, .sidebar.resizing .sidebar-resize { background: transparent; box-shadow: inset 4px 0 0 -2px var(--accent); opacity: 0.6; }
+
+/* The chat's header: on the same line as the window's buttons. */
+.chat { position: relative; }
+.chat-head { height: 40px; padding: 0 10px 0 18px; gap: 8px; border-bottom: 0; }
+.app.no-sidebar .chat-head { padding-left: 120px; }
+.chat-title { font-size: 13.5px; font-weight: 600; }
+.chat-sub { font-size: 12.5px; color: var(--dim); }
+.head-btn { height: 28px; min-width: 28px; border-radius: 7px; color: var(--muted); }
+.head-btn.text { height: 26px; padding: 0 10px; border-radius: 8px; border: 1px solid var(--line); color: var(--fg); font-weight: 500; font-size: 12.5px; }
+.head-btn.text:hover { background: var(--hov); }
+.view-switch { border-color: var(--line); border-radius: 8px; padding: 2px; gap: 2px; }
+.view-switch button { border-radius: 6px; padding: 2px 10px; }
+.view-switch button.on { background: var(--sel); }
+.find-bar { padding: 2px 18px 8px; background: transparent; border-bottom: 1px solid var(--line); }
+.find-bar input { border-color: var(--line); }
+
+/* The conversation */
+.entry { padding: 8px 32px; }
+.msg-row.theirs .md { line-height: 1.65; }
+.bubble { background: var(--bubble); color: var(--fg); border-radius: 18px; padding: 9px 15px; }
+.bubble .md a { color: var(--accent); text-decoration: none; }
+.bubble .md blockquote { color: var(--muted); opacity: 1; border-left-color: var(--border); }
+.bubble .md code, .bubble .md pre { background: color-mix(in srgb, var(--fg) 8%, transparent); color: inherit; }
+.bubble .plain mark { background: rgba(255, 214, 10, 0.4); }
+.bubble.command { background: var(--bubble); font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 12.5px; }
+.bubble.queued { background: transparent; border: 1px dashed color-mix(in srgb, var(--fg) 30%, transparent); }
+.queued-tag { color: var(--muted); font-weight: 500; }
+.msg-actions button { border-radius: 6px; }
+.tools-head { border-radius: 6px; }
+.note.error { border-radius: 12px; }
+
+/* Markdown */
+.md h1, .md h2, .md h3, .md h4 { margin: 1.1em 0 0.45em; line-height: 1.3; font-weight: 650; letter-spacing: -0.005em; }
+.md h1 { font-size: 1.3em; } .md h2 { font-size: 1.15em; } .md h3 { font-size: 1.02em; } .md h4 { font-size: 1em; color: var(--muted); }
+.md > :first-child { margin-top: 0; }
+.md li + li { margin-top: 0.2em; }
+.md hr { border: 0; border-top: 1px solid var(--line); margin: 1.2em 0; }
+.md code { font-size: 0.88em; background: color-mix(in srgb, var(--fg) 7%, transparent); border-radius: 5px; padding: 0.12em 0.4em; }
+.md pre { border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; font-size: 12.5px; }
+.md pre code { font-size: inherit; padding: 0; background: none; }
+/* Tables: one rounded frame, light rules, a tinted head row. */
+.md table { border-collapse: separate; border-spacing: 0; border: 1px solid var(--line); border-radius: 10px; font-size: 13px; line-height: 1.5; margin: 0.8em 0; max-width: 100%; }
+.md th, .md td { border: 0; border-right: 1px solid var(--line); border-bottom: 1px solid var(--line); padding: 7px 12px; }
+.md tr > :last-child { border-right: 0; }
+.md tbody tr:last-child > * { border-bottom: 0; }
+.md th { background: color-mix(in srgb, var(--fg) 4%, transparent); font-weight: 600; color: var(--fg); white-space: nowrap; }
+.md blockquote { border-left: 3px solid var(--line); }
+
+/* The dock: what sits under the conversation (the activity line, a card the
+   agent asks with, quotes, the message box) floats over its bottom; the
+   conversation keeps room for it (--dock-h, set by Chat) and fades under it. */
+.dock { position: absolute; left: 0; right: 0; bottom: 0; z-index: 3; display: flex; flex-direction: column; padding-top: 28px; pointer-events: none;
+  background: linear-gradient(to bottom, color-mix(in srgb, var(--bg) 0%, transparent), var(--bg) 26px); }
+.dock > * { pointer-events: auto; }
+.dock-space { height: calc(var(--dock-h, 0px) / var(--zoom, 1) + 4px); }
+.chat.docked .to-latest { bottom: calc(var(--dock-h, 0px) / var(--zoom, 1) + 10px); }
+.to-latest { right: 50%; transform: translateX(50%); padding: 5px 12px; border-radius: 999px; box-shadow: var(--float); color: var(--muted); font-size: 12px; font-weight: 500; }
+.to-latest:hover { color: var(--fg); }
+.activity { padding: 0 34px 8px; }
+.composer-wrap { padding: 2px 20px 14px; }
+.composer { border-radius: 22px; border: 0; box-shadow: var(--float); padding: 7px 7px 7px 18px; background: var(--card); }
+.composer:focus-within { box-shadow: 0 0 0 1px color-mix(in srgb, var(--fg) 22%, transparent), 0 2px 4px rgba(0, 0, 0, 0.04), 0 10px 30px rgba(0, 0, 0, 0.1); }
+.composer textarea { padding: 7px 0; }
+.send { width: 32px; height: 32px; background: var(--fg); color: var(--bg); }
+.send.stop { background: var(--fg); color: var(--bg); }
+.slash-list { border: 0; box-shadow: var(--float); border-radius: 14px; }
+.question { margin: 0 auto 10px; border: 0; border-radius: 16px; box-shadow: var(--float); }
+.question, .question.status-card, .question.pick-card { border-left: 0; }
+.question-head::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: currentColor; flex: none; }
+.question.status-card .question-head, .question.pick-card .question-head { color: var(--accent); }
+.tray { margin: 0 auto 6px; }
+.tray-item { border-color: var(--line); border-radius: 12px; background: var(--card); }
+.readonly { border-top: 1px solid var(--line); }
+.chat > .banner, .chat .banner.ended-bar, .chat .banner.info { border-radius: 12px; }
+
+/* Floating surfaces */
+.popover, .palette, .confirm, .health-card, .quote-box, .update-bar { box-shadow: var(--float); border-color: transparent; }
+.palette, .confirm { border-radius: 16px; }
+.palette-backdrop { background: rgba(0, 0, 0, 0.2); }
+/* The sidebar's list fades out at its ends instead of being cut off. */
+.sidebar-list { -webkit-mask-image: linear-gradient(to bottom, transparent 0, #000 10px, #000 calc(100% - 18px), transparent 100%); mask-image: linear-gradient(to bottom, transparent 0, #000 10px, #000 calc(100% - 18px), transparent 100%); }
+/* A problem with the conversation: in its column, softly tinted. */
+.conversation > .banner { max-width: calc(var(--col) - 56px); width: calc(100% - 56px); margin: 4px auto 0; padding: 8px 14px; border-radius: 12px; background: color-mix(in srgb, var(--blocked) 10%, transparent); color: var(--blocked); font-size: 13px; }
+.banner { border-radius: 10px; }
+/* A group of tool calls: one line, the full list on hover. */
+.tools-head { max-width: 100%; min-width: 0; }
+.tools-line { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
