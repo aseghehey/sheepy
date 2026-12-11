@@ -7,6 +7,7 @@ mod logs;
 mod pty;
 mod settings;
 mod setup;
+mod store;
 
 use serde_json::Value;
 use std::sync::Mutex;
@@ -1173,6 +1174,37 @@ async fn new_session(
     Ok(address)
 }
 
+/// The id of the herdr-core holder on `machine` (None: this computer): the
+/// process keeping its terminals alive. It changes only when that process
+/// starts again (the machine or herdr-core restarted), taking every terminal
+/// with it, so it tells a restart from a session that was ended.
+#[tauri::command]
+async fn herdr_holder(machine: Option<String>) -> Result<Option<String>, String> {
+    let out = match machine.as_deref() {
+        None => hc::run(&["server", "status", "--json"]).await?,
+        Some(m) => {
+            hc::sh(
+                Some(m),
+                r#"exec "$(command -v hc || echo "$HOME/.local/bin/hc")" server status --json"#,
+                &[],
+                20,
+            )
+            .await?
+        }
+    };
+    if out.code != 0 {
+        return Err(out.stderr.trim().to_string());
+    }
+    Ok(holder_of(&out.stdout))
+}
+
+/// The current holder's id in `hc server status --json`.
+fn holder_of(status: &str) -> Option<String> {
+    let v: Value = serde_json::from_str(status.trim()).ok()?;
+    let id = v.get("holder")?.get("instance")?.as_str()?.trim();
+    (!id.is_empty()).then(|| id.to_string())
+}
+
 /// The labels of a terminal whose agent a helper runs: its key and agent.
 fn helper_labels(key: &str, agent: Agent) -> Vec<String> {
     vec![
@@ -1686,6 +1718,7 @@ pub fn run() {
         .manage(logs::Follows::default())
         .manage(Latest::default())
         .manage(pty::Ptys::default())
+        .manage(store::Store::open_default())
         .setup(|app| {
             watch_terminals(app.handle().clone());
             refresh_terminals(app.handle().clone());
@@ -1720,6 +1753,10 @@ pub fn run() {
             agent_from_terminal,
             agent_clean,
             agent_restart,
+            store::store_sessions,
+            store::store_apply,
+            store::store_events,
+            herdr_holder,
             pty::terminal_open,
             pty::terminal_input,
             pty::terminal_resize,
@@ -1756,6 +1793,15 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_holder_is_read_from_herdr_cores_status() {
+        let status = r#"{"core":{"id":"c"},"holder":{"current":true,"instance":"9c3cf58a","pid":4689,"terminals":4},"pid":4609}"#;
+        assert_eq!(holder_of(status).as_deref(), Some("9c3cf58a"));
+        assert_eq!(holder_of(r#"{"holder":null}"#), None);
+        assert_eq!(holder_of(r#"{"holder":{"instance":" "}}"#), None);
+        assert_eq!(holder_of("not json"), None);
+    }
+
     use super::*;
 
     #[tokio::test]

@@ -93,6 +93,12 @@ export const core = {
     invoke<{ state: "dir" | "missing" | "file" | "denied"; path: string; dirs: string[] }>("list_dirs", { machine, folder }),
   sshHosts: () => invoke<string[]>("ssh_hosts"),
   closeSession: (address: string) => invoke<void>("close_session", { address }),
+  // Each session's record and state, kept in SQLite (src-tauri/src/store.rs).
+  storeSessions: () => invoke<any[]>("store_sessions"),
+  storeApply: (changes: { record: any; from: string | null }[]) => invoke<void>("store_apply", { changes }),
+  storeEvents: (session: string | null = null, limit: number | null = null) => invoke<any[]>("store_events", { session, limit }),
+  // The id of the herdr-core process keeping a machine's terminals; new when it restarts.
+  herdrHolder: (machine: string | null) => invoke<string | null>("herdr_holder", { machine }),
   restartSession: (address: string, log: string, model: string | null = null, effort: string | null = null) =>
     invoke<string>("restart_session", { address, log, model, effort }),
   logDir: () => invoke<string>("log_dir"),

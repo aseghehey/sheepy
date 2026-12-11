@@ -90,13 +90,13 @@ function SubAgents({ session, file, target, onSelect }: { session: Session; file
 
 interface Host { id: string; name: string; machine: string | null; status: string; groups: Win[] }
 
-export function Sidebar({ hosts, target, logs, onSelect, onRegroup, unread = () => false, onMarkRead, onMarkUnread, onClosed, error, machines, hidden = false, onHide, width = 280, onResize, elsewhere = {} }: {
+export function Sidebar({ hosts, target, logs, onSelect, onRegroup, unread = () => false, onMarkRead, onMarkUnread, onClosed, onCloseFailed, error, machines, hidden = false, onHide, width = 280, onResize, elsewhere = {} }: {
   hosts: Host[]; target: Target | null; logs: Record<string, string>; onSelect: (t: Target) => void;
   onRegroup: (addresses: string[], group: string) => Promise<void>;
   hidden?: boolean; onHide?: () => void; width?: number; onResize?: (px: number) => void;
   elsewhere?: Record<string, any[]>;
   unread?: (t: any) => boolean; onMarkRead?: (addresses: string[]) => void; onMarkUnread?: (address: string) => void;
-  onClosed: (addresses: string[]) => void; error: string | null; machines: { name: string; state: string }[];
+  onClosed: (addresses: string[]) => void; onCloseFailed?: (addresses: string[], why: string) => void; error: string | null; machines: { name: string; state: string }[];
 }) {
   const [resizing, setResizing] = useState(false);
   const [folded, toggle] = useFolded();
@@ -144,6 +144,7 @@ export function Sidebar({ hosts, target, logs, onSelect, onRegroup, unread = () 
       const results = await Promise.allSettled(list.map((s) => core.closeSession(s.address)));
       const done = list.filter((_, i) => results[i].status === "fulfilled").map((s) => s.address);
       const failed = results.filter((r): r is PromiseRejectedResult => r.status === "rejected");
+      if (failed.length) onCloseFailed?.(list.filter((_, i) => results[i].status === "rejected").map((s) => s.address), String(failed[0].reason));
       mark(setClosing, addresses, false);
       mark(setClosed, done, true);
       core.refreshNow().catch(() => {});

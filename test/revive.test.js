@@ -1,6 +1,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { openSessions, remember, forget, toReopen, endedOnPurpose, KEEP_MS } from "../src/lib/revive.js";
+import {
+  openSessions, observe, markClosing, closeFailed, missing, holderStale, settle, toReopen, fromMemory, applied, recordAt,
+  KEEP_MS, GRACE_MS, SEEN_EVERY_MS, HOLDER_FRESH_MS, CLOSE_MS,
+} from "../src/lib/revive.js";
 
 const live = (address, extra = {}) => ({ address, state: "live", agent: "claude", title: "", labels: {}, foreground: { name: "claude", pid: 7, cwd: "/srv/shop" }, ...extra });
 
@@ -20,49 +23,156 @@ test("open sessions by their conversation: a helper's, a log's, or discovery's",
   assert.equal(got["s-found"].title, null);
 });
 
-test("the memory keeps what was open, takes what's open now, and forgets old and closed ones", () => {
-  let mem = remember({}, { a: { session: "a", address: "t1", title: "Named", seen: 0 } }, 0);
-  mem = remember(mem, { a: { session: "a", address: "t9", title: null, seen: 10 }, b: { session: "b", address: "t2", seen: 10 } }, 10);
-  assert.equal(mem.a.address, "t9", "moved: its new address");
-  assert.equal(mem.a.title, "Named", "a name isn't lost to one not known yet");
-  assert.deepEqual(Object.keys(remember(mem, {}, KEEP_MS + 20)), [], "two weeks unseen: forgotten");
-  assert.deepEqual(Object.keys(forget(mem, ["t9"])), ["b"]);
+const NOW = 10_000_000;
+const rec = (session, extra = {}) => ({
+  session, machine: "devdesk", agent: "claude", address: `devdesk/${session}`, cwd: "/srv/shop", title: "Fix checkout",
+  group: null, state: "open", why: "started", holder: "H1", seen: NOW, changed: NOW - 1000, ...extra,
+});
+const byId = (...rs) => Object.fromEntries(rs.map((r) => [r.session, r]));
+const opened = (session, extra = {}) => ({ session, machine: "devdesk", agent: "claude", address: `devdesk/${session}`, cwd: "/srv/shop", title: "Fix checkout", group: null, seen: NOW, ...extra });
+const holders = { devdesk: { id: "H1", at: NOW - 1000 } };
+const states = (changes) => changes.map((c) => `${c.record.session}:${c.from}->${c.record.state}`);
+
+test("observe: a new session is recorded once its machine's holder is known, with it", () => {
+  const open = { a: opened("a") };
+  assert.deepEqual(observe({}, open, {}, NOW), [], "no holder known: not yet");
+  assert.deepEqual(observe({}, open, { devdesk: { id: "H1", at: NOW - HOLDER_FRESH_MS - 1 } }, NOW), [], "a stale holder isn't trusted");
+  const [c] = observe({}, open, holders, NOW);
+  assert.equal(c.from, null);
+  assert.deepEqual({ ...c.record, changed: 0 }, { ...opened("a"), state: "open", why: "started", holder: "H1", changed: 0 });
+  assert.deepEqual(observe({}, { b: opened("b", { machine: null, address: "t1" }) }, holders, NOW), [], "this computer's holder is its own");
+  assert.equal(observe({}, { b: opened("b", { machine: null, address: "t1" }) }, { "": { id: "L", at: NOW } }, NOW)[0].record.holder, "L");
 });
 
-test("what to reopen on a machine: remembered, not open, not running elsewhere", () => {
-  const mem = {
-    a: { session: "a", machine: null }, b: { session: "b", machine: null }, c: { session: "c", machine: "devdesk" }, d: { session: "d", machine: null },
-  };
-  const got = toReopen(mem, { b: {} }, null, ["d"]);
-  assert.deepEqual(got.map((x) => x.session), ["a"]);
-  assert.deepEqual(toReopen(mem, {}, "devdesk").map((x) => x.session), ["c"]);
+test("observe: nothing to write while nothing changed; seen written hourly", () => {
+  const r = byId(rec("a"));
+  assert.deepEqual(observe(r, { a: opened("a") }, holders, NOW + 5000), []);
+  assert.deepEqual(observe(r, { a: opened("a") }, {}, NOW + 5000), [], "a holder not known now keeps the one recorded");
+  const [c] = observe(r, { a: opened("a") }, holders, NOW + SEEN_EVERY_MS);
+  assert.equal(c.record.seen, NOW + SEEN_EVERY_MS);
+  assert.equal(c.record.state, "open");
 });
 
-test("a session being closed isn't remembered again while it's still running", () => {
-  const mem = forget({ a: { session: "a", address: "t1", seen: 0 } }, ["t1"]);
-  const open = { a: { session: "a", address: "t1", seen: 5 }, b: { session: "b", address: "t2", seen: 5 } };
-  assert.deepEqual(Object.keys(remember(mem, open, 5, ["t1"])), ["b"], "closing: skipped");
-  assert.deepEqual(Object.keys(remember(mem, open, 5)).sort(), ["a", "b"], "otherwise remembered");
-  // Reopened later from Archived: a new terminal, remembered again.
-  assert.equal(remember(mem, { a: { session: "a", address: "t7", seen: 9 } }, 9, ["t1"]).a.address, "t7");
+test("observe: a session moved, renamed or regrouped is kept current; a name isn't lost to none", () => {
+  const r = byId(rec("a"));
+  const [c] = observe(r, { a: opened("a", { address: "devdesk/t9", title: null, group: "Shop" }) }, holders, NOW);
+  assert.equal(c.record.address, "devdesk/t9");
+  assert.equal(c.record.title, "Fix checkout");
+  assert.equal(c.record.group, "Shop");
+  assert.equal(c.from, "open");
 });
 
-test("ended on purpose: its agent quit while herdr-core kept running; not when everything went", () => {
-  const t = (address, created_ms, extra = {}) => live(address, { created_ms, ...extra });
-  const mem = {
-    a: { session: "a", address: "t1", machine: null }, b: { session: "b", address: "t2", machine: null },
-    c: { session: "c", address: "devdesk/t3", machine: "devdesk" }, d: { session: "d", address: "devdesk/t4", machine: "devdesk" },
-  };
-  const before = [t("t1", 1), t("t2", 2), t("t9", 9, { agent: "zsh", foreground: { name: "zsh" } }), t("devdesk/t3", 3), t("devdesk/t4", 4)];
-  // Here: t1 quit (/exit, its terminal gone), t2 now a shell, t9 kept going.
-  // devdesk rebooted: all its terminals gone at once.
-  const now = [t("t2", 2, { agent: "zsh", foreground: { name: "zsh" } }), t("t9", 9, { agent: "zsh", foreground: { name: "zsh" } })];
-  assert.deepEqual(endedOnPurpose(mem, before, now).sort(), ["t1", "t2"]);
-  // herdr-core restarted here: the same addresses may come back, but new terminals.
-  const restarted = [t("t9", 99, { agent: "zsh", foreground: { name: "zsh" } })];
-  assert.deepEqual(endedOnPurpose(mem, before, restarted), [], "a restart: nothing ended on purpose");
-  // The first look (Sheepy just started): nothing to compare with.
-  assert.deepEqual(endedOnPurpose(mem, [], now), []);
-  // Still running: not ended.
-  assert.deepEqual(endedOnPurpose(mem, before, before), []);
+test("observe: why a session is open again", () => {
+  for (const [state, why] of [["lost", "reopened after a restart"], ["quit", "open again"], ["closed", "open again"]]) {
+    const [c] = observe(byId(rec("a", { state, address: "devdesk/old" })), { a: opened("a") }, holders, NOW);
+    assert.equal(c.record.state, "open");
+    assert.equal(c.record.why, why, state);
+    assert.equal(c.from, state);
+  }
+});
+
+test("observe: a session being closed stays closing while its terminal ends, not past CLOSE_MS", () => {
+  const closing = rec("a", { state: "closing", why: "closed in Sheepy", changed: NOW });
+  assert.deepEqual(observe(byId(closing), { a: opened("a") }, holders, NOW + 1000), []);
+  const [moved] = observe(byId(closing), { a: opened("a", { address: "devdesk/t9" }) }, holders, NOW + 1000);
+  assert.equal(moved.record.state, "open", "resumed in another terminal: open");
+  const [stuck] = observe(byId(closing), { a: opened("a") }, holders, NOW + CLOSE_MS + 1);
+  assert.equal(stuck.record.state, "open");
+  assert.equal(stuck.record.why, "its close didn't finish");
+});
+
+test("closing in Sheepy, and a close that failed", () => {
+  const r = byId(rec("a"), rec("b", { state: "lost" }), rec("c", { state: "closed" }), rec("d"));
+  assert.deepEqual(states(markClosing(r, ["devdesk/a", "devdesk/b", "devdesk/c"])), ["a:open->closing", "b:lost->closing"]);
+  assert.equal(markClosing(r, "devdesk/a")[0].record.why, "closed in Sheepy");
+  const after = applied(r, markClosing(r, ["devdesk/a", "devdesk/b"]), NOW);
+  const back = closeFailed(after, ["devdesk/a", "devdesk/d"], "x".repeat(300));
+  assert.deepEqual(states(back), ["a:closing->open"]);
+  assert.equal(back[0].record.why.length, 200);
+  assert.deepEqual(closeFailed(after, []), []);
+});
+
+test("missing: open or closing on the machine, not open now, its terminal no longer an agent's, not running elsewhere", () => {
+  const r = byId(rec("a"), rec("b", { state: "closing" }), rec("c", { state: "quit" }), rec("d", { machine: null, address: "t4" }),
+    rec("e"), rec("f"), rec("g"));
+  const got = missing(r, "devdesk", { open: { e: opened("e") }, liveAgents: ["devdesk/f"], elsewhere: ["g"] }, { a: NOW - 50 }, NOW);
+  assert.deepEqual(got, { a: NOW - 50, b: NOW }, "since: kept from the last look");
+  assert.deepEqual(Object.keys(missing(r, null, {}, {}, NOW)), ["d"]);
+  assert.deepEqual(missing({}, "devdesk"), {});
+});
+
+test("settle: closed, quit or lost, only after the grace and a holder read after it", () => {
+  const r = byId(rec("a"), rec("b", { holder: "H0" }), rec("c", { holder: null }), rec("d", { state: "closing" }));
+  const since = { a: NOW, b: NOW, c: NOW, d: NOW };
+  const fresh = { id: "H1", at: NOW + GRACE_MS + 1 };
+  assert.deepEqual(settle(r, "devdesk", since, fresh, NOW + GRACE_MS - 1), [], "within the grace: nothing");
+  assert.deepEqual(states(settle(r, "devdesk", since, { id: "H1", at: NOW + GRACE_MS }, NOW + GRACE_MS)), ["d:closing->closed"],
+    "a holder read too early settles only the closed one");
+  assert.deepEqual(states(settle(r, "devdesk", since, null, NOW + GRACE_MS)), ["d:closing->closed"], "no holder: only the closed one");
+  const got = settle(r, "devdesk", since, fresh, NOW + GRACE_MS + 2);
+  assert.deepEqual(states(got), ["a:open->quit", "b:open->lost", "c:open->lost", "d:closing->closed"]);
+  assert.match(got[0].record.why, /kept running/);
+  assert.match(got[1].record.why, /restarted/);
+  assert.deepEqual(settle(r, "other", since, fresh, NOW + GRACE_MS + 2), [], "another machine's: not these");
+  assert.deepEqual(settle({}, "devdesk", since, fresh, NOW + GRACE_MS + 2), []);
+});
+
+test("holderStale: read the holder again once something's been missing the grace and it's older", () => {
+  assert.equal(holderStale({}, null, NOW), false);
+  assert.equal(holderStale({ a: NOW }, null, NOW + 10), false, "not yet");
+  assert.equal(holderStale({ a: NOW }, null, NOW + GRACE_MS), true);
+  assert.equal(holderStale({ a: NOW }, { id: "H", at: NOW + GRACE_MS }, NOW + GRACE_MS), true);
+  assert.equal(holderStale({ a: NOW }, { id: "H", at: NOW + GRACE_MS + 1 }, NOW + GRACE_MS + 5), false);
+});
+
+test("what to reopen: lost on the machine, recent, not tried, not running elsewhere", () => {
+  const r = byId(rec("a", { state: "lost" }), rec("b", { state: "quit" }), rec("c", { state: "lost", machine: null }),
+    rec("d", { state: "lost" }), rec("e", { state: "lost" }), rec("f", { state: "lost", seen: NOW - KEEP_MS }));
+  assert.deepEqual(toReopen(r, "devdesk", { tried: ["d"], elsewhere: ["e"] }, NOW).map((x) => x.session), ["a"]);
+  assert.deepEqual(toReopen(r, null, {}, NOW).map((x) => x.session), ["c"]);
+  assert.deepEqual(toReopen(null, null), []);
+});
+
+test("what Sheepy remembered before records: open, holder unknown; old and broken ones dropped", () => {
+  const got = fromMemory({
+    s1: { session: "s1", machine: "devdesk", agent: "claude", address: "devdesk/t2", cwd: "/srv/shop", title: "Fix checkout", group: "Shop", seen: NOW },
+    old: { session: "old", seen: NOW - KEEP_MS },
+    broken: { title: "no session" },
+    nul: null,
+  }, NOW);
+  assert.equal(got.length, 1);
+  assert.deepEqual(got[0].record, { session: "s1", machine: "devdesk", agent: "claude", address: "devdesk/t2", cwd: "/srv/shop", title: "Fix checkout",
+    group: "Shop", state: "open", why: "remembered from before", holder: null, seen: NOW, changed: NOW });
+  assert.deepEqual(fromMemory(null), []);
+});
+
+test("applied: changed moves only with the state; the same records when nothing changed", () => {
+  const r = byId(rec("a"));
+  assert.equal(applied(r, []), r);
+  const seen = applied(r, [{ record: { ...r.a, seen: NOW + 5 }, from: "open" }], NOW + 5);
+  assert.equal(seen.a.changed, NOW - 1000);
+  const quit = applied(r, [{ record: { ...r.a, state: "quit" }, from: "open" }], NOW + 5);
+  assert.equal(quit.a.changed, NOW + 5);
+  assert.equal(recordAt(quit, "devdesk/a").state, "quit");
+  assert.equal(recordAt(quit, "nowhere"), null);
+});
+
+test("a whole life: started, Sheepy closed, herdr-core restarted: lost and reopened; then quit: stays quit", () => {
+  let r = {};
+  const step = (changes) => { r = applied(r, changes, NOW); return changes; };
+  step(observe(r, { a: opened("a") }, holders, NOW));
+  assert.equal(r.a.state, "open");
+  // Sheepy starts again later; herdr-core restarted meanwhile (new holder), nothing open.
+  let since = missing(r, "devdesk", {}, {}, NOW + 100);
+  step(settle(r, "devdesk", since, { id: "H2", at: NOW + 100 + GRACE_MS + 1 }, NOW + 100 + GRACE_MS + 1));
+  assert.equal(r.a.state, "lost");
+  assert.deepEqual(toReopen(r, "devdesk", {}, NOW).map((x) => x.session), ["a"]);
+  step(observe(r, { a: opened("a", { address: "devdesk/n" }) }, { devdesk: { id: "H2", at: NOW } }, NOW));
+  assert.equal(r.a.state, "open");
+  assert.equal(r.a.holder, "H2");
+  // Its agent quits (/exit); herdr-core keeps running.
+  since = missing(r, "devdesk", {}, {}, NOW + 200);
+  step(settle(r, "devdesk", since, { id: "H2", at: NOW + 200 + GRACE_MS + 1 }, NOW + 200 + GRACE_MS + 1));
+  assert.equal(r.a.state, "quit");
+  assert.deepEqual(toReopen(r, "devdesk", {}, NOW), []);
 });
