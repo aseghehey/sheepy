@@ -1,4 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { ChevronIcon } from "./icons";
 import { createPortal } from "react-dom";
 
 export interface Anno { id: string; quote: string; comment: string }
@@ -148,7 +149,7 @@ export function AnnotationTray({ annos, update, remove, clear }: { annos: Anno[]
   return (
     <div className="tray">
       <div className="tray-head">
-        <button onClick={() => setOpen(!open)}><span className={`chev ${open ? "open" : ""}`}>›</span> “” {annos.length} quote{annos.length === 1 ? "" : "s"} go with your next message</button>
+        <button onClick={() => setOpen(!open)}><span className={`chev ${open ? "open" : ""}`}><ChevronIcon /></span> “” {annos.length} quote{annos.length === 1 ? "" : "s"} go with your next message</button>
         <button className="link" onClick={clear}>Clear</button>
       </div>
       {open && (

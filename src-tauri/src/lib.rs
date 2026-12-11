@@ -1645,6 +1645,12 @@ fn watch_snapshot_requests(app: AppHandle) {
                 let _ = std::fs::remove_file(open);
                 let _ = app.emit("dev-open", address.trim().to_string());
             }
+            // /tmp/sheepy-key.request holding a shortcut ("ctrl+cmd+s") presses it.
+            let key = std::path::Path::new("/tmp/sheepy-key.request");
+            if let Ok(keys) = std::fs::read_to_string(key) {
+                let _ = std::fs::remove_file(key);
+                let _ = app.emit("dev-key", keys.trim().to_string());
+            }
             tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         }
     });

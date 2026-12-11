@@ -23,6 +23,14 @@ document.documentElement.dataset.theme = parseView(localStorage.getItem("view"))
 // (see watch_snapshot_requests), for checking changes without a screen capture.
 if (import.meta.env.DEV) {
   Promise.all([import("@tauri-apps/api/event"), import("@tauri-apps/api/core"), import("html-to-image")]).then(([ev, core, h2i]) => {
+    // A shortcut pressed from outside ("ctrl+cmd+s", "cmd+k", "escape").
+    ev.listen<string>("dev-key", (e) => {
+      const parts = e.payload.toLowerCase().split("+");
+      const key = parts.pop() ?? "";
+      const has = (m: string) => parts.includes(m);
+      (document.activeElement ?? window).dispatchEvent(new KeyboardEvent("keydown", { key: key.length === 1 ? key : key[0].toUpperCase() + key.slice(1), bubbles: true,
+        ctrlKey: has("ctrl"), metaKey: has("cmd"), shiftKey: has("shift"), altKey: has("alt") }));
+    });
     ev.listen("snapshot", async () => {
       let data: string;
       // Scrolled lists are drawn from their top: shown where they're scrolled

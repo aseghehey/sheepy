@@ -9,7 +9,7 @@ import { core, machineOf } from "../lib/core";
 import { subagentRow, visibleSubagents, orderGroups, moveGroup } from "../lib/sessions.js";
 import { Machines, useHealth, Health } from "./Machines";
 import { Confirm, type ConfirmRequest } from "./Confirm";
-import { PlusIcon, CloseIcon, SearchIcon, SidebarIcon, SlidersIcon, MailIcon, MailOpenIcon } from "./icons";
+import { PlusIcon, CloseIcon, SearchIcon, SidebarIcon, SlidersIcon, MailIcon, MailOpenIcon, ChevronIcon } from "./icons";
 
 export type Target =
   | { kind: "session"; address: string; title: string; jump?: { offset: number; words: string }; resumed?: boolean }
@@ -62,7 +62,7 @@ function SubAgents({ session, file, target, onSelect }: { session: Session; file
     <div className="subagents">
       <button className="row sub subagents-head" aria-expanded={open} onClick={() => setOpen(!open)}
         title={open ? "Collapse sub-agents" : "Expand sub-agents"}>
-        <span className={`chev ${open ? "open" : ""}`}>›</span>
+        <span className={`chev ${open ? "open" : ""}`}><ChevronIcon /></span>
         <span className="label">{total === 1 ? "1 sub-agent" : `${total} sub-agents`}</span>
         {running > 0 && <span className="meta">{running} running</span>}
       </button>
@@ -212,16 +212,19 @@ export function Sidebar({ hosts, target, logs, onSelect, onRegroup, unread = () 
               title={w.own ? "Double-click to rename · drag to reorder" : `${w.folder || "Every session on this host, newest first"} · double-click to make it a group of your own · drag to reorder`} draggable
               onDragStart={(e) => { e.dataTransfer.setData("text/plain", w.id); e.dataTransfer.effectAllowed = "move"; setDraggingGroup({ host: h.id, id: w.id }); }}
               onDragEnd={() => { setDraggingGroup(null); setOver(null); }}>
-              <span className={`chev ${open ? "open" : ""}`}>›</span>
+              <span className={`chev ${open ? "open" : ""}`}><ChevronIcon /></span>
               <span className="label">{w.name}</span>
               {(() => { const n = sessions.filter((x) => !(target?.address === x.address) && unread(x.terminal)).length; return n ? <span className="count unread-count" title={`${n} unread`}>{n}</span> : <span className="count">{sessions.length}</span>; })()}
               {!open && w.status !== "idle" && <StatusDot status={w.status} />}
             </button>
           )}
-          <button className="add" title={`New session in ${w.name}`}
-            onClick={() => setStarting({ machine: h.machine, folder: first?.cwd ?? "", group: w.own ? w.name : "" })}><PlusIcon size={13} /></button>
-          <button className="add close" title={`Close every session in ${w.name}…`}
-            onClick={() => closeSessions(w.sessions, `the group “${w.name}”`)}><CloseIcon size={12} /></button>
+          {/* Shown on hover, over the row's right end (they take no room). */}
+          <span className="actions">
+            <button className="add" title={`New session in ${w.name}`}
+              onClick={() => setStarting({ machine: h.machine, folder: first?.cwd ?? "", group: w.own ? w.name : "" })}><PlusIcon size={13} /></button>
+            <button className="add close" title={`Close every session in ${w.name}…`}
+              onClick={() => closeSessions(w.sessions, `the group “${w.name}”`)}><CloseIcon size={12} /></button>
+          </span>
         </div>
         {open && sessions.map((s) => {
           const on = target?.address === s.address;
@@ -293,13 +296,15 @@ export function Sidebar({ hosts, target, logs, onSelect, onRegroup, unread = () 
                 onMouseEnter={(e) => { const r = e.currentTarget.getBoundingClientRect(); setHoverHost({ id: h.id, ...cardPlace(r, 92) }); }}
                 onMouseLeave={() => setHoverHost((x) => (x?.id === h.id ? null : x))}>
                 <button className="host-toggle" onClick={() => toggle(h.id)}>
-                  <span className={`chev ${open ? "open" : ""}`}>›</span>
+                  <span className={`chev ${open ? "open" : ""}`}><ChevronIcon /></span>
                   {st !== "connected" && <span className={`dot ${st === "connecting" ? "dot-working" : "dot-blocked"}`} title={st} />}
                   <span className="label">{h.name}</span>
                   {!open && h.status !== "idle" && <StatusDot status={h.status} />}
                 </button>
-                <button className="add" title={`New session on ${h.name}`}
-                  onClick={() => setStarting({ machine: h.machine, folder: "", group: "" })}><PlusIcon size={13} /></button>
+                <span className="actions">
+                  <button className="add" title={`New session on ${h.name}`}
+                    onClick={() => setStarting({ machine: h.machine, folder: "", group: "" })}><PlusIcon size={13} /></button>
+                </span>
                 {hoverHost?.id === h.id && st === "connected" && (
                   <div className="health-card" role="tooltip" style={{ left: hoverHost.left, top: hoverHost.top }}>
                     <Health s={health[h.machine ?? ""] as any} />
@@ -323,7 +328,7 @@ export function Sidebar({ hosts, target, logs, onSelect, onRegroup, unread = () 
                     <div className="window-head">
                       <button className="window-toggle" aria-expanded={shown} onClick={() => toggle(`elsewhere:${h.id}`)}
                         title="Claude Code and Codex sessions running outside Sheepy (a terminal app, an editor, tmux)">
-                        <span className={`chev ${shown ? "open" : ""}`}>›</span>
+                        <span className={`chev ${shown ? "open" : ""}`}><ChevronIcon /></span>
                         <span className="label">Sessions outside Sheepy</span>
                         <span className="count">{busy ? `${busy} busy · ${list.length}` : list.length}</span>
                       </button>
