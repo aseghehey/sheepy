@@ -402,6 +402,22 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, view, setView, m
     return () => window.removeEventListener("sheepy:session-command", run);
   }, [target.address, isSub, ext, agent]);
 
+  // Moving the session between its terminal and Sheepy's chat: from ⌘K
+  // (rarely wanted, so not a button beside the Chat | Terminal switch).
+  useEffect(() => {
+    const toChat = () => {
+      if (helper) setRenameError("This session is already in Sheepy's chat.");
+      else if (isSub || ext || !file || !pid || !thisSession) setRenameError("Only a session running in its terminal here can move to Sheepy's chat.");
+      else if (moving === null) moveToChat();
+    };
+    const toTerminal = () => {
+      if (!helper) setRenameError(isSub || ext ? "Only a session in Sheepy's chat can move to a terminal." : "This session is already in its terminal: Terminal shows it.");
+      else if (moving === null) moveToTerminal();
+    };
+    window.addEventListener("sheepy:move-to-chat", toChat);
+    window.addEventListener("sheepy:move-to-terminal", toTerminal);
+    return () => { window.removeEventListener("sheepy:move-to-chat", toChat); window.removeEventListener("sheepy:move-to-terminal", toTerminal); };
+  });
   useEffect(() => {
     window.addEventListener("sheepy:restart-session", askRestart);
     return () => window.removeEventListener("sheepy:restart-session", askRestart);
@@ -529,12 +545,7 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, view, setView, m
             <button className={termView ? "on" : ""} aria-pressed={termView} onClick={() => setTermView(true)} title="The agent's own screen, live: type into it here">Terminal</button>
           </div>
         )}
-        {!helper && !isSub && !ext && file && pid && thisSession && (
-          <button className="head-btn text" disabled={moving !== null} onClick={() => moveToChat()}
-            title="Carry this conversation on in Sheepy's chat, through the agent's own protocol; its terminal closes">
-            {moving ?? "Chat here"}
-          </button>
-        )}
+        {moving && !helper && !ended && <span className="chat-sub" role="status">{moving}</span>}
         {!isSub && !ext && file && !helper && (
           <button className="head-btn" title={`Restart this session (${agent === "codex" ? "Codex" : "Claude Code"} again, same conversation)`} disabled={restarting} onClick={askRestart}>
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round"><path d="M21 12a9 9 0 1 1-3-6.7L21 8" /><path d="M21 3v5h-5" /></svg>

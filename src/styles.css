@@ -596,7 +596,7 @@ kbd { display: inline-block; min-width: 18px; padding: 0 4px; margin-right: 2px;
 .ask-question + .ask-question { margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--border); }
 .choice-own { width: 100%; padding: 7px 10px; border-radius: 10px; border: 1px solid var(--border); background: var(--bg); color: var(--fg); font: inherit; font-size: 13px; }
 
-/* Header buttons with words (Open in terminal, Chat here). */
+/* Header buttons with words (Open in terminal). */
 .head-btn.text { width: auto; padding: 0 10px; font-weight: 500; font-size: 12.5px; white-space: nowrap; }
 
 /* /status in the chat. */
