@@ -79,9 +79,13 @@ describe("the new session palette", () => {
     type(input, "~/code/shop/");
     await screen.findByText("Start in ~/code/shop");
     key(input, "Enter");
-    await waitFor(() => expect(onStarted).toHaveBeenCalledWith("devdesk/t9", "shop"));
+    await waitFor(() => expect(onStarted).toHaveBeenCalled());
     expect(onDone).toHaveBeenCalled();
-    expect(callsOf("new_session")[0]).toEqual({ machine: "devdesk", folder: "~/code/shop", group: null, model: "opus[1m]", effort: "xhigh", create: false, agent: "claude", structured: null });
+    // Named at random (a cheese and an animal), the name shown at once.
+    const { title, ...rest } = callsOf("new_session")[0];
+    expect(title).toMatch(/^[A-Z][a-z]+ [A-Z][a-z]+$/);
+    expect(onStarted).toHaveBeenCalledWith("devdesk/t9", title);
+    expect(rest).toEqual({ machine: "devdesk", folder: "~/code/shop", group: null, model: "opus[1m]", effort: "xhigh", create: false, agent: "claude", structured: null });
     expect(localStorage.getItem("new.folder:devdesk")).toBe("~/code/shop");
   });
 

@@ -276,6 +276,7 @@ export function Sidebar({ hosts, target, logs, onSelect, onRegroup, unread = () 
       {starting && (
         <ErrorBoundary label="new session form">
         <NewSessionPalette hosts={choices} initial={starting} folders={folders}
+          taken={hosts.flatMap((h) => h.groups.flatMap((g: Win) => g.sessions.map((x) => x.title)))}
           groups={(m) => hosts.filter((h) => h.machine === m).flatMap((h) => h.groups.map((g) => g.name))}
           onDone={() => setStarting(null)}
           onStarted={(address, title) => { core.refreshNow().catch(() => {}); onSelect({ kind: "session", address, title }); }} />

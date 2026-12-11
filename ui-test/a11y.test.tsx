@@ -90,7 +90,7 @@ describe("the Aa menu", () => {
     serve();
     render(<App />);
     fireEvent.click(await side().findByText("Fix checkout"));
-    fireEvent.click(await screen.findByTitle("Font, width, appearance, sidebar and zoom"));
+    fireEvent.click(await screen.findByTitle("Font, width, appearance, sidebar, names and zoom"));
     const font = screen.getByLabelText("Font") as HTMLSelectElement;
     expect(font.tagName).toBe("SELECT");
     const other = [...font.options].find((o) => o.value !== font.value)!.value;

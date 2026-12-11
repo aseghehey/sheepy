@@ -41,6 +41,7 @@ pub fn helper_argv(
     resume: Option<&str>,
     model: Option<&str>,
     effort: Option<&str>,
+    name: Option<&str>,
 ) -> Vec<String> {
     let mut argv: Vec<String> = vec![
         "python3".into(),
@@ -55,6 +56,7 @@ pub fn helper_argv(
         ("--resume", resume),
         ("--model", model),
         ("--effort", effort),
+        ("--name", name),
     ] {
         if let Some(v) = value
             .map(str::trim)
@@ -322,6 +324,7 @@ mod tests {
             Some("s-1"),
             Some("sonnet"),
             Some(" "),
+            Some("Brie Otter"),
         );
         assert_eq!(&argv[..2], &["python3", "-c"]);
         assert_eq!(argv[2], HELPER);
@@ -335,10 +338,20 @@ mod tests {
                 "--resume",
                 "s-1",
                 "--model",
-                "sonnet"
+                "sonnet",
+                "--name",
+                "Brie Otter"
             ]
         );
-        let none = helper_argv("abc12345", "codex", "codex", None, Some("default"), None);
+        let none = helper_argv(
+            "abc12345",
+            "codex",
+            "codex",
+            None,
+            Some("default"),
+            None,
+            None,
+        );
         assert_eq!(none.len(), 7);
     }
 

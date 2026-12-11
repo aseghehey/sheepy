@@ -1,4 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { randomName } from "../lib/names.js";
+import { parseView } from "../lib/view.js";
 import { useReturnFocus } from "./focus";
 import { core } from "../lib/core";
 import { splitPath, intoDir, upDir, baseName, folderItems } from "../lib/paths.js";
@@ -32,10 +34,12 @@ const lastFolder = (machine: string | null) => localStorage.getItem(folderKey(ma
  * first row (or ⌘Enter) starts there, creating the folder first when it
  * isn't there. Host, group, model and effort sit under the path.
  */
-export function NewSessionPalette({ hosts, initial, folders, groups, onDone, onStarted }: {
+export function NewSessionPalette({ hosts, initial, folders, groups, onDone, onStarted, taken = [] }: {
   hosts: string[]; initial: { machine: string | null; folder: string; group: string };
   folders: (machine: string | null) => string[]; groups: (machine: string | null) => string[];
   onDone: () => void; onStarted: (address: string, title: string) => void;
+  /** The names of the sessions there are: a random name isn't one of them. */
+  taken?: string[];
 }) {
   const [machine, setMachine] = useState<string>(initial.machine ?? "");
   const startPath = (m: string | null, f?: string) => {
@@ -120,13 +124,16 @@ export function NewSessionPalette({ hosts, initial, folders, groups, onDone, onS
       // A Codex model or effort only when it's one Codex offers on this host.
       const cxM = cxList.some((m) => m.slug === cxModel) ? cxModel : null;
       const cxE = cxEffort && cxEfforts.includes(cxEffort) ? cxEffort : null;
-      const address = await core.newSession(machine || null, target, group || null, claude ? model || null : cxM, claude ? effort || null : cxE, create, agent);
+      // Its name: a random one (a cheese and an animal), unless the person
+      // chose names from the conversation (the agent makes one).
+      const name = parseView(localStorage.getItem("view")).naming === "random" ? randomName(taken) : null;
+      const address = await core.newSession(machine || null, target, group || null, claude ? model || null : cxM, claude ? effort || null : cxE, create, agent, null, name);
       localStorage.setItem("new.agent", agent);
       if (!claude) { localStorage.setItem("new.codex.model", cxModel); localStorage.setItem("new.codex.effort", cxEffort); }
       localStorage.setItem(folderKey(machine), target);
       localStorage.setItem("new.model", model);
       localStorage.setItem("new.effort", effort);
-      onStarted(address, baseName(target));
+      onStarted(address, name ?? baseName(target));
       onDone();
     } catch (e) {
       const text = String(e);

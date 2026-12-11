@@ -12,7 +12,7 @@ function Harness() {
 describe("colour themes", () => {
   it("are all in one dropdown, Sheepy's own first, by family, and applied to the window", async () => {
     render(<Harness />);
-    fireEvent.click(screen.getByTitle("Font, width, appearance, sidebar and zoom"));
+    fireEvent.click(screen.getByTitle("Font, width, appearance, sidebar, names and zoom"));
     const pick = screen.getByLabelText("Theme") as HTMLSelectElement;
     expect([...pick.querySelectorAll("optgroup")].map((g) => g.label)).toEqual(["Sheepy", "Catppuccin", "Nord", "Gruvbox", "Solarized", "Tokyo Night", "Rosé Pine", "Dracula"]);
     expect([...pick.querySelectorAll('optgroup[label="Sheepy"] option')].map((o) => o.textContent)).toEqual(["System", "Light", "Dark"]);

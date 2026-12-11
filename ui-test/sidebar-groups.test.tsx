@@ -60,7 +60,7 @@ describe("the sidebar's groups", () => {
     render(<App />);
     await waitFor(() => expect(rows()).toContain("Fix checkout"));
     fireEvent.click(screen.getByText("Fix checkout", { selector: ".row .label" }));
-    fireEvent.click(await screen.findByTitle("Font, width, appearance, sidebar and zoom"));
+    fireEvent.click(await screen.findByTitle("Font, width, appearance, sidebar, names and zoom"));
     fireEvent.click(screen.getByText("Newest first"));
     await waitFor(() => expect(heads()).toEqual(["Sessions", "Release week"]));
     expect(rows()).toEqual(["Add health check", "Tune cache", "Fix checkout", "Old work", "Cut the release"]);

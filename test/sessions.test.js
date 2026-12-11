@@ -31,6 +31,13 @@ test("a session's name is its title, never a path or the program", () => {
   assert.equal(sessionTitle(term("t", { title: null, foreground: null, cwd: "/a/b" })), "b");
 });
 
+test("a session Sheepy named (a random name) shows it until its agent titles it", () => {
+  const named = { "sheepy.title": "Brie Otter" };
+  assert.equal(sessionTitle(term("t", { title: "codex", labels: named })), "codex", "a title of its own wins");
+  assert.equal(sessionTitle(term("t", { title: "~/projects/dms", labels: named })), "Brie Otter");
+  assert.equal(sessionTitle(term("t", { title: null, labels: named })), "Brie Otter");
+});
+
 test("where: space and tab", () => {
   assert.deepEqual(whereOf(term("t")), { where: "dms / Library work", space: "dms", tab: "Library work" });
   assert.deepEqual(whereOf(term("t", { labels: {} })), { where: "", space: "Ungrouped", tab: "Ungrouped" });

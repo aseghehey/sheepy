@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { FONTS, WIDTHS, ZOOMS, THEMES, GROUPINGS, parseView, stepZoom, isSidebarKey, DEFAULT_VIEW } from "../lib/view.js";
+import { NAMINGS } from "../lib/names.js";
 
 export type View = typeof DEFAULT_VIEW;
 
@@ -42,7 +43,7 @@ export function ViewMenu({ view, setView }: { view: View; setView: (c: Partial<V
   }, [open]);
   return (
     <div className="view-menu" ref={box}>
-      <button className={`head-btn ${open ? "on" : ""}`} title="Font, width, appearance, sidebar and zoom" onClick={() => setOpen(!open)}>Aa</button>
+      <button className={`head-btn ${open ? "on" : ""}`} title="Font, width, appearance, sidebar, names and zoom" onClick={() => setOpen(!open)}>Aa</button>
       {open && (
         <div className="popover">
           <div className="pop-heading">Font</div>
@@ -71,6 +72,13 @@ export function ViewMenu({ view, setView }: { view: View; setView: (c: Partial<V
           <div className="seg">
             {GROUPINGS.map((g) => (
               <button key={g.id} className={view.groupBy === g.id ? "on" : ""} onClick={() => setView({ groupBy: g.id })}>{g.id === "folder" ? "By folder" : "Newest first"}</button>
+            ))}
+          </div>
+          <div className="pop-heading">New sessions' names</div>
+          <div className="seg">
+            {NAMINGS.map((n) => (
+              <button key={n.id} className={view.naming === n.id ? "on" : ""} title={n.id === "random" ? "A cheese and an animal, like “Manchego Axolotl”" : "Named from the first message"}
+                onClick={() => setView({ naming: n.id })}>{n.id === "random" ? "Random" : "From the chat"}</button>
             ))}
           </div>
           <div className="pop-heading">Zoom</div>
