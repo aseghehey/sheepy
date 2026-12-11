@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { core, type Facts } from "./lib/core";
 import { hosts, mergeFacts, withMoves, pendingMoves, agentOf } from "./lib/sessions.js";
 import { withHelperStates, helperMachines, helperOf, outdatedHelpers } from "./lib/helper.js";
-import { openSessions, remember, forget, toReopen } from "./lib/revive.js";
+import { openSessions, remember, forget, toReopen, endedOnPurpose } from "./lib/revive.js";
 import { Sidebar, type Target } from "./components/Sidebar";
 import { Chat } from "./components/Chat";
 import { ErrorBoundary } from "./components/ErrorBoundary";
@@ -117,11 +117,13 @@ export default function App() {
   // Sessions Sheepy's helper runs: their state, read from each machine with
   // one every few seconds, as their terminals' status (lib/helper.js).
   const [helperStates, setHelperStates] = useState<Record<string, any[]>>({});
-  const helperHosts = helperMachines(facts?.terminals ?? []).join("\u0000");
+  // Joined as one key ("" alone is this computer, so the list itself says if there are any).
+  const helperList = helperMachines(facts?.terminals ?? []);
+  const helperHosts = JSON.stringify(helperList);
   useEffect(() => {
-    if (!helperHosts) return;
+    if (!helperList.length) return;
     let alive = true;
-    const read = () => helperHosts.split("\u0000").forEach((m) => core.agentStates(m || null)
+    const read = () => helperList.forEach((m) => core.agentStates(m || null)
       .then((l) => { if (alive) setHelperStates((s) => ({ ...s, [m]: l ?? [] })); }).catch(() => {}));
     read();
     const t = setInterval(read, 2500);
@@ -216,10 +218,25 @@ export default function App() {
   // longer running anywhere are reopened, in the chat, in their folder and group.
   const [memory, setMemory] = useState<Record<string, any>>(() => { try { return JSON.parse(localStorage.getItem("open.sessions") ?? "{}"); } catch { return {}; } });
   const openNow = useMemo(() => openSessions(terms, logs, found), [terms, logs, found]);
+  // Sessions being closed: still running for a moment, not remembered again.
+  const closing = useRef(new Set<string>());
+  const save = (next: Record<string, any>) => { localStorage.setItem("open.sessions", JSON.stringify(next)); return next; };
   useEffect(() => {
     if (!facts) return;
-    setMemory((m) => { const next = remember(m, openNow); localStorage.setItem("open.sessions", JSON.stringify(next)); return next; });
+    const live = new Set((terms as any[]).filter((t) => t.state === "live").map((t) => t.address as string));
+    for (const a of closing.current) if (!live.has(a)) closing.current.delete(a);
+    setMemory((m) => save(remember(m, openNow, Date.now(), [...closing.current])));
   }, [openNow]);
+  // A session whose agent quit while its machine's herdr-core kept running
+  // ended on purpose: forgotten, not brought back.
+  const lastTerms = useRef<any[] | null>(null);
+  useEffect(() => {
+    if (!facts) return;
+    const before = lastTerms.current;
+    lastTerms.current = terms;
+    if (!before) return;
+    setMemory((m) => { const gone = endedOnPurpose(m, before, terms); return gone.length ? save(forget(m, gone)) : m; });
+  }, [terms]);
   const reopened = useRef(new Set<string>());
   useEffect(() => {
     if (!facts) return;
@@ -341,7 +358,8 @@ export default function App() {
         onClosed={(addresses) => {
           setTarget((t) => (t && addresses.includes(t.address) ? null : t));
           // Closed on purpose: not to be reopened.
-          setMemory((m) => { const next = forget(m, addresses); localStorage.setItem("open.sessions", JSON.stringify(next)); return next; });
+          for (const a of addresses) closing.current.add(a);
+          setMemory((m) => save(forget(m, addresses)));
         }}
         error={coreError}
         machines={machines}

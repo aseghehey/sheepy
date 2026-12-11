@@ -1,4 +1,4 @@
-// Sessions that ended without being closed (the machine restarted,
+// Sessions that ended without being closed or quit (the machine restarted,
 // herdr-core did) come back: Sheepy remembers each open session's
 // conversation, where it ran and its name and group, and reopens the ones
 // no longer running anywhere. Plain functions, tested in test/revive.test.js;
@@ -42,12 +42,47 @@ export function openSessions(terms, logs = {}, found = {}, now = Date.now()) {
   return out;
 }
 
-/** The memory after seeing what's open now: kept, updated, old ones dropped. */
-export function remember(memory, open, now = Date.now()) {
+/**
+ * The memory after seeing what's open now: kept, updated, old ones dropped.
+ * `closing`: addresses of sessions being closed, still running for a moment;
+ * not remembered again (a close takes seconds, and would be undone).
+ */
+export function remember(memory, open, now = Date.now(), closing = []) {
+  const skip = new Set(closing);
   const out = {};
   for (const [k, v] of Object.entries(memory ?? {})) if (v && now - (v.seen ?? 0) < KEEP_MS) out[k] = v;
-  for (const [k, v] of Object.entries(open ?? {})) out[k] = { ...(out[k] ?? {}), ...v, title: v.title || out[k]?.title || null };
+  for (const [k, v] of Object.entries(open ?? {})) {
+    if (skip.has(v.address)) continue;
+    out[k] = { ...(out[k] ?? {}), ...v, title: v.title || out[k]?.title || null };
+  }
   return out;
+}
+
+const agentTerminal = (t) => {
+  if (t?.state !== "live") return false;
+  const a = agentOf(t);
+  return a === "claude" || a === "codex";
+};
+
+/**
+ * The sessions that ended on purpose between two looks at the terminals
+ * (`before`, `now`): the remembered ones whose agent was running and isn't
+ * any more (quit with /exit, ended in its terminal, closed elsewhere) while
+ * their machine's herdr-core kept going: another terminal there that was
+ * live before still is. When every terminal of a machine goes at once (it
+ * or herdr-core restarted, or it can't be reached) nothing is said to have
+ * ended: those sessions are the ones to bring back. Their addresses.
+ */
+export function endedOnPurpose(memory, before, now) {
+  const key = (t) => `${t.address}@${t.created_ms ?? ""}`;
+  const liveNow = new Set((now ?? []).filter((t) => t?.state === "live").map(key));
+  const agentsNow = new Set((now ?? []).filter(agentTerminal).map((t) => t.address));
+  const kept = new Set(); // machines ("" here) whose herdr-core kept running
+  for (const t of before ?? []) if (t?.state === "live" && liveNow.has(key(t))) kept.add(machineOf(t.address) ?? "");
+  const wasAgent = new Set((before ?? []).filter(agentTerminal).map((t) => t.address));
+  return Object.values(memory ?? {})
+    .filter((v) => v?.address && wasAgent.has(v.address) && !agentsNow.has(v.address) && kept.has(v.machine ?? ""))
+    .map((v) => v.address);
 }
 
 /** The memory without sessions the person closed (by their addresses). */

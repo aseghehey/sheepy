@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { openSessions, remember, forget, toReopen, KEEP_MS } from "../src/lib/revive.js";
+import { openSessions, remember, forget, toReopen, endedOnPurpose, KEEP_MS } from "../src/lib/revive.js";
 
 const live = (address, extra = {}) => ({ address, state: "live", agent: "claude", title: "", labels: {}, foreground: { name: "claude", pid: 7, cwd: "/srv/shop" }, ...extra });
 
@@ -36,4 +36,33 @@ test("what to reopen on a machine: remembered, not open, not running elsewhere",
   const got = toReopen(mem, { b: {} }, null, ["d"]);
   assert.deepEqual(got.map((x) => x.session), ["a"]);
   assert.deepEqual(toReopen(mem, {}, "devdesk").map((x) => x.session), ["c"]);
+});
+
+test("a session being closed isn't remembered again while it's still running", () => {
+  const mem = forget({ a: { session: "a", address: "t1", seen: 0 } }, ["t1"]);
+  const open = { a: { session: "a", address: "t1", seen: 5 }, b: { session: "b", address: "t2", seen: 5 } };
+  assert.deepEqual(Object.keys(remember(mem, open, 5, ["t1"])), ["b"], "closing: skipped");
+  assert.deepEqual(Object.keys(remember(mem, open, 5)).sort(), ["a", "b"], "otherwise remembered");
+  // Reopened later from Archived: a new terminal, remembered again.
+  assert.equal(remember(mem, { a: { session: "a", address: "t7", seen: 9 } }, 9, ["t1"]).a.address, "t7");
+});
+
+test("ended on purpose: its agent quit while herdr-core kept running; not when everything went", () => {
+  const t = (address, created_ms, extra = {}) => live(address, { created_ms, ...extra });
+  const mem = {
+    a: { session: "a", address: "t1", machine: null }, b: { session: "b", address: "t2", machine: null },
+    c: { session: "c", address: "devdesk/t3", machine: "devdesk" }, d: { session: "d", address: "devdesk/t4", machine: "devdesk" },
+  };
+  const before = [t("t1", 1), t("t2", 2), t("t9", 9, { agent: "zsh", foreground: { name: "zsh" } }), t("devdesk/t3", 3), t("devdesk/t4", 4)];
+  // Here: t1 quit (/exit, its terminal gone), t2 now a shell, t9 kept going.
+  // devdesk rebooted: all its terminals gone at once.
+  const now = [t("t2", 2, { agent: "zsh", foreground: { name: "zsh" } }), t("t9", 9, { agent: "zsh", foreground: { name: "zsh" } })];
+  assert.deepEqual(endedOnPurpose(mem, before, now).sort(), ["t1", "t2"]);
+  // herdr-core restarted here: the same addresses may come back, but new terminals.
+  const restarted = [t("t9", 99, { agent: "zsh", foreground: { name: "zsh" } })];
+  assert.deepEqual(endedOnPurpose(mem, before, restarted), [], "a restart: nothing ended on purpose");
+  // The first look (Sheepy just started): nothing to compare with.
+  assert.deepEqual(endedOnPurpose(mem, [], now), []);
+  // Still running: not ended.
+  assert.deepEqual(endedOnPurpose(mem, before, before), []);
 });
