@@ -1,4 +1,5 @@
 import { PALETTES } from "./themes.js";
+import { NAMINGS } from "./names.js";
 // How the conversation is drawn: font, column width, zoom. Kept in
 // localStorage; anything stored that isn't a known choice falls back to the
 // default. Tested in test/view.test.js.
@@ -26,7 +27,7 @@ export const THEMES = [
   ...PALETTES.map((p) => ({ id: p.id, label: p.family === p.label || p.label.startsWith(p.family) ? p.label : `${p.family} ${p.label}`, family: p.family })),
 ];
 
-export const DEFAULT_VIEW = { font: "system", width: "medium", zoom: 1, theme: "system", sidebar: true, sidebarWidth: 280, groupBy: "folder" };
+export const DEFAULT_VIEW = { font: "system", width: "medium", zoom: 1, theme: "system", sidebar: true, sidebarWidth: 280, groupBy: "folder", naming: "random" };
 
 /** How the sidebar lists sessions outside the person's own groups. */
 export const GROUPINGS = [
@@ -58,6 +59,7 @@ export function parseView(stored) {
     sidebar: typeof v.sidebar === "boolean" ? v.sidebar : DEFAULT_VIEW.sidebar,
     sidebarWidth: v.sidebarWidth == null ? DEFAULT_VIEW.sidebarWidth : clampSidebar(v.sidebarWidth),
     groupBy: GROUPINGS.some((g) => g.id === v.groupBy) ? v.groupBy : DEFAULT_VIEW.groupBy,
+    naming: NAMINGS.some((n) => n.id === v.naming) ? v.naming : DEFAULT_VIEW.naming,
   };
 }
 

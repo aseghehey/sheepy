@@ -149,11 +149,15 @@ def short(text, n=48):
     return (cut or text[:n]) + "…"
 
 
-def run_claude(h, cwd, program, resume, model, effort):
+def run_claude(h, cwd, program, resume, model, effort, name=None):
     argv = [program, "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
             "--permission-prompt-tool", "stdio", "--dangerously-skip-permissions"]
     if resume:
         argv += ["--resume", resume]
+    elif name:
+        # Its name from the start, kept in its log as the person's own
+        # (as /rename does): it's never renamed from the conversation.
+        argv += ["--name", name]
     if model:
         argv += ["--model", model]
     if effort:
@@ -178,6 +182,9 @@ def run_claude(h, cwd, program, resume, model, effort):
     init = control("initialize", hooks=None)
     h.set(state="starting", session=resume, model=model, effort=effort)
     naming = {"named": False, "asked": False, "done": False}
+    if name and not resume:
+        naming["named"] = naming["done"] = True
+        h.set(title=name)
 
     def name_it():
         """The session's title: the person's name for it, else Claude Code's,
@@ -353,7 +360,7 @@ CODEX_ASKS = {
 }
 
 
-def run_codex(h, cwd, program, resume, model, effort):
+def run_codex(h, cwd, program, resume, model, effort, name=None):
     p = subprocess.Popen([program, "app-server"], cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                          stderr=subprocess.PIPE, universal_newlines=True, bufsize=1)
     out_lock = threading.Lock()
@@ -434,6 +441,10 @@ def run_codex(h, cwd, program, resume, model, effort):
                     h.emit("ready", session=t.get("id"), log=t.get("path"), model=res.get("model"),
                            effort=res.get("reasoningEffort"), mode=res.get("approvalPolicy"))
                     h.emit("session", session=t.get("id"), log=t.get("path"), model=res.get("model"))
+                    # A new thread's name from the start (Codex keeps it with the thread).
+                    if name and not resume and not t.get("name") and t.get("id"):
+                        h.set(title=name)
+                        request("thread/name/set", {"threadId": t["id"], "name": name}, "name")
                     next_turn()
                 elif what == "turn/start":
                     turn[0] = ((res.get("turn") or {}).get("id")) or turn[0]
@@ -531,10 +542,10 @@ def run_codex(h, cwd, program, resume, model, effort):
 
 def main(argv):
     if len(argv) < 4 or argv[1] not in ("claude", "codex"):
-        sys.stderr.write("usage: sheepy_agent.py <dir> claude|codex <cwd> <program> [--resume id] [--model m] [--effort e]\n")
+        sys.stderr.write("usage: sheepy_agent.py <dir> claude|codex <cwd> <program> [--resume id] [--model m] [--effort e] [--name n]\n")
         return 2
     folder, agent, cwd, program = argv[0], argv[1], argv[2], argv[3]
-    opts = {"--resume": None, "--model": None, "--effort": None}
+    opts = {"--resume": None, "--model": None, "--effort": None, "--name": None}
     rest = argv[4:]
     for i in range(0, len(rest) - 1, 2):
         if rest[i] in opts:
@@ -542,7 +553,7 @@ def main(argv):
     h = Helper(os.path.expanduser(folder), agent)
     try:
         (run_claude if agent == "claude" else run_codex)(h, os.path.expanduser(cwd), program,
-                                                          opts["--resume"], opts["--model"], opts["--effort"])
+                                                          opts["--resume"], opts["--model"], opts["--effort"], opts["--name"])
     except FileNotFoundError:
         h.emit("error", text="%s isn't installed there (%s)" % (agent, program))
         h.set(state="exited")

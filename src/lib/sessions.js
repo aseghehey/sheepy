@@ -59,6 +59,9 @@ export function sessionTitle(t) {
   let title = (t?.title ?? "").replace(/^[^\p{L}\p{N}\p{Ps}\p{Pi}~/]+/u, "").trim();
   if (cwd0 && title.endsWith(` | ${cwd0}`)) title = title.slice(0, -(cwd0.length + 3)).trim();
   if (title && !/^[~/]/.test(title) && title.toLowerCase() !== "claude" && title.toLowerCase() !== "claude code") return title;
+  // The name Sheepy started it with (a terminal whose agent hasn't titled it).
+  const named = String(t?.labels?.["sheepy.title"] ?? "").trim();
+  if (named) return named;
   const cwd = t?.foreground?.cwd ?? t?.cwd ?? "";
   return cwd.split("/").filter(Boolean).pop() ?? t?.address ?? "Session";
 }
