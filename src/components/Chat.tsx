@@ -4,7 +4,7 @@ import { Virtuoso, type VirtuosoHandle } from "react-virtuoso";
 import { core, machineOf, type Terminal, type SubAgent } from "../lib/core";
 import { Transcript } from "../lib/parse.js";
 import { statusOf, activityOf, subagentRow, agentOf, lockedElsewhere, sessionOfLog } from "../lib/sessions.js";
-import { Markdown, copyToClipboard } from "./Markdown";
+import { Markdown, copyToClipboard, FilePlace } from "./Markdown";
 import { Composer } from "./Composer";
 import { QuestionCard } from "./QuestionCard";
 import { isSlash, CODEX_IN_CHAT } from "../lib/slash.js";
@@ -471,6 +471,9 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, view, setView, m
   };
   const group = (terminal as any)?.labels?.["sheepy.group"] || null;
   const cwdHere = terminal?.foreground?.cwd ?? (terminal as any)?.cwd ?? "";
+  // Where the files its agent names are: paths in its messages open beside it.
+  const placeFolder = (ext ? ext.cwd : cwdHere) || "";
+  const place = useMemo(() => ({ machine, folder: placeFolder }), [machine, placeFolder]);
   const moveToTerminal = async () => {
     const session = helper?.session ?? helped.session;
     if (!helper || !session) return;
@@ -494,6 +497,7 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, view, setView, m
   };
 
   return (
+    <FilePlace.Provider value={place}>
     <div className="chat" style={viewStyle(view) as React.CSSProperties}>
       <header className="chat-head" data-tauri-drag-region>
         {isSub ? (
@@ -710,5 +714,6 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, view, setView, m
         </div>
       )}
     </div>
+    </FilePlace.Provider>
   );
 }

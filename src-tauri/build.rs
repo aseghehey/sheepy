@@ -57,6 +57,7 @@ const COMMANDS: &[&str] = &[
     "update_install",
     "agent_settings_read",
     "agent_settings_write",
+    "read_file",
 ];
 
 fn main() {

@@ -65,6 +65,7 @@
     "allow-update-install",
     "allow-agent-settings-read",
     "allow-agent-settings-write",
+    "allow-read-file",
     "allow-end-outside"
   ]
 }

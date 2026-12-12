@@ -2,6 +2,7 @@
 
 mod agentd;
 mod asks;
+mod files;
 mod hc;
 mod logs;
 mod pty;
@@ -730,6 +731,20 @@ echo stopped"#;
 #[tauri::command]
 async fn agent_settings_read(machine: Option<String>, agent: String) -> Result<Value, String> {
     settings::read(machine.as_deref(), &agent).await
+}
+
+/// A file an agent pointed to, for the viewer beside the conversation, on
+/// `machine` (None: this computer): { path, size, mtime, text, data }, the
+/// text left out when it's unchanged since `known`, and its bytes (`data`,
+/// base64) instead of text when `binary` (an image in a Markdown file).
+#[tauri::command]
+async fn read_file(
+    machine: Option<String>,
+    path: String,
+    known: Option<files::Known>,
+    binary: Option<bool>,
+) -> Result<files::FileRead, String> {
+    files::read(machine.as_deref(), &path, known, binary.unwrap_or(false)).await
 }
 
 /// Saves an agent's settings file, after checking it parses, keeping a backup.
@@ -1735,6 +1750,7 @@ pub fn run() {
             update_install,
             agent_settings_read,
             agent_settings_write,
+            read_file,
             models,
             list_dirs,
             save_snapshot,

@@ -14,7 +14,8 @@ import { isUnread, markRead, markUnread, noticeNew, parseSeen } from "./lib/unre
 import { elsewhere } from "./lib/elsewhere.js";
 import { setupNeeds } from "./lib/setup.js";
 import { Setup } from "./components/Setup";
-import { Markdown } from "./components/Markdown";
+import { Markdown, OpenFile } from "./components/Markdown";
+import { Viewer, useViewer } from "./components/Viewer";
 import { AgentSettings } from "./components/AgentSettings";
 import type { Machine } from "./lib/core";
 
@@ -36,6 +37,8 @@ export default function App() {
   useEffect(() => { localStorage.setItem("target", JSON.stringify(target)); }, [target]);
 
   const [view, setView] = useView();
+  // Files an agent pointed to, open beside the conversation.
+  const viewer = useViewer();
 
   // The machines herdr-core reaches and their state (its events don't carry them).
   const [machineList, setMachineList] = useState<Machine[]>([]);
@@ -285,6 +288,7 @@ export default function App() {
   }, [target?.address, facts]);
 
   return (
+    <OpenFile.Provider value={viewer.open}>
     <div className={`app ${view.sidebar ? "" : "no-sidebar"}`}>
       {/* The sidebar hidden (⌃⌘S): a button to bring it back, past the window's buttons. */}
       {!view.sidebar && (
@@ -376,6 +380,13 @@ export default function App() {
           </div>
         )}
       </main>
+      {viewer.tabs.length > 0 && (
+        <ErrorBoundary label="viewer">
+          <Viewer tabs={viewer.tabs} active={viewer.active} onSelect={viewer.select} onClose={viewer.close} onCloseAll={viewer.closeAll}
+            onOpen={viewer.open} width={view.viewerWidth} onResize={(px) => setView({ viewerWidth: px })} />
+        </ErrorBoundary>
+      )}
     </div>
+    </OpenFile.Provider>
   );
 }

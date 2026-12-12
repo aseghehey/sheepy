@@ -33,6 +33,9 @@ export interface LogEvent {
 }
 export interface SubAgent { id: string; file: string; size: number; mtime: number; meta: Record<string, unknown> }
 
+/** A file read for the viewer: no text when it hasn't changed since `known`; `data` (base64) for an image's bytes. */
+export interface FileRead { path: string; size: number; mtime: number; text: string | null; data: string | null }
+
 export const machineOf = (address: string): string | null => (address.includes("/") ? address.split("/")[0] : null);
 
 export const core = {
@@ -55,6 +58,8 @@ export const core = {
   setupInstall: (item: "herdr-core" | "encontra", machine: string | null) => invoke<string>("setup_install", { item, machine }),
   agentSettingsRead: (machine: string | null, agent: "claude" | "codex") =>
     invoke<{ path: string; text: string; exists: boolean }>("agent_settings_read", { machine, agent }),
+  readFile: (machine: string | null, path: string, known: { size: number; mtime: number } | null = null, binary = false) =>
+    invoke<FileRead>("read_file", { machine, path, known, binary }),
   agentSettingsWrite: (machine: string | null, agent: "claude" | "codex", text: string) =>
     invoke<string>("agent_settings_write", { machine, agent, text }),
   updateCheck: () => invoke<{ current: string; latest: string | null; newer: boolean; notes?: string | null }>("update_check"),
