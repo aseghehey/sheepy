@@ -666,3 +666,97 @@ kbd { display: inline-block; min-width: 18px; padding: 0 4px; margin-right: 2px;
 .quote-grip { display: flex; align-items: center; margin: -10px -10px 0; padding: 6px 10px; cursor: grab; border-bottom: 1px solid var(--border); color: var(--dim); font-size: 11.5px; font-weight: 600; user-select: none; -webkit-user-select: none; }
 .quote-grip:active { cursor: grabbing; }
 .quote-box { max-width: calc(100vw - 16px); max-height: calc(100vh - 16px); overflow: auto; }
+
+/* Paths in an agent's message: links that open the file beside the conversation. */
+.md a.file-link { text-decoration: underline; text-decoration-color: color-mix(in srgb, var(--accent) 35%, transparent); text-underline-offset: 2px; }
+.md a.file-link:hover { text-decoration-color: currentColor; }
+.md a.file-link code { color: var(--accent); }
+
+/* The viewer: files an agent pointed to, on a panel of their own beside the
+   conversation, as the conversation's own (a raised, rounded panel; the
+   theme's colours, --line and --hov where "the look" sets them). The
+   conversation keeps room enough to read. */
+.viewer { position: relative; flex: 0 1 auto; min-width: 260px; display: flex; flex-direction: column; background: var(--bg);
+  margin: 8px 8px 8px 0; border-radius: var(--radius, 12px); box-shadow: 0 0 0 1px var(--line, var(--border)), 0 1px 3px rgba(0, 0, 0, 0.04); overflow: hidden; }
+.app:has(.viewer) .main { min-width: 340px; }
+.app:has(.viewer.resizing) .main { pointer-events: none; }
+.viewer.resizing { user-select: none; -webkit-user-select: none; }
+.viewer-resize { position: absolute; top: 0; bottom: 0; left: 0; width: 7px; z-index: 5; cursor: col-resize; }
+.viewer-resize:hover, .viewer-resize:focus-visible, .viewer.resizing .viewer-resize { outline: none; box-shadow: inset 2px 0 0 var(--accent); opacity: 0.6; }
+.viewer-head { flex: none; height: 40px; display: flex; align-items: center; gap: 6px; padding: 0 6px 0 14px; border-bottom: 1px solid var(--line, var(--border)); -webkit-user-select: none; user-select: none; }
+.viewer-title { flex: 1; min-width: 0; display: flex; align-items: center; gap: 7px; color: var(--dim); cursor: default; }
+.viewer-title svg { flex: none; }
+.viewer-name { font-size: 13px; font-weight: 600; color: var(--fg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.viewer-machine { flex: none; font-size: 10.5px; font-weight: 600; color: var(--muted); background: var(--hov, var(--hover)); border-radius: 5px; padding: 0 6px; line-height: 17px; }
+.viewer-actions { flex: none; display: flex; gap: 1px; }
+.viewer-actions .head-btn { width: 28px; padding: 0; display: inline-flex; align-items: center; justify-content: center; }
+.viewer-actions .head-btn.on { color: var(--done); }
+.viewer-tabs { flex: 1; min-width: 0; display: flex; gap: 2px; margin-left: -8px; overflow-x: auto; scrollbar-width: none; }
+.viewer-tabs::-webkit-scrollbar { display: none; }
+.viewer-tab { flex: 0 1 auto; min-width: 84px; max-width: 220px; height: 28px; display: flex; align-items: center; border-radius: 8px; color: var(--muted); transition: background 0.1s, color 0.1s; }
+.viewer-tab:hover { background: var(--hov, var(--hover)); color: var(--fg); }
+.viewer-tab.on { background: var(--sel, var(--selected)); color: var(--fg); }
+.viewer-tab-name { flex: 1; min-width: 0; height: 100%; display: flex; align-items: center; gap: 6px; padding: 0 2px 0 10px; font-size: 12.5px; font-weight: 500; }
+.viewer-tab.on .viewer-tab-name { font-weight: 600; }
+.viewer-tab-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.viewer-tab-x { flex: none; width: 20px; height: 20px; margin-right: 4px; border-radius: 6px; display: inline-flex; align-items: center; justify-content: center; color: var(--dim); opacity: 0; }
+.viewer-tab:hover .viewer-tab-x, .viewer-tab.on .viewer-tab-x, .viewer-tab-x:focus-visible { opacity: 1; }
+.viewer-tab-x:hover { background: var(--hov, var(--hover)); color: var(--fg); }
+.viewer-body { flex: 1; min-height: 0; overflow: auto; outline: none; }
+.viewer-body > .hint { padding-top: 32px; }
+.viewer-error { margin: 24px; padding: 14px 16px; border-radius: 12px; background: color-mix(in srgb, var(--blocked) 8%, transparent); font-size: 13px; line-height: 1.5; display: flex; flex-direction: column; align-items: flex-start; gap: 4px; overflow-wrap: anywhere; }
+.viewer-error-title { font-weight: 600; color: var(--blocked); }
+.viewer-error .link { margin-top: 4px; }
+
+/* A file's Markdown, as GitHub draws a README: its type scale, headings ruled
+   off, roomy lists and tables, quiet code; in the theme's colours. */
+.doc { max-width: 900px; margin: 0 auto; padding: 26px 32px 56px; font-size: 14.5px; line-height: 1.6; color: var(--fg); overflow-wrap: break-word; }
+.doc > :first-child { margin-top: 0; }
+.doc > :last-child { margin-bottom: 0; }
+.doc p, .doc blockquote, .doc ul, .doc ol, .doc dl, .doc table, .doc .code-block, .doc .alert { margin-top: 0; margin-bottom: 16px; }
+.doc h1, .doc h2, .doc h3, .doc h4, .doc h5, .doc h6 { margin: 26px 0 14px; font-weight: 600; line-height: 1.25; scroll-margin-top: 14px; }
+.doc h1 { font-size: 1.9em; font-weight: 650; letter-spacing: -0.015em; padding-bottom: 0.3em; border-bottom: 1px solid var(--line, var(--border)); }
+.doc h2 { font-size: 1.45em; letter-spacing: -0.01em; padding-bottom: 0.3em; border-bottom: 1px solid var(--line, var(--border)); }
+.doc h3 { font-size: 1.2em; }
+.doc h4 { font-size: 1em; }
+.doc h5 { font-size: 0.9em; }
+.doc h6 { font-size: 0.85em; color: var(--muted); }
+.doc a { color: var(--accent); text-decoration: none; }
+.doc a:hover { text-decoration: underline; }
+.doc strong { font-weight: 600; }
+.doc hr { height: 3px; margin: 28px 0; padding: 0; border: 0; border-radius: 2px; background: var(--line, var(--border)); }
+.doc ul, .doc ol { padding-left: 2em; }
+.doc ul ul, .doc ul ol, .doc ol ol, .doc ol ul { margin-top: 0.25em; margin-bottom: 0; }
+.doc li + li { margin-top: 0.25em; }
+.doc li > p { margin-bottom: 0.5em; }
+.doc li.task-list-item { list-style: none; }
+.doc .task-list-item input { margin: 0 0.45em 0.2em -1.45em; vertical-align: middle; accent-color: var(--accent); }
+.doc blockquote { margin-left: 0; margin-right: 0; padding: 0 1em; color: var(--muted); border-left: 3px solid var(--line, var(--border)); }
+.doc code { font: 0.86em/1.4 ui-monospace, "SF Mono", Menlo, monospace; padding: 0.15em 0.4em; border-radius: 6px; background: color-mix(in srgb, var(--fg) 7%, transparent); }
+.doc pre { margin: 0; padding: 14px 16px; overflow: auto; border-radius: 10px; background: var(--code-bg); font: 12.5px/1.55 ui-monospace, "SF Mono", Menlo, monospace; }
+.doc pre code { padding: 0; border-radius: 0; background: none; font-size: inherit; line-height: inherit; white-space: pre; }
+.doc pre code.hljs { background: none; padding: 0; }
+.doc table { display: block; width: max-content; max-width: 100%; overflow: auto; border-collapse: collapse; border-spacing: 0; font-size: 13.5px; line-height: 1.5; }
+.doc th, .doc td { padding: 6px 13px; border: 1px solid var(--line, var(--border)); vertical-align: top; }
+.doc th { font-weight: 600; background: color-mix(in srgb, var(--fg) 4%, transparent); }
+.doc tbody tr:nth-child(2n) { background: color-mix(in srgb, var(--fg) 2.5%, transparent); }
+.doc img { max-width: 100%; border-radius: 6px; vertical-align: middle; }
+.doc del { color: var(--muted); }
+.doc .footnotes { margin-top: 36px; padding-top: 14px; border-top: 1px solid var(--line, var(--border)); font-size: 12.5px; color: var(--muted); }
+.doc .footnotes ol { padding-left: 1.4em; }
+.doc .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+.doc-image-link, .doc-image-missing { display: inline-block; padding: 1px 8px; border-radius: 6px; background: var(--hov, var(--hover)); color: var(--muted); font-size: 12.5px; }
+.doc-image-link:hover { color: var(--fg); text-decoration: none !important; }
+/* GitHub's alerts: a quote with a coloured edge and its title. */
+.doc .alert { --alert: var(--accent); padding: 8px 16px; color: inherit; border-left: 3px solid var(--alert); border-radius: 0 10px 10px 0; background: color-mix(in srgb, var(--alert) 6%, transparent); }
+.doc .alert > :last-child { margin-bottom: 0; }
+.doc .alert-title { display: flex; align-items: center; gap: 8px; margin-bottom: 4px; font-weight: 600; color: var(--alert); }
+.doc .alert-title::before { content: ""; flex: none; width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
+.doc .alert-tip { --alert: var(--done); }
+.doc .alert-important { --alert: var(--hl-fn); }
+.doc .alert-warning { --alert: var(--working); }
+.doc .alert-caution { --alert: var(--blocked); }
+/* A file that isn't Markdown: one block of code filling the panel. */
+.doc.doc-code { max-width: none; padding: 14px; }
+.doc.doc-code pre { font-size: 12px; }
+.doc-plain { margin: 0; white-space: pre-wrap; font: 12px/1.55 ui-monospace, "SF Mono", Menlo, monospace; }

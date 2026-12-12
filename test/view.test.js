@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { parseView, viewStyle, stepZoom, DEFAULT_VIEW } from "../src/lib/view.js";
 
 test("a stored view comes back, unknown values as defaults", () => {
-  assert.deepEqual(parseView('{"font":"serif","width":"wide","zoom":1.25,"theme":"light"}'), { font: "serif", width: "wide", zoom: 1.25, theme: "light", sidebar: true, sidebarWidth: 280, groupBy: "folder" });
+  assert.deepEqual(parseView('{"font":"serif","width":"wide","zoom":1.25,"theme":"light"}'), { font: "serif", width: "wide", zoom: 1.25, theme: "light", sidebar: true, sidebarWidth: 280, groupBy: "folder", viewerWidth: 520 });
   assert.equal(parseView('{"theme":"neon"}').theme, "system");
   assert.equal(parseView('{"groupBy":"none"}').groupBy, "none");
   assert.equal(parseView('{"groupBy":"tabs"}').groupBy, "folder");
@@ -58,6 +58,19 @@ test("the sidebar's width: kept, within its limits, the usual one for anything o
   assert.equal(parseView(JSON.stringify({ font: "system" })).sidebarWidth, 280, "views saved before there was a width");
   assert.equal(clampSidebar(301.6), 302);
   assert.equal(clampSidebar(NaN), 280);
+});
+
+import { clampViewer, VIEWER_MIN, VIEWER_MAX } from "../src/lib/view.js";
+test("the file viewer's width: kept, within its limits, the usual one for anything odd", () => {
+  assert.equal(DEFAULT_VIEW.viewerWidth, 520);
+  assert.equal(parseView(null).viewerWidth, 520);
+  assert.equal(parseView(JSON.stringify({ viewerWidth: 640 })).viewerWidth, 640);
+  assert.equal(parseView(JSON.stringify({ viewerWidth: 10 })).viewerWidth, VIEWER_MIN);
+  assert.equal(parseView(JSON.stringify({ viewerWidth: 99999 })).viewerWidth, VIEWER_MAX);
+  assert.equal(parseView(JSON.stringify({ viewerWidth: "half" })).viewerWidth, 520);
+  assert.equal(parseView(JSON.stringify({ sidebarWidth: 300 })).viewerWidth, 520, "views saved before there was a viewer");
+  assert.equal(clampViewer(400.4), 400);
+  assert.equal(clampViewer(undefined), 520);
 });
 
 import { cardPlace } from "../src/lib/view.js";
