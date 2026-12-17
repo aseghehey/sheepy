@@ -38,3 +38,20 @@ test("half a command isn't sent: the agent would complete it to one of its own",
   assert.equal(unfinishedSlash("claude", "/tmp/x is the folder"), null, "a path isn't a command");
   assert.equal(unfinishedSlash("claude", "fix it"), null);
 });
+
+import { withMcp, CODEX_IN_CHAT } from "../src/lib/slash.js";
+test("in the chat, /mcp is Sheepy's: added to the agent's own commands, once", () => {
+  const own = [{ name: "compact", help: "x" }, { name: "mcp", help: "theirs" }];
+  const got = withMcp(own);
+  assert.deepEqual(got.map((c) => c.name), ["compact", "mcp"]);
+  assert.equal(got.find((c) => c.name === "mcp").help, "Show its MCP servers and reconnect them");
+  assert.deepEqual(withMcp([{ name: "compact", help: "x" }]).map((c) => c.name), ["compact", "mcp"]);
+  assert.equal(withMcp(null), null);
+  assert.ok(CODEX_IN_CHAT.some((c) => c.name === "mcp"));
+});
+
+test("the command with the very name typed comes first, before longer ones starting the same", () => {
+  const list = [{ name: "mcp__github__review", help: "" }, { name: "mcp-tools", help: "" }, { name: "mcp", help: "" }];
+  assert.deepEqual(slashMatches("claude", "/mcp", list).map((c) => c.name), ["mcp", "mcp__github__review", "mcp-tools"]);
+  assert.deepEqual(slashMatches("claude", "/mc", list).map((c) => c.name), ["mcp__github__review", "mcp-tools", "mcp"]);
+});

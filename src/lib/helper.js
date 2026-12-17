@@ -6,7 +6,7 @@
 const KEY = "sheepy.helper";
 
 /** The helper this Sheepy comes with (sheepy_agent.py VERSION): older ones are restarted on it. */
-export const HELPER_VERSION = 4;
+export const HELPER_VERSION = 6;
 const AGENT = "sheepy.agent";
 
 /** A helper's terminal: { key, agent }, or null for any other. */
@@ -66,13 +66,15 @@ export function helperMachines(terminals) {
  * @param {any[]} events
  */
 export function readEvents(prev, events) {
-  const s = { asks: [...(prev?.asks ?? [])], commands: prev?.commands ?? null, queue: prev?.queue ?? [], error: prev?.error ?? null, session: prev?.session ?? null, log: prev?.log ?? null };
+  const s = { asks: [...(prev?.asks ?? [])], commands: prev?.commands ?? null, queue: prev?.queue ?? [], error: prev?.error ?? null, session: prev?.session ?? null, log: prev?.log ?? null, mcp: prev?.mcp ?? null };
   for (const e of events ?? []) {
     if (!e || typeof e !== "object") continue;
     if (e.t === "ask") { if (!s.asks.some((a) => a.id === e.id)) s.asks.push({ id: e.id, tool: e.tool, kind: e.kind ?? null, input: e.input ?? {}, suggestions: e.suggestions ?? [], reason: e.reason ?? null }); }
     else if (e.t === "asked") s.asks = s.asks.filter((a) => a.id !== e.id);
     else if (e.t === "commands") s.commands = (e.commands ?? []).filter((c) => c?.name).map((c) => ({ name: c.name, help: c.help ?? "", args: c.args || undefined }));
     else if (e.t === "queue") s.queue = e.texts ?? [];
+    // Its MCP servers (/mcp): the latest list, or why the latest ask failed.
+    else if (e.t === "mcp") s.mcp = Array.isArray(e.servers) ? { servers: e.servers, error: null } : { servers: s.mcp?.servers ?? null, error: e.error ?? "Couldn't read its MCP servers" };
     else if (e.t === "error") s.error = e.text ?? "Something went wrong";
     else if (e.t === "session" || e.t === "ready") { if (e.session) s.session = e.session; if (e.log) s.log = e.log; }
     else if (e.t === "status" && e.state === "working") s.error = null;
@@ -81,7 +83,7 @@ export function readEvents(prev, events) {
   return s;
 }
 
-export const NO_EVENTS = { asks: [], commands: null, queue: [], error: null, session: null, log: null };
+export const NO_EVENTS = { asks: [], commands: null, queue: [], error: null, session: null, log: null, mcp: null };
 
 /**
  * The answer to a question, as the helper passes it on. `choice`: "allow",

@@ -99,3 +99,12 @@ test("Codex's questions are answered by each question's id; an MCP server's requ
   assert.deepEqual(answerFor(mcp, "allow"), { id: 3, behavior: "allow", result: { action: "accept", content: {} } });
   assert.deepEqual(answerFor(mcp, "deny"), { id: 3, behavior: "deny", result: { action: "decline" } });
 });
+
+test("/mcp's events: the latest list, or why it failed with the last list kept", () => {
+  const list = [{ name: "github", status: "connected", tools: 2 }];
+  assert.equal(readEvents(NO_EVENTS, []).mcp, null);
+  const got = readEvents(NO_EVENTS, [{ t: "mcp", servers: list }]);
+  assert.deepEqual(got.mcp, { servers: list, error: null });
+  assert.deepEqual(readEvents(got, [{ t: "mcp", error: "refused" }]).mcp, { servers: list, error: "refused" });
+  assert.deepEqual(readEvents(NO_EVENTS, [{ t: "mcp" }]).mcp, { servers: null, error: "Couldn't read its MCP servers" });
+});

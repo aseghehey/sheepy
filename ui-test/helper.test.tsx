@@ -161,7 +161,7 @@ describe("a Codex session in the chat", () => {
     const box = await screen.findByPlaceholderText("Message Codex");
     fireEvent.change(box, { target: { value: "/" } });
     const names = [...document.querySelectorAll(".slash-name")].map((e) => e.textContent);
-    expect(names).toEqual(["/compact", "/model", "/status", "/config"]);
+    expect(names).toEqual(["/compact", "/model", "/status", "/config", "/mcp"]);
   });
 });
 

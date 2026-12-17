@@ -13,26 +13,45 @@ const HELPER = new URL("../src-tauri/src/sheepy_agent.py", import.meta.url).path
 // Writes its arguments to a file, answers initialize, then waits for input.
 const FAKE = `#!/usr/bin/env python3
 import json, sys
+import os
 open(sys.argv[0] + ".args", "w").write(json.dumps(sys.argv[1:]))
+open(sys.argv[0] + ".env", "w").write(json.dumps({k: os.environ.get(k) for k in ("FROM_SHELL", "PATH", "SHLVL")}))
 for line in sys.stdin:
     m = json.loads(line)
     if m.get("type") == "control_request":
-        print(json.dumps({"type": "control_response", "response": {"subtype": "success", "request_id": m["request_id"], "response": {"commands": []}}}), flush=True)
+        sub = m["request"].get("subtype")
+        if sub == "mcp_status":
+            body = {"mcpServers": [{"name": "github", "status": "connected", "scope": "user", "tools": [{"name": "a"}, {"name": "b"}],
+                                    "config": {"headers": {"Authorization": "Bearer secret"}}},
+                                   {"name": "files", "status": "pending", "scope": "project", "tools": []}]}
+        elif sub == "mcp_reconnect":
+            open(sys.argv[0] + ".reconnected", "w").write(m["request"].get("serverName", ""))
+            body = None
+        else:
+            body = {"commands": []}
+        print(json.dumps({"type": "control_response", "response": {"subtype": "success", "request_id": m["request_id"], "response": body}}), flush=True)
 `;
 
-async function run(extra, env = undefined) {
+async function run(extra, env = undefined, inbox = []) {
   const dir = mkdtempSync(join(tmpdir(), "sheepy-helper-"));
   const program = join(dir, "claude");
   writeFileSync(program, FAKE);
   chmodSync(program, 0o755);
   const folder = join(dir, "agent");
-  const p = spawn("python3", [HELPER, folder, "claude", dir, program, ...extra], { stdio: "ignore", env: env ? { ...process.env, ...env } : process.env });
+  const p = spawn("python3", [HELPER, folder, "claude", dir, program, ...extra], { stdio: "ignore", env: { ...process.env, SHEEPY_SHELL_ENV: "0", ...env } });
   const deadline = Date.now() + 5000;
   while (!existsSync(program + ".args") && Date.now() < deadline) await new Promise((r) => setTimeout(r, 50));
   await new Promise((r) => setTimeout(r, 300));
+  for (const [i, cmd] of inbox.entries()) {
+    writeFileSync(join(folder, "inbox", `${String(i).padStart(3, "0")}.json`), JSON.stringify(cmd));
+    await new Promise((r) => setTimeout(r, 900));
+  }
   p.kill();
   const state = JSON.parse(readFileSync(join(folder, "state"), "utf8"));
-  return { args: JSON.parse(readFileSync(program + ".args", "utf8")), state };
+  const events = readFileSync(join(folder, "events.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
+  const reconnected = existsSync(program + ".reconnected") ? readFileSync(program + ".reconnected", "utf8") : null;
+  const agentEnv = JSON.parse(readFileSync(program + ".env", "utf8"));
+  return { args: JSON.parse(readFileSync(program + ".args", "utf8")), state, events, reconnected, agentEnv };
 }
 
 test("a new session's name: given to Claude Code, and its title from the start", async () => {
@@ -141,4 +160,52 @@ test("a fork from a point that isn't in the log shows all of it; a point without
   assert.ok(!plain.args.includes("--resume-session-at"));
   assert.ok(!plain.args.includes("--fork-session"));
   assert.equal(plain.state.fork_at, null);
+});
+
+test("/mcp: Claude Code's servers asked for on their own once it's ready, never their configuration", async () => {
+  const { events } = await run([]);
+  const lists = events.filter((e) => e.t === "mcp");
+  assert.ok(lists.length >= 1, "without being asked: /mcp shows them at once");
+  assert.deepEqual(lists[0].servers, [
+    { name: "github", status: "connected", scope: "user", tools: 2, error: null },
+    { name: "files", status: "starting", scope: "project", tools: 0, error: null },
+  ]);
+  assert.ok(!JSON.stringify(events).includes("secret"), "no server's headers or tokens");
+});
+
+test("/mcp: asked, and a server reconnected, then the list again", async () => {
+  const { events, reconnected } = await run([], undefined, [{ c: "mcp" }, { c: "mcp_reconnect", name: "files" }]);
+  assert.ok(events.filter((e) => e.t === "mcp").length >= 3, "on its own, when asked, after the reconnect");
+  assert.equal(reconnected, "files");
+});
+
+// A stand-in for the person's shell: what its rc files set, then the command.
+const SHELL = `#!/bin/sh
+[ "$1" = "-i" ] && [ "$2" = "-l" ] && [ "$3" = "-c" ] || exit 2
+echo "a greeting from an rc file"
+export FROM_SHELL=yes PATH="/opt/from-rc/bin:$PATH" SHLVL=9
+eval "$4"
+echo "and one after"
+`;
+
+test("the agent gets the person's shell environment (version managers' PATH), not the shell's own state", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "sheepy-shell-"));
+  const shell = join(dir, "zsh");
+  writeFileSync(shell, SHELL);
+  chmodSync(shell, 0o755);
+  const { agentEnv } = await run([], { SHELL: shell, SHEEPY_SHELL_ENV: "" });
+  assert.equal(agentEnv.FROM_SHELL, "yes");
+  assert.ok(agentEnv.PATH.startsWith("/opt/from-rc/bin:"), "node from ~/.zshrc is found");
+  assert.notEqual(agentEnv.SHLVL, "9", "not the shell's own level");
+});
+
+test("a shell that fails or hangs: the agent starts with the helper's own environment", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "sheepy-shell-"));
+  const broken = join(dir, "zsh");
+  writeFileSync(broken, "#!/bin/sh\nexit 1\n");
+  chmodSync(broken, 0o755);
+  const { agentEnv } = await run([], { SHELL: broken, SHEEPY_SHELL_ENV: "" });
+  assert.equal(agentEnv.FROM_SHELL, null);
+  const missing = await run([], { SHELL: join(dir, "none"), SHEEPY_SHELL_ENV: "" });
+  assert.equal(missing.agentEnv.FROM_SHELL, null);
 });

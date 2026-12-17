@@ -97,6 +97,11 @@ herdr-core, and a React window (`src/`) draws the chat in macOS's own WebKit.
 - **Following a log** uses encontra on that machine: the end of the log
   first, then `follow --wait`, which returns as soon as new lines are written
   (a plain `tail` every two seconds without encontra, and for Codex).
+- **The agent's environment**: a chat session's agent starts with the
+  environment your own shell makes (`$SHELL -i -l`, read once when it
+  starts), so what `~/.zshrc` or `~/.bashrc` puts on PATH (node from a
+  version manager, say) is there for it and for the MCP servers it starts,
+  as in a terminal.
 - **Sub-agents** are the `agent-<id>.jsonl` logs beside a session, with the
   `.meta.json` Claude Code writes for each. Each Task call in the
   conversation links to its own.

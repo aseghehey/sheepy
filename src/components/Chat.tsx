@@ -11,7 +11,8 @@ import { statusOf, activityOf, subagentRow, agentOf, lockedElsewhere, sessionOfL
 import { Markdown, copyToClipboard, FilePlace } from "./Markdown";
 import { Composer } from "./Composer";
 import { QuestionCard } from "./QuestionCard";
-import { isSlash, CODEX_IN_CHAT } from "../lib/slash.js";
+import { isSlash, CODEX_IN_CHAT, withMcp } from "../lib/slash.js";
+import { McpCard } from "./McpCard";
 import { type Shown } from "./ModelMenu";
 import { PickCard } from "./PickCard";
 import { StatusDot, type Target } from "./Sidebar";
@@ -715,7 +716,18 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
   // /status a card, /config Agent settings, a bare /model or /effort its menu.
   const [statusOpen, setStatusOpen] = useState(false);
   const [picking, setPicking] = useState<"model" | "effort" | null>(null);
-  useEffect(() => { setStatusOpen(false); setPicking(null); }, [target.address]);
+  // /mcp: its MCP servers, asked for each time the card opens.
+  // The helper asks on its own when the session starts, so the last list
+  // shows at once; it's asked again, and says so, while the answer comes.
+  const [mcpOpen, setMcpOpen] = useState(false);
+  const [mcpAsking, setMcpAsking] = useState(false);
+  useEffect(() => { setMcpAsking(false); }, [helped.mcp, helped.error]);
+  // A helper started before Sheepy had /mcp doesn't know it: say so, and how
+  // to get one that does (Sheepy moves an idle session onto it by itself).
+  const mcpError = helped.mcp?.error
+    ?? (/unknown command 'mcp/.test(helped.error ?? "") ? "This session's helper is older than this Sheepy, so it can't list MCP servers. Sheepy moves it to the new one once it's idle; or restart the session." : null);
+  const askMcp = () => { setMcpAsking(true); tell({ c: "mcp" }).catch((e) => { setMcpAsking(false); setRenameError(plainError(e)); }); };
+  useEffect(() => { setStatusOpen(false); setPicking(null); setMcpOpen(false); }, [target.address]);
   // The model and effort, changed through the helper (both live).
   const applyModel = async (c: { model?: string; effort?: string }) => {
     if (c.model) await tell({ c: "model", model: c.model });
@@ -727,6 +739,7 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
   const localCommand = (text: string) => {
     const t = text.trim();
     if (t === "/status") { setStatusOpen(true); return true; }
+    if (t === "/mcp") { setMcpOpen(true); askMcp(); return true; }
     if (t === "/config") { window.dispatchEvent(new Event("sheepy:agent-settings")); return true; }
     // /model and /effort: their choices as a card; with a name, that one.
     const m = /^\/(model|effort)(?:\s+(\S+))?$/.exec(t);
@@ -966,11 +979,15 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
             ["Permissions", transcript?.mode ?? null], ["Folder", cwdHere], ["Machine", machine ?? "This computer"],
             ["Context", contextText(transcript?.context)], ["Agent", agent === "codex" ? "Codex" : "Claude Code"],
           ]} />}
+          {helper && mcpOpen && <McpCard agent={agent} servers={helped.mcp?.servers ?? null} error={mcpError} refreshing={mcpAsking}
+            onRefresh={askMcp}
+            onReconnect={(name) => tell({ c: "mcp_reconnect", name }).catch((e) => setRenameError(plainError(e)))}
+            onClose={() => setMcpOpen(false)} />}
           <AnnotationTray {...notes} />
           <Composer agent={agent} agentName={agentName} address={target.address} narrow={narrow}
             sendVia={helper ? (text, images) => tell(images.length ? { c: "send", text, images } : { c: "send", text }) : undefined}
             stopVia={helper ? () => tell({ c: "interrupt" }) : undefined}
-            commands={helper ? helped.commands ?? (agent === "codex" ? CODEX_IN_CHAT : null) : null}
+            commands={helper ? (helped.commands ? withMcp(helped.commands) : agent === "codex" ? CODEX_IN_CHAT : null) : null}
             local={helper ? localCommand : undefined} working={status === "working"} blocked={status === "blocked"} annos={notes.annos} onSentAnnos={notes.clear}
             onSent={(text, busy) => {
               // A slash command opens the agent's own menu or runs its command:

@@ -1138,3 +1138,18 @@ html, body, .app { background: var(--sidebar); }
 @keyframes pop-in { from { opacity: 0; transform: scale(0.985) translateY(-4px); } to { opacity: 1; transform: none; } }
 .to-latest { animation: fade-in 0.16s ease-out; }
 @keyframes fade-in { from { opacity: 0; } to { opacity: 1; } }
+
+/* /mcp in Sheepy's chat: each server's state, tools and error, and reconnecting it. */
+.mcp-list { list-style: none; margin: 4px 0 6px; padding: 0; border: 1px solid var(--border); border-radius: 10px; overflow: hidden; max-height: 320px; overflow-y: auto; }
+.mcp-row { display: grid; grid-template-columns: auto minmax(0, 1fr) auto auto; align-items: center; gap: 4px 10px; padding: 7px 12px; border-top: 1px solid var(--border); font-size: 13px; }
+.mcp-row:first-child { border-top: 0; }
+.mcp-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--dim); }
+.mcp-dot.connected { background: var(--done); }
+.mcp-dot.starting { background: var(--working); }
+.mcp-dot.failed, .mcp-dot.needs-auth { background: var(--blocked); }
+.mcp-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; }
+.mcp-meta { color: var(--muted); font-size: 12px; white-space: nowrap; }
+.mcp-row button { padding: 3px 10px; border-radius: 7px; background: var(--hover); font-size: 12px; }
+.mcp-row button:disabled { opacity: 0.5; }
+.mcp-error { grid-column: 2 / -1; color: var(--blocked); font-size: 12px; overflow-wrap: anywhere; }
+.mcp-refreshing { margin-left: 8px; font-weight: 400; color: var(--dim); }
