@@ -6,7 +6,7 @@
 const KEY = "sheepy.helper";
 
 /** The helper this Sheepy comes with (sheepy_agent.py VERSION): older ones are restarted on it. */
-export const HELPER_VERSION = 7;
+export const HELPER_VERSION = 8;
 const AGENT = "sheepy.agent";
 
 /** A helper's terminal: { key, agent }, or null for any other. */

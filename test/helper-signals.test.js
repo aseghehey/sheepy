@@ -211,6 +211,34 @@ test("Claude Code: a question it doesn't wait for isn't waiting; a withdrawn one
   assert.deepEqual(words(events), ["idle", "working", "waiting", "working", "idle"]);
 });
 
+test("Claude Code: an answer to a question it just withdrew isn't an error, and isn't sent", async () => {
+  // As seen: Claude Code settles a question itself as the person answers it.
+  const { events, program } = await run("claude", [[
+    state("running"), askOf("r2", "Bash", { command: "npm publish" }), gate("waiting"),
+    { type: "control_cancel_request", request_id: "r2" }, 200, said("ok"), 80, result(), state("idle"),
+  ]], [send(), { c: "answer", id: "r2", behavior: "allow", when: (s) => s.state === "waiting" }],
+  { gap: 0, gates: { waiting: (s) => s.state === "waiting" } });
+  assert.ok(events.some((e) => e.t === "asked" && e.id === "r2" && e.cancelled));
+  assert.deepEqual(events.filter((e) => e.t === "error"), [], "nothing went wrong");
+  const sent = readFileSync(program + ".requests", "utf8").trim().split("\n").map((l) => JSON.parse(l));
+  assert.ok(!sent.some((m) => m.type === "control_response" && m.response?.request_id === "r2"), "no answer to a question that's gone");
+});
+
+test("Claude Code: answering twice sends one answer, quietly; an unknown question is still an error", async () => {
+  const { events, program } = await run("claude", [[
+    state("running"), askOf("r1", "Bash", { command: "ls" }), state("requires_action"), "answer",
+    state("running"), said("done"), result(), state("idle"),
+  ]], [send(),
+    { c: "answer", id: "r1", behavior: "allow", when: (s) => s.state === "waiting" },
+    { c: "answer", id: "r1", behavior: "deny" },
+    { c: "answer", id: "nope", behavior: "allow" }]);
+  const sent = readFileSync(program + ".requests", "utf8").trim().split("\n").map((l) => JSON.parse(l));
+  const answers = sent.filter((m) => m.type === "control_response" && m.response?.request_id === "r1");
+  assert.equal(answers.length, 1);
+  assert.equal(answers[0].response.response.behavior, "allow", "the first answer stands");
+  assert.deepEqual(events.filter((e) => e.t === "error").map((e) => e.text), ["that question is no longer open"]);
+});
+
 test("Claude Code: the person stopping it is kept until their next message; queued messages counted", async () => {
   const { states } = await run("claude", [
     [state("running"), said("working on it"), 400, result({ subtype: "error_during_execution", is_error: false, queued_turn_count: 1 }), state("idle")],
@@ -254,6 +282,27 @@ test("Codex: a withdrawn question goes, and a turn that ended stays idle", async
   const end = states.at(-1);
   assert.equal(end.state, "idle", "resolved after the turn ended: still idle, not working");
   assert.deepEqual(end.asks, []);
+});
+
+test("Codex: an answer to a question it just settled isn't an error, and isn't sent; nor a second answer", async () => {
+  const ask = (id, method, params) => ({ jsonrpc: "2.0", id, method, params });
+  const { events, program } = await run("codex", [[
+    note("turn/started", { threadId: "main", turn: { id: "T1" } }),
+    ask(90, "item/commandExecution/requestApproval", { threadId: "main", turnId: "T1", itemId: "i1", command: "make deploy" }), gate("waiting"),
+    note("serverRequest/resolved", { threadId: "main", requestId: 90 }), 200,
+    ask(91, "item/commandExecution/requestApproval", { threadId: "main", turnId: "T1", itemId: "i2", command: "make test" }), gate("again"),
+    300, note("turn/completed", { threadId: "main", turn: { id: "T1", status: "completed" } }),
+  ]], [send(),
+    { c: "answer", id: 90, behavior: "allow", when: (s) => s.asks.some((a) => a.id === 90) },
+    { c: "answer", id: 91, behavior: "allow", when: (s) => s.asks.some((a) => a.id === 91) },
+    { c: "answer", id: 91, behavior: "deny" }],
+  { gap: 0, gates: { waiting: (s) => s.asks.some((a) => a.id === 90), again: (s) => s.asks.some((a) => a.id === 91) } });
+  assert.deepEqual(events.filter((e) => e.t === "error"), [], "nothing went wrong");
+  const sent = readFileSync(program + ".requests", "utf8").trim().split("\n").map((l) => JSON.parse(l));
+  assert.ok(!sent.some((m) => m.id === 90 && "result" in m), "no answer to a question that's gone");
+  const answers = sent.filter((m) => m.id === 91 && "result" in m);
+  assert.equal(answers.length, 1);
+  assert.equal(answers[0].result.decision, "accept", "the first answer stands");
 });
 
 test("Codex: a sub-agent's thread is background work, not this session's turns", async () => {
