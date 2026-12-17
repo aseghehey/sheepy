@@ -1153,3 +1153,11 @@ html, body, .app { background: var(--sidebar); }
 .mcp-row button:disabled { opacity: 0.5; }
 .mcp-error { grid-column: 2 / -1; color: var(--blocked); font-size: 12px; overflow-wrap: anywhere; }
 .mcp-refreshing { margin-left: 8px; font-weight: 400; color: var(--dim); }
+/* Notifications in the window, and their settings. */
+.banner.notify { display: flex; align-items: center; gap: 8px; background: var(--selected); color: var(--fg); box-shadow: 0 4px 14px rgba(0, 0, 0, 0.12); }
+.banner.notify.stopped { background: color-mix(in srgb, var(--blocked) 14%, var(--bg)); }
+.notify-text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.notify-body { color: var(--dim); overflow: hidden; text-overflow: ellipsis; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
+.notify-controls { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; justify-content: flex-end; }
+.notify-sound { display: inline-flex; align-items: center; gap: 4px; font-size: 12.5px; white-space: nowrap; }
+.notify-muted { display: flex; flex-direction: column; align-items: flex-end; gap: 4px; font-size: 12.5px; }

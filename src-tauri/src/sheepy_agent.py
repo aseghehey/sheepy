@@ -17,7 +17,9 @@
 #                          (work still running: kind agent|command, since),
 #                          queued (messages waiting for the next turn),
 #                          input_at (when the person last sent or answered),
-#                          stopped (the person interrupted this work)
+#                          stopped (the person interrupted this work), reply
+#                          (the first line of its last answer), failed (a
+#                          turn that failed: at, text)
 #
 # The conversation itself is the agent's own log (Claude Code's
 # ~/.claude/projects/…/<id>.jsonl, Codex's rollout): Sheepy reads it as
@@ -50,7 +52,8 @@ class Helper:
         self.lock = threading.Lock()
         self.state = {"agent": agent, "state": "starting", "session": None, "log": None, "model": None,
                       "effort": None, "title": None, "turns": 0, "pid": os.getpid(), "updated": 0, "version": VERSION,
-                      "state_at": 0, "asks": [], "background": [], "queued": 0, "input_at": 0, "stopped": False}
+                      "state_at": 0, "asks": [], "background": [], "queued": 0, "input_at": 0, "stopped": False,
+                      "reply": None, "failed": None}
         os.makedirs(os.path.join(folder, "inbox"), exist_ok=True)
         open(os.path.join(folder, "events.jsonl"), "a").close()
 
@@ -99,6 +102,15 @@ class Helper:
                 if cmd:
                     yield cmd
             time.sleep(POLL)
+
+
+def first_line(text):
+    """An answer's first line that says something (not a heading's marks), cut short."""
+    for line in str(text or "").splitlines():
+        line = line.strip().lstrip("#>*-` ").strip()
+        if line:
+            return clip(line)
+    return None
 
 
 def clip(text, n=200):
@@ -337,6 +349,7 @@ def run_claude(h, cwd, program, resume, model, effort, name=None, fork=False, fo
     asks = {}
     seq = [0]
     says_state = [False]  # it sends session_state_changed (older ones don't)
+    said_last = [None]    # its latest words in this conversation (not a sub-agent's)
 
     def blocked():
         """Whether it waits on an answer (one it doesn't wait for doesn't count)."""
@@ -462,7 +475,7 @@ def run_claude(h, cwd, program, resume, model, effort, name=None, fork=False, fo
                 says_state[0] = True
                 s = m.get("state")
                 if s == "idle":
-                    h.set(state="idle", turns=h.state.get("turns", 0) + 1)
+                    h.set(state="idle", turns=h.state.get("turns", 0) + 1, reply=first_line(said_last[0]))
                     name_it()
                 elif s == "requires_action":
                     h.set(state="waiting")
@@ -493,16 +506,22 @@ def run_claude(h, cwd, program, resume, model, effort, name=None, fork=False, fo
                     if h.state["state"] == "waiting" and not blocked():
                         h.set(state="working")
             elif t in ("assistant", "user", "stream_event"):
+                if t == "assistant" and not m.get("parent_tool_use_id"):
+                    words = [b.get("text") for b in (m.get("message") or {}).get("content") or []
+                             if isinstance(b, dict) and b.get("type") == "text" and b.get("text")]
+                    if words:
+                        said_last[0] = words[-1]
                 if h.state["state"] not in ("working", "waiting"):
                     h.set(state="working")
             elif t == "result":
                 if m.get("is_error"):
                     h.emit("error", text=m.get("result") or m.get("subtype") or "the turn failed")
+                    h.set(failed={"at": int(time.time() * 1000), "text": clip(m.get("result") or "Its turn failed")})
                 h.set(queued=m.get("queued_turn_count") or 0)
                 # A turn's end; idle is when Claude Code says so (more turns
                 # follow while its sub-agents run), else, on one that doesn't, now.
                 if not says_state[0]:
-                    h.set(state="idle", turns=h.state.get("turns", 0) + 1)
+                    h.set(state="idle", turns=h.state.get("turns", 0) + 1, reply=first_line(said_last[0]))
                     name_it()
         h.emit("exit", code=p.wait())
 
@@ -537,7 +556,7 @@ def run_claude(h, cwd, program, resume, model, effort, name=None, fork=False, fo
                         {"type": "image", "source": {"type": "base64", "media_type": "image/%s" % i.get("ext", "png"), "data": i["data"]}}
                         for i in cmd["images"]]
                 send({"type": "user", "message": {"role": "user", "content": content}})
-                h.set(state="working", input_at=int(time.time() * 1000), stopped=False)
+                h.set(state="working", input_at=int(time.time() * 1000), stopped=False, failed=None)
             elif c == "answer":
                 rid = cmd.get("id")
                 r = asks.pop(rid, None)
@@ -673,6 +692,7 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
     refused = [None]  # why Codex wouldn't start or resume the thread
     others = {}    # other threads' turns in progress (its sub-agents) -> since
     texts = {}     # Codex's request id -> what it's asking, for the state
+    said_last = [None]  # its latest answer in this thread
 
     def asking():
         h.set(asks=[{"id": rid, "text": texts[rid]} for rid in asks if rid in texts])
@@ -799,6 +819,9 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
                     turn[0] = ((res.get("turn") or {}).get("id")) or turn[0]
                 continue
             par = m.get("params") or {}
+            if method == "item/completed" and (par.get("item") or {}).get("type") == "agentMessage" \
+                    and par.get("threadId") in (None, thread[0]):
+                said_last[0] = (par.get("item") or {}).get("text") or said_last[0]
             if method == "item/started" and ((par.get("item") or {}).get("type") == "fileChange"):
                 it = par["item"]
                 changes[it.get("id")] = [c.get("path") for c in it.get("changes") or [] if c.get("path")]
@@ -817,10 +840,12 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
                 t = par.get("turn") or {}
                 turn[0] = None
                 if t.get("status") == "failed":
-                    h.emit("error", text=((t.get("error") or {}).get("message")) or "the turn failed")
+                    why = ((t.get("error") or {}).get("message")) or "the turn failed"
+                    h.emit("error", text=why)
+                    h.set(failed={"at": int(time.time() * 1000), "text": clip(why)})
                 if t.get("status") == "interrupted":
                     h.set(stopped=True)
-                h.set(state="idle", turns=h.state.get("turns", 0) + 1)
+                h.set(state="idle", turns=h.state.get("turns", 0) + 1, reply=first_line(said_last[0]))
                 next_turn()
             elif method == "serverRequest/resolved":
                 # A question settled without an answer from here (withdrawn, or the turn ended).
@@ -877,7 +902,7 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
                 if first[0] and not h.state.get("title") and text:
                     h.set(title=short(text))
                 first[0] = False
-                h.set(input_at=int(time.time() * 1000), stopped=False)
+                h.set(input_at=int(time.time() * 1000), stopped=False, failed=None)
                 if turn[0] is None and thread[0] and not queue:
                     start_turn(text, images)
                 else:

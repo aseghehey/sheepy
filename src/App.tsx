@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { core, machineOf, type Facts } from "./lib/core";
-import { hosts, mergeFacts, withMoves, pendingMoves, agentOf } from "./lib/sessions.js";
+import { hosts, mergeFacts, withMoves, pendingMoves, agentOf, sessionTitle } from "./lib/sessions.js";
 import { withHelperStates, helperMachines, helperOf, outdatedHelpers } from "./lib/helper.js";
 import { openSessions, observe, missing, settle, holderStale, toReopen, markClosing, closeFailed, fromMemory, applied, recordAt } from "./lib/revive.js";
 import { Sidebar, type Target } from "./components/Sidebar";
@@ -18,6 +18,7 @@ import { Markdown, OpenFile } from "./components/Markdown";
 import { Viewer, useViewer } from "./components/Viewer";
 import { AgentSettings } from "./components/AgentSettings";
 import { Timings } from "./components/Timings";
+import { useNotify, NotifyNotices, NotificationSettings } from "./components/Notifications";
 import { ShellPanel } from "./components/ShellPanel";
 import { isShellKey } from "./lib/view.js";
 import { EMPTY_HISTORY, navigate, goBack, goForward, forget, moved, historyKey } from "./lib/history.js";
@@ -469,6 +470,21 @@ export default function App() {
     window.addEventListener("focus", focus);
     return () => window.removeEventListener("focus", focus);
   }, [target?.address]);
+  // Notifications (components/Notifications.tsx): a session that needs the
+  // person, is done, or stopped; on the Mac or here, and the dock's badge.
+  const openSession = (address: string) => {
+    const t: any = termsNow.current.find((x: any) => x.address === address);
+    go({ kind: "session", address, title: t ? sessionTitle(t) : address });
+  };
+  const notify = useNotify({ terms, open: target?.kind === "session" ? target.address : null, unread: (t) => isUnread(t, seen), onOpen: openSession, release: release?.latest ?? null });
+  const [notifySettings, setNotifySettings] = useState(false);
+  useEffect(() => {
+    const open = () => setNotifySettings(true);
+    const mute = () => { const t = target && termsNow.current.find((x: any) => x.address === target.address); if (t) notify.toggleMute(t); };
+    window.addEventListener("sheepy:notifications", open);
+    window.addEventListener("sheepy:toggle-mute", mute);
+    return () => { window.removeEventListener("sheepy:notifications", open); window.removeEventListener("sheepy:toggle-mute", mute); };
+  }, [target?.address, notify.muted]);
   // ⌘K: this session unread, or every session read.
   useEffect(() => {
     const unread = () => { if (target) setSeen((s) => markUnread(s, target.address)); };
@@ -497,8 +513,9 @@ export default function App() {
       {(setup === "first" || setup === "asked") && (
         <Setup onReady={() => (setup === "first" ? window.location.reload() : setSetup("hidden"))} onClose={setup === "asked" ? () => setSetup("hidden") : undefined} />
       )}
-      {notices.length > 0 && (
+      {(notices.length > 0 || notify.notices.length > 0) && (
         <div className="notices" role="status">
+          <NotifyNotices notices={notify.notices} onOpen={openSession} onDismiss={notify.dismiss} />
           {notices.map((n) => (
             <div key={n.id} className={`banner ${n.failed ? "" : "info"}`}>
               {n.text}
@@ -520,6 +537,8 @@ export default function App() {
       )}
       {settings && <AgentSettings machines={reachable} onClose={() => setSettings(false)} />}
       {timings && <Timings onClose={() => setTimings(false)} />}
+      {notifySettings && <NotificationSettings settings={notify.settings} onChange={notify.setSettings} muted={notify.muted}
+        onUnmute={(k) => notify.setMuted(notify.muted.filter((x) => x !== k))} terms={terms} onClose={() => setNotifySettings(false)} />}
       <Palette open={search !== null} tab={search ?? "search"} onClose={() => setSearch(null)} machines={reachable} known={machines} terminals={facts?.terminals ?? []} onOpen={go} />
       <CommandPalette open={commands} onClose={() => setCommands(false)} hosts={list} view={view} setView={setView}
         onOpen={go} onSearch={(tab) => { setCommands(false); setSearch(tab); }} />

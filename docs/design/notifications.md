@@ -8,7 +8,7 @@
 |---|---|---|---|
 | **Needs you** | The agent is blocked on a person: a question, a plan or a permission it is waiting on | The question, in the agent's words | It's answered, or the agent withdraws it |
 | **Done** | The session is idle with nothing left running, you weren't looking at it, and the work took at least 30 seconds | First line of the final reply | The session is opened |
-| **Stopped** | A turn failed for good, or the agent quit | The error | The session is opened |
+| **Stopped** | A turn failed for good | The error | The session is opened |
 | **New release** | The update check finds a new version (once per version) | The version and first note | Updated or dismissed |
 
 "Needs you" is the strongest signal: the agent can't continue without the person. "Done" is filtered harder because agents finish often.
@@ -49,7 +49,7 @@ Each signal goes to one place, picked by where the person is:
 - **Sheepy in front, this session**: nothing; the person is looking at it.
 
 Also:
-- **One per session**: a session's notifications are grouped under it in Notification Center, and a newer one stands in for older ones. Several sessions finishing within 10 s fold into one ("3 sessions done"). Needs you is never held back.
+- **One per session**: a session's notifications are grouped under it in Notification Center, and a newer one stands in for older ones (needs the native addition below; the plugin ignores grouping on macOS). Done and Stopped within 10 s of the last one are held and then sent as one ("3 sessions done"). Needs you is never held back.
 - **Withdrawn when stale**: opening the session, answering, or the agent resuming removes its notification. The plugin can't do this on macOS (only Linux), so it needs a small native addition.
 - **Once more on leaving**: if a Needs you was shown in-app and is still unanswered when the person switches away from Sheepy, it's sent once as a macOS notification.
 - **Sound**: the macOS notification sound, for Needs you only by default.
@@ -66,7 +66,7 @@ A Notifications panel (from ⌘K), with one row per signal:
 | Stopped | macOS and in-app | Off | |
 | New release | In-app (the update bar) | Off | |
 
-"How" is one of: macOS and in-app, in-app only, off. The 30 s minimum work time stays fixed; it isn't a setting. Each session can also be muted from its row menu and ⌘K. macOS's own settings (Focus modes, Sheepy's entry in Notifications) apply on top. Sheepy asks for macOS permission the first time a signal is sent, not at launch.
+"How" is one of: macOS and in-app, in-app only, off. The 30 s minimum work time stays fixed; it isn't a setting. Each session can also be muted from ⌘K while it's open. macOS's own settings (Focus modes, Sheepy's entry in Notifications) apply on top. Sheepy asks for macOS permission the first time a signal is sent, not at launch.
 
 Sessions not run by the helper (a plain `claude` in a terminal) get Needs you from herdr-core's `blocked` status and nothing else.
 

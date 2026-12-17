@@ -65,3 +65,16 @@ test("counting unread sessions, and reading storage", () => {
   assert.deepEqual(parseSeen('{"a":{"at":5},"b":{"at":"x"},"c":null}'), { a: { at: 5 } });
   for (const bad of [null, "", "{", "[]", "7"]) assert.deepEqual(parseSeen(bad), {});
 });
+
+test("seen before its turns were known: the turns then are the ones seen, and a later one is unread", () => {
+  const t = (turn, state = "idle") => ({ address: "h", status: { state }, status_ms: 100, turn });
+  let seen = noticeNew({}, [t(undefined)], 1000);
+  assert.equal("turn" in seen.h, false);
+  seen = noticeNew(seen, [t(4)], 2000);
+  assert.equal(seen.h.turn, 4, "its turns as first known");
+  assert.equal(isUnread(t(4), seen), false, "nothing new yet");
+  assert.equal(isUnread(t(5), seen), true, "a turn after that is");
+  assert.equal(noticeNew(seen, [t(5)], 3000), seen, "known now: left as it is");
+  const marked = markUnread(noticeNew({}, [t(undefined)], 1000), "h");
+  assert.equal(noticeNew(marked, [t(4)], 2000), marked, "marked unread by the person: left so");
+});

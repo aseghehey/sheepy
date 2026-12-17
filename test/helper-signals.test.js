@@ -92,7 +92,7 @@ async function run(agent, scripts, commands, { gap = 300, settle = 600 } = {}) {
   const look = () => {
     try {
       const s = JSON.parse(readFileSync(join(home, "state"), "utf8"));
-      const pick = { state: s.state, turns: s.turns, asks: s.asks, background: (s.background ?? []).map((b) => b.kind), queued: s.queued, stopped: s.stopped, input_at: s.input_at, state_at: s.state_at };
+      const pick = { state: s.state, turns: s.turns, asks: s.asks, background: (s.background ?? []).map((b) => b.kind), queued: s.queued, stopped: s.stopped, input_at: s.input_at, state_at: s.state_at, reply: s.reply, failed: s.failed?.text ?? null };
       const key = JSON.stringify({ ...pick, input_at: Boolean(pick.input_at), state_at: undefined });
       if (key !== last) { last = key; states.push(pick); }
     } catch { /* not written yet, or mid-write */ }
@@ -271,4 +271,31 @@ for tool, inp, reason in json.loads(sys.argv[1]): print(ask_text(tool, inp, reas
   const long = execFileSync("python3", ["-c", py, JSON.stringify([["Bash", { command: "x".repeat(500) }, null]])], { encoding: "utf8", env: { ...process.env, PYTHONDONTWRITEBYTECODE: "1" } }).trim();
   assert.equal([...long].length, 200, "cut to a notification's length");
   assert.ok(long.endsWith("…"));
+});
+
+test("Claude Code: the first line of its last answer (not a sub-agent's), and a failed turn, until the next message", async () => {
+  const sub = { type: "assistant", parent_tool_use_id: "u9", message: { content: [{ type: "text", text: "sub-agent words" }] } };
+  const { states } = await run("claude", [
+    [state("running"), said("Looking."), sub, said("## Done\n\nAll 12 tests pass.\nMore below."), 80, result(), state("idle")],
+    [state("running"), 80, result({ subtype: "error_during_execution", is_error: true, result: "API error: overloaded" }), state("idle")],
+    [state("running"), said("Fine now."), 80, result(), state("idle")],
+  ], [send(), send("again"), send("third")], { gap: 600 });
+  const firstIdle = states.find((s) => s.state === "idle" && s.turns === 1);
+  assert.equal(firstIdle.reply, "Done", "its first line, without the heading's marks");
+  assert.ok(states.some((s) => s.failed === "API error: overloaded"));
+  const end = states.at(-1);
+  assert.equal(end.failed, null, "a new message clears it");
+  assert.equal(end.reply, "Fine now.");
+});
+
+test("Codex: the first line of its last answer, and a failed turn", async () => {
+  const { states } = await run("codex", [[
+    note("turn/started", { threadId: "main", turn: { id: "T1" } }),
+    note("item/completed", { threadId: "sub-1", item: { type: "agentMessage", id: "x", text: "a sub-agent's" } }),
+    note("item/completed", { threadId: "main", item: { type: "agentMessage", id: "a", text: "\nShipped the fix.\nDetails…" } }), 80,
+    note("turn/completed", { threadId: "main", turn: { id: "T1", status: "failed", error: { message: "context window exceeded" } } }),
+  ]], [send()]);
+  const end = states.at(-1);
+  assert.equal(end.reply, "Shipped the fix.");
+  assert.equal(end.failed, "context window exceeded");
 });

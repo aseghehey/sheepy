@@ -51,7 +51,9 @@ export function withHelperStates(terminals, states) {
         // messages queued, when the person last sent or answered, and whether
         // they stopped this work.
         stateAt: s?.state_at ?? null, asks: Array.isArray(s?.asks) ? s.asks : [], background: Array.isArray(s?.background) ? s.background : [],
-        queued: s?.queued ?? 0, inputAt: s?.input_at ?? null, stopped: Boolean(s?.stopped) },
+        queued: s?.queued ?? 0, inputAt: s?.input_at || null, stopped: Boolean(s?.stopped),
+        reply: typeof s?.reply === "string" ? s.reply : null,
+        failed: s?.failed && Number.isFinite(s.failed.at) ? { at: s.failed.at, text: String(s.failed.text ?? "") } : null },
     };
   });
 }
