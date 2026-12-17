@@ -27,6 +27,10 @@ pnpm-debug.log*
 
 # Test output
 coverage/
+# Python's compiled files: the tests load the helper as a module, which
+# writes these beside it (src-tauri/src/__pycache__/)
+__pycache__/
+*.pyc
 
 # Editors and the OS
 .vscode/*
