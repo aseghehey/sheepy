@@ -19,4 +19,6 @@ export const ReloadIcon = ({ size = 14 }: P) => svg(size, <><path d="M20 12a8 8 
 export const FileIcon = ({ size = 14 }: P) => svg(size, <><path d="M14 3.5H7.5A2 2 0 0 0 5.5 5.5v13a2 2 0 0 0 2 2h9a2 2 0 0 0 2-2V8z" /><path d="M14 3.5V8h4.5M9 12.5h6M9 16h6" /></>, 1.7);
 export const CommentIcon = ({ size = 14 }: P) => svg(size, <path d="M5.5 18.5 4 21l3.4-1.3A8.5 8.5 0 1 0 3.5 12a8.4 8.4 0 0 0 2 5.5z" />, 1.8);
 export const CheckIcon = ({ size = 14 }: P) => svg(size, <path d="m5 12.5 4.5 4.5L19 7.5" />, 2.1);
+export const BellIcon = ({ size = 14 }: P) => svg(size, <><path d="M6 16.5V11a6 6 0 0 1 12 0v5.5l1.5 2h-15z" /><path d="M10 20.5a2.2 2.2 0 0 0 4 0" /></>, 1.8);
+export const BellOffIcon = ({ size = 14 }: P) => svg(size, <><path d="M8.2 6.3A6 6 0 0 1 18 11v4M6 11v5.5l-1.5 2H17" /><path d="M10 20.5a2.2 2.2 0 0 0 4 0M4 4l16 16" /></>, 1.8);
 export const TerminalIcon = ({ size = 14 }: P) => svg(size, <><rect x="3" y="4.5" width="18" height="15" rx="2.5" /><path d="m7.5 9.5 3 2.5-3 2.5M13 15h3.5" /></>, 2);

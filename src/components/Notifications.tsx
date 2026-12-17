@@ -4,6 +4,7 @@ import { getCurrentWindow, UserAttentionType } from "@tauri-apps/api/window";
 import { decide, prime, parseSettings, waitingCount, muteKey, releaseNote, asksOf, STARTUP, WAITS, DEFAULTS } from "../lib/notify.js";
 import { sessionTitle } from "../lib/sessions.js";
 import { useReturnFocus } from "./focus";
+import { BellIcon, BellOffIcon, CloseIcon } from "./icons";
 
 type Note = { kind: string; to: string; address: string | null; title: string; body: string; sound: boolean; id: string };
 type Settings = ReturnType<typeof parseSettings>;
@@ -121,15 +122,25 @@ export function NotifyNotices({ notices, onOpen, onDismiss }: { notices: Note[];
   );
 }
 
+const HOWS: [string, string][] = [["both", "Mac and Sheepy"], ["app", "Sheepy only"], ["off", "Off"]];
 const ROWS: { kind: keyof typeof DEFAULTS; name: string; help: string; hows: [string, string][] }[] = [
-  { kind: "needs", name: "Needs you", help: "An agent asks something, or waits on your OK", hows: [["both", "On the Mac and in Sheepy"], ["app", "In Sheepy only"], ["off", "Off"]] },
-  { kind: "done", name: "Done", help: "An agent finished work that took 30 seconds or more", hows: [["both", "On the Mac and in Sheepy"], ["app", "In Sheepy only"], ["off", "Off"]] },
-  { kind: "stopped", name: "Stopped", help: "An agent's turn failed", hows: [["both", "On the Mac and in Sheepy"], ["app", "In Sheepy only"], ["off", "Off"]] },
-  { kind: "release", name: "New release", help: "A new Sheepy is ready to install", hows: [["both", "On the Mac and in Sheepy"], ["app", "In Sheepy only (the update bar)"]] },
+  { kind: "needs", name: "Needs you", help: "A question, or an OK it waits on", hows: HOWS },
+  { kind: "done", name: "Done", help: "Work of 30 s or more, finished", hows: HOWS },
+  { kind: "stopped", name: "Stopped", help: "A turn failed", hows: HOWS },
+  { kind: "release", name: "New release", help: "A new Sheepy is ready", hows: HOWS.slice(0, 2) },
 ];
-const WAIT_LABEL: Record<number, string> = { 0: "Right away", 30000: "After 30 seconds", 60000: "After 1 minute", 300000: "After 5 minutes" };
+const WAIT_LABEL: Record<number, string> = { 0: "At once", 30000: "30 s", 60000: "1 min", 300000: "5 min" };
 
-/** ⌘K → Notifications…: how each signal reaches you, its sound, and the sessions muted. */
+/** Buttons for one choice of a few, as the view menu has. */
+function Seg({ label, value, options, onChange }: { label: string; value: any; options: [any, string][]; onChange: (v: any) => void }) {
+  return (
+    <div className="seg small" role="group" aria-label={label}>
+      {options.map(([v, l]) => <button key={String(v)} className={v === value ? "on" : ""} aria-pressed={v === value} onClick={() => onChange(v)}>{l}</button>)}
+    </div>
+  );
+}
+
+/** ⌘K → Notifications…: where each signal reaches you, its sound, and the sessions muted. */
 export function NotificationSettings({ settings, onChange, muted, onUnmute, terms, onClose }: {
   settings: Settings; onChange: (s: Settings) => void; muted: string[]; onUnmute: (key: string) => void; terms: any[]; onClose: () => void;
 }) {
@@ -139,42 +150,55 @@ export function NotificationSettings({ settings, onChange, muted, onUnmute, term
   return (
     <div className="palette-backdrop" onMouseDown={(e) => { if (e.target === e.currentTarget) onClose(); }}
       onKeyDown={(e) => { if (e.key === "Escape") { e.preventDefault(); onClose(); } }}>
-      <div className="palette agent-settings notify-settings" role="dialog" aria-modal="true" aria-label="Notifications">
+      <div className="palette notify-settings" role="dialog" aria-modal="true" aria-label="Notifications">
         <div className="palette-title">Notifications</div>
-        <div className="settings-list">
+        <div className="notify-list">
           {ROWS.map((r) => {
             const s = (settings as any)[r.kind];
+            const mac = s.how === "both";
             return (
-              <div key={r.kind} className="settings-row notify-row">
-                <span className="settings-name">{r.name}<span className="settings-help">{r.help}</span></span>
-                <span className="notify-controls">
-                  <span className="select"><select aria-label={`${r.name}: how`} value={s.how} onChange={(e) => set(r.kind, { how: e.target.value })}>
-                    {r.hows.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
-                  </select></span>
-                  {r.kind === "done" && (
-                    <span className="select"><select aria-label="Done: wait after done" value={s.wait} disabled={s.how === "off"} onChange={(e) => set("done", { wait: Number(e.target.value) })}>
-                      {WAITS.map((w) => <option key={w} value={w}>{WAIT_LABEL[w]}</option>)}
-                    </select></span>
-                  )}
-                  <label className="notify-sound"><input type="checkbox" aria-label={`${r.name}: sound`} checked={s.sound} disabled={s.how !== "both"}
-                    onChange={(e) => set(r.kind, { sound: e.target.checked })} /> Sound</label>
-                </span>
+              <div key={r.kind} className={`notify-row ${s.how === "off" ? "off" : ""}`}>
+                <div className="notify-what">
+                  <span className="notify-name">{r.name}</span>
+                  <span className="notify-help">{r.help}</span>
+                </div>
+                <div className="notify-how">
+                  <Seg label={`${r.name}: where`} value={s.how} options={r.hows} onChange={(how) => set(r.kind, { how })} />
+                  <button className={`notify-bell ${s.sound && mac ? "on" : ""}`} aria-label={`${r.name}: sound`} aria-pressed={s.sound && mac} disabled={!mac}
+                    title={mac ? (s.sound ? "Sound on" : "Sound off") : "Sounds play with Mac notifications"}
+                    onClick={() => set(r.kind, { sound: !s.sound })}>
+                    {s.sound && mac ? <BellIcon /> : <BellOffIcon />}
+                  </button>
+                </div>
+                {r.kind === "done" && s.how !== "off" && (
+                  <div className="notify-wait">
+                    <span>Wait after done</span>
+                    <Seg label="Done: wait after done" value={s.wait} options={WAITS.map((w) => [w, WAIT_LABEL[w]])} onChange={(wait) => set("done", { wait })} />
+                  </div>
+                )}
               </div>
             );
           })}
           {muted.length > 0 && (
-            <div className="settings-row notify-row">
-              <span className="settings-name">Muted sessions<span className="settings-help">Mute or unmute one from ⌘K while it's open</span></span>
-              <span className="notify-muted">
+            <div className="notify-row">
+              <div className="notify-what">
+                <span className="notify-name">Muted</span>
+                <span className="notify-help">Mute the open one from ⌘K</span>
+              </div>
+              <div className="notify-muted">
                 {muted.map((k) => (
-                  <span key={k} className="notify-mute">{names[k] ?? "A closed session"} <button className="link" onClick={() => onUnmute(k)}>Unmute</button></span>
+                  <span key={k} className="notify-chip">{names[k] ?? "A closed session"}
+                    <button aria-label={`Unmute ${names[k] ?? "a closed session"}`} title="Unmute" onClick={() => onUnmute(k)}><CloseIcon size={10} /></button>
+                  </span>
                 ))}
-              </span>
+              </div>
             </div>
           )}
         </div>
-        <div className="palette-foot">Nothing is sent for the session you're looking at. Sounds play with Mac notifications. macOS's own settings for Sheepy (and Focus) still apply.</div>
-        <div className="form-actions"><button className="primary" autoFocus onClick={onClose}>Done</button></div>
+        <div className="notify-foot">
+          <span>Nothing is sent for the session you're looking at.</span>
+          <span className="form-actions"><button className="primary" autoFocus onClick={onClose}>Done</button></span>
+        </div>
       </div>
     </div>
   );

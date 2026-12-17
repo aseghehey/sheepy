@@ -87,9 +87,19 @@ describe("notifications", () => {
     fireEvent.click(await side().findByText("Router work"));
     act(() => { window.dispatchEvent(new CustomEvent("sheepy:notifications")); });
     const dialog = await screen.findByRole("dialog", { name: "Notifications" });
-    fireEvent.change(within(dialog).getByLabelText("Done: how"), { target: { value: "off" } });
+    // Wait after done: a choice while Done is on.
+    fireEvent.click(within(within(dialog).getByRole("group", { name: "Done: wait after done" })).getByText("1 min"));
+    expect(JSON.parse(localStorage.getItem("notify.settings")!).done.wait).toBe(60000);
+    // Sound: the bell; off for Done by default, on when pressed.
+    const bell = within(dialog).getByRole("button", { name: "Done: sound" });
+    expect(bell.getAttribute("aria-pressed")).toBe("false");
+    fireEvent.click(bell);
+    expect(JSON.parse(localStorage.getItem("notify.settings")!).done.sound).toBe(true);
+    fireEvent.click(within(within(dialog).getByRole("group", { name: "Done: where" })).getByText("Off"));
     expect(JSON.parse(localStorage.getItem("notify.settings")!).done.how).toBe("off");
-    expect((within(dialog).getByLabelText("Done: sound") as HTMLInputElement).disabled).toBe(true); // sound only with the Mac
+    expect((within(dialog).getByRole("button", { name: "Done: sound" }) as HTMLButtonElement).disabled).toBe(true); // sound only with the Mac
+    expect(within(dialog).queryByRole("group", { name: "Done: wait after done" })).toBeNull();
+    expect(within(dialog).getByRole("group", { name: "New release: where" }).textContent).not.toContain("Off");
     fireEvent.click(within(dialog).getByRole("button", { name: "Done" }));
     // Router work open: mute it from ⌘K.
     act(() => { window.dispatchEvent(new CustomEvent("sheepy:toggle-mute")); });
@@ -100,7 +110,7 @@ describe("notifications", () => {
     act(() => { window.dispatchEvent(new CustomEvent("sheepy:notifications")); });
     const again = await screen.findByRole("dialog", { name: "Notifications" });
     expect(within(again).getByText(/Router work/)).toBeTruthy();
-    fireEvent.click(within(again).getByText("Unmute"));
+    fireEvent.click(within(again).getByRole("button", { name: "Unmute Router work" }));
     expect(JSON.parse(localStorage.getItem("notify.muted")!)).toEqual([]);
   }, 15000);
 });
