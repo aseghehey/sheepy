@@ -4,7 +4,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { render, screen, fireEvent, waitFor, within, act } from "@testing-library/react";
 import App from "../src/App";
-import { handlers } from "./tauri";
+import { handlers, callsOf, emit } from "./tauri";
 import { HELPER_VERSION } from "../src/lib/helper.js";
 
 const term = (n: number, title: string) => ({ address: `t${n}`, state: "live", agent: null, title: "", status: null,
@@ -52,6 +52,35 @@ describe("notifications", () => {
     await waitFor(() => expect(document.querySelector(".chat-head")?.textContent).toContain("Fix checkout"));
     expect(log().window.map(([n]: any[]) => n)).toEqual(expect.arrayContaining(["setFocus", "unminimize", "show"]));
   }, 15000);
+
+  it("from the app: Sheepy's own notifications, taken back once stale, and a click opens the session", async () => {
+    stubFocus();
+    serve([base(1), base(2)]);
+    handlers.notify_send = () => true;
+    render(<App />);
+    await side().findByText("Fix checkout");
+    await new Promise((r) => setTimeout(r, 2600));
+    states = [base(1, { state: "waiting", asks: [{ id: "r1", text: "Tea or coffee?" }] }), base(2, { state: "waiting", asks: [{ id: "q2", text: "Ship it?" }] })];
+    await waitFor(() => expect(callsOf("notify_send")).toHaveLength(2), SLOW);
+    expect(callsOf("notify_send")[0].note).toEqual({ id: "r1", title: "Fix checkout needs you", body: "Tea or coffee?", sound: true, address: "t1" });
+    expect(log().sent).toEqual([]); // not the plugin as well
+    expect(log().window).toContainEqual(["requestUserAttention", 2]);
+    // Router work's question answered elsewhere: its notification goes.
+    states = [base(1, { state: "waiting", asks: [{ id: "r1", text: "Tea or coffee?" }] }), base(2)];
+    await waitFor(() => expect(callsOf("notify_withdraw")).toContainEqual({ sent: [{ address: "t2", id: "q2" }], session: null }), SLOW);
+    // A click: Rust brings Sheepy up and says which session; it opens, and what's left about it goes.
+    focus(true);
+    act(() => { emit("sheepy:notification-open", "t1"); });
+    await waitFor(() => expect(document.querySelector(".chat-head")?.textContent).toContain("Fix checkout"));
+    await waitFor(() => expect(callsOf("notify_withdraw")).toContainEqual({ sent: [], session: "t1" }), SLOW);
+    // Taken back once: nothing left to take.
+    const n = callsOf("notify_withdraw").length;
+    await new Promise((r) => setTimeout(r, 2600));
+    expect(callsOf("notify_withdraw")).toHaveLength(n);
+    // Clicks about several sessions, or one that's gone, open nothing.
+    act(() => { emit("sheepy:notification-open", null); emit("sheepy:notification-open", "t9"); });
+    expect(document.querySelector(".chat-head")?.textContent).toContain("Fix checkout");
+  }, 20000);
 
   it("done, in front on another session: a notice in Sheepy, not the Mac; Open goes there", async () => {
     stubFocus();

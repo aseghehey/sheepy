@@ -6,6 +6,7 @@ mod comments;
 mod files;
 mod hc;
 mod logs;
+mod notify;
 mod pty;
 mod settings;
 mod setup;
@@ -2050,6 +2051,7 @@ pub fn run() {
         .manage(pty::Ptys::default())
         .manage(store::Store::open_default())
         .setup(|app| {
+            notify::init(app.handle());
             watch_terminals(app.handle().clone());
             refresh_terminals(app.handle().clone());
             #[cfg(debug_assertions)]
@@ -2091,6 +2093,9 @@ pub fn run() {
             store::store_forks,
             store::store_fork,
             store::store_timings,
+            notify::notify_native,
+            notify::notify_send,
+            notify::notify_withdraw,
             herdr_holder,
             pty::terminal_open,
             pty::terminal_input,

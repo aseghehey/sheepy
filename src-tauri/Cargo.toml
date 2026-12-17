@@ -31,6 +31,13 @@ tokio = { version = "1", features = ["process", "io-util", "time", "macros", "rt
 portable-pty = "0.8"
 rusqlite = { version = "0.44.0", features = ["bundled"] }
 
+# Notifications through macOS's own notification center (src/notify.rs).
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+block2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString", "NSArray", "NSBundle", "NSError", "NSSet", "NSObject"] }
+objc2-user-notifications = { version = "0.3", default-features = false, features = ["std", "bitflags", "block2", "UNUserNotificationCenter", "UNNotification", "UNNotificationRequest", "UNNotificationContent", "UNNotificationSound", "UNNotificationResponse", "UNNotificationTrigger", "UNNotificationSettings", "UNError"] }
+
 
 # Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration
 [profile.release]

@@ -44,13 +44,13 @@ Codex's own terminal app makes the same call: it notifies on a finished turn onl
 ## Delivery
 
 Each signal goes to one place, picked by where the person is:
-- **Sheepy in the background**: a macOS notification (Notification Center, the same plugin the machine-health alerts already use). Clicking it opens the session.
+- **Sheepy in the background**: a macOS notification, sent through macOS's own notification center (UNUserNotificationCenter, `src-tauri/src/notify.rs`), as are the machine-health alerts. Clicking it opens the session. The notification plugin's older API never registers the app with Notification Center, so its banners don't show; it is kept only for `tauri dev`, which doesn't run from an app bundle.
 - **Sheepy in front, another session**: a small in-app notice at the edge of the window, which also opens the session. No macOS banner, so it never shows twice.
 - **Sheepy in front, this session**: nothing; the person is looking at it.
 
 Also:
-- **One per session**: a session's notifications are grouped under it in Notification Center, and a newer one stands in for older ones (needs the native addition below; the plugin ignores grouping on macOS). Done and Stopped within 10 s of the last one are held and then sent as one ("3 sessions done"). Needs you is never held back.
-- **Withdrawn when stale**: opening the session, answering, or the agent resuming removes its notification. The plugin can't do this on macOS (only Linux), so it needs a small native addition.
+- **One per session**: a session's notifications are grouped under it in Notification Center, and a newer one stands in for older ones (by thread, one per session). Done and Stopped within 10 s of the last one are held and then sent as one ("3 sessions done"). Needs you is never held back.
+- **Withdrawn when stale**: opening the session, answering, or the agent resuming removes its notification. Questions answered and sessions opened are taken back from Notification Center.
 - **Once more on leaving**: if a Needs you was shown in-app and is still unanswered when the person switches away from Sheepy, it's sent once as a macOS notification.
 - **Sound**: the macOS notification sound, for Needs you only by default.
 - **Dock**: the badge counts the sessions that need you (unread replies don't count; the sidebar shows those). The icon bounces once for Needs you while Sheepy is in the background.

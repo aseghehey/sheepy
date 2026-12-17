@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { sendNotification, isPermissionGranted, requestPermission, onAction } from "@tauri-apps/plugin-notification";
 import { getCurrentWindow, UserAttentionType } from "@tauri-apps/api/window";
+import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { info as logInfo, warn as logWarn } from "@tauri-apps/plugin-log";
 import { decide, prime, parseSettings, waitingCount, muteKey, releaseNote, asksOf, STARTUP, WAITS, DEFAULTS } from "../lib/notify.js";
 import { sessionTitle } from "../lib/sessions.js";
@@ -16,7 +18,11 @@ const TICK = 5000;
 
 const focused = () => (typeof document.hasFocus === "function" ? document.hasFocus() : true);
 
-async function toMac(n: Note) {
+// Sheepy sends its own (src-tauri/src/notify.rs) when it runs from its app;
+// otherwise (tauri dev) the plugin does. Machines' health alerts come this way too.
+export async function toMac(n: Note) {
+  const note = { id: n.id, title: n.title, body: n.body, sound: n.sound, address: n.address };
+  if (await invoke<boolean>("notify_send", { note }).catch(() => false)) return;
   if (!(await isPermissionGranted()) && (await requestPermission()) !== "granted") {
     logWarn(`notify: ${n.kind} for ${n.address ?? "several"} not sent: notifications aren't allowed`).catch(() => {});
     return;
@@ -53,6 +59,9 @@ export function useNotify({ terms, open, unread, onOpen, release }: {
     return () => { window.removeEventListener("focus", again); window.removeEventListener("blur", again); };
   }, []);
 
+  // What went to the Mac, so it can be taken back once stale: a question
+  // answered, or a session the person has opened.
+  const sent = useRef<{ address: string; id: string; kind: string }[]>([]);
   const live = useRef({ unread, onOpen, terms });
   live.current = { unread, onOpen, terms };
   useEffect(() => {
@@ -64,11 +73,19 @@ export function useNotify({ terms, open, unread, onOpen, release }: {
     for (const n of r.out as Note[]) {
       told(n);
       if (n.to === "mac") {
+        if (n.address) sent.current.push({ address: n.address, id: n.id, kind: n.kind });
         toMac(n).catch((e) => logWarn(`notify: ${n.kind} for ${n.address ?? "several"} failed: ${e}`).catch(() => {}));
         if (n.kind === "needs") getCurrentWindow().requestUserAttention(UserAttentionType.Informational).catch(() => {});
       } else {
         setNotices((x) => [...x.filter((y) => !(y.address === n.address && y.kind === n.kind)), n].slice(-3));
       }
+    }
+    // On the Mac: taken back the same way.
+    const stale = sent.current.filter((x) => x.kind === "needs" && !(front && x.address === open) && !terms.some((t) => t.address === x.address && asksOf(t).some((q: any) => q.id === x.id)));
+    const seen = front && open && sent.current.some((x) => x.address === open) ? open : null;
+    if (stale.length || seen) {
+      sent.current = sent.current.filter((x) => !stale.includes(x) && x.address !== seen);
+      invoke("notify_withdraw", { sent: stale.map(({ address, id }) => ({ address, id })), session: seen }).catch(() => {});
     }
     // In the window: gone once the session is opened, or its question answered.
     setNotices((x) => {
@@ -86,7 +103,16 @@ export function useNotify({ terms, open, unread, onOpen, release }: {
   const waiting = waitingCount(terms, muted);
   useEffect(() => { getCurrentWindow().setBadgeCount(waiting > 0 ? waiting : undefined).catch(() => {}); }, [waiting]);
 
-  // A click on a notification: Sheepy in front, at that session.
+  // A click on one of Sheepy's own (Rust has brought the window up): that session.
+  useEffect(() => {
+    const off = listen<string | null>("sheepy:notification-open", (e) => {
+      const a = e.payload;
+      if (typeof a === "string" && live.current.terms.some((t) => t.address === a)) live.current.onOpen(a);
+    });
+    return () => { off.then((f) => f()).catch(() => {}); };
+  }, []);
+
+  // A click on the plugin's: Sheepy in front, at that session.
   useEffect(() => {
     const off = onAction((e: any) => {
       const w = getCurrentWindow();
