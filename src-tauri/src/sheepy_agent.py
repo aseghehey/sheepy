@@ -33,7 +33,7 @@ import glob, json, os, select, stat, subprocess, sys, tempfile, threading, time
 POLL = 0.15
 # This helper's version, in its state: Sheepy restarts an idle session's
 # helper on its own when it's older (src/lib/helper.js HELPER_VERSION).
-VERSION = 7
+VERSION = 8
 # When this helper started: how long its agent took to take messages is
 # kept in its state (ready_ms), for Sheepy's timings.
 STARTED = time.time()
@@ -335,6 +335,9 @@ def run_claude(h, cwd, program, resume, model, effort, name=None, fork=False, fo
                          universal_newlines=True, bufsize=1, env=env)
     out_lock = threading.Lock()
     asks = {}
+    # Questions already settled, by an answer or by Claude Code itself: an
+    # answer to one (sent as it went, or twice) is nothing to say.
+    settled = set()
     seq = [0]
     says_state = [False]  # it sends session_state_changed (older ones don't)
 
@@ -487,6 +490,7 @@ def run_claude(h, cwd, program, resume, model, effort, name=None, fork=False, fo
                     send({"type": "control_response", "response": {"subtype": "error", "request_id": m["request_id"], "error": "not supported by Sheepy"}})
             elif t == "control_cancel_request":
                 rid = m.get("request_id")
+                settled.add(rid)  # before it goes, so an answer meanwhile sees one or the other
                 if asks.pop(rid, None) is not None:
                     h.emit("asked", id=rid, cancelled=True)
                     asking()
@@ -542,8 +546,10 @@ def run_claude(h, cwd, program, resume, model, effort, name=None, fork=False, fo
                 rid = cmd.get("id")
                 r = asks.pop(rid, None)
                 if r is None:
-                    h.emit("error", text="that question was already answered")
+                    if rid not in settled:
+                        h.emit("error", text="that question is no longer open")
                     continue
+                settled.add(rid)
                 if cmd.get("behavior") == "allow":
                     resp = {"behavior": "allow", "updatedInput": cmd.get("updatedInput") or r.get("input") or {}}
                     if cmd.get("updatedPermissions"):
@@ -664,6 +670,7 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
     seq = [0]
     pending = {}  # our request id -> what it was
     asks = {}     # Codex's request id -> method
+    settled = set()  # its questions already settled: an answer to one is nothing to say
     thread = [None]
     turn = [None]  # the turn in progress
     queue = []     # messages sent while a turn runs: the next turn's
@@ -825,6 +832,7 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
             elif method == "serverRequest/resolved":
                 # A question settled without an answer from here (withdrawn, or the turn ended).
                 rid = par.get("requestId")
+                settled.add(rid)  # before it goes, so an answer meanwhile sees one or the other
                 if rid in asks:
                     asks.pop(rid, None)
                     texts.pop(rid, None)
@@ -887,8 +895,10 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
                 rid = cmd.get("id")
                 method = asks.pop(rid, None)
                 if method is None:
-                    h.emit("error", text="that question was already answered")
+                    if rid not in settled:
+                        h.emit("error", text="that question is no longer open")
                     continue
+                settled.add(rid)
                 if cmd.get("result") is not None:
                     result = cmd["result"]
                 elif method in ("execCommandApproval", "applyPatchApproval"):
