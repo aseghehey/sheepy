@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { sendNotification, isPermissionGranted, requestPermission, onAction } from "@tauri-apps/plugin-notification";
 import { getCurrentWindow, UserAttentionType } from "@tauri-apps/api/window";
+import { info as logInfo, warn as logWarn } from "@tauri-apps/plugin-log";
 import { decide, prime, parseSettings, waitingCount, muteKey, releaseNote, asksOf, STARTUP, WAITS, DEFAULTS } from "../lib/notify.js";
 import { sessionTitle } from "../lib/sessions.js";
 import { useReturnFocus } from "./focus";
@@ -16,9 +17,15 @@ const TICK = 5000;
 const focused = () => (typeof document.hasFocus === "function" ? document.hasFocus() : true);
 
 async function toMac(n: Note) {
-  if (!(await isPermissionGranted()) && (await requestPermission()) !== "granted") return;
+  if (!(await isPermissionGranted()) && (await requestPermission()) !== "granted") {
+    logWarn(`notify: ${n.kind} for ${n.address ?? "several"} not sent: notifications aren't allowed`).catch(() => {});
+    return;
+  }
   sendNotification({ title: n.title, body: n.body, ...(n.sound ? { sound: SOUND } : {}), extra: { address: n.address } });
 }
+
+// Each notification in Sheepy's log (what, for which session, where), so a missing one can be traced.
+const told = (n: Note) => logInfo(`notify: ${n.kind} for ${n.address ?? "several"} to ${n.to === "mac" ? "the Mac" : "Sheepy"}`).catch(() => {});
 
 /**
  * Notifications (docs/design/notifications.md; the rules are lib/notify.js):
@@ -55,8 +62,9 @@ export function useNotify({ terms, open, unread, onOpen, release }: {
     const r = decide(memo.current, terms, { now, focused: front, open, settings, muted, unread: (t: any) => live.current.unread(t) });
     memo.current = r.memo;
     for (const n of r.out as Note[]) {
+      told(n);
       if (n.to === "mac") {
-        toMac(n).catch(() => {});
+        toMac(n).catch((e) => logWarn(`notify: ${n.kind} for ${n.address ?? "several"} failed: ${e}`).catch(() => {}));
         if (n.kind === "needs") getCurrentWindow().requestUserAttention(UserAttentionType.Informational).catch(() => {});
       } else {
         setNotices((x) => [...x.filter((y) => !(y.address === n.address && y.kind === n.kind)), n].slice(-3));
