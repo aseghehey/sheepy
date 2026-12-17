@@ -42,9 +42,11 @@ class NoResize { observe() {} unobserve() {} disconnect() {} }
 (globalThis as any).ResizeObserver ??= NoResize;
 (globalThis as any).matchMedia ??= () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
 
-afterEach(() => {
+afterEach(async () => {
   cleanup();
   reset();
+  // Where files were found is kept a while; each test looks afresh.
+  (await import("../src/components/Markdown")).forgetFiles?.();
   (globalThis as any).__scrolledTo = [];
   localStorage.clear();
 });

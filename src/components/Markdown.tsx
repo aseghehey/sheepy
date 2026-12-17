@@ -1,10 +1,12 @@
-import { createContext, memo, useContext, useRef, useState, type ReactNode } from "react";
+import { createContext, memo, useContext, useEffect, useRef, useState, type ReactNode } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import rehypeHighlight from "rehype-highlight";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { linkPaths, linkTarget, resolvePath } from "../lib/artifacts.js";
 import { searchOrder } from "../lib/workplaces.js";
+import { locator } from "../lib/located.js";
+import { core } from "../lib/core";
 
 /**
  * A file to show in the viewer beside the conversation (null machine: this
@@ -78,35 +80,74 @@ function remarkFileLinks() {
   return (tree: any) => { linkPaths(tree); };
 }
 
+// Where the files messages link to are, looked up together (lib/located.js).
+const files = locator((machine: string | null, base: string, places: string[], paths: string[]) => core.locateFiles(machine, base, places, paths));
+/** Forgets where files were found (tests start afresh). */
+export const forgetFiles = () => files.forget();
+
 // A link in a message: web links open in the browser, files (paths in an
 // agent's message, links to them) in the viewer, where the conversation's
 // place is known. In the person's own message (`typed`), only web links.
+// A file link is looked up first: one that isn't on the session's machine
+// is drawn as text, and one found elsewhere (in a folder the agent worked
+// in) opens from there.
 function linkFor(typed: boolean) {
   return function Link({ href, children, className, ...rest }: any) {
     const place = useContext(FilePlace);
     const open = useContext(OpenFile);
-    const files = !typed && place && open ? { ...place, open } : null;
+    const here = !typed && place && open ? { ...place, open } : null;
     const path = (rest as Record<string, unknown>)["data-path"] as string | undefined;
-    const click = () => {
-      // A path found in the text: as written, from the session's folder (a
-      // relative one with no folder to start from goes as it is, and the
-      // viewer says why it can't be read).
-      const from = files?.address ?? null;
-      if (path && files) {
-        const written = /^[/~]/.test(path) ? null : path;
-        const places = written ? searchOrder(files.places?.() ?? [], files.folder) : null;
-        return files.open({ machine: files.machine, path: resolvePath(path, files.folder) ?? path, from, written, places });
+    // What's looked up: a path in the text as written (relative ones from
+    // the session's folder, else the folders the agent worked in), or the
+    // file a Markdown link goes to.
+    const to = path ? null : linkTarget(href, here?.folder ?? null);
+    const asked = here ? (path ?? (to?.kind === "file" ? to.path : null)) : null;
+    const written = path && !/^[/~]/.test(path) ? path : null;
+    const lookIn = () => (here ? searchOrder(here.places?.() ?? [], here.folder) : []);
+    const [where, setWhere] = useState<Where | null>(() => (asked && here ? files.known(here.machine, here.folder, lookIn(), asked) : null));
+    const machine = here?.machine ?? null;
+    const folder = here?.folder ?? "";
+    // Clicked before it was looked up: it says it's looking.
+    const [looking, setLooking] = useState(false);
+    useEffect(() => {
+      if (!asked || !here) return;
+      let alive = true;
+      files.locate(machine, folder, lookIn(), asked).then((w: Where) => { if (alive) setWhere(w); });
+      return () => { alive = false; };
+    }, [asked, machine, folder]);
+    if (asked && where?.missing) {
+      return <span className="file-missing" title={`Sheepy didn't find ${asked} ${machine ? `on ${machine}` : "on this computer"}`}>{children}</span>;
+    }
+    const click = async () => {
+      const from = here?.address ?? null;
+      if (asked && here) {
+        let w: Where = where as Where;
+        if (!w) {
+          setLooking(true);
+          w = await files.locate(machine, folder, lookIn(), asked);
+          setLooking(false);
+        }
+        if (w.missing) return setWhere(w);
+        if (w.at) return here.open({ machine, path: w.at, anchor: to?.kind === "file" ? to.anchor : null, from });
       }
-      const to = linkTarget(href, files?.folder ?? null);
-      if (to.kind === "web") openUrl(to.url);
-      else if (to.kind === "file" && files) files.open({ machine: files.machine, path: to.path, anchor: to.anchor, from });
+      // Not looked up (the machine didn't answer), or found in several
+      // places: as written, from the session's folder; the viewer looks
+      // in the agent's folders and says what it found.
+      if (path && here) {
+        const places = written ? lookIn() : null;
+        return here.open({ machine, path: resolvePath(path, folder) ?? path, from, written, places });
+      }
+      if (to?.kind === "web") openUrl(to.url);
+      else if (to?.kind === "file" && here) here.open({ machine, path: to.path, anchor: to.anchor, from });
     };
     return (
-      <a href={href} className={className} title={path ? `Open ${path} beside the conversation` : undefined}
+      <a href={href} className={looking ? `${className ?? ""} looking`.trim() : className} aria-busy={looking || undefined}
+        title={looking ? "Looking for it…" : path ? `Open ${path} beside the conversation` : undefined}
         onClick={(e) => { e.preventDefault(); click(); }}>{children}</a>
     );
   };
 }
+type Where = { at?: string; choices?: string[]; missing?: boolean; unknown?: boolean };
 const Pre = ({ children }: { children?: ReactNode }) => <CodeBlock>{children}</CodeBlock>;
 const PARTS = { pre: Pre, a: linkFor(false) };
 const PARTS_TYPED = { pre: Pre, a: linkFor(true) };

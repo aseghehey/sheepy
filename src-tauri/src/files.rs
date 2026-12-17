@@ -353,6 +353,115 @@ pub async fn find_written(
     Ok(found)
 }
 
+/// Where each of the paths after the folders is, for the links in an
+/// agent's message: $1 is the session's folder, $2 how many folders follow
+/// (where the agent worked, the most recent first). A full path is there
+/// when it's a file; a relative one when it's a file in the session's
+/// folder, else it's looked for in the folders as FIND_WRITTEN does, one
+/// look through each folder for all of them. Prints "path<TAB>file" for
+/// each file found.
+const WHERE: &str = r#"x() { case $1 in "~") printf '%s' "$HOME" ;; "~/"*) printf '%s' "$HOME/${1#"~/"}" ;; *) printf '%s' "$1" ;; esac; }
+base=$(x "$1"); n=$2; shift 2
+places=''
+while [ "$n" -gt 0 ]; do places="$places$1
+"; shift; n=$((n - 1)); done
+want=''
+for p in "$@"; do
+  case $p in
+    /*|"~"|"~/"*) f=$(x "$p"); [ -f "$f" ] && printf '%s\t%s\n' "$p" "$f" ;;
+    *) if [ -n "$base" ] && [ -f "$base/$p" ]; then printf '%s\t%s\n' "$p" "$base/$p"; else want="$want$p
+"; fi ;;
+  esac
+done
+[ -n "$want" ] && [ -n "$places" ] || exit 0
+seen='
+'
+printf '%s' "$places" | while IFS= read -r r; do
+  r=$(x "$r")
+  [ -d "$r" ] || continue
+  top=$(git -C "$r" rev-parse --show-toplevel 2>/dev/null)
+  for d in "$r" "$top"; do
+    [ -n "$want" ] || exit 0
+    [ -n "$d" ] && [ -d "$d" ] || continue
+    if [ "$d" = / ] || [ "$d" = "$HOME" ]; then continue; fi
+    case $seen in *"
+$d
+"*) continue ;; esac
+    seen="$seen$d
+"
+    set --
+    old=$IFS; IFS='
+'
+    for w in $want; do set -- "$@" -o -path "*/$w"; done
+    IFS=$old
+    shift
+    hits=$(find "$d" -maxdepth 12 \( -name .git -o -name node_modules -o -name target -o -name .venv \) -prune -o -type f \( "$@" \) -print 2>/dev/null | head -n 400)
+    [ -n "$hits" ] || continue
+    left=''
+    old=$IFS; IFS='
+'
+    for w in $want; do
+      m=$(printf '%s\n' "$hits" | awk -v w="$w" 'length($0) > length(w) && substr($0, length($0) - length(w)) == "/" w { print w "\t" $0 }' | head -n 20)
+      if [ -n "$m" ]; then printf '%s\n' "$m"; else left="$left$w
+"; fi
+    done
+    IFS=$old
+    want=$left
+  done
+done
+exit 0"#;
+
+/// The most paths checked at once.
+pub const MOST_PATHS: usize = 200;
+
+/// Where the files `paths` name are on `on` (None: this computer): for each
+/// one found, the files it is (one, or several for a relative path found in
+/// more than one place). A full path is looked at as it is; a relative one
+/// in `base` (the session's folder), else in `places` (find_written). Paths
+/// that aren't found, or can't be looked for, are left out.
+pub async fn locate(
+    on: Option<&str>,
+    base: &str,
+    places: &[String],
+    paths: &[String],
+) -> Result<std::collections::HashMap<String, Vec<String>>, String> {
+    let base = if place_ok(base) { base } else { "" };
+    let places: Vec<&str> = places
+        .iter()
+        .map(String::as_str)
+        .filter(|p| place_ok(p))
+        .take(MOST_PLACES)
+        .collect();
+    let paths: Vec<&str> = paths
+        .iter()
+        .map(String::as_str)
+        .filter(|p| place_ok(p) || written_ok(p))
+        .take(MOST_PATHS)
+        .collect();
+    let mut found = std::collections::HashMap::<String, Vec<String>>::new();
+    if paths.is_empty() {
+        return Ok(found);
+    }
+    let n = places.len().to_string();
+    let mut args = vec![base, n.as_str()];
+    args.extend(places.iter().copied());
+    args.extend(paths.iter().copied());
+    let out = hc::sh(on, WHERE, &args, 30).await?;
+    for line in out.stdout.lines() {
+        let Some((path, file)) = line.split_once('\t') else {
+            continue;
+        };
+        if !paths.contains(&path) || !file.starts_with('/') {
+            continue;
+        }
+        let files = found.entry(path.to_string()).or_default();
+        if !files.iter().any(|f| f == file) {
+            files.push(file.to_string());
+        }
+    }
+    Ok(found)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -683,6 +792,63 @@ mod tests {
         assert_eq!(
             std::fs::canonicalize(&found[0]).unwrap(),
             std::fs::canonicalize(&want).unwrap()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn each_link_is_looked_up_at_once() {
+        let dir = folder("where");
+        let session = dir.join("session");
+        let review = dir.join("review/Shop");
+        let s = |p: &std::path::Path| p.to_string_lossy().into_owned();
+        let notes = put(&session, "NOTES.md");
+        let full = put(&dir, "abs/PLAN.md");
+        let api = put(&review, "crates/api/src/configuration/mod.rs");
+        let a = put(&review, "a/util.rs");
+        let b = put(&review, "b/util.rs");
+        put(&review, "node_modules/x/gone.rs");
+        let places = [s(&dir.join("missing")), s(&review)];
+        let paths: Vec<String> = [
+            "NOTES.md",
+            full.as_str(),
+            "configuration/mod.rs",
+            "util.rs",
+            "gone.rs",
+            "nowhere/x.rs",
+            "/nowhere/at/all.md",
+            "../escape.md",
+            "src/*.rs",
+        ]
+        .iter()
+        .map(|p| p.to_string())
+        .collect();
+        let found = locate(None, &s(&session), &places, &paths).await.unwrap();
+        assert_eq!(found["NOTES.md"], vec![notes]);
+        assert_eq!(found[full.as_str()], vec![full.clone()]);
+        assert_eq!(found["configuration/mod.rs"], vec![api]);
+        let mut both = found["util.rs"].clone();
+        both.sort();
+        assert_eq!(both, vec![a, b]);
+        // Not found, in dependencies only, or not a path to look for: left out.
+        for gone in [
+            "gone.rs",
+            "nowhere/x.rs",
+            "/nowhere/at/all.md",
+            "../escape.md",
+            "src/*.rs",
+        ] {
+            assert!(!found.contains_key(gone), "{gone}");
+        }
+        assert_eq!(found.len(), 4);
+        // No folders the agent worked in: only the session's folder and full paths.
+        let found = locate(None, &s(&session), &[], &paths).await.unwrap();
+        assert_eq!(found.len(), 2);
+        assert!(
+            locate(None, &s(&session), &places, &[])
+                .await
+                .unwrap()
+                .is_empty()
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
