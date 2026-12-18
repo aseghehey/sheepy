@@ -282,7 +282,8 @@ while True:
 //   While held, it puts `write` in the inbox (and waits until it's taken),
 //   opens the stand-in's gate `open`, then waits up to a second for `until`
 //   from the other thread: "asked", "status:<state>", "exit" (events), or
-//   "asks:<n>" (the state lists n questions). Writes <program>.held: "met"
+//   "asks:<n>" (the state lists n questions), "turns:<n>" (n turns have
+//   ended, from any thread). Writes <program>.held: "met"
 //   when `until` happened while held, else "waited".
 // - sent: true: once the commands thread has written a message, an answer,
 //   a turn, a Stop or /compact (with its probe) to the agent, it goes on only after the
@@ -363,6 +364,8 @@ def at(point):
     def met():
         if want.startswith("asks:"):
             return len(helpers[0].state["asks"]) >= int(want[5:])
+        if want.startswith("turns:"):
+            return helpers[0].state.get("turns", 0) >= int(want[6:])
         for by_main, t, st in seen[since:]:
             if by_main != main_thread() and want in (t, "%s:%s" % (t, st)):
                 return True
@@ -1278,15 +1281,23 @@ test("Codex: a Stop pressed for a /compact stops its turn once Codex names it, t
 // Codex handles nothing else on the thread until it answers /compact, a Stop
 // included (the stand-in, as Codex 0.178). If it hasn't in
 // COMPACT_ANSWER_SECS (made short here), the person is told why; what they
-// send waits, and all of it goes once Codex answers.
+// send waits, and all of it goes once Codex answers. One Codex has settled
+// by then says nothing: HOLD stops the timer before it looks, until the
+// compaction it lets go has ended.
 const STUCK = "Codex hasn't answered /compact.";
 test("Codex: a /compact Codex doesn't answer holds its thread: the person is told why, nothing is lost, and all goes on once it answers", async () => {
   const told = (_, events) => events.some((e) => e.t === "error" && e.text.startsWith(STUCK));
   const short = { set: { COMPACT_ANSWER_SECS: 0.05 } };
-  const [stuck, late] = await Promise.all([
+  const [stuck, late, answered] = await Promise.all([
     run("codex", [["unanswered"], hellosTurn], [...behindCompact, { c: "interrupt", when: (s) => s.queued === 1 }], { hold: short }),
     run("codex", [[gate("told"), "reply", turn("main", "C1"), turn("main", "C1", "completed")], hellosTurn], behindCompact, { gates: { told }, hold: short }),
+    run("codex", [[gate("go"), turn("main", "C1"), turn("main", "C1", "completed")]], [send("/compact")],
+      // The timer's thread, as it calls unanswered (the commands thread asked for the /compact, so it set the timer).
+      { hold: { ...short, hold: { at: "line:later(COMPACT_ANSWER_SECS, lambda: unanswered(rid))", thread: "reader", open: "go", until: "turns:1" } } }),
   ]);
+  assert.equal(answered.held, "met", "the timer looked once the compaction had ended");
+  assert.deepEqual(trail(answered.events).filter((t) => t.startsWith("error")), [], "no notice once Codex has answered");
+  assert.deepEqual(settled(answered.states.at(-1)), idle(1));
   for (const [how, { events }] of [["stuck", stuck], ["late", late]]) {
     assert.deepEqual(trail(events).filter((t) => t.startsWith("error")).map((t) => t.slice(0, 6 + STUCK.length)), [`error ${STUCK}`], how);
   }
