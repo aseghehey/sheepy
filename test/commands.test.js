@@ -27,6 +27,8 @@ test("filtering: all words, titles starting with the query first", () => {
   const zoom = filterCommands(list, "zoom");
   assert.deepEqual(zoom.slice(0, 2).map((c) => c.id), ["zoom-in", "zoom-out"]);
   assert.equal(filterCommands(list, "appearance dark")[0].id, "theme-dark");
+  // The theme gallery comes first for what someone looking for it would type.
+  for (const q of ["gallery", "theme", "themes", "theme gallery", "browse", "appearance"]) assert.equal(filterCommands(list, q)[0]?.id, "themes", q);
   assert.deepEqual(filterCommands(list, "nothing like this"), []);
 });
 

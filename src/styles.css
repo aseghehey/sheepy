@@ -1156,7 +1156,7 @@ html, body, .app { background: var(--sidebar); }
 .mcp-error { grid-column: 2 / -1; color: var(--blocked); font-size: 12px; overflow-wrap: anywhere; }
 .mcp-refreshing { margin-left: 8px; font-weight: 400; color: var(--dim); }
 
-/* Theme gallery (⌘K "Browse themes…", or Aa → Appearance → All themes):
+/* Theme gallery (⌘K "Theme gallery…", or Aa → Appearance → All themes):
    each card is the window drawn in that theme's own colours. */
 .pop-link { display: block; margin: 4px 2px 0; font-size: 12px; }
 .palette.theme-gallery { width: min(900px, 92vw); max-height: 80vh; }

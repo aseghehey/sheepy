@@ -263,7 +263,7 @@ export default function App() {
   // The agents' own settings, per machine (⌘K or the sidebar's gear).
   const [settings, setSettings] = useState(false);
   const [timings, setTimings] = useState(false);
-  // Every theme drawn as the window (⌘K "Browse themes…", or the Aa menu).
+  // Every theme drawn as the window (⌘K "Theme gallery…", or the Aa menu).
   const [gallery, setGallery] = useState(false);
   useEffect(() => {
     const open = () => setGallery(true);
