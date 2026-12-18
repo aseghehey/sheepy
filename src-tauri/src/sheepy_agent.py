@@ -709,8 +709,17 @@ COMPACT_ANSWER_SECS = 5
 # input: ActiveTurnNotSteerable { turn_kind: Compact }" (codex-rs/core/src/
 # session/turn_input.rs:1147-1158, answered as app-server/src/
 # request_processors/turn_processor.rs:853-860); the schema's
-# activeTurnNotSteerable.
+# activeTurnNotSteerable. Only Codex 0.148 and later answer a turn/start with
+# it. Codex 0.120 to 0.147 answer it with the id of the turn they mean to
+# start, then refuse the message in core with an error event that doesn't
+# affect the turn's status (codex-rs/protocol/src/protocol.rs:1683 at 0.140),
+# which the app-server doesn't pass on (app-server/src/
+# bespoke_event_handling.rs:942-944 at 0.140; the same at 0.120, 0.133 and
+# 0.147): the client hears nothing.
 NOT_STEERABLE = "activeturnnotsteerable"
+
+# The pending kind of interrupt_unnamed's request, whose error isn't shown.
+UNNAMED_INTERRUPT = "interrupt the unnamed turn"
 
 
 IMAGE_EXTS = {"png", "jpeg", "jpg", "gif", "webp"}
@@ -747,6 +756,13 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
     # The turns a Stop has asked Codex to stop: a start settled later names
     # one, and Codex isn't asked again.
     interrupted = set()
+    # A message's turn Codex answered for but hasn't said started -> the
+    # message (text, images). Codex runs one turn at a time, so if it says
+    # another turn started or ended first, this one never ran: Codex 0.133 to
+    # 0.147 answer a turn/start during a compaction with an id, then drop the
+    # message and tell the client nothing (see NOT_STEERABLE). The message
+    # goes back then, as a refused one does.
+    unstarted = {}
     turn_ends = [0]  # how many of its turns have ended, named or not
     # The starts of its own asked for (turn/start, or /compact's) that Codex
     # hasn't answered for yet, oldest first. Each is settled by Codex's own
@@ -764,7 +780,7 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
     queue = []     # messages (and /compact) sent while a turn starts or runs: the next turns'
     asked = {}     # a start's request id -> (text, images): a refused message goes back
     closing = [False]  # the session is ending: no more turns
-    # running, finished, interrupted, turn_ends, starts, probes, queue, asked and closing
+    # running, finished, interrupted, unstarted, turn_ends, starts, probes, queue, asked and closing
     # are changed by the reader (Codex's answers and events), by the person's
     # messages and Stops, on two threads (a timer only reads starts): each
     # change is under queue_lock, so a message sent as a turn ends is either
@@ -887,7 +903,7 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
         """Codex settled the start `rid`: its turn is `turn_id`, or it has
         none. The turn to stop now (a Stop pressed before), else None. Takes queue_lock."""
         with queue_lock:
-            asked.pop(rid, None)
+            sent = asked.pop(rid, None)
             st = unsettled(rid)
             if st is None:
                 return None
@@ -896,7 +912,12 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
                 return None
             if turn_id not in running:
                 running.append(turn_id)
-            return turn_id if st["stop"] and turn_id not in interrupted else None
+                if sent is not None and sent[0] != COMPACT:
+                    unstarted[turn_id] = sent
+            if not st["stop"] or turn_id in interrupted:
+                return None
+            interrupted.add(turn_id)
+            return turn_id
 
     def unanswered(rid):
         """COMPACT_ANSWER_SECS after the /compact `rid`: if Codex still hasn't
@@ -921,6 +942,30 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
 
     def interrupt(turn_id):
         request("turn/interrupt", {"threadId": thread[0], "turnId": turn_id})
+
+    def interrupt_unnamed():
+        """A Stop for a turn Codex runs and hasn't named (a /compact's on a
+        Codex without turn/steer): Codex is asked to stop the turn that runs,
+        whatever its id (STEER_PROBE). Codex 0.96 to 0.120 stop it, as they
+        don't read the id (turn_interrupt in codex_message_processor.rs at
+        0.96, 0.110 and 0.120); 0.96 to 0.107 never name a compaction's turn,
+        so only this stops it. One that reads the id (0.130 on) answers with
+        an error, which isn't shown, and the Stop waits for the turn's name."""
+        request("turn/interrupt", {"threadId": thread[0], "turnId": STEER_PROBE}, UNNAMED_INTERRUPT)
+
+    def never_ran(turn_id):
+        """Codex said the turn `turn_id` started or ended: a message's turn it
+        answered for and hasn't said started never ran (see unstarted). Each
+        such message goes back at the head of the queue, in the order sent;
+        a Stop for one goes to `turn_id`, as for a refused one. The turns
+        that never ran. Under queue_lock."""
+        unstarted.pop(turn_id, None)
+        lost = list(unstarted.items())
+        unstarted.clear()
+        for gone, sent in reversed(lost):
+            running.remove(gone)
+            queue.insert(0, sent)
+        return [gone for gone, _ in lost]
 
     def named(turn_id, rid):
         """Codex named the turn of the start `rid` (`turn_id`), or said it has none: what follows."""
@@ -947,6 +992,7 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
             starts.remove(st)
             queue.insert(0, sent)
             stopping = [turn_id for turn_id in running if turn_id not in interrupted] if st["stop"] else []
+            interrupted.update(stopping)
             probe = None
             if not running:
                 probe = new_id()
@@ -973,21 +1019,26 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
         and such a Codex may take a message into a compaction, where it's
         lost (0.96 to 0.119). So the start's turn is the one that runs now;
         else, if a turn has ended since the start was asked for, that was
-        the one; else it's the next turn Codex names or ends."""
+        the one; else it's the next turn Codex names or ends, and a Stop
+        pressed before then asks Codex to stop the turn that runs
+        (interrupt_unnamed)."""
         with queue_lock:
             rid = probes.pop(probe, None)
             st = unsettled(rid)
             words = str((m.get("error") or {}).get("message") or "")
             found = STEER_FOUND.search(words)
             turn_id = found.group(1) if found else None
+            placeholder = stop_unnamed = False
             if st is not None and not found and STEER_NONE not in words:
                 if running:
                     turn_id = running[0]
                 elif turn_ends[0] == st["ends"]:
                     asked.pop(rid, None)
                     st["rid"] = None
-                    return
-        if rid is not None:
+                    placeholder, stop_unnamed = True, st["stop"]
+        if stop_unnamed:
+            interrupt_unnamed()
+        if rid is not None and not placeholder:
             named(turn_id, rid)
 
     def read():
@@ -1022,6 +1073,8 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
                     continue
                 if what == "probe":
                     probed(m["id"], m)
+                    continue
+                if what == UNNAMED_INTERRUPT:
                     continue
                 if "error" in m:
                     text = (m["error"] or {}).get("message") or "Codex refused %s" % what
@@ -1109,7 +1162,13 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
                     unknown = next((st for st in starts if st["rid"] is None), None)
                     if unknown is not None:
                         starts.remove(unknown)
-                    stopping = turn_id if unknown is not None and unknown["stop"] else None
+                    lost = never_ran(turn_id)
+                    stops = (unknown is not None and unknown["stop"]) or any(gone in interrupted for gone in lost)
+                    stopping = turn_id if stops and turn_id not in interrupted else None
+                    if stopping:
+                        interrupted.add(stopping)
+                if lost:
+                    queued()
                 if stopping:
                     interrupt(stopping)
                 busy()
@@ -1126,6 +1185,9 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
                         starts[:] = [st for st in starts if st["rid"] is not None]
                     if turn_id:
                         finished.add(turn_id)
+                    lost = never_ran(turn_id)
+                if lost:
+                    queued()
                 if t.get("status") == "failed":
                     h.emit("error", text=((t.get("error") or {}).get("message")) or "the turn failed")
                 if t.get("status") == "interrupted":
@@ -1231,10 +1293,13 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
                     for st in starts:
                         st["stop"] = True
                     stopped = bool(stopping or starts)
+                    unnamed = not running and any(st["rid"] is None for st in starts)
                 if stopped:
                     h.set(stopped=True)
                 for turn_id in stopping:
                     interrupt(turn_id)
+                if unnamed:
+                    interrupt_unnamed()
             elif c == "model":
                 settings["model"] = cmd.get("model")
                 h.set(model=cmd.get("model"))
