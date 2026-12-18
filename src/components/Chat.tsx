@@ -105,6 +105,9 @@ function useTranscript(id: string, machine: string | null, file: string | null, 
       if (e.error) return setState((s) => ({ ...s, loading: false, error: plainError(e.error) }));
       if (e.reset || e.first) { t.current = new Transcript(kind, { sidechain }); raw.current = []; }
       for (const l of e.lines ?? []) { t.current.feed(l.line, l.at); raw.current.push(l); }
+      // New lines (not a log read anew): the agent may have written a file
+      // a link drawn as missing names.
+      if (!e.first && !e.reset && e.lines?.length) filesMayHaveChanged(e.lines.map((l: { line: string }) => l.line).join("\n"));
       if (e.first) {
         fromRef.current = e.from ?? 0;
         setState({ loading: false, error: null, truncated: Boolean(e.truncated) || more(fromRef.current), from: e.from ?? 0, earlier: false });
@@ -768,9 +771,6 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
   const placesNow = useRef<string[]>([]);
   placesNow.current = transcript?.places ?? [];
   const place = useMemo(() => ({ machine, folder: placeFolder, address: placeAddress, places: () => placesNow.current }), [machine, placeFolder, placeAddress]);
-  // New lines in the log (the agent may have written a file it named): the
-  // links drawn as missing check again.
-  useEffect(() => { filesMayHaveChanged(); }, [version]);
   const moveToTerminal = async () => {
     const session = helper?.session ?? helped.session;
     if (!helper || !session) return;

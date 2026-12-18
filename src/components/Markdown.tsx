@@ -85,11 +85,11 @@ const files = locator((machine: string | null, places: string[], paths: string[]
 /** Forgets what's known of the files links name (tests start afresh). */
 export const forgetFiles = () => files.forget();
 /**
- * The conversation changed (the agent may have written a file): links
- * drawn as missing check again, once their answer is old enough
- * (MISSING_MS).
+ * New lines in a conversation (`text`): links drawn as missing whose file
+ * they name check again (the agent may have written it), less often each
+ * time it's still missing (lib/located.js).
  */
-export const filesMayHaveChanged = () => files.changed();
+export const filesMayHaveChanged = (text: string) => files.changed(text);
 
 type Where = { at?: string; choices?: string[]; missing?: boolean; unknown?: boolean };
 type Question = { machine: string | null; full: string; written: string | null; places: string[] };
@@ -98,9 +98,11 @@ type Question = { machine: string | null; full: string; written: string | null; 
 // agent's message, links to them) in the viewer, where the conversation's
 // place is known. In the person's own message (`typed`), only web links.
 // A file link checks whether the file is there (lib/located.js). One the
-// machine checked and didn't find is drawn as missing, and a click looks
-// again. One found elsewhere (in a folder the agent worked in) opens from
-// there. Anything else opens as written, and the viewer looks for it.
+// machine checked and didn't find is drawn as missing; a click looks again,
+// and opens it as written if it's still not there (the viewer says so). One
+// found elsewhere (in a folder the agent worked in) opens from there, once
+// a click has checked it isn't now where the path says. Anything else
+// opens as written, and the viewer looks for it.
 function linkFor(typed: boolean) {
   return function Link({ href, children, className, ...rest }: any) {
     const place = useContext(FilePlace);
@@ -131,7 +133,7 @@ function linkFor(typed: boolean) {
         if (q) files.locate(q).then((w: Where) => { if (alive) show(q, w); });
       };
       look();
-      const stop = files.watch(look);
+      const stop = files.watch(question, look);
       return () => { alive = false; stop(); };
     }, [file]);
     // As it always opened: as written, from the session's folder (the viewer
@@ -147,20 +149,21 @@ function linkFor(typed: boolean) {
       if (to?.kind === "web") openUrl(to.url);
       else if (to?.kind === "file" && here) here.open({ machine, path: to.path, anchor: to.anchor, from });
     };
+    const openFound = (at: string) => here?.open({ machine, path: at, anchor: to?.kind === "file" ? to.anchor : null, from: here.address ?? null });
     const click = async () => {
       const q = question();
       if (!q || !here || where?.unknown || where?.choices) return openAsWritten();
-      let w = where;
-      if (!w?.at) {
-        // Not answered yet, or missing (a click looks again).
-        const answer = files.locate(q, { fresh: Boolean(w?.missing) });
-        answer.then((a: Where) => show(q, a));
-        setLooking(true);
-        w = await files.soon(answer);
-        setLooking(false);
-      }
-      if (w?.missing) return;
-      if (w?.at) return here.open({ machine, path: w.at, anchor: to?.kind === "file" ? to.anchor : null, from: here.address ?? null });
+      // Found where the path says: that's the file.
+      if (where?.at && (!q.written || where.at === q.full)) return openFound(where.at);
+      // Not answered yet, missing, or found by a search: where the path says
+      // is looked at again (the agent may have just written it there), and a
+      // missing one is searched for again.
+      const answer = files.locate(q, { fresh: Boolean(where?.missing), freshHere: true });
+      answer.then((a: Where) => show(q, a));
+      setLooking(true);
+      const w = await files.soon(answer);
+      setLooking(false);
+      if (w?.at) return openFound(w.at);
       openAsWritten();
     };
     const missing = Boolean(where?.missing);
