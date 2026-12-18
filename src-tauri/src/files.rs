@@ -354,113 +354,165 @@ pub async fn find_written(
     Ok(found)
 }
 
-/// Where each of the paths after the folders is, for the links in an
-/// agent's message: $1 is the session's folder, $2 how many folders follow
-/// (where the agent worked, the most recent first). A full path is there
-/// when it's a file; a relative one when it's a file in the session's
-/// folder, else it's looked for in the folders as FIND_WRITTEN does, one
-/// look through each folder for all of them. Prints "path<TAB>file" for
-/// each file found.
-const WHERE: &str = r#"x() { case $1 in "~") printf '%s' "$HOME" ;; "~/"*) printf '%s' "$HOME/${1#"~/"}" ;; *) printf '%s' "$1" ;; esac; }
-base=$(x "$1"); n=$2; shift 2
+/// Whether the files that paths name are there, for the links in an
+/// agent's message. $1 is how many folders follow (where the agent worked);
+/// then the folders, then the paths.
+/// - A full path is looked at where it is.
+/// - A relative one is looked for under the folders and their repositories
+///   (the nearest folder up with a .git in it), each gone through once, a
+///   folder inside another left to that one. FIND_WRITTEN's skips apply,
+///   and each path keeps its first 20 files, as FIND_WRITTEN keeps for one.
+/// - The whole disk, the home folder and the folders above it (compared as
+///   resolved, links followed) are too much to go through. A folder of the
+///   agent's among them isn't looked through, and then the relative paths
+///   not found aren't said to be missing. A repository there is taken as
+///   none.
+///
+/// For each path it checked it prints "path<TAB>file" for each file found,
+/// or "path<TAB>" when there's none. A path it didn't check isn't printed.
+const WHERE: &str = r#"set -f
+x() { case $1 in "~") printf '%s' "$HOME" ;; "~/"*) printf '%s' "$HOME/${1#"~/"}" ;; *) printf '%s' "$1" ;; esac; }
+n=$1; shift
 places=''
 while [ "$n" -gt 0 ]; do places="$places$1
 "; shift; n=$((n - 1)); done
-want=''
+wanted=''
 for p in "$@"; do
   case $p in
-    /*|"~"|"~/"*) f=$(x "$p"); [ -f "$f" ] && printf '%s\t%s\n' "$p" "$f" ;;
-    *) if [ -n "$base" ] && [ -f "$base/$p" ]; then printf '%s\t%s\n' "$p" "$base/$p"; else want="$want$p
-"; fi ;;
+    "~") f=$HOME ;;
+    "~/"*) f="$HOME/${p#"~/"}" ;;
+    /*) f=$p ;;
+    *) wanted="$wanted${wanted:+
+}$p"; continue ;;
   esac
+  if [ -f "$f" ]; then printf '%s\t%s\n' "$p" "$f"; else printf '%s\t\n' "$p"; fi
 done
-[ -n "$want" ] && [ -n "$places" ] || exit 0
-seen='
+[ -n "$wanted" ] && [ -n "$places" ] || exit 0
+home=$([ -n "$HOME" ] && cd "$HOME" 2>/dev/null && pwd -P)
+too_much() { [ "$1" = / ] || case $home/ in "$1"/*) true ;; *) false ;; esac; }
+IFS='
 '
-printf '%s' "$places" | while IFS= read -r r; do
+dirs=''
+all=1
+for r in $places; do
   r=$(x "$r")
-  [ -d "$r" ] || continue
-  top=$(git -C "$r" rev-parse --show-toplevel 2>/dev/null)
-  for d in "$r" "$top"; do
-    [ -n "$want" ] || exit 0
-    [ -n "$d" ] && [ -d "$d" ] || continue
-    if [ "$d" = / ] || [ "$d" = "$HOME" ]; then continue; fi
-    case $seen in *"
+  r=$(cd "$r" 2>/dev/null && pwd -P) || continue
+  if too_much "$r"; then all=''; continue; fi
+  top=$r
+  while [ -n "$top" ] && [ ! -e "$top/.git" ]; do top=${top%/*}; done
+  if [ -n "$top" ] && too_much "$top"; then top=''; fi
+  dirs="$dirs$r
+$top
+"
+done
+roots='
+'
+for d in $dirs; do
+  for o in $dirs; do
+    case $d in "$o"/*) continue 2 ;; esac
+  done
+  case $roots in *"
 $d
 "*) continue ;; esac
-    seen="$seen$d
+  roots="$roots$d
 "
-    set --
-    old=$IFS; IFS='
-'
-    for w in $want; do set -- "$@" -o -path "*/$w"; done
-    IFS=$old
-    shift
-    hits=$(find "$d" -maxdepth 12 \( -name .git -o -name node_modules -o -name target -o -name .venv \) -prune -o -type f \( "$@" \) -print 2>/dev/null | head -n 400)
-    [ -n "$hits" ] || continue
-    left=''
-    old=$IFS; IFS='
-'
-    for w in $want; do
-      m=$(printf '%s\n' "$hits" | awk -v w="$w" 'length($0) > length(w) && substr($0, length($0) - length(w)) == "/" w { print w "\t" $0 }' | head -n 20)
-      if [ -n "$m" ]; then printf '%s\n' "$m"; else left="$left$w
-"; fi
-    done
-    IFS=$old
-    want=$left
-  done
 done
-exit 0"#;
+set --
+for w in $wanted; do set -- "$@" -o -path "*/$w"; done
+shift
+for d in $roots; do
+  find "$d" -maxdepth 12 \( -name .git -o -name node_modules -o -name target -o -name .venv \) -prune -o -type f \( "$@" \) -print 2>/dev/null
+done | WANTED=$wanted awk -v most=20 -v all="$all" '
+  BEGIN { n = split(ENVIRON["WANTED"], want, "\n") }
+  {
+    for (i = 1; i <= n; i++) {
+      w = want[i]
+      if (hits[i] >= most || length($0) <= length(w) || substr($0, length($0) - length(w)) != "/" w) continue
+      print w "\t" $0
+      if (++hits[i] == most && ++full == n) exit
+    }
+  }
+  END { if (all) for (i = 1; i <= n; i++) if (!hits[i]) print want[i] "\t" }'"#;
 
-/// The most paths checked at once.
+/// The most paths checked at once (the window asks no more in one call).
 pub const MOST_PATHS: usize = 200;
 
-/// Where the files `paths` name are on `on` (None: this computer): for each
-/// one found, the files it is (one, or several for a relative path found in
-/// more than one place). A full path is looked at as it is; a relative one
-/// in `base` (the session's folder), else in `places` (find_written). Paths
-/// that aren't found, or can't be looked for, are left out.
+/// How long a look for the links in a message may take, in seconds. It runs
+/// when messages are drawn, not on a click, so it has to stay cheap.
+/// Measured in review, a look took 0.1 to 0.8 s in typical folders and
+/// 4.3 s for 200 paths over 70,000 files. One that takes longer (a huge
+/// folder) is ended, and its paths are left unchecked. A click's own search
+/// (find_written) still has 30 s.
+const LOCATE_SECS: u64 = 10;
+
+/// Whether the files `paths` name are on `on` (None: this computer), for the
+/// links in an agent's message: each path checked, with the files it is
+/// (none: it isn't there). A full path is looked at as it is. A relative
+/// one is looked for in `places` (where the agent worked), as find_written
+/// does. A path that wasn't checked is left out: past MOST_PATHS, one that
+/// can't be looked for, a relative one with no places, or a relative one
+/// not found when a place was too much to go through (WHERE).
 pub async fn locate(
     on: Option<&str>,
-    base: &str,
     places: &[String],
     paths: &[String],
 ) -> Result<std::collections::HashMap<String, Vec<String>>, String> {
-    let base = if place_ok(base) { base } else { "" };
     let places: Vec<&str> = places
         .iter()
         .map(String::as_str)
         .filter(|p| place_ok(p))
         .take(MOST_PLACES)
         .collect();
-    let paths: Vec<&str> = paths
-        .iter()
-        .map(String::as_str)
-        .filter(|p| place_ok(p) || written_ok(p))
-        .take(MOST_PATHS)
-        .collect();
+    // Each path as the script gets it, with the path asked for.
+    let mut asked_for = std::collections::HashMap::<&str, &str>::new();
+    let mut looked_for: Vec<&str> = Vec::new();
+    for asked in paths.iter().map(String::as_str).take(MOST_PATHS) {
+        let Some(looked) = as_looked_for(asked, !places.is_empty()) else {
+            continue;
+        };
+        if asked_for.insert(looked, asked).is_none() {
+            looked_for.push(looked);
+        }
+    }
     let mut found = std::collections::HashMap::<String, Vec<String>>::new();
-    if paths.is_empty() {
+    if looked_for.is_empty() {
         return Ok(found);
     }
     let n = places.len().to_string();
-    let mut args = vec![base, n.as_str()];
-    args.extend(places.iter().copied());
-    args.extend(paths.iter().copied());
-    let out = hc::sh(on, WHERE, &args, 30).await?;
+    let mut args = vec![n.as_str()];
+    args.extend(&places);
+    args.extend(&looked_for);
+    let out = hc::sh(on, WHERE, &args, LOCATE_SECS).await?;
+    if out.code != 0 {
+        return Err(format!(
+            "couldn't look for files{}: {}",
+            where_(on),
+            out.stderr.trim()
+        ));
+    }
     for line in out.stdout.lines() {
-        let Some((path, file)) = line.split_once('\t') else {
+        let Some((looked, file)) = line.split_once('\t') else {
             continue;
         };
-        if !paths.contains(&path) || !file.starts_with('/') {
+        let Some(&asked) = asked_for.get(looked) else {
             continue;
-        }
-        let files = found.entry(path.to_string()).or_default();
-        if !files.iter().any(|f| f == file) {
+        };
+        let files = found.entry(asked.to_string()).or_default();
+        if file.starts_with('/') && !files.iter().any(|f| f == file) {
             files.push(file.to_string());
         }
     }
     Ok(found)
+}
+
+/// `path` as WHERE looks for it, if it can: a full path as it is; a relative
+/// one (when there are places to look in) as find_written takes it.
+fn as_looked_for(path: &str, has_places: bool) -> Option<&str> {
+    if path.starts_with('/') || path.starts_with('~') {
+        return place_ok(path).then_some(path);
+    }
+    let written = path.strip_prefix("./").unwrap_or(path);
+    (has_places && written_ok(written)).then_some(written)
 }
 
 #[cfg(test)]
@@ -921,60 +973,164 @@ mod tests {
         );
     }
 
+    /// `path` with its links resolved, for comparing a file found with the
+    /// one put there (macOS's temporary folder is under a link).
+    fn real(path: &str) -> std::path::PathBuf {
+        std::fs::canonicalize(path).unwrap()
+    }
+
+    fn strings(list: &[&str]) -> Vec<String> {
+        list.iter().map(|p| p.to_string()).collect()
+    }
+
     #[tokio::test]
-    async fn each_link_is_looked_up_at_once() {
-        let dir = folder("where");
-        let session = dir.join("session");
-        let review = dir.join("review/Shop");
+    async fn each_path_is_said_to_be_there_or_not_or_left_out_when_it_wasnt_checked() {
+        let dir = crate::hc::fake::Home::new();
         let s = |p: &std::path::Path| p.to_string_lossy().into_owned();
-        let notes = put(&session, "NOTES.md");
+        let review = dir.join("review/Shop");
         let full = put(&dir, "abs/PLAN.md");
+        let route = put(&dir, "web/app/[id]/page.tsx");
         let api = put(&review, "crates/api/src/configuration/mod.rs");
         let a = put(&review, "a/util.rs");
         let b = put(&review, "b/util.rs");
+        let plan = put(&review, "docs/plan.md");
         put(&review, "node_modules/x/gone.rs");
+        let gone = format!("{}/abs/GONE.md", s(&dir));
         let places = [s(&dir.join("missing")), s(&review)];
-        let paths: Vec<String> = [
-            "NOTES.md",
-            full.as_str(),
+        let paths = strings(&[
+            &full,
+            &route,
+            &gone,
             "configuration/mod.rs",
+            "./docs/plan.md",
             "util.rs",
             "gone.rs",
             "nowhere/x.rs",
-            "/nowhere/at/all.md",
             "../escape.md",
             "src/*.rs",
-        ]
-        .iter()
-        .map(|p| p.to_string())
-        .collect();
-        let found = locate(None, &s(&session), &places, &paths).await.unwrap();
-        assert_eq!(found["NOTES.md"], vec![notes]);
-        assert_eq!(found[full.as_str()], vec![full.clone()]);
-        assert_eq!(found["configuration/mod.rs"], vec![api]);
-        let mut both = found["util.rs"].clone();
+            "app/[id]/page.tsx",
+        ]);
+        let found = locate(None, &places, &paths).await.unwrap();
+        // A full path is looked at where it is, whatever its characters.
+        assert_eq!(found[&full], vec![full.clone()]);
+        assert_eq!(found[&route], vec![route.clone()]);
+        // A relative one is looked for in the folders ("./" as find_written
+        // takes it), each file it is.
+        assert_eq!(found["configuration/mod.rs"].len(), 1);
+        assert_eq!(real(&found["configuration/mod.rs"][0]), real(&api));
+        assert_eq!(found["./docs/plan.md"].len(), 1);
+        assert_eq!(real(&found["./docs/plan.md"][0]), real(&plan));
+        let mut both: Vec<_> = found["util.rs"].iter().map(|f| real(f)).collect();
         both.sort();
-        assert_eq!(both, vec![a, b]);
-        // Not found, in dependencies only, or not a path to look for: left out.
-        for gone in [
-            "gone.rs",
-            "nowhere/x.rs",
-            "/nowhere/at/all.md",
-            "../escape.md",
-            "src/*.rs",
-        ] {
-            assert!(!found.contains_key(gone), "{gone}");
+        assert_eq!(both, vec![real(&a), real(&b)]);
+        // Checked and not there (dependencies aren't looked in): none.
+        for none in [gone.as_str(), "gone.rs", "nowhere/x.rs"] {
+            assert_eq!(found[none], Vec::<String>::new(), "{none}");
         }
-        assert_eq!(found.len(), 4);
-        // No folders the agent worked in: only the session's folder and full paths.
-        let found = locate(None, &s(&session), &[], &paths).await.unwrap();
-        assert_eq!(found.len(), 2);
-        assert!(
-            locate(None, &s(&session), &places, &[])
+        // Not a path that can be looked for: not checked, so left out.
+        for unchecked in ["../escape.md", "src/*.rs", "app/[id]/page.tsx"] {
+            assert!(!found.contains_key(unchecked), "{unchecked}");
+        }
+        assert_eq!(found.len(), 8);
+        // No folders to look in: relative paths aren't checked.
+        let found = locate(None, &[], &paths).await.unwrap();
+        let mut checked: Vec<_> = found.keys().cloned().collect();
+        checked.sort();
+        let mut fulls = vec![full.clone(), route.clone(), gone.clone()];
+        fulls.sort();
+        assert_eq!(checked, fulls);
+        assert!(locate(None, &places, &[]).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_name_with_many_files_doesnt_hide_another_ones() {
+        let dir = crate::hc::fake::Home::new();
+        let s = |p: &std::path::Path| p.to_string_lossy().into_owned();
+        // More files by each name than a look keeps for all of them together
+        // before: whichever folder is gone through first, the other name's
+        // files come after.
+        for i in 0..450 {
+            put(&dir, &format!("shop/a/{i}/README.md"));
+            put(&dir, &format!("shop/b/{i}/NOTES.md"));
+        }
+        let places = [s(&dir.join("shop"))];
+        let found = locate(None, &places, &strings(&["README.md", "NOTES.md"]))
+            .await
+            .unwrap();
+        // Each name's own first 20, as find_written keeps for one.
+        assert_eq!(found["README.md"].len(), 20);
+        assert_eq!(found["NOTES.md"].len(), 20);
+        assert!(found["NOTES.md"].iter().all(|f| f.ends_with("/NOTES.md")));
+    }
+
+    #[tokio::test]
+    async fn past_the_most_paths_the_rest_arent_checked() {
+        let dir = crate::hc::fake::Home::new();
+        let paths: Vec<String> = (0..=MOST_PATHS)
+            .map(|i| format!("{}/gone/{i}.md", dir.to_string_lossy()))
+            .collect();
+        let found = locate(None, &[], &paths).await.unwrap();
+        assert_eq!(found.len(), MOST_PATHS);
+        assert_eq!(found[&paths[MOST_PATHS - 1]], Vec::<String>::new());
+        assert!(!found.contains_key(&paths[MOST_PATHS]));
+    }
+
+    #[tokio::test]
+    async fn the_home_folder_and_those_above_it_arent_looked_through() {
+        let home = crate::hc::fake::Home::new();
+        let s = |p: &std::path::Path| p.to_string_lossy().into_owned();
+        put(&home, "proj/docs/plan.md");
+        let full = put(&home, "proj/NOTES.md");
+        // The home under another name (a link to it), and the folder it's in.
+        let other = crate::hc::fake::Folder::new();
+        let link = other.join("home");
+        std::os::unix::fs::symlink(&*home, &link).unwrap();
+        let above = home.parent().unwrap();
+        let paths = strings(&["docs/plan.md", &full]);
+        for place in [s(&home), s(&link), s(above)] {
+            let found = locate(None, std::slice::from_ref(&place), &paths)
                 .await
-                .unwrap()
-                .is_empty()
+                .unwrap();
+            // Not looked through, so not said to be missing either.
+            assert!(!found.contains_key("docs/plan.md"), "{place}: {found:?}");
+            assert_eq!(found[&full], vec![full.clone()], "{place}");
+        }
+        // Below the home, it is.
+        let found = locate(None, &[s(&home.join("proj"))], &paths)
+            .await
+            .unwrap();
+        assert_eq!(found["docs/plan.md"].len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_folder_inside_a_repository_has_the_whole_repository_looked_through() {
+        let dir = crate::hc::fake::Home::new();
+        let s = |p: &std::path::Path| p.to_string_lossy().into_owned();
+        let repo = dir.join("Shop");
+        // A repository's folder: found by looking up for its .git, not by
+        // asking git (which may not be there, or may point elsewhere).
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        let deep = repo.join("crates/api");
+        std::fs::create_dir_all(&deep).unwrap();
+        let plan = put(&repo, "docs/plan.md");
+        let wanted = strings(&["docs/plan.md"]);
+        let found = locate(None, &[s(&deep)], &wanted).await.unwrap();
+        assert_eq!(found["docs/plan.md"].len(), 1);
+        assert_eq!(real(&found["docs/plan.md"][0]), real(&plan));
+        // A folder and its repository both: each file once.
+        let found = locate(None, &[s(&deep), s(&repo)], &wanted).await.unwrap();
+        assert_eq!(found["docs/plan.md"].len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_look_that_failed_is_an_error_not_nothing_found() {
+        let _herdr = crate::hc::fake::Herdr::answering(
+            &crate::hc::fake::answer::Exec::exited(2, "", "sh: 1: cannot fork\n").answer(),
         );
-        let _ = std::fs::remove_dir_all(&dir);
+        let paths = strings(&["/srv/PLAN.md"]);
+        assert_eq!(
+            locate(Some("vps"), &[], &paths).await.unwrap_err(),
+            "couldn't look for files on vps: sh: 1: cannot fork"
+        );
     }
 }
