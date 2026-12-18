@@ -55,6 +55,13 @@ import json, os, sys
 base = sys.argv[0]
 if "--no-session-persistence" in sys.argv:
     json.dump(sys.argv[1:], open(base + ".title-args", "w"))
+    if os.path.exists(base + ".title-hang"):
+        # A title run that never answers: its pid, whole, then a wait for good.
+        open(base + ".title-pid.part", "w").write(str(os.getpid()))
+        os.rename(base + ".title-pid.part", base + ".title-pid")
+        import time
+        while True:
+            time.sleep(60)
     sys.stdout.write(open(base + ".title").read() if os.path.exists(base + ".title") else "")
     sys.exit(0)
 json.dump(sys.argv[1:], open(base + ".args", "w"))
@@ -264,6 +271,18 @@ test("Claude Code: a new session's id and log come from its init, and a quick mo
   ]);
   assert.deepEqual(pick(s.state(), ["state", "session", "log", "model", "effort", "mode", "title", "turns", "error"]),
     { state: "exited", session: SESSION, log, model: "claude-opus-5-5", effort: "high", mode: "default", title: "Fix the checkout timeout", turns: 1, error: undefined });
+});
+
+test("Claude Code: a title still being made when the session stops ends with the helper, so nothing it started runs on", async (t) => {
+  const { home } = homeWith(t, firstMessages);
+  const s = chat(t, "claude", { answers: READY, reactions: [{ on: { type: "user" }, say: [init(), reply("Found it."), result()] }] }, { home });
+  writeFileSync(s.program + ".title-hang", "");
+  await s.event("the MCP servers", (e) => e.t === "mcp");
+  await s.command({ c: "send", text: FIRST });
+  const pid = Number(await until("the title run's pid", () => existsSync(s.program + ".title-pid") && readFileSync(s.program + ".title-pid", "utf8")));
+  t.after(() => { try { process.kill(pid, "SIGKILL"); } catch { /* ended, as it should be */ } });
+  assert.equal(await s.stop(), 0);
+  assert.throws(() => process.kill(pid, 0), { code: "ESRCH" }, "the title run was ended and waited for before the helper exited");
 });
 
 test("Claude Code from before session_state_changed: its turn ends at its result, counted, and named then", async (t) => {

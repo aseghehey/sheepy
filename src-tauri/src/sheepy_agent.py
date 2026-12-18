@@ -313,16 +313,57 @@ TITLE_ASK = ("Write a title of two to six words for a coding session that starts
              "no quotes and no full stop.\n\n")
 
 
-def make_title(program, cwd, first):
+TITLE_SECONDS = 60
+
+
+class Beside:
+    """Programs the helper runs beside its agent (a session's title): ended
+    with it, so none runs on after the helper has exited."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.running = []
+        self.over = False
+
+    def start(self, argv, **how):
+        """`argv` started as subprocess.Popen(argv, **how); None once the helper is ending."""
+        with self.lock:
+            if self.over:
+                return None
+            p = subprocess.Popen(argv, **how)
+            self.running.append(p)
+            return p
+
+    def end(self):
+        """Ends every one still running, and waits for each: none starts after."""
+        with self.lock:
+            self.over = True
+            running = list(self.running)
+        for p in running:
+            if p.poll() is None:
+                p.kill()
+            p.wait()
+
+
+def make_title(program, cwd, first, beside):
     """A short title for a session from its first message, by a small, fast
-    model, saved nowhere (Claude Code titles its own sessions this way)."""
+    model, saved nowhere (Claude Code titles its own sessions this way).
+    None when it can't, or the helper ends first (`beside`)."""
     try:
-        out = subprocess.run([program, "-p", "--no-session-persistence", "--model", "haiku", "--output-format", "text",
-                              TITLE_ASK + first[:2000]], cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                             stderr=subprocess.DEVNULL, universal_newlines=True, timeout=60)
+        p = beside.start([program, "-p", "--no-session-persistence", "--model", "haiku", "--output-format", "text",
+                          TITLE_ASK + first[:2000]], cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                         stderr=subprocess.DEVNULL, universal_newlines=True)
+        if p is None:
+            return None
     except Exception:
         return None
-    line = (out.stdout or "").strip().splitlines()[0].strip().strip('"\'`*#. ') if (out.stdout or "").strip() else ""
+    try:
+        out = p.communicate(timeout=TITLE_SECONDS)[0]
+    except subprocess.TimeoutExpired:
+        p.kill()
+        p.wait()
+        return None
+    line = (out or "").strip().splitlines()[0].strip().strip('"\'`*#. ') if (out or "").strip() else ""
     return line[:60] or None
 
 
@@ -436,6 +477,7 @@ def run_claude(h, cwd, program, resume, model, effort, name=None, fork=False, fo
     h.set(state="starting", session=None if fork else resume, fork=resume if fork else None,
           fork_at=fork_at if fork else None, model=model, effort=effort)
     naming = {"named": False, "asked": False, "done": False}
+    beside = Beside()
     # A fork's name is the one Sheepy gave it, not the log's it came from.
     if name and (not resume or fork):
         naming["named"] = naming["done"] = True
@@ -462,7 +504,7 @@ def run_claude(h, cwd, program, resume, model, effort, name=None, fork=False, fo
             naming["asked"] = True
 
             def ask():
-                t = make_title(program, cwd, first)
+                t = make_title(program, cwd, first, beside)
                 if t and not naming["named"]:
                     naming["done"] = True
                     h.set(title=t)
@@ -666,6 +708,7 @@ def run_claude(h, cwd, program, resume, model, effort, name=None, fork=False, fo
             h.emit("error", text="the agent stopped taking input: %s" % e)
             break
     stop(p)
+    beside.end()
     # All it said and sent, before saying why it ended.
     heard.join(2)
     reading.join(2)
