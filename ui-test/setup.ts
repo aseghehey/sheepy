@@ -1,8 +1,13 @@
 // Runs before every window test: Tauri's modules answered by ui-test/tauri.ts,
 // and the browser bits jsdom doesn't have.
 import { afterEach, vi } from "vitest";
-import { cleanup } from "@testing-library/react";
+import { cleanup, configure } from "@testing-library/react";
 import { reset } from "./tauri";
+
+// findBy… and waitFor give up after this long. Testing Library's 1 s is
+// shorter than a render takes on a loaded machine or under coverage, which
+// failed tests that were right; a passing wait returns as soon as it passes.
+configure({ asyncUtilTimeout: 5000 });
 
 vi.mock("@tauri-apps/api/core", async () => {
   const t = await import("./tauri");
