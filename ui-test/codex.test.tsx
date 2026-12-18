@@ -47,6 +47,19 @@ describe("Codex sessions", () => {
     expect(screen.queryByLabelText("Model")).toBeNull();
   });
 
+  it("whose log can't be told yet are asked about again until it can, then read from it", async () => {
+    // agents.py gives none for a Codex resumed by a label until its log is written to.
+    serve();
+    let asked = 0;
+    handlers.locate = () => (++asked < 2 ? null : LOG);
+    render(<App />);
+    const side = within(document.querySelector("aside.sidebar") as HTMLElement);
+    fireEvent.click(await side.findByText("api", { selector: ".row .label" }));
+    await waitFor(() => expect(callsOf("follow").length).toBe(1), { timeout: 5000 });
+    expect(callsOf("follow")[0]).toMatchObject({ file: LOG });
+    expect(callsOf("locate").length).toBe(2);
+  }, 10000);
+
   it("start from the palette with one of Codex's own models and efforts", async () => {
     handlers.list_dirs = () => ({ state: "dir", path: "/home/me", dirs: [] });
     handlers.new_session = () => "t9";

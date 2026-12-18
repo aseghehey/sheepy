@@ -375,7 +375,8 @@ def run_claude(h, cwd, program, resume, model, effort, name=None, fork=False, fo
     def send(obj):
         to_agent(h, p, out_lock, obj)
 
-    # Our MCP requests waiting for their answer: request id -> (what, server).
+    # Our requests whose answer matters, waiting for it: request id -> (what,
+    # its MCP server or model).
     mcp_asked = {}
     seq_lock = threading.Lock()
 
@@ -465,7 +466,13 @@ def run_claude(h, cwd, program, resume, model, effort, name=None, fork=False, fo
                 asked = mcp_asked.pop(r.get("request_id"), None)
                 if asked:
                     what, server = asked
-                    if r.get("subtype") != "success":
+                    if what == "model":
+                        # The session's model once Claude Code has taken it; a refused one isn't.
+                        if r.get("subtype") == "success":
+                            h.set(model=server)
+                        else:
+                            h.emit("error", text=r.get("error") or "Claude Code refused the model")
+                    elif r.get("subtype") != "success":
                         h.emit("mcp", error=r.get("error") or "Claude Code refused it", server=server)
                     elif what == "status":
                         servers = mcp_claude((r.get("response") or {}).get("mcpServers"))
@@ -600,8 +607,7 @@ def run_claude(h, cwd, program, resume, model, effort, name=None, fork=False, fo
                 h.set(stopped=True)
                 control("interrupt")
             elif c == "model":
-                control("set_model", model=cmd.get("model"))
-                h.set(model=cmd.get("model"))
+                control("set_model", ("model", cmd.get("model")), model=cmd.get("model"))
             elif c == "mode":
                 control("set_permission_mode", mode=cmd.get("mode"))
                 h.set(mode=cmd.get("mode"))
