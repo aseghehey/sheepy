@@ -36,6 +36,30 @@ export function currentOf(items, top) {
 }
 
 /**
+ * The prompt the view is reading, from the messages drawn: `rows` is
+ * [{ index, top, bottom }] in order, in px from the view's top, `height` the
+ * view's, `atEnd` when it's scrolled to the end of a conversation taller
+ * than it. At the end: the last prompt (it's the one there, even when an
+ * earlier one's answer fills the top). Else the first prompt starting in the
+ * view's upper half: one just gone to, or the next one read up to. Else the
+ * prompt the message at the view's top answers. -1 for none.
+ */
+export function readingOf(items, rows, height, atEnd) {
+  if (!items?.length) return -1;
+  if (atEnd) return items.length - 1;
+  const at = new Map(items.map((it, i) => [it.index, i]));
+  const drawn = rows ?? [];
+  const shown = drawn.find((r) => at.has(r.index) && r.top >= -EDGE && r.top <= Math.max(height, 0) / 2);
+  if (shown) return at.get(shown.index);
+  const top = drawn.find((r) => r.bottom > EDGE);
+  return currentOf(items, top ? top.index : 0);
+}
+
+// How far past the view's top a message may start and still count as in it
+// (going to a prompt puts it 12 px down; measuring rounds).
+const EDGE = 8;
+
+/**
  * How to go to a prompt `distance` px from the top of a view `height` px
  * tall: "glide" (a smooth scroll) when it's near, within two and a half
  * views either way, else "fade" (out, there, in: a long scroll through
