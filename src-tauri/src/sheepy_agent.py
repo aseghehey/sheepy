@@ -786,11 +786,16 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
     # with an id, then drop the message (dropping). Else it starts, or it went
     # into a turn that runs (0.120 to 0.147 answer a message steered into one
     # with the message's own id), so a turn's end frees the queue from it, and
-    # the next turn event forgets it.
+    # the next turn that starts forgets it.
     unstarted = {}
-    # Codex said the thread hit a system error (SYSTEM_ERROR): unless a turn
-    # runs whose error it is, which Codex says next, it dropped the message in
-    # flight. Only the reader uses it.
+    # Codex said the thread hit a system error (SYSTEM_ERROR) while no turn
+    # runs: it dropped the message in flight, unless its next word on the
+    # thread is an error it doesn't retry, which no turn's is: Codex 0.174 on
+    # reject a /compact so (core/src/session/handlers.rs:377-411 and
+    # session/turn_context.rs:1351-1366 at 0.178). While a turn runs it's a
+    # drop all the same, though it may be that turn's own error (Codex says
+    # the same lines for both): a message sent twice beats one lost. Only the
+    # reader uses it.
     dropping = [False]
     # A /compact the probe said no turn runs for: Codex 0.133 to 0.147 answer
     # the probe before the compaction is set up (turn/steer isn't queued
@@ -798,7 +803,8 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
     # turn may yet start. None, or {"stop": a Stop pressed since, for that
     # turn, "turn": the turn that started while a message's start had no
     # answer, which the answer shows was the message's or not}. Until the
-    # next turn that starts not for a message of its own, or ends: on 0.148
+    # next turn that starts not for a message of its own, or ends, or an
+    # error no turn's (a rejected /compact), or the next /compact: on 0.148
     # and later "none" means none will, and a Stop for it goes with it. The
     # queue doesn't wait for it, as it would wait for good there: so on 0.133
     # to 0.147 a second /compact sent then replaces the first (core/src/
@@ -811,9 +817,11 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
     # (STEER_PROBE) names the compaction's, or says none runs. "stop": the
     # person pressed Stop before then, which stops that turn once it's named,
     # and goes with the start when it has none. "ends": turn_ends when it was
-    # asked for. A start with no request (rid None) is a turn Codex runs that
-    # Codex couldn't name (one without turn/steer): a /compact's, or the one
-    # that refused a message, until it names or ends it.
+    # asked for. "rejected": Codex said an error no turn's before then (a
+    # rejected /compact), so a probe's "none" means none will run. A start
+    # with no request (rid None) is a turn Codex runs that Codex couldn't
+    # name (one without turn/steer): a /compact's, or the one that refused a
+    # message, until it names or ends it.
     starts = []
     # A probe's request id -> the start its answer settles: a /compact's, or
     # its own, asked for when Codex refused a message (which turn refused it).
@@ -930,6 +938,8 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
         asked[rid] = (text, images)
         if text == COMPACT:
             probes[new_id()] = rid
+            # A Stop held for an earlier /compact isn't this one's.
+            setup[0] = None
         return rid
 
     def ask_turn(probe):
@@ -944,6 +954,25 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
         """The start `rid` is a message's, not /compact's. Under queue_lock."""
         return rid in asked and asked[rid][0] != COMPACT
 
+    def held_stop(turn_id):
+        """Codex settled the message's start that a Stop held for a
+        compaction being set up waits on (setup's "turn"): its turn is
+        `turn_id`, or None when Codex refused it. That Stop goes to the turn
+        it waits on, unless that turn is the message's own. The turns to
+        stop. Under queue_lock."""
+        waiting = setup[0]["turn"] if setup[0] else None
+        if not waiting:
+            return []
+        setup[0] = None
+        if waiting == turn_id or waiting in interrupted:
+            return []
+        interrupted.add(waiting)
+        return [waiting]
+
+    def turn_runs():
+        """A turn of Codex's runs, not a message's it hasn't said started. Under queue_lock."""
+        return any(turn_id not in unstarted for turn_id in running)
+
     def settle(rid, turn_id):
         """Codex settled the start `rid`: its turn is `turn_id`, or it has
         none. The turns to stop now (a Stop pressed before), and whether the
@@ -955,16 +984,9 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
             if st is None:
                 return [], False
             starts.remove(st)
-            stops = []
-            # The turn a Stop for a compaction being set up waits on, if it
-            # isn't this message's.
-            waiting = setup[0]["turn"] if message and setup[0] else None
-            if waiting:
-                setup[0] = None
-                if waiting != turn_id and waiting not in interrupted:
-                    interrupted.add(waiting)
-                    stops.append(waiting)
-            if st.get("dropped"):
+            stops = held_stop(turn_id) if message else []
+            # Not dropped if Codex said its turn started: the system error was that turn's.
+            if st.get("dropped") and turn_id not in running and turn_id not in finished:
                 stops += drop(sent, st["stop"], st["ends"])
                 return stops, True
             if not turn_id or turn_id in finished:
@@ -1035,12 +1057,14 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
 
     def dropped():
         """Codex dropped the message in flight (dropping): one it answered
-        for goes back now, one it hasn't with its answer. The turns to stop,
-        and whether one went back. Under queue_lock."""
+        for goes back now, one it hasn't with its answer. Not one a turn has
+        ended since (late): Codex says a drop before the end of the turn that
+        drops it, so that one ran, or starts next. The turns to stop, and
+        whether one went back. Under queue_lock."""
         stops = []
-        lost = list(unstarted.items())
-        unstarted.clear()
+        lost = [(turn_id, u) for turn_id, u in unstarted.items() if not u["late"]]
         for turn_id, u in lost:
+            del unstarted[turn_id]
             if turn_id in running:
                 running.remove(turn_id)
             stops += drop(u["sent"], u["stop"], u["ends"])
@@ -1125,7 +1149,7 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
             found = STEER_FOUND.search(words)
             turn_id = found.group(1) if found else None
             placeholder = stop_unnamed = False
-            if st is not None and STEER_NONE in words and asked.get(rid, ("",))[0] == COMPACT:
+            if st is not None and STEER_NONE in words and asked.get(rid, ("",))[0] == COMPACT and not st.get("rejected"):
                 setup[0] = {"stop": st["stop"], "turn": None}
             if st is not None and not found and STEER_NONE not in words:
                 if running:
@@ -1179,6 +1203,12 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
                     continue
                 if "error" in m:
                     text = (m["error"] or {}).get("message") or "Codex refused %s" % what
+                    if what == "turn/start":
+                        # A Stop held for a compaction being set up goes to it all the same.
+                        with queue_lock:
+                            held = held_stop(None)
+                        for stopping in held:
+                            interrupt(stopping)
                     # A message refused only while a turn runs waits for it, unsaid.
                     went_back = what == "turn/start" and put_back(m["id"], m["error"] or {})
                     if not went_back:
@@ -1239,16 +1269,15 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
                 continue
             par = m.get("params") or {}
             if thread[0] and par.get("threadId") == thread[0]:
-                # Codex's next word on the thread after a system error is the
-                # error notification if a turn's error caused it.
+                # Codex's next word on the thread after a system error while
+                # no turn runs is an error notification if it rejected a /compact.
                 if dropping[0] and not (method == "error" and not par.get("willRetry")):
                     message_dropped()
                 dropping[0] = False
                 if method == "thread/status/changed":
                     if (par.get("status") or {}).get("type") == SYSTEM_ERROR:
                         with queue_lock:
-                            # Only a turn that runs has errors of its own.
-                            dropping[0] = any(t not in unstarted for t in running) or any(st["rid"] is None for st in starts)
+                            dropping[0] = not turn_runs()
                         if not dropping[0]:
                             message_dropped()
                     continue
@@ -1283,7 +1312,6 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
                         del unstarted[gone]
                     if own is not None:
                         stops = stops or own["stop"]
-                        setup[0] = None
                     else:
                         # Another turn: the one that drops a message still
                         # unstarted, or takes it, so a Stop for it goes here.
@@ -1318,14 +1346,12 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
                         finished.add(turn_id)
                     unstarted.pop(turn_id, None)
                     # A message still unstarted ran within this turn, or
-                    # starts next: it no longer holds the queue.
-                    for gone, u in list(unstarted.items()):
-                        if u["late"]:
-                            del unstarted[gone]
-                        else:
-                            u["late"] = True
-                            if gone in running:
-                                running.remove(gone)
+                    # starts next: it no longer holds the queue, and the next
+                    # turn that starts forgets it.
+                    for gone, u in unstarted.items():
+                        u["late"] = True
+                        if gone in running:
+                            running.remove(gone)
                     setup[0] = None
                 if t.get("status") == "failed":
                     h.emit("error", text=((t.get("error") or {}).get("message")) or "the turn failed")
@@ -1351,6 +1377,13 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
                 h.set(title=par.get("threadName") or par.get("name"))
             elif method == "error" and not par.get("willRetry"):
                 # One it retries on its own isn't one yet.
+                with queue_lock:
+                    if par.get("threadId") == thread[0] and not turn_runs():
+                        # No turn's: a /compact Codex rejects, before or after
+                        # the probe's answer (see dropping). A Stop for it goes with it.
+                        setup[0] = None
+                        for st in starts:
+                            st["rejected"] = True
                 h.emit("error", text=((par.get("error") or {}).get("message")) or "Codex hit an error")
         h.emit("exit", code=p.wait())
 
