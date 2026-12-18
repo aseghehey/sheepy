@@ -5,9 +5,11 @@
 //
 // Signals: a session needs you (a question it waits on), it's done (idle
 // with nothing left running, after work of its own), or it stopped (a turn
-// failed, or the agent quit). Nothing else notifies.
+// failed). Nothing else notifies. What they say has secrets hidden
+// (lib/secrets.js), since the Mac keeps its notifications.
 
 import { sessionTitle } from "./sessions.js";
+import { hideSecrets } from "./secrets.js";
 
 /** How much work makes a finished session worth telling: less, and the person saw it come. */
 export const MIN_WORK = 30000;
@@ -68,29 +70,43 @@ export function waitingCount(terms, muted = []) {
 /** Whether all there is to know of a session is in: a helper's session once its state is read. */
 export const known = (t) => Boolean(t?.address) && (!t.helper || t.helper.state != null);
 
+/** A question's notification id: its session's address with the question's request id (Codex numbers them from 0 in each session). */
+export const askId = (address, questionId) => `${address}:ask:${questionId}`;
+
+/** Whether session `t` still waits on the question notification `id` is about. */
+export const stillAsks = (t, id) => asksOf(t).some((q) => askId(t.address, q.id) === id);
+
 /**
- * Sessions seen for the first time. Ones there when Sheepy started
- * (`fresh`: within STARTUP of it) are taken as they are, as already told:
- * no replay of what happened before. One that comes later is new, and all
- * it says is news. One whose state isn't read yet waits.
+ * Sessions seen for the first time. What a session says is old news, taken
+ * as already told, when it's from before Sheepy started (`started`), or
+ * doesn't say when, or the session was there as Sheepy started (seen
+ * within STARTUP of it, at `now`). The rest is news: a session on a
+ * machine reached later tells what happened since Sheepy started. One
+ * whose state isn't read yet waits.
  */
-export function prime(memo, terms, { fresh = true } = {}) {
+export function prime(memo, terms, { now = 0, started = 0 } = {}) {
   const out = { asks: { ...(memo?.asks ?? {}) }, done: { ...(memo?.done ?? {}) }, failed: { ...(memo?.failed ?? {}) }, lastDone: memo?.lastDone ?? 0 };
+  const there = now - started < STARTUP;
+  const isOld = (at) => there || !Number.isFinite(at) || at < started;
   for (const t of terms ?? []) {
     const a = t?.address;
     if (!known(t) || a in out.asks) continue;
-    if (!fresh) {
-      out.asks[a] = {};
-      out.done[a] = null;
-      out.failed[a] = 0;
-      continue;
-    }
-    out.asks[a] = Object.fromEntries(asksOf(t).map((q) => [q.id, "old"]));
-    // Work that's over is told; work still going will be, when it ends.
-    if (!(a in out.done)) out.done[a] = t.helper && t.helper.state !== "idle" ? null : t.helper?.inputAt ?? null;
-    if (!(a in out.failed)) out.failed[a] = t.helper?.failed?.at ?? 0;
+    const h = t.helper;
+    // Its questions: since its state last changed (a helper's), or its status did (herdr-core's blocked).
+    out.asks[a] = isOld(h ? h.stateAt : t.status_ms) ? Object.fromEntries(asksOf(t).map((q) => [q.id, "old"])) : {};
+    // Work that was over is told; work still going will be, when it ends.
+    if (!(a in out.done)) out.done[a] = h?.state === "idle" && isOld(h.stateAt) ? h.inputAt : null;
+    if (!(a in out.failed)) out.failed[a] = isOld(h?.failed?.at) ? (h?.failed?.at ?? 0) : 0;
   }
   return out;
+}
+
+/** The memo once the person has dismissed notice `n`: a question in it isn't sent to the Mac when they leave Sheepy. */
+export function dismissed(memo, n) {
+  const asks = memo?.asks?.[n?.address];
+  if (n?.kind !== "needs" || !asks) return memo;
+  const now = Object.fromEntries(Object.entries(asks).map(([id, was]) => [id, was === "app" && askId(n.address, id) === n.id ? "seen" : was]));
+  return { ...memo, asks: { ...memo.asks, [n.address]: now } };
 }
 
 const looking = (ctx, t) => Boolean(ctx.focused && ctx.open === t.address);
@@ -106,6 +122,9 @@ function where(how, ctx) {
 export function doneState(t, memo, ctx) {
   const h = t?.helper;
   if (!h || h.stateAt == null || h.state !== "idle" || !Number.isFinite(h.inputAt)) return "no";
+  // A helper that doesn't say whether a turn failed (one from before Sheepy
+  // said so, lib/helper.js): its turn may have failed, so it isn't "done".
+  if (h.failed === undefined) return "no";
   if (memo.done?.[t.address] === h.inputAt) return "no";
   if (h.stopped || h.queued > 0 || h.asks?.length) return "no";
   if (h.failed && h.failed.at >= h.inputAt) return "no";
@@ -122,8 +141,9 @@ export function doneState(t, memo, ctx) {
  * muted (mute keys), unread (t) => bool }.
  *
  * Notifications: { kind: "needs"|"done"|"stopped", to: "mac"|"app",
- * address, title, body, sound, id }. Done and Stopped for the Mac within
- * FOLD of the last are held, then go as one.
+ * address, title, body, sound, id }, the id unique among all sessions'.
+ * Done and Stopped for the Mac within FOLD of the last are held, then go as
+ * one. Titles and bodies have their secrets hidden.
  */
 export function decide(memo, terms, ctx) {
   const m = { asks: { ...(memo?.asks ?? {}) }, done: { ...(memo?.done ?? {}) }, failed: { ...(memo?.failed ?? {}) }, lastDone: memo?.lastDone ?? 0 };
@@ -133,32 +153,35 @@ export function decide(memo, terms, ctx) {
   for (const t of terms ?? []) {
     // Only sessions primed (lib's prime): one not yet known says nothing yet.
     if (!t?.address || t.state !== "live" || !(t.address in m.asks)) continue;
-    const title = sessionTitle(t) || "A session";
+    const title = hideSecrets(sessionTitle(t) || "A session");
     const off = muted.has(muteKey(t));
     // Needs you: each question once; still unanswered when the person leaves Sheepy, once more on the Mac.
     const before = m.asks[t.address] ?? {};
     const now = {};
+    const needs = (to, q) => ({ kind: "needs", to, address: t.address, title: `${title} needs you`, body: hideSecrets(q.text), sound: ctx.settings.needs.sound, id: askId(t.address, q.id) });
     for (const q of asksOf(t)) {
-      const was = before[q.id];
+      let was = before[q.id];
+      // Shown in the window, then read there (its session opened): not sent again on leaving.
+      if (was === "app" && looking(ctx, t)) was = "seen";
       if (was) {
         now[q.id] = was;
         if (was === "app" && !ctx.focused && !off && ctx.settings.needs.how === "both") {
           now[q.id] = "mac";
-          out.push({ kind: "needs", to: "mac", address: t.address, title: `${title} needs you`, body: q.text, sound: ctx.settings.needs.sound, id: q.id });
+          out.push(needs("mac", q));
         }
         continue;
       }
       const to = off || looking(ctx, t) ? null : where(ctx.settings.needs.how, ctx);
       now[q.id] = to ?? "seen";
-      if (to) out.push({ kind: "needs", to, address: t.address, title: `${title} needs you`, body: q.text, sound: ctx.settings.needs.sound, id: q.id });
+      if (to) out.push(needs(to, q));
     }
     m.asks[t.address] = now;
-    // Stopped: a turn that failed, or the agent quitting, unless the person stopped it.
+    // Stopped: a turn that failed, unless the person stopped it.
     const f = t.helper?.failed;
     if (f && f.at > (m.failed[t.address] ?? 0)) {
       m.failed[t.address] = f.at;
       const to = off || t.helper.stopped || looking(ctx, t) ? null : where(ctx.settings.stopped.how, ctx);
-      if (to) (to === "mac" ? later : out).push({ kind: "stopped", to, address: t.address, title: `${title} stopped`, body: f.text || "Its turn failed", sound: ctx.settings.stopped.sound, id: `failed:${f.at}` });
+      if (to) (to === "mac" ? later : out).push({ kind: "stopped", to, address: t.address, title: `${title} stopped`, body: hideSecrets(f.text || "Its turn failed"), sound: ctx.settings.stopped.sound, id: `${t.address}:failed:${f.at}` });
     }
     // Done: once per message the person sent, when the work is really over and they weren't looking.
     const d = doneState(t, m, ctx);
@@ -166,7 +189,7 @@ export function decide(memo, terms, ctx) {
       const to = off || looking(ctx, t) || !ctx.unread(t) ? null : where(ctx.settings.done.how, ctx);
       if (to === "mac" && ctx.now - m.lastDone < FOLD) continue;  // held: folded with the next ones
       m.done[t.address] = t.helper.inputAt;
-      if (to) (to === "mac" ? later : out).push({ kind: "done", to, address: t.address, title: `${title} is done`, body: t.helper.reply || "It finished and is waiting for you", sound: ctx.settings.done.sound, id: `done:${t.helper.inputAt}` });
+      if (to) (to === "mac" ? later : out).push({ kind: "done", to, address: t.address, title: `${title} is done`, body: hideSecrets(t.helper.reply || "It finished and is waiting for you"), sound: ctx.settings.done.sound, id: `${t.address}:done:${t.helper.inputAt}` });
     }
   }
   if (later.length) {

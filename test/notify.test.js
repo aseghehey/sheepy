@@ -1,7 +1,9 @@
 // Notifications' rules (src/lib/notify.js): signals, not noise.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { decide, prime, parseSettings, asksOf, waitingCount, doneState, fold, releaseNote, muteKey, offerOf, DEFAULTS, MIN_WORK, COMMAND_HOLD, FOLD } from "../src/lib/notify.js";
+import { decide, prime, dismissed, parseSettings, asksOf, waitingCount, doneState, fold, releaseNote, muteKey, offerOf, DEFAULTS, MIN_WORK, COMMAND_HOLD, FOLD, STARTUP } from "../src/lib/notify.js";
+import { withHelperStates } from "../src/lib/helper.js";
+import { HIDDEN } from "../src/lib/secrets.js";
 
 const T0 = 1_000_000;
 // A session the helper runs, as withHelperStates gives it.
@@ -13,6 +15,9 @@ const s = (address, h = {}, more = {}) => ({
 const settings = parseSettings(null);
 const ctx = (over = {}) => ({ now: T0 + 1000, focused: false, open: null, settings, muted: [], unread: () => true, ...over });
 const kinds = (out) => out.map((n) => `${n.kind}:${n.to}:${n.address}`);
+// Sheepy started a minute before T0; a machine first reached after its first STARTUP.
+const STARTED = T0 - 60000;
+const LATE = { now: T0, started: STARTED };
 
 test("settings: defaults, and anything saved that isn't a choice falls back", () => {
   assert.deepEqual(parseSettings(null), DEFAULTS);
@@ -194,7 +199,7 @@ test("a new release: on the Mac only if asked, in the background, once per versi
 test("a session that comes after Sheepy started is news; one whose state isn't read yet waits", () => {
   const memo = prime({}, [s("a")]);
   const q = [{ id: "r1", text: "Which branch?" }];
-  const later = prime(memo, [s("a"), s("n", { state: "waiting", asks: q })], { fresh: false });
+  const later = prime(memo, [s("a"), s("n", { state: "waiting", asks: q })], LATE);
   assert.deepEqual(kinds(decide(later, [s("a"), s("n", { state: "waiting", asks: q })], ctx()).out), ["needs:mac:n"], "its first question is told");
   const unread = s("u", { state: null, asks: [], stateAt: null });
   const waiting = prime(memo, [unread]);
@@ -219,4 +224,87 @@ test("asking to turn on Mac notifications: only when something goes to the Mac, 
   const one = parseSettings(JSON.stringify({ needs: { how: "app" }, done: { how: "off" }, stopped: { how: "both" }, release: { how: "app" } }));
   assert.equal(offerOf({ status: "off", settings: one, declined: false }), "settings");
   assert.equal(offerOf({ status: "off", settings: undefined, declined: false }), null);
+});
+
+test("ids: a question's is its session's address with the question's, so two Codex sessions' question 0 differ; so do Done's and Stopped's", () => {
+  const terms = [s("a", { state: "working" }), s("b", { state: "working" })];
+  const memo = prime({}, terms);
+  const asking = [s("a", { state: "waiting", asks: [{ id: 0, text: "Run make deploy?" }] }), s("b", { state: "waiting", asks: [{ id: 0, text: "Edit a.js?" }] })];
+  const got = decide(memo, asking, ctx({ focused: true }));
+  assert.deepEqual(got.out.map((n) => n.id), ["a:ask:0", "b:ask:0"], "text, which Rust takes, and one per session");
+  const failed = { at: T0, text: "overloaded" };
+  const ended = decide(memo, [s("a", { failed }), s("b", { failed })], ctx({ focused: true }));
+  assert.deepEqual(ended.out.map((n) => n.id), [`a:failed:${T0}`, `b:failed:${T0}`]);
+  const done = decide(memo, [s("a"), s("b")], ctx({ focused: true }));
+  assert.deepEqual(done.out.map((n) => n.id), [`a:done:${T0 - 60000}`, `b:done:${T0 - 60000}`]);
+});
+
+test("a helper that doesn't say whether its turn failed (a version 7 from before): no Done claiming it finished, and no Stopped", () => {
+  const term = { address: "t1", state: "live", labels: { "sheepy.helper": "6b133871abcd", "sheepy.agent": "claude" } };
+  const v7 = { key: "6b133871abcd", version: 7, state: "idle", state_at: T0, input_at: T0 - 5 * 60000, asks: [], background: [], queued: 0, stopped: false, turns: 3 };
+  const [old] = withHelperStates([term], { "": [v7] });
+  const memo = prime({}, withHelperStates([term], { "": [{ ...v7, state: "working" }] }));
+  assert.equal(doneState(old, memo, ctx()), "no");
+  assert.deepEqual(decide(memo, [old], ctx()).out, []);
+  // This Sheepy's helper, saying there was no failure: its Done, with its answer.
+  const [now] = withHelperStates([term], { "": [{ ...v7, reply: "Migrated 40 files.", failed: null }] });
+  assert.deepEqual(decide(memo, [now], ctx()).out.map((n) => [n.kind, n.body]), [["done", "Migrated 40 files."]]);
+});
+
+test("a machine reached late: what happened since Sheepy started is told, what came before isn't", () => {
+  const before = STARTED - 3 * 3600000;
+  const old = [
+    s("q", { state: "waiting", stateAt: before, asks: [{ id: "r1", text: "Run the migration?" }] }),
+    s("f", { stateAt: before, inputAt: before - 90000, failed: { at: before, text: "yesterday's failure" } }),
+    s("d", { stateAt: before, inputAt: before - 90000 }),
+  ];
+  const quiet = prime({}, old, LATE);
+  assert.deepEqual(decide(quiet, old, ctx()).out, [], "all from before Sheepy started");
+  const since = [
+    s("q", { state: "waiting", stateAt: STARTED + 1000, asks: [{ id: "r1", text: "Run the migration?" }] }),
+    s("f", { stateAt: STARTED + 1000, inputAt: STARTED - 90000, failed: { at: STARTED + 1000, text: "usage limit reached" } }),
+    s("d", { stateAt: STARTED + 1000, inputAt: STARTED - 90000 }),
+  ];
+  const told = decide(prime({}, since, LATE), since, ctx());
+  assert.deepEqual([...kinds(told.out)].sort(), ["needs:mac:q", "stopped:mac:null"], "the failure and the Done fold into one");
+  assert.equal(told.out.find((n) => n.address === null).title, "1 session done, 1 stopped");
+  // When it doesn't say when (a helper from before state_at): taken as old.
+  const unstamped = [s("u", { state: "waiting", stateAt: null, asks: [{ id: "r", text: "?" }] })];
+  assert.deepEqual(decide(prime({}, unstamped, LATE), unstamped, ctx()).out, []);
+  // At Sheepy's start (within STARTUP), all of it is old, whatever its time.
+  assert.deepEqual(decide(prime({}, since, { now: STARTED + STARTUP - 1, started: STARTED }), since, ctx()).out, []);
+});
+
+test("needs you: a question read in Sheepy, or its notice dismissed, isn't sent to the Mac on leaving", () => {
+  const q = [{ id: "r1", text: "Deploy now?" }];
+  const memo = prime({}, [s("a"), s("b")]);
+  const asking = [s("a", { state: "waiting", asks: q }), s("b", { state: "waiting", asks: [{ id: "r2", text: "Ship it?" }] })];
+  const front = decide(memo, asking, ctx({ focused: true, open: "c" }));
+  assert.deepEqual(kinds(front.out), ["needs:app:a", "needs:app:b"]);
+  const opened = decide(front.memo, asking, ctx({ focused: true, open: "a" }));
+  assert.deepEqual(opened.out, []);
+  const gone = dismissed(opened.memo, front.out[1]);
+  assert.deepEqual(decide(gone, asking, ctx({ focused: false })).out, [], "a read, b dismissed");
+  // Not dismissed, and not opened: once on the Mac.
+  assert.deepEqual(kinds(decide(dismissed(opened.memo, front.out[0]), asking, ctx({ focused: false })).out), ["needs:mac:b"]);
+  assert.equal(dismissed(opened.memo, { kind: "done", address: "b", id: "b:done:1" }), opened.memo, "only a question's notice");
+});
+
+test("secrets in what's sent are hidden: the question, the error, the answer and the title", () => {
+  const memo = prime({}, [s("a", { state: "working" }), s("b", { state: "working" })]);
+  const asked = decide(memo, [s("a", { state: "waiting", asks: [{ id: "r1", text: "curl -H 'Authorization: Bearer sk-live-51Habc123' https://api.example.com" }] })], ctx());
+  assert.equal(asked.out[0].body, `curl -H 'Authorization: Bearer ${HIDDEN}' https://api.example.com`);
+  const failed = decide(memo, [s("a", { failed: { at: T0, text: "401 for key ghp_abcdefghijklmnopqrstuvwxyz0123" } })], ctx({ focused: true }));
+  assert.equal(failed.out[0].body, `401 for key ${HIDDEN}`);
+  const done = decide(memo, [s("b", { reply: "Rotated STRIPE_API_KEY=sk_live_51Habc123def456." }, { title: "Use AKIAIOSFODNN7EXAMPLE" })], ctx({ focused: true }));
+  assert.deepEqual([done.out[0].title, done.out[0].body], [`Use ${HIDDEN} is done`, `Rotated STRIPE_API_KEY=${HIDDEN}.`]);
+});
+
+test("stopped: nothing for the session the person is looking at; told once they look away, if it's new", () => {
+  const memo = prime({}, [s("a", { state: "working" })]);
+  const failed = { at: T0, text: "overloaded" };
+  const seen = decide(memo, [s("a", { failed })], ctx({ focused: true, open: "a" }));
+  assert.deepEqual(seen.out, [], "they see it in the conversation");
+  assert.deepEqual(decide(seen.memo, [s("a", { failed })], ctx({ focused: false })).out, [], "and it isn't told later");
+  assert.deepEqual(kinds(decide(memo, [s("a", { failed })], ctx({ focused: true, open: "b" })).out), ["stopped:app:a"], "another session in view: a notice");
 });

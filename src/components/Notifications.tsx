@@ -4,7 +4,7 @@ import { getCurrentWindow, UserAttentionType } from "@tauri-apps/api/window";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { info as logInfo, warn as logWarn } from "@tauri-apps/plugin-log";
-import { decide, prime, parseSettings, waitingCount, muteKey, releaseNote, asksOf, offerOf, STARTUP, WAITS, DEFAULTS } from "../lib/notify.js";
+import { decide, prime, dismissed, parseSettings, waitingCount, muteKey, releaseNote, stillAsks, offerOf, WAITS, DEFAULTS } from "../lib/notify.js";
 import { sessionTitle } from "../lib/sessions.js";
 import { useReturnFocus } from "./focus";
 import { BellIcon, BellOffIcon, CloseIcon } from "./icons";
@@ -84,7 +84,7 @@ export function useNotify({ terms, open, unread, onOpen, release }: {
   live.current = { unread, onOpen, terms };
   useEffect(() => {
     const now = Date.now();
-    memo.current = prime(memo.current, terms, { fresh: now - started.current < STARTUP });
+    memo.current = prime(memo.current, terms, { now, started: started.current });
     const front = focused();
     const r = decide(memo.current, terms, { now, focused: front, open, settings, muted, unread: (t: any) => live.current.unread(t) });
     memo.current = r.memo;
@@ -99,7 +99,7 @@ export function useNotify({ terms, open, unread, onOpen, release }: {
       }
     }
     // On the Mac: taken back the same way.
-    const stale = sent.current.filter((x) => x.kind === "needs" && !(front && x.address === open) && !terms.some((t) => t.address === x.address && asksOf(t).some((q: any) => q.id === x.id)));
+    const stale = sent.current.filter((x) => x.kind === "needs" && !(front && x.address === open) && !terms.some((t) => t.address === x.address && stillAsks(t, x.id)));
     const seen = front && open && sent.current.some((x) => x.address === open) ? open : null;
     if (stale.length || seen) {
       sent.current = sent.current.filter((x) => !stale.includes(x) && x.address !== seen);
@@ -111,7 +111,7 @@ export function useNotify({ terms, open, unread, onOpen, release }: {
         if (front && n.address === open) return false;
         if (n.kind !== "needs") return true;
         const t = terms.find((y) => y.address === n.address);
-        return Boolean(t && asksOf(t).some((q: any) => q.id === n.id));
+        return Boolean(t && stillAsks(t, n.id));
       });
       return keep.length === x.length ? x : keep;
     });
@@ -156,7 +156,14 @@ export function useNotify({ terms, open, unread, onOpen, release }: {
     if (!k) return;
     setMuted(muted.includes(k) ? muted.filter((x) => x !== k) : [...muted, k]);
   };
-  return { offer, permission, turnOn, notNow, notices, dismiss: (id: string) => setNotices((x) => x.filter((n) => n.id !== id)), settings, setSettings, muted, setMuted, toggleMute };
+  // A notice gone by itself; one the person dismissed, whose question then isn't sent to the Mac on leaving Sheepy.
+  const expire = (id: string) => setNotices((x) => x.filter((y) => y.id !== id));
+  const dismiss = (id: string) => {
+    const n = notices.find((x) => x.id === id);
+    if (n) memo.current = dismissed(memo.current, n);
+    expire(id);
+  };
+  return { offer, permission, turnOn, notNow, notices, dismiss, expire, settings, setSettings, muted, setMuted, toggleMute };
 }
 
 /** Asks the person to turn on Mac notifications: macOS's prompt, or System Settings when they're off. Stays until done or "Not now". */
@@ -177,15 +184,15 @@ export function NotifyOffer({ offer, onTurnOn, onNotNow }: { offer: string | nul
 /** How long a notice in the window stays: long enough to read, not so long they pile up. */
 export const NOTICE_FOR = 8000;
 
-/** The notices in the window: a session that needs you, is done, or stopped, with a way to it. Each goes by itself after a few seconds, unless the pointer is on it. */
-export function NotifyNotices({ notices, onOpen, onDismiss }: { notices: Note[]; onOpen: (address: string) => void; onDismiss: (id: string) => void }) {
-  return <>{notices.map((n) => <Notice key={n.id} n={n} onOpen={onOpen} onDismiss={onDismiss} />)}</>;
+/** The notices in the window: a session that needs you, is done, or stopped, with a way to it. Each goes by itself after a few seconds (`onExpire`), unless the pointer is on it. */
+export function NotifyNotices({ notices, onOpen, onDismiss, onExpire }: { notices: Note[]; onOpen: (address: string) => void; onDismiss: (id: string) => void; onExpire: (id: string) => void }) {
+  return <>{notices.map((n) => <Notice key={n.id} n={n} onOpen={onOpen} onDismiss={onDismiss} onExpire={onExpire} />)}</>;
 }
 
-function Notice({ n, onOpen, onDismiss }: { n: Note; onOpen: (address: string) => void; onDismiss: (id: string) => void }) {
+function Notice({ n, onOpen, onDismiss, onExpire }: { n: Note; onOpen: (address: string) => void; onDismiss: (id: string) => void; onExpire: (id: string) => void }) {
   const [held, setHeld] = useState(false);
-  const gone = useRef(onDismiss);
-  gone.current = onDismiss;
+  const gone = useRef(onExpire);
+  gone.current = onExpire;
   useEffect(() => {
     if (held) return;
     const t = setTimeout(() => gone.current(n.id), NOTICE_FOR);

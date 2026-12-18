@@ -14,8 +14,10 @@ const term = (n: number, title: string) => ({ address: `t${n}`, state: "live", a
   labels: { "sheepy.helper": `6b13387${n}abcd`, "sheepy.agent": "claude", "sheepy.title": title },
   foreground: { name: "Python", pid: 70 + n, cwd: "/srv/shop" } });
 const NOW = Date.now();
+// A helper's state as this Sheepy's helper writes it: with `reply` and `failed` (null: none).
 const base = (n: number, more: any = {}) => ({ key: `6b13387${n}abcd`, state: "working", session: `s${n}`, log: `/h/.claude/projects/-srv-shop/s${n}.jsonl`,
-  version: HELPER_VERSION, title: n === 1 ? "Fix checkout" : "Router work", state_at: NOW - 1000, input_at: NOW - 90000, asks: [], background: [], queued: 0, stopped: false, turns: 0, ...more });
+  version: HELPER_VERSION, title: n === 1 ? "Fix checkout" : "Router work", state_at: NOW - 1000, input_at: NOW - 90000, asks: [], background: [], queued: 0, stopped: false, turns: 0,
+  reply: null, failed: null, ...more });
 
 let states: any[] = [];
 function serve(initial: any[]) {
@@ -44,7 +46,11 @@ async function reads(n = 2) {
   await waitFor(() => expect(callsOf("agent_states").length).toBeGreaterThanOrEqual(from + n), SLOW);
 }
 
-describe("notifications", () => {
+// The tests that render Sheepy wait on its reads of the helpers' states,
+// 2.5 s apart, several to a test: more than vitest.config.ts's 20 s allows.
+const READS = { timeout: 60_000 };
+
+describe("notifications", READS, () => {
   it("a question, with Sheepy in the background: on the Mac with its words and a sound, the dock bounces, the badge counts it", async () => {
     stubFocus();
     serve([base(1), base(2)]);
@@ -72,12 +78,12 @@ describe("notifications", () => {
     await reads();
     states = [base(1, { state: "waiting", asks: [{ id: "r1", text: "Tea or coffee?" }] }), base(2, { state: "waiting", asks: [{ id: "q2", text: "Ship it?" }] })];
     await waitFor(() => expect(callsOf("notify_send")).toHaveLength(2), SLOW);
-    expect(callsOf("notify_send")[0].note).toEqual({ id: "r1", title: "Fix checkout needs you", body: "Tea or coffee?", sound: true, address: "t1" });
+    expect(callsOf("notify_send")[0].note).toEqual({ id: "t1:ask:r1", title: "Fix checkout needs you", body: "Tea or coffee?", sound: true, address: "t1" });
     expect(log().sent).toEqual([]); // not the plugin as well
     expect(log().window).toContainEqual(["requestUserAttention", 2]);
     // Router work's question answered elsewhere: its notification goes.
     states = [base(1, { state: "waiting", asks: [{ id: "r1", text: "Tea or coffee?" }] }), base(2)];
-    await waitFor(() => expect(callsOf("notify_withdraw")).toContainEqual({ sent: [{ address: "t2", id: "q2" }], session: null }), SLOW);
+    await waitFor(() => expect(callsOf("notify_withdraw")).toContainEqual({ sent: [{ address: "t2", id: "t2:ask:q2" }], session: null }), SLOW);
     // A click: Rust brings Sheepy up and says which session; it opens, and what's left about it goes.
     focus(true);
     act(() => { emit("sheepy:notification-open", "t1"); });
@@ -106,6 +112,50 @@ describe("notifications", () => {
     fireEvent.click(within(notice.closest(".banner") as HTMLElement).getByText("Open"));
     await waitFor(() => expect(document.querySelector(".chat-head")?.textContent).toContain("Fix checkout"));
     expect(screen.queryByText("Fix checkout is done")).toBeNull();
+  });
+
+  it("a question read in Sheepy isn't sent to the Mac on leaving; one still unread is", async () => {
+    stubFocus();
+    focus(true);
+    serve([base(1), base(2)]);
+    render(<App />);
+    fireEvent.click(await side().findByText("Router work"));
+    await reads();
+    states = [base(1, { state: "waiting", asks: [{ id: "r1", text: "Deploy now?" }] }), base(2)];
+    const notice = await screen.findByText("Fix checkout needs you", {}, SLOW);
+    // Opened from its notice, and read there.
+    fireEvent.click(within(notice.closest(".banner") as HTMLElement).getByText("Open"));
+    await waitFor(() => expect(document.querySelector(".chat-head")?.textContent).toContain("Fix checkout"));
+    // Then a question in the other session, shown as a notice and not read.
+    states = [base(1, { state: "waiting", asks: [{ id: "r1", text: "Deploy now?" }] }), base(2, { state: "waiting", asks: [{ id: "q2", text: "Ship it?" }] })];
+    await screen.findByText("Router work needs you", {}, SLOW);
+    expect(log().sent).toEqual([]);
+    // Leaving Sheepy: only the unread one goes to the Mac (both are looked at in one pass).
+    focus(false);
+    act(() => { window.dispatchEvent(new Event("blur")); });
+    await waitFor(() => expect(log().sent.map((n: any) => n.body)).toEqual(["Ship it?"]), SLOW);
+  });
+
+  it("two Codex sessions asking their question 0: two notices, each dismissed on its own and then not sent to the Mac", async () => {
+    stubFocus();
+    focus(true);
+    serve([base(1), base(2)]);
+    handlers.notify_send = () => true;
+    const errors = vi.spyOn(console, "error");
+    render(<App />);
+    await side().findByText("Fix checkout");
+    await reads();
+    states = [base(1, { state: "waiting", asks: [{ id: 0, text: "Run make deploy?" }] }), base(2, { state: "waiting", asks: [{ id: 0, text: "Edit a.js?" }] })];
+    const first = await screen.findByText("Fix checkout needs you", {}, SLOW);
+    expect(screen.getByText("Router work needs you")).toBeTruthy();
+    fireEvent.click(within(first.closest(".banner") as HTMLElement).getByRole("button", { name: "Dismiss: Fix checkout needs you" }));
+    expect(screen.queryByText("Fix checkout needs you")).toBeNull();
+    expect(screen.getByText("Router work needs you")).toBeTruthy();
+    expect(errors.mock.calls.filter((c) => String(c[0]).includes("same key"))).toEqual([]);
+    // Away: only the one not dismissed goes to the Mac (both are looked at in one pass), with an id Rust takes.
+    focus(false);
+    act(() => { window.dispatchEvent(new Event("blur")); });
+    await waitFor(() => expect(callsOf("notify_send").map((c: any) => c.note)).toEqual([{ id: "t2:ask:0", title: "Router work needs you", body: "Edit a.js?", sound: true, address: "t2" }]), SLOW);
   });
 
   it("nothing replayed when Sheepy starts, and nothing for quick work", async () => {
@@ -158,7 +208,8 @@ describe("notices in the window", () => {
   const note = (id: string, title: string) => ({ kind: "done", to: "app", address: "t1", title, body: "", sound: false, id });
   function Host({ initial }: { initial: any[] }) {
     const [notes, setNotes] = React.useState(initial);
-    return <NotifyNotices notices={notes} onOpen={() => {}} onDismiss={(id) => setNotes((x) => x.filter((n) => n.id !== id))} />;
+    const gone = (id: string) => setNotes((x) => x.filter((n) => n.id !== id));
+    return <NotifyNotices notices={notes} onOpen={() => {}} onDismiss={gone} onExpire={gone} />;
   }
   afterEach(() => { vi.useRealTimers(); });
 
@@ -188,7 +239,7 @@ describe("notices in the window", () => {
   });
 });
 
-describe("turning on Mac notifications", () => {
+describe("turning on Mac notifications", READS, () => {
   it("off in System Settings: a card that opens them, gone once they're on; and in the settings too", async () => {
     let status = "off";
     serve([base(1), base(2)]);
@@ -242,7 +293,8 @@ describe("turning on Mac notifications", () => {
       const r = render(<App />);
       await side().findByText("Fix checkout");
       await waitFor(() => expect(callsOf("notify_status").length).toBeGreaterThan(0));
-      await new Promise((r) => setTimeout(r, 300));
+      // Its answer has been drawn by the time Sheepy has read the helpers twice more.
+      await reads();
       expect(screen.queryByText("Turn on notifications")).toBeNull();
       r.unmount();
       localStorage.clear();

@@ -22,7 +22,7 @@
 - Questions that don't block (`isBlocking: false` on Codex). Claude Code 2.1.351 has no such flag: every `can_use_tool` blocks.
 - Quick exchanges under 30 seconds: a reply that fast is seen anyway. Whether the person is looking does the real filtering: Done never fires for the session that's open while the window has focus.
 - Anything about the session that's open while the window has focus.
-- Anything already shown: no replay when Sheepy starts, and nothing more from a session that is already unread.
+- Anything already shown: no replay when Sheepy starts, and nothing more from a session that is already unread. A machine reached later (a login, a reconnect) tells only what happened there since Sheepy started, by the helper's own times. A question the person read in Sheepy, or whose notice they dismissed, isn't sent again on leaving.
 
 ## Where the signals come from
 
@@ -53,6 +53,7 @@ Also:
 - **Withdrawn when stale**: opening the session, answering, or the agent resuming removes its notification. Questions answered and sessions opened are taken back from Notification Center.
 - **Once more on leaving**: if a Needs you was shown in-app and is still unanswered when the person switches away from Sheepy, it's sent once as a macOS notification.
 - **Sound**: the macOS notification sound, for Needs you only by default.
+- **Secrets**: Notification Center keeps what it's shown, so a token in a question's command, an error, an answer or a title is shown as `•••` (`src/lib/secrets.js`). It knows common shapes only: provider keys with their own prefix, JSON web tokens, bearer and Authorization credentials, a URL's password, and a value given to a name such as `API_KEY=` or `"password":`.
 - **Permission**: macOS refuses an app that is off in System Settings without asking, and an ad-hoc signed app can lose its permission when an update changes its signature. So Sheepy looks at what macOS allows when it starts and whenever it comes to the front. If something is set to go to the Mac and it isn't allowed, a card says so: "Turn on" brings macOS's prompt, or "Open Settings" goes to Sheepy's notifications in System Settings. "Not now" hides it for good; the Notifications panel still says so. The app bundle is signed ad hoc as a whole (`bundle.macOS.signingIdentity: "-"`): with only the linker's signature on the binary, macOS refuses its notifications.
 - **Dock**: the badge counts the sessions that need you (unread replies don't count; the sidebar shows those). The icon bounces once for Needs you while Sheepy is in the background.
 
@@ -80,6 +81,8 @@ Sessions not run by the helper (a plain `claude` in a terminal) get Needs you fr
    - on Codex, handle `serverRequest/resolved`, ignore retried errors, and take idle from the main thread's `turn/completed` (other threads' turns are its sub-agents).
 
    Older helpers keep working; their sessions get Needs you only, until they're moved to the new helper.
+
+   The helper also writes `reply` (the first line of a turn's answer) and `failed` (the latest turn's failure), still as version 7, so running sessions aren't restarted for it. A version 7 helper from before writes neither key: the window takes that as "not known", so such a session gets no Done (its turn may have failed) and no Stopped.
 2. **Window**:
    - `src/lib/notify.js`: one plain function from (previous states, new states, focus, open session, settings, mutes, clock) to the notifications to send. It holds every rule above.
    - A small hook sends the notifications (macOS or in-app), plays the sound, sets the badge and handles clicks.

@@ -6,7 +6,7 @@
 const KEY = "sheepy.helper";
 
 /** The helper this Sheepy comes with (sheepy_agent.py VERSION): older ones are restarted on it. */
-export const HELPER_VERSION = 8;
+export const HELPER_VERSION = 7;
 const AGENT = "sheepy.agent";
 
 /** A helper's terminal: { key, agent }, or null for any other. */
@@ -16,6 +16,9 @@ export function helperOf(t) {
   const agent = t.labels[AGENT] === "codex" ? "codex" : "claude";
   return { key, agent };
 }
+
+/** What helper state `s` says of `key`, as `read` makes it; undefined when it doesn't say. */
+const says = (s, key, read) => (s && key in s ? read(s[key]) : undefined);
 
 // The helper's state as a terminal's status: waiting is asking.
 const STATUS = { working: "working", starting: "working", waiting: "blocked", idle: "idle", exited: "idle" };
@@ -53,8 +56,12 @@ export function withHelperStates(terminals, states) {
         // they stopped this work.
         stateAt: s?.state_at ?? null, asks: Array.isArray(s?.asks) ? s.asks : [], background: Array.isArray(s?.background) ? s.background : [],
         queued: s?.queued ?? 0, inputAt: s?.input_at || null, stopped: Boolean(s?.stopped),
-        reply: typeof s?.reply === "string" ? s.reply : null,
-        failed: s?.failed && Number.isFinite(s.failed.at) ? { at: s.failed.at, text: String(s.failed.text ?? "") } : null },
+        // The first line of its last answer, and its latest turn's failure;
+        // null for none. This Sheepy's helper always writes both. Undefined
+        // when it doesn't say: a helper from before them (version 7 too)
+        // may have failed.
+        reply: says(s, "reply", (r) => (typeof r === "string" ? r : null)),
+        failed: says(s, "failed", (f) => (f && Number.isFinite(f.at) ? { at: f.at, text: String(f.text ?? "") } : null)) },
     };
   });
 }

@@ -525,7 +525,7 @@ export default function App() {
       {(notices.length > 0 || notify.notices.length > 0 || notify.offer) && (
         <div className="notices" role="status">
           <NotifyOffer offer={notify.offer} onTurnOn={notify.turnOn} onNotNow={notify.notNow} />
-          <NotifyNotices notices={notify.notices} onOpen={openSession} onDismiss={notify.dismiss} />
+          <NotifyNotices notices={notify.notices} onOpen={openSession} onDismiss={notify.dismiss} onExpire={notify.expire} />
           {notices.map((n) => (
             <div key={n.id} className={`banner ${n.failed ? "" : "info"}`}>
               {n.text}
