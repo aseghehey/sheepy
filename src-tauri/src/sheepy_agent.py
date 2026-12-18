@@ -30,7 +30,7 @@
 #                           [--model <m>] [--effort <e>]
 #
 # Python 3.7 and the standard library only, like agents.py.
-import glob, json, os, pwd, select, stat, subprocess, sys, tempfile, threading, time
+import glob, json, math, os, pwd, select, stat, subprocess, sys, tempfile, threading, time
 
 POLL = 0.15
 # This helper's version, in its state: Sheepy restarts an idle session's
@@ -46,14 +46,20 @@ def since_start():
 
 
 def patience(limit):
-    """`limit` seconds, or more when Sheepy's tests ask for it (SHEEPY_PATIENCE,
-    src-tauri/src/hc/fake.rs): there the computer may be too busy for the
-    programs a test stands in to answer in time, and a limit that runs out
-    would decide the test, not what it tests. Never set in real use."""
+    """`limit` seconds, or more when one of Sheepy's tests asks for it: there
+    the computer may be too busy for the programs a test stands in to answer
+    in time, and a limit that runs out would decide the test, not what it
+    tests. A test says so with SHEEPY_PATIENCE (seconds) beside
+    SHEEPY_TEST_PROCESS, which only the tests set (test/patience.js,
+    src-tauri/src/hc/fake.rs). In real use, a stray SHEEPY_PATIENCE, or one
+    that isn't a finite number, leaves the limit as it is."""
+    if not os.environ.get("SHEEPY_TEST_PROCESS"):
+        return limit
     try:
-        return max(limit, float(os.environ.get("SHEEPY_PATIENCE") or 0))
+        asked = float(os.environ.get("SHEEPY_PATIENCE") or 0)
     except ValueError:
         return limit
+    return max(limit, asked) if math.isfinite(asked) else limit
 
 
 class Helper:
@@ -469,6 +475,8 @@ def run_claude(h, cwd, program, resume, model, effort, name=None, fork=False, fo
                 continue
             t = m.get("type")
             if t == "system" and m.get("subtype") == "init":
+                # Each turn's answer is its own: none until it says one.
+                said_last[0] = None
                 if not in_turn[0]:
                     # A turn it starts on its own: new work, not what the person stopped.
                     in_turn[0] = True
@@ -559,6 +567,10 @@ def run_claude(h, cwd, program, resume, model, effort, name=None, fork=False, fo
                 if m.get("is_error") and not stop_asked:
                     h.emit("error", text=m.get("result") or m.get("subtype") or "the turn failed")
                     h.set(failed={"at": int(time.time() * 1000), "text": clip(m.get("result") or "Its turn failed")})
+                else:
+                    # `failed` is the latest turn's: one queued behind a failed turn that then
+                    # ends well, or one the person stopped, has none.
+                    h.set(failed=None)
                 h.set(queued=m.get("queued_turn_count") or 0)
                 # A turn's end; idle is when Claude Code says so (more turns
                 # follow while its sub-agents run), else, on one that doesn't, now.
@@ -833,6 +845,8 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
 
     def start(text, images=()):
         """A turn of its own for what the person sent: /compact's, or the message's."""
+        # Its answer is its own: none until it says one.
+        said_last[0] = None
         if text == COMPACT:
             busy()
             request("thread/compact/start", {"threadId": thread[0]})
@@ -987,6 +1001,9 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
                     why = ((t.get("error") or {}).get("message")) or "the turn failed"
                     h.emit("error", text=why)
                     h.set(failed={"at": int(time.time() * 1000), "text": clip(why)})
+                else:
+                    # The latest turn's, as for Claude Code: a later turn that ends well has none.
+                    h.set(failed=None)
                 if t.get("status") == "interrupted":
                     h.set(stopped=True)
                 with asks_lock:

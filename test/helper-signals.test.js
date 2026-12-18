@@ -517,6 +517,7 @@ test("Claude Code: the person stopping it, as recorded: stopped until their next
     { state: "idle", stopped: true, asks: [] }, { state: "working", stopped: false, asks: [] }, { state: "idle", stopped: false, asks: [] }],
   "stopped before the Stop reaches it, however quick its turn's end");
   assert.deepEqual(settled(states.find((s) => s.stopped && s.state === "idle")), idle(1, { stopped: true }));
+  assert.deepEqual(states.filter((s) => s.failed), [], "a turn the person stopped isn't a failed one");
   assert.deepEqual(settled(states.at(-1)), idle(2), "a new message is new work");
   assert.deepEqual(requests.filter((r) => r.type === "control_request").map((r) => r.request.subtype), ["initialize", "mcp_status", "interrupt"]);
 });
@@ -719,6 +720,7 @@ test("Codex: the person stopping a turn as it runs: stopped until their next mes
     assert.deepEqual(statuses, [{ state: "idle", stopped: false, asks: [] }, { state: "working", stopped: false, asks: [] },
       { state: "idle", stopped: true, asks: [] }, { state: "working", stopped: false, asks: [] }, { state: "idle", stopped: false, asks: [] }],
     `${how}: stopped before the Stop reaches it`);
+    assert.deepEqual(states.filter((s) => s.failed), [], `${how}: a turn the person stopped isn't a failed one`);
     assert.deepEqual(settled(states.at(-1)), idle(2), `${how}: a new message is new work`);
   }
 });
@@ -1137,4 +1139,49 @@ test("Codex: the first line of its last answer, and a failed turn", async () => 
   const end = states.at(-1);
   assert.equal(end.reply, "Shipped the fix.");
   assert.equal(end.failed, "context window exceeded");
+});
+
+// A message sent while a turn runs waits for it. If that turn then fails and
+// the queued one ends well, the session's latest turn didn't fail: `failed`
+// is cleared, so its Done is sent (src/lib/notify.js).
+test("Claude Code: a message queued behind a turn that fails: the failure, then none once the queued turn ends well", async () => {
+  const sent = new Set();
+  const { states } = await run("claude", [
+    [state("running"), init, said("on A"), gate("queued"), result({ is_error: true, result: "API Error: 529 overloaded", queued_turn_count: 1 })],
+    [gate("failed"), init, said("B is finished."), result(), state("idle")],
+  ], [send("A"), send("B")], { gates: {
+    queued: (st) => { if (st.input_at) sent.add(st.input_at); return sent.size >= 2; },
+    failed: (st) => st.failed === "API Error: 529 overloaded",
+  } });
+  assert.ok(states.some((st) => st.failed === "API Error: 529 overloaded"), "A's failure is said");
+  const end = states.at(-1);
+  assert.deepEqual([end.state, end.failed, end.reply], ["idle", null, "B is finished."]);
+});
+
+test("Codex: a message queued behind a turn that fails: the failure, then none once the queued turn ends well", async () => {
+  const { states } = await run("codex", [
+    [turn("main", "T1"), gate("queued"), note("turn/completed", { threadId: "main", turn: { id: "T1", status: "failed", error: { message: "usage limit reached" } } })],
+    [gate("failed"), turn("main", "T2"), note("item/completed", { threadId: "main", item: { type: "agentMessage", id: "b", text: "B is finished." } }), turn("main", "T2", "completed")],
+  ], [send("A"), send("B")], { gates: { queued: (st) => st.queued === 1, failed: (st) => st.failed === "usage limit reached" } });
+  assert.ok(states.some((st) => st.failed === "usage limit reached"), "A's failure is said");
+  const end = states.at(-1);
+  assert.deepEqual([end.state, end.failed, end.reply], ["idle", null, "B is finished."]);
+});
+
+test("a turn that says nothing of its own has no answer: not the turn before's", async () => {
+  const [claude, codex] = await Promise.all([
+    run("claude", [
+      [state("running"), init, said("Migrated 40 files."), result(), state("idle")],
+      [state("running"), init, result(), state("idle")],
+    ], [send(), { ...send("again"), when: (st) => st.turns === 1 }]),
+    run("codex", [
+      [turn("main", "T1"), note("item/completed", { threadId: "main", item: { type: "agentMessage", id: "a", text: "Deployed v2." } }), turn("main", "T1", "completed")],
+      [turn("main", "T2"), turn("main", "T2", "completed")],
+    ], [send(), { ...send("again"), when: (st) => st.turns === 1 }]),
+  ]);
+  for (const [agent, { states }] of [["Claude Code", claude], ["Codex", codex]]) {
+    const idles = states.filter((st) => st.state === "idle" && st.turns > 0).map((st) => [st.turns, st.reply]);
+    assert.deepEqual(idles.at(0)?.[1], agent === "Codex" ? "Deployed v2." : "Migrated 40 files.", agent);
+    assert.deepEqual(idles.at(-1), [2, null], `${agent}: its second turn said nothing`);
+  }
 });

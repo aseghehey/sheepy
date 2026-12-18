@@ -8,8 +8,12 @@
 /** Long enough that only something that won't happen runs it out. */
 export const PATIENT = 60_000;
 
-/** For the helper and agents.py: their own limits at least this long (src-tauri/src/hc/fake.rs). */
-export const PATIENCE_ENV = { SHEEPY_PATIENCE: "120" };
+/**
+ * For the helper and agents.py: their own limits at least this long, as
+ * src-tauri/src/hc/fake.rs asks. They honour it only beside
+ * SHEEPY_TEST_PROCESS, which says a test runs them.
+ */
+export const PATIENCE_ENV = { SHEEPY_PATIENCE: "120", SHEEPY_TEST_PROCESS: String(process.pid) };
 
 /** `check()`'s value once it has one, looking every 20 ms, for up to `ms`. */
 export async function until(what, check, ms = PATIENT) {

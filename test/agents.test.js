@@ -407,14 +407,17 @@ test("codex-models: a Codex that won't list them, or none, gives no models; a co
 // agents.py and the helper (sheepy_agent.py) wait on the programs they run the same way.
 for (const [name, script] of [["agents.py", AGENTS], ["the helper", new URL("../src-tauri/src/sheepy_agent.py", import.meta.url).pathname]]) {
   test(`patience (${name}): a limit, or more only when Sheepy's tests ask for it`, () => {
-    const say = (patience) => execFileSync("python3", ["-I", "-c", `import importlib.util
+    const say = (env) => execFileSync("python3", ["-I", "-c", `import importlib.util
 spec = importlib.util.spec_from_file_location("script", ${JSON.stringify(script)})
 m = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(m)
-print(m.patience(10), m.patience(200))`], { encoding: "utf8", timeout: RUN_LIMIT, env: { PATH: process.env.PATH, ...(patience === undefined ? {} : { SHEEPY_PATIENCE: patience }) } }).trim();
-    assert.equal(say(undefined), "10 200", "real use: the limit as it is");
-    assert.equal(say("120"), "120.0 200", "at least what's asked, never less than the limit");
-    assert.equal(say("0"), "10 200", "an impatient test: the limit");
-    assert.equal(say("soon"), "10 200", "not a number: the limit");
+print(m.patience(10), m.patience(200))`], { encoding: "utf8", timeout: RUN_LIMIT, env: { PATH: process.env.PATH, ...env } }).trim();
+    const inTest = (patience) => say({ SHEEPY_PATIENCE: patience, SHEEPY_TEST_PROCESS: "4242" });
+    assert.equal(say({}), "10 200", "real use: the limit as it is");
+    assert.equal(say({ SHEEPY_PATIENCE: "120" }), "10 200", "real use with one set by chance: the limit as it is");
+    assert.equal(inTest("120"), "120.0 200", "a test: at least what's asked, never less than the limit");
+    assert.equal(inTest("0"), "10 200", "an impatient test: the limit");
+    assert.equal(inTest("soon"), "10 200", "not a number: the limit");
+    assert.equal(inTest("inf"), "10 200", "not a finite number: the limit, never no limit");
   });
 }
