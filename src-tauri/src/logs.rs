@@ -603,7 +603,7 @@ pub fn split_lines(text: &str, offset: u64, skip_first: bool) -> (Vec<Value>, u6
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     #[test]
     fn line_of_takes_a_record_id_and_a_log_only() {
         let log = "/h/.claude/projects/-srv-shop/p1.jsonl";
@@ -1664,8 +1664,8 @@ cat "$f"; cat "$f.err" >&2; exit "$(cat "$f.code")""#
     }
 
     /// What's logged at warn or above, by every test in this binary (the
-    /// logger is the process's own): a test looks for the lines naming its
-    /// own machine.
+    /// logger is the process's own, so other files' tests use this one
+    /// too): a test looks for the lines naming its own machine or chat.
     struct Warnings(std::sync::Mutex<Vec<String>>);
 
     impl log::Log for Warnings {
@@ -1684,7 +1684,7 @@ cat "$f"; cat "$f.err" >&2; exit "$(cat "$f.code")""#
     static WARNINGS: Warnings = Warnings(std::sync::Mutex::new(Vec::new()));
 
     /// The warnings logged so far that mention `text`, the logger set first.
-    fn warnings_about(text: &str) -> Vec<String> {
+    pub(crate) fn warnings_about(text: &str) -> Vec<String> {
         if log::set_logger(&WARNINGS).is_ok() {
             log::set_max_level(log::LevelFilter::Warn);
         }
