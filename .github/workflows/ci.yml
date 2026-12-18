@@ -1,7 +1,8 @@
 # Every pull request and every push to main: the window's checks (types,
 # logic tests, screen tests, a production build) and the Rust side's
-# (format, lint, tests). The release runs them too (workflow_call), and
-# releases nothing unless they pass.
+# (format, lint, tests). Each part's share of lines the tests run is held
+# to its floor in scripts/coverage.mjs. The release runs them too
+# (workflow_call), and releases nothing unless they pass.
 name: CI
 on:
   push:
@@ -26,8 +27,12 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm run typecheck
-      - run: npm run test:logic
-      - run: npm run test:ui
+      # coverage.py, to measure the helper's Python as the logic tests run it.
+      # Pinned to the version scripts/coverage.mjs's settings are tested on.
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends python3-coverage=7.13.5+dfsg1-0ubuntu1
+      # The screen and logic tests, and the share of lines of the window's
+      # code and of the helper's Python they run, held to their floors.
+      - run: npm run coverage
       - run: npm run build
   # On Linux: the Rust side doesn't need a Mac to be checked, and Linux
   # runners start at once (macOS ones were often unavailable, and the job
@@ -44,9 +49,23 @@ jobs:
           cache: npm
       # The app embeds the built window, so it's built first.
       - run: npm ci && npm run build
-      - uses: dtolnay/rust-toolchain@stable
+      # Pinned, here only: rustc decides what llvm-cov measures (which code
+      # gets line counts), so a new release could move the Rust share with
+      # no code change. Bump it on purpose. Contributors and the release
+      # build keep their own toolchain. The action is pinned to a commit
+      # too (its master branch on 2026-12-10, "Add 1.100.1 patch release"),
+      # so a push to it can't change what this gate runs.
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-10; installs rust 1.100.1
         with:
-          components: rustfmt, clippy
+          toolchain: 1.100.1
+          components: rustfmt, clippy, llvm-tools-preview
+      # Pinned, so a new release can't rename the flag the measured tests
+      # use or change llvm-cov's default file filter. The action is pinned
+      # to a commit too (its v2 tag on 2026-12-18), so a push to it can't
+      # change what this gate runs.
+      - uses: taiki-e/install-action@17db32337b3715288dea8304bf85edea507ed2df # v2.91.4
+        with:
+          tool: cargo-llvm-cov@0.9.4
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: src-tauri
@@ -54,5 +73,11 @@ jobs:
         run: cargo fmt --check
       - working-directory: src-tauri
         run: cargo clippy --all-targets --locked -- -D warnings
+      # The tests, run once and measured. llvm-cov's own total counts the
+      # tests' lines too, so the floor is checked on production lines only.
+      # By default llvm-cov drops files in tests/, examples/ and benches/
+      # folders and files named tests.rs or *_tests.rs; the flag keeps them,
+      # and the next step counts only files under src-tauri/src/.
       - working-directory: src-tauri
-        run: cargo test --locked
+        run: cargo llvm-cov --locked --no-default-ignore-filename-regex --lcov --output-path target/rust.lcov
+      - run: node scripts/rust-coverage.mjs src-tauri/target/rust.lcov
