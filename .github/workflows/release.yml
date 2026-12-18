@@ -7,7 +7,15 @@
 #   patch plus one. The version is stamped into the build; nothing is
 #   committed.
 # - "Run workflow" (Actions tab): the same, now.
-# - A v* tag: that tag, as it is.
+#
+# This file has no tag trigger, and its run stops unless it's on main.
+# GitHub runs the copy of this file in the commit or branch a run starts
+# from, so that only holds where this copy is: a v* tag pushed on a commit
+# without it, or "Run workflow" on a branch not updated from main since,
+# still runs the copy that's there. And anyone with write access can still
+# publish or replace a release on purpose (an edited workflow on a branch,
+# or the releases API); only a signed release the app checks would stop
+# that.
 #
 # Nothing is released unless the checks pass on the commit it's built from
 # (ci.yml: types, logic, screen and Rust tests, lint, format). Publishing
@@ -23,12 +31,16 @@ on:
   schedule:
     - cron: "0 13 * * *" # 7 AM CST (8 AM CDT): GitHub schedules run on UTC
   workflow_dispatch:
-  push:
-    tags: ["v*"]
 permissions:
   contents: write
 concurrency:
-  group: release
+  # Main keeps the queue name older copies of this file use (every copy
+  # since 9b21e3f; the first one, in v0.1.0 and v0.2.0, has no queue), so a
+  # run of one of those and main's run don't publish at once: the second
+  # would replace the first's files. A run of this copy on another branch
+  # gets its own queue, so it can't take the place of a release waiting on
+  # main; a run of an older copy on an older branch still can.
+  group: ${{ github.ref == 'refs/heads/main' && 'release' || format('release-{0}', github.ref) }}
   cancel-in-progress: false
 jobs:
   version:
@@ -47,20 +59,18 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -eu
-          if [ "${GITHUB_REF_TYPE}" = tag ]; then
-            tag="${GITHUB_REF_NAME}"
-            release=true
-            gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 && release=false
-            latest=$(gh release list --repo "$GITHUB_REPOSITORY" --json tagName -q '.[].tagName' 2>/dev/null | grep -vx "$tag" | head -1 || true)
+          if [ "${GITHUB_REF}" != refs/heads/main ]; then
+            echo "::error::Releases are built from main only, not ${GITHUB_REF}."
+            exit 1
+          fi
+          latest=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName -q .tagName 2>/dev/null || echo "")
+          base=$(jq -r .version src-tauri/tauri.conf.json)
+          if [ -n "$latest" ] && git rev-parse -q --verify "refs/tags/$latest" >/dev/null && \
+             [ "$(git rev-parse "$latest^{commit}")" = "$(git rev-parse HEAD)" ]; then
+            echo "main hasn't changed since $latest"; tag="$latest"; release=false
           else
-            latest=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName -q .tagName 2>/dev/null || echo "")
-            base=$(jq -r .version src-tauri/tauri.conf.json)
-            if [ -n "$latest" ] && git rev-parse -q --verify "refs/tags/$latest" >/dev/null && \
-               [ "$(git rev-parse "$latest^{commit}")" = "$(git rev-parse HEAD)" ]; then
-              echo "main hasn't changed since $latest"; tag="$latest"; release=false
-            else
-              # The next version: the configured one if it's newer, else the latest's patch + 1.
-              next=$(python3 - "$base" "${latest#v}" <<'PY'
+            # The next version: the configured one if it's newer, else the latest's patch + 1.
+            next=$(python3 - "$base" "${latest#v}" <<'PY'
           import sys
           base, latest = sys.argv[1], sys.argv[2]
           p = lambda v: tuple(int(x) for x in v.split("-")[0].split(".")[:3])
@@ -72,9 +82,8 @@ jobs:
               a, b, c = p(latest)
               print(f"{a}.{b}.{c + 1}")
           PY
-              )
-              tag="v$next"; release=true
-            fi
+            )
+            tag="v$next"; release=true
           fi
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           echo "version=${tag#v}" >> "$GITHUB_OUTPUT"

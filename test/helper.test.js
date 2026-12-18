@@ -27,7 +27,13 @@ test("a helper's state becomes its terminal's status, title and details", () => 
   assert.equal(got[0].turn, 3, "finished turns, for unread");
   assert.equal(got[0].status_ms, 99);
   assert.equal(got[0].agent, "claude");
-  assert.deepEqual(got[0].helper, { key: "aaaa1111", agent: "claude", session: "s1", fork: null, forkAt: null, log: "/l/s1.jsonl", model: "opus", effort: null, state: "waiting", version: 1 });
+  assert.deepEqual(got[0].helper, { key: "aaaa1111", agent: "claude", session: "s1", fork: null, forkAt: null, log: "/l/s1.jsonl", model: "opus", effort: null, state: "waiting", version: 1, turns: 3,
+    stateAt: null, asks: [], background: [], queued: 0, inputAt: null, stopped: false }, "an older helper says nothing for notifications");
+  const now = withHelperStates([ts[0]], { devdesk: [{ key: "aaaa1111", state: "waiting", version: 7, state_at: 7, asks: [{ id: "r1", text: "Tea or coffee?" }],
+    background: [{ kind: "agent", since: 5 }], queued: 2, input_at: 3, stopped: true }] })[0].helper;
+  assert.deepEqual([now.stateAt, now.asks, now.background, now.queued, now.inputAt, now.stopped], [7, [{ id: "r1", text: "Tea or coffee?" }], [{ kind: "agent", since: 5 }], 2, 3, true]);
+  const odd = withHelperStates([ts[0]], { devdesk: [{ key: "aaaa1111", asks: "x", background: {} }] })[0].helper;
+  assert.deepEqual([odd.asks, odd.background], [[], []], "anything else there is nothing");
   const fork = withHelperStates([ts[1]], { "": [{ key: "bbbb2222", fork: "p1", fork_at: "T1" }] })[0].helper;
   assert.equal(fork.fork, "p1", "a fork names the session it came from");
   assert.equal(fork.forkAt, "T1", "and where in it");
@@ -83,10 +89,20 @@ test("the helper's version is the one Sheepy expects", () => {
   assert.equal(Number(/^VERSION = (\d+)$/m.exec(py)[1]), HELPER_VERSION);
 });
 
-test("only an idle session on an older helper is moved to this one", () => {
-  const t = (key, state, version, session = "s") => ({ address: key, state: "live", helper: { key, state, version, session } });
-  const got = outdatedHelpers([t("a", "idle", 1), t("b", "working", 1), t("c", "idle", HELPER_VERSION), t("d", "idle", 1, null), t("e", "idle", null), t("f", "waiting", 1)]);
-  assert.deepEqual(got.map((x) => x.address), ["a"]);
+test("a session on an older helper is moved to this one only when a restart would end nothing", () => {
+  const t = (key, helper) => ({ address: key, state: "live", helper: { key, state: "idle", version: 7, session: "s", turns: 3, background: [], queued: 0, ...helper } });
+  // At the next version: helpers that say what still runs (7 on).
+  const next = [
+    t("idle"), t("command", { background: [{ kind: "command", since: 1 }] }), t("agent", { background: [{ kind: "agent", since: 1 }] }),
+    t("queued", { queued: 1 }), t("working", { state: "working" }), t("waiting", { state: "waiting" }), t("exited", { state: "exited" }),
+    t("current", { version: 8 }), t("no session", { session: null }), { ...t("ended"), state: "dead" },
+    // Ones too old to say (6 and before): only before their first turn, when nothing can be running yet.
+    t("old, unused", { version: 6, turns: 0 }), t("old, used", { version: 6 }), t("unversioned", { version: null, turns: 0 }),
+  ];
+  assert.deepEqual(outdatedHelpers(next, 8).map((x) => x.address), ["idle", "old, unused"]);
+  // This version: 6's sessions, as they are when this Sheepy is installed.
+  assert.equal(HELPER_VERSION, 7);
+  assert.deepEqual(outdatedHelpers([t("old, unused", { version: 6, turns: 0 }), t("old, used", { version: 6 }), t("this", { version: 7 })]).map((x) => x.address), ["old, unused"]);
 });
 
 test("Codex's questions are answered by each question's id; an MCP server's request accepted or declined", () => {
@@ -98,4 +114,13 @@ test("Codex's questions are answered by each question's id; an MCP server's requ
   const mcp = { id: 3, tool: "Question", kind: "mcpServer/elicitation/request", input: {}, suggestions: [] };
   assert.deepEqual(answerFor(mcp, "allow"), { id: 3, behavior: "allow", result: { action: "accept", content: {} } });
   assert.deepEqual(answerFor(mcp, "deny"), { id: 3, behavior: "deny", result: { action: "decline" } });
+});
+
+test("/mcp's events: the latest list, or why it failed with the last list kept", () => {
+  const list = [{ name: "github", status: "connected", tools: 2 }];
+  assert.equal(readEvents(NO_EVENTS, []).mcp, null);
+  const got = readEvents(NO_EVENTS, [{ t: "mcp", servers: list }]);
+  assert.deepEqual(got.mcp, { servers: list, error: null });
+  assert.deepEqual(readEvents(got, [{ t: "mcp", error: "refused" }]).mcp, { servers: list, error: "refused" });
+  assert.deepEqual(readEvents(NO_EVENTS, [{ t: "mcp" }]).mcp, { servers: null, error: "Couldn't read its MCP servers" });
 });

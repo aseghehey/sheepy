@@ -54,9 +54,12 @@ export function slashMatches(agent, text, list = null) {
   if (!m) return [];
   const q = m[1].toLowerCase();
   const all = list?.length ? list : SLASH[agent] ?? SLASH.claude;
-  const starts = all.filter((c) => c.name.startsWith(q));
+  // The one with that very name first: Enter runs it, not a longer one
+  // that starts the same ("/mcp", not an MCP server's "/mcp__…" prompt).
+  const exact = all.filter((c) => c.name.toLowerCase() === q);
+  const starts = all.filter((c) => c.name.toLowerCase() !== q && c.name.startsWith(q));
   const has = all.filter((c) => !c.name.startsWith(q) && c.name.includes(q));
-  return [...starts, ...has];
+  return [...exact, ...starts, ...has];
 }
 
 /** A slash command: what's sent opens the agent's own menu or runs its command, not a message. */
@@ -82,10 +85,20 @@ export function unfinishedSlash(agent, text, list = null) {
     : "Type a command's name after the /, or pick one below.";
 }
 
+/** Sheepy's /mcp in its chat, where the agents' own is a screen they draw only in a terminal. */
+export const MCP_IN_CHAT = { name: "mcp", help: "Show its MCP servers and reconnect them" };
+
+/** An agent's own commands in Sheepy's chat, with Sheepy's /mcp in place of (or as well as) theirs. */
+export function withMcp(list) {
+  if (!list) return list;
+  return [...list.filter((c) => c.name !== "mcp"), MCP_IN_CHAT];
+}
+
 /** Codex's commands that work in Sheepy's chat: its own compaction, and Sheepy's /model, /status, /config. */
 export const CODEX_IN_CHAT = [
   { name: "compact", help: "Summarize the conversation to free up context" },
   { name: "model", help: "Choose the model and reasoning effort" },
   { name: "status", help: "Show the session's settings and status" },
   { name: "config", help: "Open the agent's settings" },
+  MCP_IN_CHAT,
 ];

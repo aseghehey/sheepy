@@ -31,7 +31,7 @@ async function start(agent, script, extra = []) {
   writeFileSync(program, script);
   chmodSync(program, 0o755);
   const began = Date.now();
-  const p = spawn("python3", [HELPER, join(dir, "agent"), agent, dir, program, ...extra], { stdio: "ignore" });
+  const p = spawn("python3", [HELPER, join(dir, "agent"), agent, dir, program, ...extra], { stdio: "ignore", env: { ...process.env, SHEEPY_SHELL_ENV: "0" } });
   let ended = false;
   p.on("exit", () => { ended = true; });
   const file = join(dir, "agent", "state");
@@ -90,7 +90,7 @@ test("Claude Code quitting as it starts, silently: exited at once, with its exit
 
 test("a program that isn't there: exited, saying so", async () => {
   const dir = mkdtempSync(join(tmpdir(), "sheepy-start-"));
-  const p = spawn("python3", [HELPER, join(dir, "agent"), "codex", dir, join(dir, "no-such-codex")], { stdio: "ignore" });
+  const p = spawn("python3", [HELPER, join(dir, "agent"), "codex", dir, join(dir, "no-such-codex")], { stdio: "ignore", env: { ...process.env, SHEEPY_SHELL_ENV: "0" } });
   await new Promise((r) => p.on("exit", r));
   const state = JSON.parse(readFileSync(join(dir, "agent", "state"), "utf8"));
   assert.equal(state.state, "exited");
@@ -104,6 +104,18 @@ test("a Codex that got going and quit later isn't called a failed start", async 
   assert.equal(state.error, undefined);
   assert.equal(state.session, "t1");
 });
+
+// Its input closed at once: the helper's first message can find it gone
+// (a broken pipe), and its last words are still the reason.
+for (const agent of ["claude", "codex"]) {
+  test(`${agent === "claude" ? "Claude Code" : "Codex"} gone before its first message: its last words, not a broken pipe`, async () => {
+    const { state, ms, ended } = await start(agent, `#!/bin/sh\nexec 0<&-\necho "${agent}: not signed in" >&2\nexit 2\n`);
+    assert.equal(state?.state, "exited");
+    assert.equal(state.error, `${agent}: not signed in`);
+    assert.ok(ms < 4000, `took ${ms} ms`);
+    assert.ok(ended);
+  });
+}
 
 // The race itself, every time: an agent that's gone (its input closed) by
 // the helper's first request, its words still on its stderr. The helper is

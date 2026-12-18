@@ -34,7 +34,7 @@ async function run(extra) {
   const program = join(dir, "codex");
   writeFileSync(program, FAKE);
   chmodSync(program, 0o755);
-  const p = spawn("python3", [HELPER, join(dir, "agent"), "codex", dir, program, ...extra], { stdio: "ignore" });
+  const p = spawn("python3", [HELPER, join(dir, "agent"), "codex", dir, program, ...extra], { stdio: "ignore", env: { ...process.env, SHEEPY_SHELL_ENV: "0" } });
   const file = program + ".requests";
   const deadline = Date.now() + 5000;
   const has = (method) => existsSync(file) && readFileSync(file, "utf8").includes(`"${method}"`);

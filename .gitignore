@@ -28,6 +28,10 @@ pnpm-debug.log*
 # Test output
 coverage/
 
+# Python's compiled files (the helper's, when its tests import it)
+__pycache__/
+*.pyc
+
 # Editors and the OS
 .vscode/*
 !.vscode/extensions.json

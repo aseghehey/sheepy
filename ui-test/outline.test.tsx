@@ -44,6 +44,27 @@ describe("the outline", () => {
     expect((globalThis as any).__scrolledTo).toEqual([{ index: 4, align: "start", behavior: "smooth", offset: -12 }]);
   });
 
+  it("marks the last prompt at the end, though an earlier prompt's answer fills the top", async () => {
+    await open([say("u1", "Find the slow query"), reply("a1", "It's the join."), say("u2", "Add an index"), reply("a2", "Added."), say("u3", "Ship it"), reply("a3", "Shipped.")]);
+    const nav = await screen.findByRole("navigation", { name: "Outline of this conversation" });
+    const scroller = document.querySelector(".virtuoso") as HTMLElement;
+    // A view 800 px tall at the end of 3000 px: a1's tail at the top, u2 and u3 below.
+    const at: Record<number, [number, number]> = { 0: [-2400, -2300], 1: [-2300, 100], 2: [100, 140], 3: [140, 500], 4: [500, 540], 5: [540, 800] };
+    for (const el of document.querySelectorAll<HTMLElement>(".entry[data-index]")) {
+      const [top, bottom] = at[Number(el.dataset.index)];
+      el.getBoundingClientRect = () => ({ top, bottom, left: 0, right: 0, width: 0, height: bottom - top, x: 0, y: top, toJSON() {} }) as DOMRect;
+    }
+    const size = (scrollTop: number) => Object.entries({ scrollHeight: 3000, clientHeight: 800, scrollTop }).forEach(([k, v]) => Object.defineProperty(scroller, k, { value: v, configurable: true }));
+    const marked = () => within(nav).getAllByRole("listitem").map((b) => b.getAttribute("aria-current"));
+    size(2200);
+    fireEvent.scroll(scroller);
+    await waitFor(() => expect(marked()).toEqual([null, null, "true"]));
+    // A little above the end: the first prompt in the view's upper half.
+    size(2000);
+    fireEvent.scroll(scroller);
+    await waitFor(() => expect(marked()).toEqual([null, "true", null]));
+  });
+
   it("scrolling up on entering a conversation isn't undone by its going to the end", async () => {
     await open([say("u1", "Find the slow query"), reply("a1", "It's the join."), say("u2", "Add an index")]);
     await screen.findByRole("navigation", { name: "Outline of this conversation" });

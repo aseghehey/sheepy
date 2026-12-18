@@ -8,16 +8,319 @@ use std::path::PathBuf;
 use std::process::Stdio;
 use tokio::process::Command;
 
-/// Where herdr-core is: on PATH, else where its installer puts it.
+/// Where herdr-core is: on PATH, else where its installer puts it. In tests,
+/// the stand-in the test made (`fake::Herdr`), never the real one.
 pub fn bin() -> PathBuf {
-    if let Some(home) = std::env::var_os("HOME") {
-        let local = PathBuf::from(home).join(".local/bin/herdr-core");
-        if local.exists() {
-            return local;
+    #[cfg(test)]
+    return fake::bin();
+    #[cfg(not(test))]
+    {
+        if let Some(home) = home() {
+            let local = home.join(".local/bin/herdr-core");
+            if local.exists() {
+                return local;
+            }
+        }
+        PathBuf::from("herdr-core")
+    }
+}
+
+/// The home folder of this computer's user ($HOME). In tests, the test's
+/// fake home (`fake::Home`), never the real one.
+pub fn home() -> Option<PathBuf> {
+    #[cfg(test)]
+    return Some(fake::home());
+    #[cfg(not(test))]
+    std::env::var_os("HOME").map(PathBuf::from)
+}
+
+/// Whether Sheepy may use a program it found at `path` on `on` (None: this
+/// computer): always. In tests, one on this computer only inside a test's
+/// own folder, so no test runs a real agent. That includes a stand-in
+/// machine (`fake::Herdr::machine`), which runs its programs here; another
+/// machine's paths are its own, as in production.
+pub fn program_allowed(on: Option<&str>, path: &str) -> bool {
+    #[cfg(test)]
+    return (on.is_some() && !fake::stand_in_runs_here()) || fake::is_test_path(path);
+    #[cfg(not(test))]
+    {
+        let _ = (on, path);
+        true
+    }
+}
+
+/// A program to run on this computer, with the environment Sheepy has. In
+/// tests, with only the fake home's (`fake::machine_env`), so nothing a test
+/// runs reaches the real home, shell or PATH. Run it with `spawn_local` or
+/// `output_local` (ended, with all it started, if Sheepy stops waiting), or,
+/// for an installer, `installer_output` (never ended). Started any other
+/// way, it is still ended (alone) when dropped unwaited.
+#[allow(clippy::disallowed_methods)] // The one place programs are made.
+pub fn local_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
+    #[cfg(test)]
+    let mut cmd = Command::from(fake::command(program));
+    #[cfg(not(test))]
+    let mut cmd = Command::new(program);
+    cmd.kill_on_drop(true);
+    cmd
+}
+
+/// A program started on this computer in a process group of its own. If
+/// this is dropped before the program ended (Sheepy stopped waiting: a
+/// timeout, a call given up), the whole group is ended: the program and
+/// everything it started, a pipeline's programs and ones it left running
+/// included (unless they made a session of their own).
+pub struct LocalChild {
+    child: tokio::process::Child,
+    /// Its process group (the program's pid), until the program is reaped.
+    group: Option<libc::pid_t>,
+}
+
+/// Starts `cmd` (made with `local_command`) as a `LocalChild`.
+pub fn spawn_local(cmd: &mut Command) -> std::io::Result<LocalChild> {
+    let child = cmd.process_group(0).kill_on_drop(true).spawn()?;
+    Ok(LocalChild {
+        group: child.id().and_then(|id| libc::pid_t::try_from(id).ok()),
+        child,
+    })
+}
+
+/// All of `pipe`, to its end (nothing if there's none).
+async fn read_all(pipe: Option<impl tokio::io::AsyncRead + Unpin>) -> std::io::Result<Vec<u8>> {
+    use tokio::io::AsyncReadExt;
+    let mut all = Vec::new();
+    if let Some(mut pipe) = pipe {
+        pipe.read_to_end(&mut all).await?;
+    }
+    Ok(all)
+}
+
+/// Starts `cmd` (made with `local_command`) now, as tokio's `output` does,
+/// and waits for its end: what it printed. If the wait is dropped first,
+/// the program is ended with all it started (`LocalChild`).
+pub fn output_local(
+    cmd: &mut Command,
+) -> impl std::future::Future<Output = std::io::Result<std::process::Output>> + use<> {
+    let child = spawn_local(cmd.stdout(Stdio::piped()).stderr(Stdio::piped()));
+    async move { child?.output().await }
+}
+
+impl LocalChild {
+    /// Its stdin, when it was made piped.
+    pub fn stdin(&mut self) -> Option<tokio::process::ChildStdin> {
+        self.child.stdin.take()
+    }
+
+    /// Its stdout, when it was made piped (for tests that read it as it
+    /// comes).
+    #[cfg(test)]
+    pub fn stdout(&mut self) -> Option<tokio::process::ChildStdout> {
+        self.child.stdout.take()
+    }
+
+    /// Its pid (and its group's id), until it's reaped (for tests).
+    #[cfg(test)]
+    pub fn id(&self) -> Option<u32> {
+        self.child.id()
+    }
+
+    /// Waits for it to end: what it printed (its stdout and stderr piped).
+    /// Both are read to their end before the program is reaped, so until
+    /// then its group's id can't be another's.
+    pub async fn output(mut self) -> std::io::Result<std::process::Output> {
+        let (stdout, stderr) = (self.child.stdout.take(), self.child.stderr.take());
+        let (stdout, stderr) = tokio::try_join!(read_all(stdout), read_all(stderr))?;
+        let status = self.reap().await?;
+        Ok(std::process::Output {
+            status,
+            stdout,
+            stderr,
+        })
+    }
+
+    /// Waits for it to end.
+    pub async fn wait(mut self) -> std::io::Result<std::process::ExitStatus> {
+        self.reap().await
+    }
+
+    async fn reap(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        let status = self.child.wait().await?;
+        self.group = None;
+        Ok(status)
+    }
+}
+
+impl Drop for LocalChild {
+    fn drop(&mut self) {
+        if let Some(group) = self.group {
+            // Not reaped yet (that clears `group`), so the program, a zombie
+            // at most, still holds its pid and with it the group's id: the
+            // signal can reach no one else's. Its Child, dropped after this,
+            // reaps it.
+            // SAFETY: killpg takes two integers and touches no memory.
+            unsafe { libc::killpg(group, libc::SIGKILL) };
         }
     }
-    PathBuf::from("herdr-core")
 }
+
+/// How an installer's run went: what it printed, or why it couldn't be run
+/// or read.
+type InstallerResult = Result<std::process::Output, String>;
+
+/// An installer's run, as it goes: None until it ends.
+type InstallerRun = tokio::sync::watch::Receiver<Option<InstallerResult>>;
+
+/// The installers running, by name and home, and those that ended with no
+/// one yet told how.
+static INSTALLERS: std::sync::Mutex<std::collections::BTreeMap<(String, PathBuf), InstallerRun>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// Runs the installer `name` (`cmd`, made with `local_command`), waiting at
+/// most `limit`: what it printed, or None when the time ran out. Either way
+/// it runs to its end: ended halfway, an installer can leave an app
+/// removed and not yet replaced. So it's never ended, it writes to files,
+/// not to pipes that would close (and end it at its next line) once Sheepy
+/// stops reading, and only one runs at a time: asked again while one Sheepy
+/// stopped waiting for still runs, or ended with no one told, this waits
+/// for that one and gives its result instead of running `cmd` beside it.
+pub async fn installer_output(
+    name: &str,
+    cmd: &mut Command,
+    limit: std::time::Duration,
+) -> Result<Option<std::process::Output>, String> {
+    let installers = || {
+        INSTALLERS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    };
+    let key = (name.to_string(), home().unwrap_or_default());
+    let mut run = {
+        let mut running = installers();
+        match running.get(&key) {
+            Some(run) => run.clone(),
+            None => {
+                let run = start_installer(name, cmd).map_err(|e| e.to_string())?;
+                running.insert(key.clone(), run.clone());
+                run
+            }
+        }
+    };
+    let Ok(ended) = tokio::time::timeout(limit, run.wait_for(Option::is_some)).await else {
+        return Ok(None);
+    };
+    let result = ended.map(|r| (*r).clone().expect("it ended"));
+    // Told now: the next call runs it again.
+    let mut running = installers();
+    if running.get(&key).is_some_and(|r| r.same_channel(&run)) {
+        running.remove(&key);
+    }
+    result
+        .map_err(|_| format!("Sheepy lost track of the {name}"))?
+        .map(Some)
+}
+
+/// Starts the installer `name` with its output going to files of its own,
+/// kept until it ends.
+fn start_installer(name: &str, cmd: &mut Command) -> std::io::Result<InstallerRun> {
+    let dir = PrivateDir::new("sheepy-installer")?;
+    let (out, err) = (dir.join("out"), dir.join("err"));
+    let mut child = cmd
+        .stdout(std::fs::File::create(&out)?)
+        .stderr(std::fs::File::create(&err)?)
+        .kill_on_drop(false)
+        .spawn()?;
+    let (tell, run) = tokio::sync::watch::channel(None);
+    let name = name.to_string();
+    tokio::spawn(async move {
+        let read = |status| -> std::io::Result<std::process::Output> {
+            Ok(std::process::Output {
+                status,
+                stdout: std::fs::read(&out)?,
+                stderr: std::fs::read(&err)?,
+            })
+        };
+        let result = child.wait().await.and_then(read).map_err(|e| e.to_string());
+        match &result {
+            Ok(out) => log::info!("the {name} ended: {}", out.status),
+            Err(e) => log::warn!("the {name}: {e}"),
+        }
+        drop(dir);
+        let _ = tell.send(Some(result));
+    });
+    Ok(run)
+}
+
+/// herdr-core (`bin()`), to run. Its stand-in in tests makes its own
+/// environment (see `fake`).
+#[allow(clippy::disallowed_methods)]
+pub fn core_command() -> Command {
+    Command::new(bin())
+}
+
+/// The temporary folder for Sheepy's own files: the system's. In tests,
+/// the fake home's `.tmp`, as for the programs a test runs.
+pub fn temp_folder() -> PathBuf {
+    #[cfg(test)]
+    return fake::home().join(".tmp");
+    #[cfg(not(test))]
+    std::env::temp_dir()
+}
+
+/// A new folder, `<prefix>-<random>`, that only this user can enter
+/// (0700): made new, never one that was there, as `mkdtemp` does, so no
+/// other call or program shares it. Removed, with everything in it, when
+/// dropped.
+#[must_use = "the folder is removed as soon as this is dropped"]
+pub struct PrivateDir {
+    path: PathBuf,
+}
+
+impl PrivateDir {
+    /// One in `temp_folder()`.
+    pub fn new(prefix: &str) -> std::io::Result<PrivateDir> {
+        PrivateDir::new_in(&temp_folder(), prefix)
+    }
+
+    /// One in `base`.
+    pub fn new_in(base: &std::path::Path, prefix: &str) -> std::io::Result<PrivateDir> {
+        use std::hash::BuildHasher;
+        use std::os::unix::fs::DirBuilderExt;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        const TRIES: usize = 100;
+        static MADE: AtomicU64 = AtomicU64::new(0);
+        for _ in 0..TRIES {
+            // RandomState's keys are random, and differ for each one made.
+            let name = std::collections::hash_map::RandomState::new()
+                .hash_one((std::process::id(), MADE.fetch_add(1, Ordering::Relaxed)));
+            let path = base.join(format!("{prefix}-{name:016x}"));
+            match std::fs::DirBuilder::new().mode(0o700).create(&path) {
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                made => return made.map(|()| PrivateDir { path }),
+            }
+        }
+        Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            format!("no new folder name in {}", base.display()),
+        ))
+    }
+}
+
+impl std::ops::Deref for PrivateDir {
+    type Target = std::path::Path;
+    fn deref(&self) -> &std::path::Path {
+        &self.path
+    }
+}
+
+impl Drop for PrivateDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+/// The test harness: a fake home and a herdr-core stand-in (see its docs).
+#[cfg(test)]
+pub mod fake;
 
 /// The machine an address is on (`vps/t1f`), or None for this computer.
 pub fn machine_of(address: &str) -> Option<&str> {
@@ -37,11 +340,79 @@ impl Out {
     }
 }
 
+/// An error herdr-core printed: one line of JSON on stderr,
+/// `{"error": {"kind", "message", "hint"}}` (its cli.rs, `fail`).
+#[derive(Debug, PartialEq, Eq)]
+pub struct CoreError {
+    pub kind: String,
+    pub message: String,
+    pub hint: String,
+}
+
+impl CoreError {
+    /// The error in `text` (herdr-core's stderr), if it is one: the whole of
+    /// it, else its last line.
+    pub fn parse(text: &str) -> Option<CoreError> {
+        let text = text.trim();
+        let last = text.lines().last().unwrap_or("");
+        [text, last].into_iter().find_map(|t| {
+            let v: serde_json::Value = serde_json::from_str(t).ok()?;
+            let e = v.get("error")?;
+            let field = |k: &str| e.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
+            Some(CoreError {
+                kind: field("kind"),
+                message: field("message"),
+                hint: field("hint"),
+            })
+            .filter(|e| !e.message.is_empty())
+        })
+    }
+
+    /// The exit code herdr-core gives with an error of `kind`
+    /// (crates/herdr-core/src/rpc.rs, `RpcError::exit_code`; any other
+    /// kind, unreachable, spawn_failed and internal among them: 1).
+    pub fn exit_code_of(kind: &str) -> i32 {
+        match kind {
+            "usage" => 2,
+            "not_found" => 3,
+            "machine_unknown" => 4,
+            "unavailable" => 5,
+            "invalid_params" => 6,
+            "needs_target" => 7,
+            "config" => 8,
+            "blocked" => 9,
+            "status_mismatch" => 10,
+            "finished" => 11,
+            "cancelled" => 130,
+            _ => 1,
+        }
+    }
+
+    /// Whether herdr-core, exiting with `code`, printed it: the code is
+    /// the one it gives for the error's kind. A program that `exec` ran
+    /// may print the same shape, with its own code. Kinds herdr-core
+    /// exits 1 for stay ambiguous: a program that printed one and exited 1
+    /// is taken for herdr-core.
+    pub fn is_herdr_cores(&self, code: i32) -> bool {
+        CoreError::exit_code_of(&self.kind) == code
+    }
+
+    /// In plain words for the person: what happened, then what to do.
+    pub fn words(&self) -> String {
+        if self.hint.is_empty() {
+            self.message.clone()
+        } else {
+            format!("{}; {}", self.message, self.hint)
+        }
+    }
+}
+
 /// Runs herdr-core with `args`; what it printed.
 pub async fn run(args: &[&str]) -> Result<Out, String> {
-    let out = Command::new(bin())
+    let out = core_command()
         .args(args)
         .stdin(Stdio::null())
+        .kill_on_drop(true)
         .output()
         .await
         .map_err(|e| format!("can't run herdr-core: {e}"))?;
@@ -57,7 +428,7 @@ pub async fn exec(on: Option<&str>, argv: &[String], timeout: u64) -> Result<Out
     match on {
         None => {
             let (prog, rest) = argv.split_first().ok_or("nothing to run")?;
-            let child = Command::new(prog).args(rest).stdin(Stdio::null()).output();
+            let child = output_local(local_command(prog).args(rest).stdin(Stdio::null()));
             let out = tokio::time::timeout(std::time::Duration::from_secs(timeout), child)
                 .await
                 .map_err(|_| format!("{prog} took longer than {timeout}s"))?
@@ -82,7 +453,9 @@ pub async fn exec(on: Option<&str>, argv: &[String], timeout: u64) -> Result<Out
             args.extend(argv.iter().map(String::as_str));
             let out = run(&args).await?;
             if !out.ok() && out.stdout.trim().is_empty() {
-                return Err(out.stderr.trim().to_string());
+                return Err(CoreError::parse(&out.stderr)
+                    .map(|e| e.words())
+                    .unwrap_or_else(|| out.stderr.trim().to_string()));
             }
             let v: serde_json::Value = serde_json::from_str(out.stdout.trim())
                 .map_err(|e| format!("herdr-core exec answered something unexpected: {e}"))?;
@@ -106,7 +479,9 @@ pub async fn exec(on: Option<&str>, argv: &[String], timeout: u64) -> Result<Out
 }
 
 /// Runs `argv` on `machine` with `input` fed to its stdin (herdr-core
-/// exec -i), at most `timeout` seconds; its exit code.
+/// exec -i), at most `timeout` seconds; its exit code. herdr-core's own
+/// failures (the machine unreachable, too much input, the time up) are
+/// errors, not exit codes.
 pub async fn exec_with_input(
     machine: &str,
     argv: &[&str],
@@ -117,24 +492,52 @@ pub async fn exec_with_input(
     let t = timeout.to_string();
     let mut args = vec!["exec", "-i", "--on", machine, "--timeout", t.as_str(), "--"];
     args.extend(argv);
-    let mut child = Command::new(bin())
+    let mut child = core_command()
         .args(&args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
+        .kill_on_drop(true)
         .spawn()
         .map_err(|e| format!("can't run herdr-core: {e}"))?;
     let mut stdin = child.stdin.take().ok_or("no stdin")?;
-    stdin.write_all(input).await.map_err(|e| e.to_string())?;
-    drop(stdin);
-    let out = tokio::time::timeout(
-        std::time::Duration::from_secs(timeout + 10),
-        child.wait_with_output(),
-    )
-    .await
-    .map_err(|_| format!("took longer than {timeout}s on {machine}"))?
-    .map_err(|e| e.to_string())?;
-    Ok(out.status.code().unwrap_or(-1))
+    // herdr-core stops reading when it has had enough (or ends early): what
+    // it says then is the answer, not the broken pipe.
+    let write = async move {
+        let written = stdin.write_all(input).await;
+        drop(stdin);
+        match written {
+            Err(e) if e.kind() != std::io::ErrorKind::BrokenPipe => Err(e.to_string()),
+            _ => Ok(()),
+        }
+    };
+    // Written while its output is read, all within the time: herdr-core
+    // that stops reading without closing its input, or that answers before
+    // it has read it all, can't hold Sheepy past it.
+    let talk = async {
+        let (written, out) = tokio::join!(write, child.wait_with_output());
+        written?;
+        out.map_err(|e| e.to_string())
+    };
+    let out = tokio::time::timeout(std::time::Duration::from_secs(timeout + 10), talk)
+        .await
+        .map_err(|_| format!("took longer than {timeout}s on {machine}"))??;
+    let code = out.status.code().unwrap_or(-1);
+    if code != 0 {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if let Some(e) = CoreError::parse(&stderr).filter(|e| e.is_herdr_cores(code)) {
+            return Err(e.words());
+        }
+        // herdr-core's note when it ended the program (its cli/output.rs).
+        let timed_out = stderr
+            .lines()
+            .last()
+            .is_some_and(|l| l.starts_with("[hc] timed out after "));
+        if code == 124 && timed_out {
+            return Err(format!("took longer than {timeout}s on {machine}"));
+        }
+    }
+    Ok(code)
 }
 
 /// `sh -c script` with `args` as $1.., on `on`.
@@ -157,6 +560,204 @@ pub async fn sh(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fake::answer::{Answer, Exec, Kind};
+
+    #[tokio::test]
+    async fn herdr_core_is_the_tests_stand_in_and_never_the_real_one() {
+        assert_eq!(bin(), PathBuf::from(fake::NO_HERDR));
+        let none = run(&["ls"]).await.unwrap_err();
+        assert_eq!(none, "can't run herdr-core: Not a directory (os error 20)");
+        let herdr = fake::Herdr::new("echo listed");
+        let out = run(&["ls", "--json"]).await.unwrap();
+        assert_eq!(
+            (out.code, out.stdout.as_str(), out.stderr.as_str()),
+            (0, "listed\n", "")
+        );
+        assert_eq!(herdr.calls(), [["ls", "--json"]]);
+        drop(herdr);
+        assert_eq!(
+            run(&["ls"]).await.unwrap_err(),
+            none,
+            "gone with the stand-in"
+        );
+    }
+
+    #[tokio::test]
+    async fn exec_on_a_machine_goes_through_herdr_core_and_decodes_its_answer() {
+        let herdr = fake::Herdr::answering(&Exec::exited(3, "hi\n", "e").answer());
+        let out = exec(Some("vps"), &["echo".into(), "hi".into()], 7)
+            .await
+            .unwrap();
+        assert_eq!(
+            (out.code, out.stdout.as_str(), out.stderr.as_str()),
+            (3, "hi\n", "e")
+        );
+        assert_eq!(
+            herdr.calls(),
+            [[
+                "exec",
+                "--json",
+                "--on",
+                "vps",
+                "--timeout",
+                "7",
+                "--",
+                "echo",
+                "hi"
+            ]]
+        );
+    }
+
+    #[tokio::test]
+    async fn exec_on_a_machine_says_why_it_failed() {
+        let argv = ["true".to_string()];
+        let call = [
+            "exec",
+            "--json",
+            "--on",
+            "vps",
+            "--timeout",
+            "2",
+            "--",
+            "true",
+        ];
+        {
+            let herdr = fake::Herdr::answering(&Exec::timed_out(2004).answer());
+            let err = exec(Some("vps"), &argv, 2).await.unwrap_err();
+            assert_eq!(err, "took longer than 2s on vps");
+            assert_eq!(herdr.calls(), [call]);
+        }
+        {
+            let herdr = fake::Herdr::answering(&Answer::error(
+                Kind::Unreachable,
+                "cannot reach vps: ssh: connect to host vps port 22: Connection refused",
+                "check that `ssh vps` logs in without a password prompt (keys or an agent)",
+            ));
+            assert_eq!(
+                exec(Some("vps"), &argv, 2).await.unwrap_err(),
+                "cannot reach vps: ssh: connect to host vps port 22: Connection refused; \
+                 check that `ssh vps` logs in without a password prompt (keys or an agent)"
+            );
+            assert_eq!(herdr.calls(), [call]);
+        }
+        {
+            let _herdr = fake::Herdr::answering(&Answer::error(
+                Kind::MachineUnknown,
+                "unknown machine \"vps\"",
+                "no machines yet: hc machine add <ssh-target>",
+            ));
+            assert_eq!(
+                exec(Some("vps"), &argv, 2).await.unwrap_err(),
+                "unknown machine \"vps\"; no machines yet: hc machine add <ssh-target>"
+            );
+        }
+        {
+            let _herdr = fake::Herdr::new("echo 'not herdr-core JSON' >&2; exit 1");
+            assert_eq!(
+                exec(Some("vps"), &argv, 2).await.unwrap_err(),
+                "not herdr-core JSON",
+                "anything else: its words"
+            );
+        }
+        {
+            let herdr = fake::Herdr::new("echo not json");
+            let err = exec(Some("vps"), &argv, 2).await.unwrap_err();
+            assert_eq!(
+                err,
+                "herdr-core exec answered something unexpected: expected ident at line 1 column 2"
+            );
+            assert_eq!(herdr.calls(), [call]);
+        }
+    }
+
+    #[tokio::test]
+    async fn exec_with_input_feeds_it_and_gives_the_exit_code() {
+        let herdr = fake::Herdr::answering(&Exec::exited(5, "", "").raw());
+        let code = exec_with_input("vps", &["tee", "f"], b"some input", 3)
+            .await
+            .unwrap();
+        assert_eq!(code, 5);
+        assert_eq!(
+            herdr.calls(),
+            [[
+                "exec",
+                "-i",
+                "--on",
+                "vps",
+                "--timeout",
+                "3",
+                "--",
+                "tee",
+                "f"
+            ]]
+        );
+        assert_eq!(herdr.stdin(0).as_deref(), Some(&b"some input"[..]));
+    }
+
+    /// herdr-core that never reads the input (more than a pipe holds) nor
+    /// closes it doesn't hold Sheepy past the time it gave the call.
+    #[tokio::test]
+    async fn input_herdr_core_never_reads_is_given_up_on_in_time() {
+        let herdr = fake::Herdr::new("");
+        herdr.stall_before_reading();
+        let input = vec![b'x'; 1 << 20];
+        let err = exec_with_input("vps", &["cat"], &input, 0)
+            .await
+            .unwrap_err();
+        assert_eq!(err, "took longer than 0s on vps");
+    }
+
+    /// herdr-core's own failures are errors; the program's exit code,
+    /// whatever it is, is the answer.
+    #[tokio::test]
+    async fn exec_with_input_tells_herdr_cores_errors_from_the_programs() {
+        {
+            let _herdr = fake::Herdr::answering(&Answer::error(
+                Kind::Unreachable,
+                "cannot reach vps: Connection refused",
+                "check that `ssh vps` logs in without a password prompt (keys or an agent)",
+            ));
+            assert_eq!(
+                exec_with_input("vps", &["true"], b"x", 3).await,
+                Err("cannot reach vps: Connection refused; \
+                     check that `ssh vps` logs in without a password prompt (keys or an agent)"
+                    .into())
+            );
+        }
+        {
+            let _herdr = fake::Herdr::answering(&Exec::timed_out(3000).raw());
+            assert_eq!(
+                exec_with_input("vps", &["sleep", "9"], b"x", 3).await,
+                Err("took longer than 3s on vps".into())
+            );
+        }
+        {
+            // More than herdr-core takes: it stops reading and says so.
+            let herdr = fake::Herdr::new("true");
+            let big = vec![b'x'; fake::MAX_STDIN + (1 << 20)];
+            assert_eq!(
+                exec_with_input("vps", &["true"], &big, 3).await,
+                Err("at most 8 MB piped in".into())
+            );
+            assert_eq!(herdr.calls().len(), 1);
+        }
+        {
+            let _herdr = fake::Herdr::answering(&Exec::exited(124, "", "its own words\n").raw());
+            assert_eq!(
+                exec_with_input("vps", &["timeout", "1", "x"], b"x", 3).await,
+                Ok(124),
+                "the program's own 124"
+            );
+        }
+        {
+            // A program's own error in herdr-core's shape, with an exit code
+            // herdr-core wouldn't give for it (unavailable is 5): the
+            // program's.
+            let said = Answer::error(Kind::Unavailable, "the program said this", "").stderr;
+            let _herdr = fake::Herdr::answering(&Exec::exited(3, "", &said).raw());
+            assert_eq!(exec_with_input("vps", &["x"], b"x", 3).await, Ok(3));
+        }
+    }
 
     #[test]
     fn machine_of_reads_the_address() {
@@ -166,6 +767,7 @@ mod tests {
 
     #[tokio::test]
     async fn local_exec_runs_directly() {
+        let _home = fake::Home::new();
         let out = sh(None, "echo \"$1\"; echo e >&2; exit 4", &["hi there"], 5)
             .await
             .unwrap();
@@ -176,7 +778,211 @@ mod tests {
 
     #[tokio::test]
     async fn local_exec_times_out() {
+        let _home = fake::Home::new();
         let err = sh(None, "sleep 3", &[], 1).await.unwrap_err();
-        assert!(err.contains("longer than 1s"), "{err}");
+        assert_eq!(err, "sh took longer than 1s");
+    }
+
+    /// Whether process `pid` (one this test started) has ended: gone, or
+    /// only waiting to be reaped, within 5 s. Asks the system's own `ps`,
+    /// which also sees a process that has left the test's process tree.
+    async fn ends(pid: &str) -> bool {
+        for _ in 0..50 {
+            let ps = fake::command("/bin/sh")
+                .args([
+                    "-c",
+                    r#"for ps in /bin/ps /usr/bin/ps; do [ -x "$ps" ] && exec "$ps" -o stat= -p "$1"; done"#,
+                    "sh",
+                    pid,
+                ])
+                .output()
+                .unwrap();
+            let stat = String::from_utf8_lossy(&ps.stdout).trim().to_string();
+            if stat.is_empty() || stat.starts_with('Z') {
+                return true;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        false
+    }
+
+    /// Reads the pid a script left in `file`, once it's there (within 10 s,
+    /// else the test fails rather than waiting forever).
+    async fn pid_in(file: &std::path::Path) -> String {
+        for _ in 0..500 {
+            if let Ok(pid) = std::fs::read_to_string(file) {
+                return pid.trim().to_string();
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        panic!("no pid in {} after 10 s", file.display())
+    }
+
+    /// A program made with `local_command` but started some other way is
+    /// ended all the same when dropped before it ends.
+    #[tokio::test]
+    async fn a_local_program_dropped_unwaited_is_ended() {
+        let home = fake::Home::new();
+        let started = fake::EndsOnPanic::default();
+        let child = local_command("sh")
+            .args([
+                "-c",
+                r#"echo $$ > "$HOME/pid.part"; mv "$HOME/pid.part" "$HOME/pid"; exec sleep 30"#,
+            ])
+            .stdin(Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = pid_in(&home.join("pid")).await;
+        started.add(&pid);
+        drop(child);
+        assert!(ends(&pid).await);
+    }
+
+    /// A call Sheepy stops waiting for ends its process, here or through
+    /// herdr-core, rather than leaving it running.
+    #[tokio::test]
+    async fn a_call_given_up_on_ends_its_process() {
+        let home = fake::Home::new();
+        let started = fake::EndsOnPanic::default();
+        let err = sh(
+            None,
+            r#"echo $$ > "$HOME/pid.part"; mv "$HOME/pid.part" "$HOME/pid"; exec sleep 30"#,
+            &[],
+            1,
+        )
+        .await
+        .unwrap_err();
+        let pid = pid_in(&home.join("pid")).await;
+        started.add(&pid);
+        assert_eq!(err, "sh took longer than 1s");
+        assert!(ends(&pid).await, "the local one");
+        // And what it started: a pipeline's programs (as in `curl … | sh`)
+        // and one it left running.
+        let err = sh(
+            None,
+            r#"sleep 30 & echo $! > "$HOME/left.part"; mv "$HOME/left.part" "$HOME/left"
+sh -c 'echo $$ > "$HOME/piped.part"; mv "$HOME/piped.part" "$HOME/piped"; exec sleep 30' | cat"#,
+            &[],
+            1,
+        )
+        .await
+        .unwrap_err();
+        let (piped, left) = (
+            pid_in(&home.join("piped")).await,
+            pid_in(&home.join("left")).await,
+        );
+        started.add(&piped);
+        started.add(&left);
+        assert_eq!(err, "sh took longer than 1s");
+        assert!(ends(&piped).await, "a program in its pipeline");
+        assert!(ends(&left).await, "a program it left running");
+
+        let herdr = fake::Herdr::new(
+            r#"echo $$ > "$HERDR_STAND_IN/pid.part"; mv "$HERDR_STAND_IN/pid.part" "$HERDR_STAND_IN/pid"; exec sleep 30"#,
+        );
+        let file = herdr.dir().join("pid");
+        let pid = tokio::select! {
+            _ = run(&["events", "--json"]) => panic!("it ended by itself"),
+            pid = pid_in(&file) => pid,
+        };
+        started.add(&pid);
+        assert!(ends(&pid).await, "herdr-core's");
+    }
+
+    /// An installer Sheepy stops waiting for runs to its end all the same:
+    /// ended halfway, it could leave an app removed and not yet replaced.
+    /// Its output after that goes nowhere, not into a closed pipe.
+    #[tokio::test]
+    async fn an_installer_given_up_on_runs_to_its_end() {
+        let home = fake::Home::new();
+        home.write(
+            "downloads/install.sh",
+            r#"sleep 2; echo "installing"; echo "still installing" >&2; echo done > "$HOME/finished""#,
+        );
+        let script = format!("curl -fsSL {} | sh", fake::download("install.sh"));
+        let late = installer_output(
+            "test installer",
+            local_command("sh")
+                .args(["-c", &script])
+                .stdin(Stdio::null()),
+            std::time::Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+        assert!(late.is_none(), "{late:?}");
+        let finished = home.join("finished");
+        for _ in 0..150 {
+            if finished.exists() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert_eq!(
+            std::fs::read_to_string(&finished).ok().as_deref(),
+            Some("done\n")
+        );
+        // In time, what it said comes back.
+        let said = installer_output(
+            "another test installer",
+            local_command("sh")
+                .args(["-c", "echo out; echo err >&2; exit 3"])
+                .stdin(Stdio::null()),
+            std::time::Duration::from_secs(20),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            (
+                said.status.code(),
+                said.stdout.as_slice(),
+                said.stderr.as_slice()
+            ),
+            (Some(3), &b"out\n"[..], &b"err\n"[..])
+        );
+    }
+
+    /// Asked for again while one it gave up on still runs, Sheepy waits for
+    /// that one and gives its result, running no second one beside it (two
+    /// at once could each remove the app the other put in place). Once
+    /// that result is given, the next ask runs it again.
+    #[tokio::test]
+    async fn an_installer_still_running_is_waited_for_not_run_again() {
+        let home = fake::Home::new();
+        home.write(
+            "downloads/install.sh",
+            r#"n=$(($(cat "$HOME/runs" 2>/dev/null || echo 0) + 1)); echo $n > "$HOME/runs"
+until [ -e "$HOME/go" ]; do sleep 0.05; done
+echo "run $n installed""#,
+        );
+        let script = format!("curl -fsSL {} | sh", fake::download("install.sh"));
+        let install = || {
+            let mut cmd = local_command("sh");
+            cmd.args(["-c", &script]).stdin(Stdio::null());
+            cmd
+        };
+        let ask = |limit| {
+            let mut cmd = install();
+            async move { installer_output("test installer", &mut cmd, limit).await }
+        };
+        // It waits for "go", so it can't end in time.
+        let given_up = ask(std::time::Duration::from_millis(100)).await.unwrap();
+        assert!(given_up.is_none(), "{given_up:?}");
+        std::fs::write(home.join("go"), "").unwrap();
+        let said = |out: Option<std::process::Output>| {
+            String::from_utf8(out.expect("in time").stdout).unwrap()
+        };
+        let long = std::time::Duration::from_secs(600);
+        assert_eq!(said(ask(long).await.unwrap()), "run 1 installed\n");
+        assert_eq!(said(ask(long).await.unwrap()), "run 2 installed\n");
+        assert_eq!(std::fs::read_to_string(home.join("runs")).unwrap(), "2\n");
+    }
+
+    #[test]
+    fn the_home_is_the_tests_own() {
+        assert_eq!(home(), Some(PathBuf::from(fake::NO_HOME)));
+        let fake = fake::Home::new();
+        assert_eq!(home().as_deref(), Some(fake.path()));
+        assert_ne!(home(), std::env::var_os("HOME").map(PathBuf::from));
     }
 }

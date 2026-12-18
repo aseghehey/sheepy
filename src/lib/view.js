@@ -4,31 +4,48 @@ import { NAMINGS } from "./names.js";
 // localStorage; anything stored that isn't a known choice falls back to the
 // default. Tested in test/view.test.js.
 
+// `em`: how wide a letter of ordinary English is in the font, on average, as
+// a share of the text size (measured on macOS), to turn characters into pixels.
 export const FONTS = [
-  { id: "system", label: "System", css: '-apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", sans-serif' },
-  { id: "rounded", label: "Rounded", css: 'ui-rounded, "SF Pro Rounded", -apple-system, sans-serif' },
-  { id: "serif", label: "New York", css: 'ui-serif, "New York", Georgia, serif' },
-  { id: "avenir", label: "Avenir", css: '"Avenir Next", Avenir, -apple-system, sans-serif' },
-  { id: "mono", label: "Monospace", css: 'ui-monospace, "SF Mono", Menlo, monospace' },
+  { id: "system", label: "System", css: '-apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", sans-serif', em: 0.453 },
+  { id: "rounded", label: "Rounded", css: 'ui-rounded, "SF Pro Rounded", -apple-system, sans-serif', em: 0.437 },
+  { id: "serif", label: "New York", css: 'ui-serif, "New York", Georgia, serif', em: 0.458 },
+  { id: "avenir", label: "Avenir", css: '"Avenir Next", Avenir, -apple-system, sans-serif', em: 0.444 },
+  { id: "mono", label: "Monospace", css: 'ui-monospace, "SF Mono", Menlo, monospace', em: 0.618 },
 ];
 
+// The conversation's column, as a share of the room the conversation has
+// (beside the sidebar and the file viewer), so it adapts to any window:
+// - Wide keeps a 5% margin either side (90% of the room).
+// - Medium keeps 15% either side (70%).
+// - Small is for reading: about 90 letters a line at the chosen font and text
+//   size, or 60% of the room (20% either side) when that's narrower.
 export const WIDTHS = [
-  { id: "small", label: "Small", px: 640 },
-  { id: "medium", label: "Medium", px: 820 },
-  { id: "wide", label: "Wide", px: 1120 },
+  { id: "small", label: "Small", chars: 90, share: 60 },
+  { id: "medium", label: "Medium", chars: null, share: 70 },
+  { id: "wide", label: "Wide", chars: null, share: 90 },
 ];
+
+/** The space either side of a message's text (.entry's padding). */
+export const COL_PAD = 56;
 
 export const ZOOMS = [0.8, 0.9, 1, 1.1, 1.25, 1.5, 1.75];
 
 /** The conversation's text size, in pixels; unlike zoom, only the text grows. */
 export const SIZES = [12, 13, 14, 15, 16, 18, 20];
 
+/** Every theme; `dark` is null for System, which is either as the Mac is set. */
 export const THEMES = [
-  { id: "system", label: "System", family: "Sheepy" },
-  { id: "light", label: "Light", family: "Sheepy" },
-  { id: "dark", label: "Dark", family: "Sheepy" },
-  ...PALETTES.map((p) => ({ id: p.id, label: p.family === p.label || p.label.startsWith(p.family) ? p.label : `${p.family} ${p.label}`, family: p.family })),
+  { id: "system", label: "System", family: "Sheepy", dark: null },
+  { id: "light", label: "Light", family: "Sheepy", dark: false },
+  { id: "dark", label: "Dark", family: "Sheepy", dark: true },
+  ...PALETTES.map((p) => ({ id: p.id, label: p.family === p.label || p.label.startsWith(p.family) ? p.label : `${p.family} ${p.label}`, family: p.family, dark: p.dark })),
 ];
+
+/** The themes to show for "all", "light" or "dark"; System is in each. */
+export function themesFor(tone) {
+  return tone === "light" || tone === "dark" ? THEMES.filter((t) => t.dark === null || t.dark === (tone === "dark")) : THEMES;
+}
 
 export const DEFAULT_VIEW = { font: "system", width: "medium", zoom: 1, size: 14, theme: "system", sidebar: true, sidebarWidth: 280, groupBy: "folder", naming: "random", viewerWidth: 520, shellHeight: 280 };
 
@@ -108,7 +125,18 @@ export function viewStyle(v) {
   const font = FONTS.find((f) => f.id === v.font) ?? FONTS[0];
   const width = WIDTHS.find((w) => w.id === v.width) ?? WIDTHS[1];
   const size = SIZES.includes(v.size) ? v.size : DEFAULT_VIEW.size;
-  return { "--chat-font": font.css, "--col": `${width.px}px`, "--zoom": String(v.zoom), "--chat-size": `${size}px` };
+  return { "--chat-font": font.css, "--col": colWidth(width, font, size), "--zoom": String(v.zoom), "--chat-size": `${size}px` };
+}
+
+/**
+ * The column's widest, as CSS: `width.share` of the room, or, for a width
+ * with a letter limit, enough for `width.chars` letters of `font` at `size`
+ * pixels when that's narrower.
+ */
+export function colWidth(width, font, size) {
+  if (width.chars == null) return `${width.share}%`;
+  const px = Math.round(width.chars * font.em * size) + COL_PAD;
+  return `min(${px}px, ${width.share}%)`;
 }
 
 /** The next zoom step up (+1) or down (-1), staying within the steps. */

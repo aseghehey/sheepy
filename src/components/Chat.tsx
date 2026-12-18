@@ -4,14 +4,15 @@ import { CheckIcon, ChevronIcon, CopyIcon, ForkIcon, TerminalIcon } from "./icon
 import { useFindHighlights, canHighlight } from "./findHighlights";
 import { Virtuoso, type VirtuosoHandle } from "react-virtuoso";
 import { Outline } from "./Outline";
-import { outlineOf, currentOf, jumpKind } from "../lib/outline.js";
+import { outlineOf, readingOf, jumpKind } from "../lib/outline.js";
 import { core, machineOf, type Terminal, type SubAgent } from "../lib/core";
 import { Transcript } from "../lib/parse.js";
 import { statusOf, activityOf, subagentRow, agentOf, lockedElsewhere, sessionOfLog } from "../lib/sessions.js";
 import { Markdown, copyToClipboard, FilePlace } from "./Markdown";
 import { Composer } from "./Composer";
 import { QuestionCard } from "./QuestionCard";
-import { isSlash, CODEX_IN_CHAT } from "../lib/slash.js";
+import { isSlash, CODEX_IN_CHAT, withMcp } from "../lib/slash.js";
+import { McpCard } from "./McpCard";
 import { type Shown } from "./ModelMenu";
 import { PickCard } from "./PickCard";
 import { StatusDot, type Target } from "./Sidebar";
@@ -394,10 +395,11 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
     settling.current = [50, 250, 700].map((ms) => window.setTimeout(end, ms));
   }, [loading, entries.length, file, stopSettling]);
   const [atBottom, setAtBottom] = useState(true);
-  // The outline: the person's prompts, and the one the view is in (the
-  // first message showing at the top of the list).
+  // The outline: the person's prompts, and the one the view is reading
+  // (readingOf: the last at the end; else the first in the view's upper half;
+  // else the one the message at its top answers).
   const outline = useMemo(() => outlineOf(entries), [entries]);
-  const [topEntry, setTopEntry] = useState(0);
+  const [reading, setReading] = useState(0);
   const [scroller, setScroller] = useState<HTMLElement | null>(null);
   const scrollerRef = useCallback((el: HTMLElement | Window | null) => setScroller(el instanceof HTMLElement ? el : null), []);
   useEffect(() => {
@@ -406,9 +408,13 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
     const find = () => {
       frame = 0;
       const top = scroller.getBoundingClientRect().top;
-      for (const el of scroller.querySelectorAll<HTMLElement>(".entry[data-index]")) {
-        if (el.getBoundingClientRect().bottom > top + 8) { setTopEntry(Number(el.dataset.index)); return; }
-      }
+      const rows = [...scroller.querySelectorAll<HTMLElement>(".entry[data-index]")].map((el) => {
+        const r = el.getBoundingClientRect();
+        return { index: Number(el.dataset.index), top: r.top - top, bottom: r.bottom - top };
+      });
+      const { scrollTop, scrollHeight, clientHeight } = scroller;
+      const atEnd = scrollHeight > clientHeight + 1 && scrollTop + clientHeight >= scrollHeight - 4;
+      setReading(readingOf(outline, rows, clientHeight, atEnd));
     };
     const onScroll = () => { if (!frame) frame = requestAnimationFrame(find); };
     scroller.addEventListener("scroll", onScroll, { passive: true });
@@ -421,7 +427,7 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
       moved.forEach((ev) => scroller.removeEventListener(ev, stopSettling));
       cancelAnimationFrame(frame);
     };
-  }, [scroller, entries.length, stopSettling]);
+  }, [scroller, entries.length, outline, stopSettling]);
   // Going to a prompt from the outline: a smooth scroll when it's near; else
   // the conversation fades out, goes there, and fades back in. Either way
   // the prompt glows a moment where it lands.
@@ -715,7 +721,18 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
   // /status a card, /config Agent settings, a bare /model or /effort its menu.
   const [statusOpen, setStatusOpen] = useState(false);
   const [picking, setPicking] = useState<"model" | "effort" | null>(null);
-  useEffect(() => { setStatusOpen(false); setPicking(null); }, [target.address]);
+  // /mcp: its MCP servers, asked for each time the card opens.
+  // The helper asks on its own when the session starts, so the last list
+  // shows at once; it's asked again, and says so, while the answer comes.
+  const [mcpOpen, setMcpOpen] = useState(false);
+  const [mcpAsking, setMcpAsking] = useState(false);
+  useEffect(() => { setMcpAsking(false); }, [helped.mcp, helped.error]);
+  // A helper started before Sheepy had /mcp doesn't know it: say so, and how
+  // to get one that does (Sheepy moves an idle session onto it by itself).
+  const mcpError = helped.mcp?.error
+    ?? (/unknown command 'mcp/.test(helped.error ?? "") ? "This session's helper is older than this Sheepy, so it can't list MCP servers. Restart the session to move it to the new one." : null);
+  const askMcp = () => { setMcpAsking(true); tell({ c: "mcp" }).catch((e) => { setMcpAsking(false); setRenameError(plainError(e)); }); };
+  useEffect(() => { setStatusOpen(false); setPicking(null); setMcpOpen(false); }, [target.address]);
   // The model and effort, changed through the helper (both live).
   const applyModel = async (c: { model?: string; effort?: string }) => {
     if (c.model) await tell({ c: "model", model: c.model });
@@ -727,6 +744,7 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
   const localCommand = (text: string) => {
     const t = text.trim();
     if (t === "/status") { setStatusOpen(true); return true; }
+    if (t === "/mcp") { setMcpOpen(true); askMcp(); return true; }
     if (t === "/config") { window.dispatchEvent(new Event("sheepy:agent-settings")); return true; }
     // /model and /effort: their choices as a card; with a name, that one.
     const m = /^\/(model|effort)(?:\s+(\S+))?$/.exec(t);
@@ -945,7 +963,7 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
           )}
           computeItemKey={(_, e) => e.key}
         />}
-        {!loading && <Outline items={outline} current={currentOf(outline, topEntry)} onJump={jumpTo} />}
+        {!loading && <Outline items={outline} current={Math.min(reading, outline.length - 1)} onJump={jumpTo} />}
         {!atBottom && (
           <button className="to-latest" onClick={() => list.current?.scrollToIndex({ index: entries.length - 1, behavior: "smooth", align: "end" })}>↓ Latest</button>
         )}
@@ -966,11 +984,15 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
             ["Permissions", transcript?.mode ?? null], ["Folder", cwdHere], ["Machine", machine ?? "This computer"],
             ["Context", contextText(transcript?.context)], ["Agent", agent === "codex" ? "Codex" : "Claude Code"],
           ]} />}
+          {helper && mcpOpen && <McpCard agent={agent} servers={helped.mcp?.servers ?? null} error={mcpError} refreshing={mcpAsking}
+            onRefresh={askMcp}
+            onReconnect={(name) => tell({ c: "mcp_reconnect", name }).catch((e) => setRenameError(plainError(e)))}
+            onClose={() => setMcpOpen(false)} />}
           <AnnotationTray {...notes} />
           <Composer agent={agent} agentName={agentName} address={target.address} narrow={narrow}
             sendVia={helper ? (text, images) => tell(images.length ? { c: "send", text, images } : { c: "send", text }) : undefined}
             stopVia={helper ? () => tell({ c: "interrupt" }) : undefined}
-            commands={helper ? helped.commands ?? (agent === "codex" ? CODEX_IN_CHAT : null) : null}
+            commands={helper ? (helped.commands ? withMcp(helped.commands) : agent === "codex" ? CODEX_IN_CHAT : null) : null}
             local={helper ? localCommand : undefined} working={status === "working"} blocked={status === "blocked"} annos={notes.annos} onSentAnnos={notes.clear}
             onSent={(text, busy) => {
               // A slash command opens the agent's own menu or runs its command:

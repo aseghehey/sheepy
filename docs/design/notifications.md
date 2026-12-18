@@ -1,0 +1,106 @@
+# Notifications: signals, not noise
+
+**Tenet.** A notification has to be worth the interruption. Sheepy notifies only when something needs the person or a piece of work is truly done, never when an agent is just talking. If in doubt, stay quiet: the sidebar's unread marks are always there.
+
+## Signals (the only things that notify)
+
+| Signal | Fires when | Shows | Goes away when |
+|---|---|---|---|
+| **Needs you** | The agent is blocked on a person: a question, a plan or a permission it is waiting on | The question, in the agent's words | It's answered, or the agent withdraws it |
+| **Done** | The session is idle with nothing left running, you weren't looking at it, and the work took at least 30 seconds | First line of the final reply | The session is opened |
+| **Stopped** | A turn failed for good, or the agent quit | The error | The session is opened |
+| **New release** | The update check finds a new version (once per version) | The version and first note | Updated or dismissed |
+
+"Needs you" is the strongest signal: the agent can't continue without the person. "Done" is filtered harder because agents finish often.
+
+## Noise (never notifies)
+
+- Messages in the middle of a turn: commentary, tool calls and results, progress.
+- A pause that isn't the end. Claude Code says "idle" when it ends a turn while background work is still running, and then starts a new turn when that work finishes. Measured: a turn that started a 10-second background command reported a result and idle at 6.7 s ("started") and the real end at 17.5 s ("all done"). Only the second one counts. Sub-agents hold Done back until they finish; a background command (a dev server, a watcher) holds it for at most 1 minute, so a process that never ends can't block Done forever.
+- A turn the person stopped themselves, or one with a follow-up already queued (`queued_turn_count`, Codex's queue).
+- Retried errors (Codex `error` with `willRetry: true`, Claude Code `api_retry`).
+- Questions that don't block (`isBlocking: false` on Codex). Claude Code 2.1.351 has no such flag: every `can_use_tool` blocks.
+- Quick exchanges under 30 seconds: a reply that fast is seen anyway. Whether the person is looking does the real filtering: Done never fires for the session that's open while the window has focus.
+- Anything about the session that's open while the window has focus.
+- Anything already shown: no replay when Sheepy starts, and nothing more from a session that is already unread.
+
+## Where the signals come from
+
+Both agents run under Sheepy's helper, which already speaks their protocols: Claude Code's stream-json control protocol (the one its Agent SDK uses) and Codex's app-server. These facts were checked against Claude Code 2.1.351 and Codex 0.178.
+
+| | Claude Code | Codex |
+|---|---|---|
+| Needs you | `control_request` `can_use_tool` (e.g. AskUserQuestion arrives with `requires_user_interaction: true` and the full question) | `item/commandExecution\|fileChange\|permissions/requestApproval`, `item/tool/requestUserInput`, `mcpServer/elicitation/request` |
+| Withdrawn | `control_cancel_request` | `serverRequest/resolved`, or the end of the turn that asked it (its `turnId`, on any thread). An MCP server's question with no `turnId` stays until it's answered or resolved |
+| Truly idle | `session_state_changed: idle` with an empty `background_tasks_changed` set | the main thread's `turn/completed` with nothing queued and no sub-agent's turn running (other threads' turns are its sub-agents) |
+| Failed | `result` with `is_error`, except the `error_during_execution` that ends a turn the person stopped (a Stop between turns stops none) | `turn/completed` status `failed`, `error` with `willRetry: false` |
+
+Two facts shape the design:
+- **Claude Code only sends `session_state_changed` when `CLAUDE_CODE_SDK_READS_SESSION_STATE=1` is set** (the Agent SDK sets it, and so does Sheepy's helper). Its typings call that event's `idle` the authoritative end of a turn. Without it, `result` is all there is, and it fires at each pause.
+- **Claude Code's own `Notification` hook doesn't fire in this mode**: no permission or idle prompt, even after 75 s idle. Sheepy has to decide for itself, which is what this design does.
+
+Codex's own terminal app makes the same call: it notifies on a finished turn only "when the live agent is waiting for the user", keeps at most one pending notification, and lets approvals outrank finished turns.
+
+## Delivery
+
+Each signal goes to one place, picked by where the person is:
+- **Sheepy in the background**: a macOS notification (Notification Center, the same plugin the machine-health alerts already use). Clicking it opens the session.
+- **Sheepy in front, another session**: a small in-app notice at the edge of the window, which also opens the session. No macOS banner, so it never shows twice.
+- **Sheepy in front, this session**: nothing; the person is looking at it.
+
+Also:
+- **One per session**: a session's notifications are grouped under it in Notification Center, and a newer one stands in for older ones. Several sessions finishing within 10 s fold into one ("3 sessions done"). Needs you is never held back.
+- **Withdrawn when stale**: opening the session, answering, or the agent resuming removes its notification. The plugin can't do this on macOS (only Linux), so it needs a small native addition.
+- **Once more on leaving**: if a Needs you was shown in-app and is still unanswered when the person switches away from Sheepy, it's sent once as a macOS notification.
+- **Sound**: the macOS notification sound, for Needs you only by default.
+- **Dock**: the badge counts the sessions that need you (unread replies don't count; the sidebar shows those). The icon bounces once for Needs you while Sheepy is in the background.
+
+## Settings
+
+A Notifications panel (from ⌘K), with one row per signal:
+
+| Signal | How (default) | Sound (default) | Extra |
+|---|---|---|---|
+| Needs you | macOS and in-app | On | |
+| Done | macOS and in-app | Off | **Wait after done**: right away, 30 s, 1 min, 5 min (default: right away). If the person opens the session meanwhile, nothing is sent. |
+| Stopped | macOS and in-app | Off | |
+| New release | In-app (the update bar) | Off | |
+
+"How" is one of: macOS and in-app, in-app only, off. The 30 s minimum work time stays fixed; it isn't a setting. Each session can also be muted from its row menu and ⌘K. macOS's own settings (Focus modes, Sheepy's entry in Notifications) apply on top. Sheepy asks for macOS permission the first time a signal is sent, not at launch.
+
+Sessions not run by the helper (a plain `claude` in a terminal) get Needs you from herdr-core's `blocked` status and nothing else.
+
+## Changes
+
+1. **Helper** (helper version 7):
+   - set `CLAUDE_CODE_SDK_READS_SESSION_STATE=1`, and take state from `session_state_changed`;
+   - track background tasks;
+   - mark each ask as blocking or not;
+   - on Codex, handle `serverRequest/resolved`, ignore retried errors, and take idle from the main thread's `turn/completed` (other threads' turns are its sub-agents).
+
+   Older helpers keep working; their sessions get Needs you only, until they're moved to the new helper.
+2. **Window**:
+   - `src/lib/notify.js`: one plain function from (previous states, new states, focus, open session, settings, mutes, clock) to the notifications to send. It holds every rule above.
+   - A small hook sends the notifications (macOS or in-app), plays the sound, sets the badge and handles clicks.
+   - The Notifications panel; settings kept with the window's other preferences.
+3. **Tests**:
+   - a logic test per rule, including "ten messages in one turn: at most one notification" and "background work: Done once, after the real end";
+   - helper tests replay recorded protocol streams like the probe above.
+
+## Prior art
+
+A survey of 19 open-source agent tools (Codex, Claude Code, Gemini CLI, Zed, Goose, cmux, opencode, vibe-kanban, Crystal, Aider, Cline, community hooks for Claude Code, and others; read from their code) agrees on the shape:
+- two tiers, with needs-you outranking done;
+- nothing while the person is looking;
+- click opens the session;
+- sub-agents and queued follow-ups are skipped.
+
+Most notify on done right away. Claude Code and cmux add a reminder after 60 s idle, which we leave out as noise. The tools that notify on everything, Crystal for example, are the noisy ones. Withdrawing stale notifications (Zed, cmux, opencode) and the 1-minute limit on background commands come from this survey. No other tool requires a minimum amount of work; that rule is ours.
+
+## Decisions
+
+- Done: on by default, after at least 30 seconds of work.
+- The dock badge counts only the sessions that need you.
+- Codex sub-agents run as threads of their own; while one has a turn in progress it holds Done back, as Claude Code's sub-agents do.
+- Claude Code sends idle only once its sub-agents are done, but a background command doesn't hold it (checked against Claude Code 2.1.351). `result` can come several times in one stretch of work, so the helper counts a turn at idle, not at each `result`.
+- Out of scope: notifying while Sheepy is quit, or while the Mac is asleep.

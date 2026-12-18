@@ -6,7 +6,7 @@
 const KEY = "sheepy.helper";
 
 /** The helper this Sheepy comes with (sheepy_agent.py VERSION): older ones are restarted on it. */
-export const HELPER_VERSION = 4;
+export const HELPER_VERSION = 7;
 const AGENT = "sheepy.agent";
 
 /** A helper's terminal: { key, agent }, or null for any other. */
@@ -45,7 +45,14 @@ export function withHelperStates(terminals, states) {
       status: { app: h.agent, state: STATUS[s?.state] ?? "idle" },
       // `fork`: the session it was forked from; `forkAt`: where in it, when
       // from a point in the conversation.
-      helper: { ...h, session: s?.session ?? null, fork: s?.fork ?? null, forkAt: s?.fork_at ?? null, log: s?.log ?? null, model: s?.model ?? null, effort: s?.effort ?? null, state: s?.state ?? null, version: s ? (s.version ?? 1) : null },
+      helper: { ...h, session: s?.session ?? null, fork: s?.fork ?? null, forkAt: s?.fork_at ?? null, log: s?.log ?? null, model: s?.model ?? null, effort: s?.effort ?? null, state: s?.state ?? null, version: s ? (s.version ?? 1) : null,
+        turns: Number.isFinite(s?.turns) ? s.turns : null,
+        // For notifications (helper 7 on; older ones say none of it): when its
+        // state last changed, the questions it's waiting on, work still running,
+        // messages queued, when the person last sent or answered, and whether
+        // they stopped this work.
+        stateAt: s?.state_at ?? null, asks: Array.isArray(s?.asks) ? s.asks : [], background: Array.isArray(s?.background) ? s.background : [],
+        queued: s?.queued ?? 0, inputAt: s?.input_at ?? null, stopped: Boolean(s?.stopped) },
     };
   });
 }
@@ -66,13 +73,15 @@ export function helperMachines(terminals) {
  * @param {any[]} events
  */
 export function readEvents(prev, events) {
-  const s = { asks: [...(prev?.asks ?? [])], commands: prev?.commands ?? null, queue: prev?.queue ?? [], error: prev?.error ?? null, session: prev?.session ?? null, log: prev?.log ?? null };
+  const s = { asks: [...(prev?.asks ?? [])], commands: prev?.commands ?? null, queue: prev?.queue ?? [], error: prev?.error ?? null, session: prev?.session ?? null, log: prev?.log ?? null, mcp: prev?.mcp ?? null };
   for (const e of events ?? []) {
     if (!e || typeof e !== "object") continue;
     if (e.t === "ask") { if (!s.asks.some((a) => a.id === e.id)) s.asks.push({ id: e.id, tool: e.tool, kind: e.kind ?? null, input: e.input ?? {}, suggestions: e.suggestions ?? [], reason: e.reason ?? null }); }
     else if (e.t === "asked") s.asks = s.asks.filter((a) => a.id !== e.id);
     else if (e.t === "commands") s.commands = (e.commands ?? []).filter((c) => c?.name).map((c) => ({ name: c.name, help: c.help ?? "", args: c.args || undefined }));
     else if (e.t === "queue") s.queue = e.texts ?? [];
+    // Its MCP servers (/mcp): the latest list, or why the latest ask failed.
+    else if (e.t === "mcp") s.mcp = Array.isArray(e.servers) ? { servers: e.servers, error: null } : { servers: s.mcp?.servers ?? null, error: e.error ?? "Couldn't read its MCP servers" };
     else if (e.t === "error") s.error = e.text ?? "Something went wrong";
     else if (e.t === "session" || e.t === "ready") { if (e.session) s.session = e.session; if (e.log) s.log = e.log; }
     else if (e.t === "status" && e.state === "working") s.error = null;
@@ -81,7 +90,7 @@ export function readEvents(prev, events) {
   return s;
 }
 
-export const NO_EVENTS = { asks: [], commands: null, queue: [], error: null, session: null, log: null };
+export const NO_EVENTS = { asks: [], commands: null, queue: [], error: null, session: null, log: null, mcp: null };
 
 /**
  * The answer to a question, as the helper passes it on. `choice`: "allow",
@@ -114,11 +123,24 @@ export function answerFor(ask, choice, answers = null) {
   return out;
 }
 
+/** The first helper that says what still runs in the background, and what's queued. */
+const SAYS_BACKGROUND = 7;
+
 /**
- * The helper sessions to restart on this Sheepy's helper: an older one's,
- * idle (never while it works or asks), with a conversation to resume.
+ * The helper sessions to restart on this Sheepy's helper (`current`): an
+ * older one's, with a conversation to resume, and only when a restart ends
+ * nothing. Restarting stops its agent, and with it any command or sub-agent
+ * still running in the background: idle isn't enough, since Claude Code is
+ * idle while a background command runs and Codex while a sub-agent does.
+ * So: idle with nothing in the background and nothing queued. A helper
+ * too old to say (before 7) is idle at every pause like that; it's
+ * restarted only before its first turn, when nothing can be running yet,
+ * and otherwise stays on its helper until its session ends.
  */
-export function outdatedHelpers(terms) {
-  return (terms ?? []).filter((t) => t?.state === "live" && t.helper && t.helper.version != null
-    && t.helper.version < HELPER_VERSION && t.helper.state === "idle" && t.helper.session);
+export function outdatedHelpers(terms, current = HELPER_VERSION) {
+  return (terms ?? []).filter((t) => {
+    const h = t?.state === "live" ? t.helper : null;
+    if (!h || h.version == null || h.version >= current || h.state !== "idle" || !h.session) return false;
+    return h.version >= SAYS_BACKGROUND ? !h.background?.length && !h.queued : h.turns === 0;
+  });
 }

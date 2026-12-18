@@ -38,8 +38,142 @@ The screen tests answer the app's Tauri commands from `ui-test/tauri.ts`, so
 they draw the real window (sidebar, conversation parts, palettes) without
 herdr-core or a machine to reach.
 
+The Rust tests never reach your home folder, your shell or herdr-core: each
+test makes a fake home and a stand-in for herdr-core as it needs them
+(`src-tauri/src/hc/fake.rs` says how). That holds for the library's own
+unit tests only, so add Rust tests there, not in `src-tauri/tests/`.
+
 CI (`.github/workflows/ci.yml`) runs all of it on every pull request and
 push to `main`; a failure blocks the merge.
+
+CI also holds each part to at least 90% of its lines run by the tests, and
+fails below it. The three parts are:
+
+- the window: every JS or TS file in the repository, except those in
+  `test/`, `ui-test/`, `scripts/`, `src-tauri/`, `.github/`, `public/`,
+  `node_modules/` and build output, and the tools' config at the top
+  (`*.config.js`, `.ts`, `.mjs`, `.cjs`) (`scripts/window-files.mjs`);
+- the helper's Python: every `.py` file under `src-tauri/src`;
+- the Rust side: every `.rs` file under `src-tauri/src`, except test-only
+  ones (a file its parent declares under `#[cfg(test)]`).
+
+Every file counts, so a file no test loads counts as 0%. Check a change's
+tests with:
+
+```sh
+npm run coverage   # the screen and logic tests, then the share of lines of the window's code and of the helper's Python they run
+cd src-tauri && cargo llvm-cov --locked --no-default-ignore-filename-regex --lcov --output-path target/rust.lcov && cd .. && node scripts/rust-coverage.mjs src-tauri/target/rust.lcov
+```
+
+The floors are in `scripts/coverage.mjs`. The helper's Python is measured
+when `python3 -m coverage` is there (`pip install coverage==7.13.5`, the
+version CI uses). coverage.py's own exclusions, such as `# pragma: no
+cover`, are switched off, so every line counts. The Rust side needs
+cargo-llvm-cov (`cargo install cargo-llvm-cov@0.9.4`), and counts only
+production lines: those in inline `#[cfg(test)]` modules are left out. A
+`.rs` file the measured build didn't compile, such as one under
+`#![cfg(target_os = "macos")]`, counts as 0 of the lines in its functions,
+and the script names it. A file of only types and consts counts nothing.
+CI's Rust job pins the toolchain (`ci.yml`), because rustc decides which
+lines get counted; bump it on purpose. Test what changed, so the share
+doesn't drop.
+
+Code that hides from the measurement fails the check, naming its file and
+line:
+
+- in the window, a coverage-ignore hint (`v8 ignore`, `c8 ignore`,
+  `istanbul ignore`, `node:coverage ignore`), even one split over lines.
+  A comment that only mentions one fails too: reword it, e.g. `v8-ignore`;
+- in the window, `import.meta.vitest`, `_ts_decorate` and vite's generated
+  `__vite_ssr_` and `__vite__cjsImport` names, whose code vitest's coverage
+  skips;
+- in Rust, `coverage(off)`, and production code under a `cfg` that CI's
+  build (Linux, debug, with and without `test`) doesn't compile, such as
+  `target_os = "macos"`, `windows`, `not(debug_assertions)` or
+  `feature = "..."`. `unix`, `target_os = "linux"`, `test`, `not(test)`
+  and `debug_assertions` are fine, and so are `any`, `all` and `not` of
+  them. A `cfg!(...)` expression is fine too, since both branches
+  compile. Code that CI can't compile needs a coverage job that compiles
+  it;
+- in Rust, a `path` attribute on a module (also inside `cfg_attr`): the
+  script finds a test-only module's file by its name.
+
+Code the measurement can't count fails too, named:
+
+- in the window, a `sourceMappingURL` comment (also in the helper's
+  Python), and a `.map` file in the repository: the coverage tools remap
+  code through source maps;
+- in the window, code its production build ships that isn't counted as the
+  window's: a module imported from `scripts/`, `test/`, `src-tauri/` or
+  outside the repository (by the app or by a Web Worker), a worker
+  (`?worker`, `?sharedworker`) of such a script, one inlined (`?inline`,
+  `?url&inline`), or one loaded as an asset (`?url`,
+  `new URL("...", import.meta.url)`), a file git doesn't list (a
+  gitignored generated file, a submodule's), or a plugin's virtual module.
+  `coverage.mjs` runs `vite build` without writing, and reads which
+  modules it loaded, which files the assets it emits come from, and what
+  it copies from `public/`. `?raw` imports, assets that aren't scripts,
+  styles (`?inline` of CSS too), images and the bundler's own helpers are
+  fine;
+- a script in `public/`, which the build copies as it is: third-party code
+  comes in as an npm dependency (import it, or import it with `?url`), and
+  the project's own goes in `src/`, with tests;
+- an inline `<script>` with code, module or classic, or an `on...=` event
+  handler, in any page the build ships (`index.html`, `public/*.html`) or
+  Rust embeds: load the code from a JS or TS file instead. Comments and
+  data scripts (`application/json`, `application/ld+json`, `importmap`)
+  are fine;
+- a symbolic link to code (a JS, TS, Python or Rust file), to a folder
+  with code in it, or that loops, in the window's folders or under
+  `src-tauri/src`. A link to a doc, an image or a folder of them, such as
+  `CLAUDE.md -> AGENTS.md`, is fine;
+- code Tauri bundles into the app as a resource or sidecar
+  (`bundle.resources` or `bundle.externalBin` in any
+  `src-tauri/tauri*.conf.json`, such as `tauri.macos.conf.json`, which a
+  Mac build merges in): a code file, or a folder or glob with code in it,
+  as a resource; as a sidecar, a program Tauri bundles for it
+  (`<path>-<target triple>`, with or without `.exe`) that is a script (a
+  code extension or a `#!` line) or that git doesn't list, such as one the
+  build makes. A prebuilt binary, and a build script beside it, are fine.
+  Embed such code with `include_str!` where a part counts it instead. A
+  Tauri config in another format (`Tauri.toml`, `Tauri.macos.toml`,
+  `.json5`) fails, since the check reads JSON only;
+- in Rust, another crate (a `path` or `workspace` key or a `[workspace]`
+  table in any `Cargo.toml`; a `[lib]` or `[[bin]]` path inside
+  `src-tauri/src` is fine, and its out-of-line test modules are test-only,
+  as `src/bin/*.rs` files' are) or any `.rs` file outside
+  `src-tauri/src` other than `src-tauri/build.rs`, and any file llvm-cov
+  measured outside `src-tauri/src`'s files (such as an `include!` from
+  elsewhere, or `build.rs` output), other than those under `$CARGO_HOME`
+  (by default `~/.cargo`) and the toolchain's. The script asks the `rustc`
+  on `PATH` where the toolchain is, so run it with the one that built the
+  lcov file;
+- in Rust, `include_str!` or `include_bytes!` of a `.py` file outside
+  `src-tauri/src`, which coverage.py doesn't measure, of a JS or TS file
+  that isn't one of the window's counted files, or of an HTML file with
+  inline script code. Keep such a script in `src/` and include it from
+  there, so it counts as the window's.
+
+The repository's files are the ones `git ls-files` lists: tracked files,
+and new ones git doesn't ignore. Ignored files, a nested repository or
+worktree inside the checkout, anything in a `node_modules` (a linked one
+too) and cargo's home (when `CARGO_HOME` is inside the checkout) don't
+count. `cargo vendor` isn't supported: vendored crates are other crates.
+
+Known limits, left to code review: a macro that builds the `cfg`
+attribute (such as `#[$name(target_os = "macos")]` with `cfg` passed in);
+module declarations arranged to make a production file look test-only
+(a stray `mod.rs` under `#[cfg(test)]`, or the same module declared under
+both `cfg(test)` and `cfg(not(test))`); an inner `#![cfg(test)]` file,
+which counts as production; escaped forms of the names vitest skips
+(`import.meta/**/.vitest`, `\u0076itest`); a quoted `"path" =` key in a
+`Cargo.toml`, or a `[patch]` in `.cargo/config.toml`; a page's script
+written in markup the scan misreads, or run from a `javascript:` URL; a
+Tauri resource the build makes (missing from the checkout, so its contents
+can't be read), an HTML page bundled as a resource (not scanned for inline
+scripts), and `bundle.macOS.files` (not read); and code squeezed onto
+fewer lines (a `macro_rules!` body, one-line JS or
+Python), since the share is by line.
 
 ## Pull requests
 
@@ -97,6 +231,23 @@ herdr-core, and a React window (`src/`) draws the chat in macOS's own WebKit.
 - **Following a log** uses encontra on that machine: the end of the log
   first, then `follow --wait`, which returns as soon as new lines are written
   (a plain `tail` every two seconds without encontra, and for Codex).
+- **The agent's environment**: a chat session's agent starts with what
+  your own shell sets (`$SHELL -i -l`, or the account's login shell when
+  `$SHELL` is unset, as for a Sheepy started by launchd), so what `~/.zshrc` or `~/.bashrc`
+  puts on PATH (node from a version manager, say) is there for it and for
+  the MCP servers it starts, as in a terminal. What the shell changed is
+  kept for each folder for an hour, so the shell doesn't run at every
+  start. It's kept in a temporary folder of yours that the system clears
+  (`$TMPDIR/sheepy-shell-env.json` on a Mac, `$XDG_RUNTIME_DIR` on
+  Linux), readable by you only, since startup files may export tokens;
+  where there's no such folder, nothing is kept. The shell runs again
+  for another `$SHELL` or PATH, or as soon as a startup file changes
+  (`~/.zshrc` and the like, `/etc/paths.d`); a change in a file those
+  read shows within the hour, or at once if you delete the kept file. A
+  shell that fails isn't kept. Two variables aren't
+  taken from it: `ANTHROPIC_API_KEY`, which chat mode (`claude -p`) would
+  always bill where a terminal asks first, and `CLAUDE_CONFIG_DIR`, which
+  would put the chat's log where Sheepy doesn't look.
 - **Sub-agents** are the `agent-<id>.jsonl` logs beside a session, with the
   `.meta.json` Claude Code writes for each. Each Task call in the
   conversation links to its own.
@@ -124,7 +275,13 @@ and published, zipped with its checksum, as the next version: the latest
 release's patch plus one, or the `version` in `src-tauri/tauri.conf.json`
 when that's newer (bump it there for a minor or major release). `install.sh`
 installs it and the app's updater offers it. **Run workflow** in the
-Actions tab releases now the same way; a `v*` tag releases that tag.
+Actions tab releases now the same way. The workflow has no tag trigger,
+and a run started on a branch other than `main` stops before it builds.
+GitHub runs the workflow file of the commit or branch a run starts from,
+so a `v*` tag pushed on a commit from before 2026-12-18 (when the tag
+trigger was removed, cb6b491), or **Run workflow** on a branch not updated
+from `main` since then, can still release: don't do either. Anyone with write access can also publish or replace a release on
+purpose; nothing in the workflow can stop that.
 
 Every release's notes (`scripts/release-notes.mjs`) start with what's new,
 taken from the **Release notes** section of each pull request merged since

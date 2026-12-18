@@ -18,7 +18,9 @@ Everything Sheepy does, part by part. For a first look, see the [README](../READ
   sent while the agent works show as queued. Answer its questions in the
   card, or type your own answer. Stop with Esc. ⌘F finds in the
   conversation; select text to quote it with a comment. The header shows the
-  model and effort, and for Claude Code changes them (`/model`, `/effort`).
+  model and effort, and for Claude Code changes them (`/model`, `/effort`). In
+  the chat, `/mcp` lists the session's MCP servers (state, tools, errors)
+  and reconnects them, on any machine, without switching to its terminal.
 - **Outline**: hover the conversation, then the ticks at its right edge,
   for a list of your prompts; the one in view is marked, and clicking one
   goes to it.

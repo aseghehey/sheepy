@@ -57,30 +57,50 @@ impl Clock {
 
 /// Logs how long `kind` took on `machine` (and its steps) and keeps it for
 /// ⌘K's "How long things take".
-pub fn timed<T>(
-    app: &AppHandle,
+pub fn timed<T, R: tauri::Runtime>(
+    app: &AppHandle<R>,
     kind: &str,
     machine: Option<&str>,
     result: &Result<T, String>,
     clock: &Clock,
 ) {
-    let ms = clock.ms();
+    let store = app.try_state::<crate::store::Store>();
+    record(
+        store.as_deref(),
+        kind,
+        machine,
+        result.is_ok(),
+        clock.ms(),
+        clock.steps(),
+    );
+}
+
+/// Logs that `kind` on `machine` took `ms` (and its steps), and keeps it
+/// in `store` when there's one.
+pub fn record(
+    store: Option<&crate::store::Store>,
+    kind: &str,
+    machine: Option<&str>,
+    ok: bool,
+    ms: u64,
+    steps: &[(String, u64)],
+) {
     log::info!(
         "timing: {kind} on {} {} in {}",
         machine.unwrap_or("this computer"),
-        if result.is_ok() { "done" } else { "failed" },
-        describe(ms, clock.steps())
+        if ok { "done" } else { "failed" },
+        describe(ms, steps)
     );
-    if let Some(store) = app.try_state::<crate::store::Store>() {
+    if let Some(store) = store {
         crate::store::keep_timing(
-            &store,
+            store,
             &Timing {
                 at: crate::store::now(),
                 kind: kind.into(),
                 machine: machine.map(String::from),
                 ms,
-                steps: clock.steps().to_vec(),
-                ok: result.is_ok(),
+                steps: steps.to_vec(),
+                ok,
             },
         );
     }
@@ -112,7 +132,7 @@ pub struct Summary {
 }
 
 /// A timing as kept: when, what, where, how long, its steps, whether it worked.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Timing {
     pub at: i64,
     pub kind: String,
@@ -239,6 +259,42 @@ mod tests {
         assert_eq!(s[1], ("agent".into(), 1234));
         assert!(s[2].1 < 20, "from the step before, not from the start");
         assert!(c.ms() >= 20);
+    }
+
+    #[test]
+    fn a_clock_by_default_is_a_new_one() {
+        let c = Clock::default();
+        assert_eq!(c.steps(), &[] as &[(String, u64)]);
+    }
+
+    #[test]
+    fn a_timing_is_kept_in_the_store_when_there_is_one() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        crate::store::init(&conn).unwrap();
+        let store = crate::store::Store(std::sync::Mutex::new(Some(conn)));
+        let steps = vec![("look".to_string(), 10), ("start".to_string(), 1490)];
+        let before = crate::store::now();
+        record(Some(&store), "fork", Some("vps"), false, 1500, &steps);
+        let after = crate::store::now();
+        // Without a store it's only logged.
+        record(None, "fork", Some("vps"), true, 1, &steps);
+        let guard = store.0.lock().unwrap();
+        let mut kept = crate::store::timings(guard.as_ref().unwrap(), 0).unwrap();
+        assert_eq!(kept.len(), 1);
+        let at = kept[0].at;
+        assert!((before..=after).contains(&at), "kept when it ended: {at}");
+        kept[0].at = 0;
+        assert_eq!(
+            kept,
+            vec![Timing {
+                at: 0,
+                kind: "fork".into(),
+                machine: Some("vps".into()),
+                ms: 1500,
+                steps,
+                ok: false,
+            }]
+        );
     }
 
     #[test]

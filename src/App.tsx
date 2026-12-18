@@ -17,6 +17,7 @@ import { Setup } from "./components/Setup";
 import { Markdown, OpenFile } from "./components/Markdown";
 import { Viewer, useViewer } from "./components/Viewer";
 import { AgentSettings } from "./components/AgentSettings";
+import { ThemeGallery } from "./components/ThemeGallery";
 import { Timings } from "./components/Timings";
 import { ShellPanel } from "./components/ShellPanel";
 import { isShellKey } from "./lib/view.js";
@@ -206,7 +207,8 @@ export default function App() {
     }
   }, [helperStates]);
   // Sessions on an older helper (Sheepy was updated) move to this one's
-  // once idle: the same conversation, folder, group and name.
+  // once that ends nothing running (outdatedHelpers): the same
+  // conversation, folder, group and name.
   const updating = useRef(new Set<string>());
   useEffect(() => {
     for (const t of outdatedHelpers(terms)) {
@@ -261,6 +263,13 @@ export default function App() {
   // The agents' own settings, per machine (⌘K or the sidebar's gear).
   const [settings, setSettings] = useState(false);
   const [timings, setTimings] = useState(false);
+  // Every theme drawn as the window (⌘K "Theme gallery…", or the Aa menu).
+  const [gallery, setGallery] = useState(false);
+  useEffect(() => {
+    const open = () => setGallery(true);
+    window.addEventListener("sheepy:themes", open);
+    return () => window.removeEventListener("sheepy:themes", open);
+  }, []);
   useEffect(() => {
     const open = () => setTimings(true);
     window.addEventListener("sheepy:timings", open);
@@ -520,6 +529,7 @@ export default function App() {
       )}
       {settings && <AgentSettings machines={reachable} onClose={() => setSettings(false)} />}
       {timings && <Timings onClose={() => setTimings(false)} />}
+      {gallery && <ThemeGallery theme={view.theme} onPick={(theme) => setView({ theme })} onClose={() => setGallery(false)} />}
       <Palette open={search !== null} tab={search ?? "search"} onClose={() => setSearch(null)} machines={reachable} known={machines} terminals={facts?.terminals ?? []} onOpen={go} />
       <CommandPalette open={commands} onClose={() => setCommands(false)} hosts={list} view={view} setView={setView}
         onOpen={go} onSearch={(tab) => { setCommands(false); setSearch(tab); }} />
