@@ -1107,6 +1107,33 @@ test("Codex: a Stop pressed before Codex answers a /compact that never names a t
   assert.deepEqual(settled(states.at(-1)), idle(1));
 });
 
+test("Codex: messages queued behind a turn reach Codex in the order sent", async () => {
+  const { states, events, requests } = await run("codex", [
+    [turn("main", "T1"), note("thread/name/updated", { threadId: "main", threadName: "Busy" }), gate("three"), turn("main", "T1", "completed")],
+    ...["T2", "T3", "T4"].map((id) => [turn("main", id), turn("main", id, "completed")]),
+  ], [send("go"), ...["a", "b", "c"].map((text) => ({ ...send(text), when: (s) => s.title === "Busy" }))],
+  { gates: { three: (s) => s.queued === 3 } });
+  assert.deepEqual(events.filter((e) => e.t === "queue").map((e) => e.texts), [["a"], ["a", "b"], ["a", "b", "c"], ["b", "c"], ["c"], []]);
+  assert.deepEqual(starts(requests), ["go", "a", "b", "c"]);
+  assert.deepEqual(trail(events), ["status idle", ...Array(4).fill(["status working", "status idle"]).flat()]);
+  assert.deepEqual(settled(states.at(-1)), idle(4));
+});
+
+// HOLD stops the reader as a turn ends, after it has cleared the turn and
+// before it starts the next queued message, and sends one more message
+// then: it waits behind those already queued.
+test("Codex: a message sent as a turn ends waits behind the messages already queued", async () => {
+  const { states, requests, stderr, held } = await run("codex", [
+    [turn("main", "T1"), note("thread/name/updated", { threadId: "main", threadName: "Busy" }), gate("two"), turn("main", "T1", "completed")],
+    ...["T2", "T3", "T4"].map((id) => [turn("main", id), turn("main", id, "completed")]),
+  ], [send("go"), ...["a", "b"].map((text) => ({ ...send(text), when: (s) => s.title === "Busy" }))],
+  { gates: { two: (s) => s.queued === 2 }, hold: { hold: { at: `line:if t.get("status") == "failed":`, thread: "reader", write: send("c"), until: "queue" } } });
+  assert.equal(stderr, "");
+  assert.equal(held, "met", "queued, while the turn's end waited");
+  assert.deepEqual(starts(requests), ["go", "a", "b", "c"]);
+  assert.deepEqual(settled(states.at(-1)), idle(4));
+});
+
 test("Codex: a turn it ends as interrupted is a stopped one, though no Stop came from here", async () => {
   const { states, events, requests } = await run("codex", [[turn("main", "T1"), turn("main", "T1", "interrupted")]], [send()]);
   assert.deepEqual(trail(events), ["status idle", "status working", "status idle"], "not an error");
