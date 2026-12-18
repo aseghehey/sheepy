@@ -744,14 +744,16 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
     # late answer for one doesn't bring it back.
     running = []
     finished = set()
+    turn_ends = [0]  # how many of its turns have ended, named or not
     # The starts of its own asked for (turn/start, or /compact's) that Codex
     # hasn't answered for yet, oldest first. Each is settled by Codex's own
     # answer to it: a turn/start's names its turn, and a /compact's probe
     # (STEER_PROBE) names the compaction's, or says none runs. "stop": the
     # person pressed Stop before then, which stops that turn once it's named,
-    # and goes with the start when it has none. A start with no request (rid
-    # None) is a turn Codex runs that refused a message and that Codex
-    # couldn't name (one without turn/steer), until it names or ends it.
+    # and goes with the start when it has none. "ends": turn_ends when it was
+    # asked for. A start with no request (rid None) is a turn Codex runs that
+    # refused a message and that Codex couldn't name (one without
+    # turn/steer), until it names or ends it.
     starts = []
     # A probe's request id -> the start its answer settles: a /compact's, or
     # its own, asked for when Codex refused a message (which turn refused it).
@@ -759,11 +761,12 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
     queue = []     # messages (and /compact) sent while a turn starts or runs: the next turns'
     asked = {}     # a start's request id -> (text, images): a refused message goes back
     closing = [False]  # the session is ending: no more turns
-    # running, finished, starts, probes, queue, asked and closing are changed
-    # by the reader (Codex's answers and events), by the person's messages and
-    # Stops, on two threads (a timer only reads starts): each change is under queue_lock, so a message
-    # sent as a turn ends is either started at once or queued before the reader
-    # looks for the next one. Never held while writing to Codex, nor with asks_lock.
+    # running, finished, turn_ends, starts, probes, queue, asked and closing
+    # are changed by the reader (Codex's answers and events), by the person's
+    # messages and Stops, on two threads (a timer only reads starts): each
+    # change is under queue_lock, so a message sent as a turn ends is either
+    # started at once or queued before the reader looks for the next one.
+    # Never held while writing to Codex, nor with asks_lock.
     queue_lock = threading.Lock()
     settings = {"model": model, "effort": effort}
     changes = {}   # a proposed change's item id -> the files it touches
@@ -863,7 +866,7 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
         """A start of its own for `text`, asked for now: its request id (and
         its probe's, for /compact). Under queue_lock, with nothing holding the queue."""
         rid = new_id()
-        starts.append({"rid": rid, "stop": False})
+        starts.append({"rid": rid, "stop": False, "ends": turn_ends[0]})
         asked[rid] = (text, images)
         if text == COMPACT:
             probes[new_id()] = rid
@@ -944,7 +947,7 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
             probe = None
             if not running:
                 probe = new_id()
-                starts.append({"rid": probe, "stop": st["stop"]})
+                starts.append({"rid": probe, "stop": st["stop"], "ends": st["ends"]})
                 probes[probe] = probe
         queued()
         for turn_id in stopping:
@@ -964,9 +967,10 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
     def probed(probe, m):
         """Codex's answer to a probe: the turn it runs, or none. An answer
         this helper doesn't know (a Codex without turn/steer) says nothing:
-        a /compact's start goes, since a refusal still covers it, and a
-        refusal's is the turn that runs now, else the next one Codex names
-        or ends."""
+        a /compact's start goes, since a refusal still covers it. A
+        refusal's is the turn that runs now; else, if a turn has ended
+        since the message went, that was the one, and the message goes
+        again; else it's the next turn Codex names or ends."""
         with queue_lock:
             rid = probes.pop(probe, None)
             st = unsettled(rid)
@@ -974,10 +978,11 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
             found = STEER_FOUND.search(words)
             turn_id = found.group(1) if found else None
             if rid == probe and st is not None and not found and STEER_NONE not in words:
-                if not running:
+                if running:
+                    turn_id = running[0]
+                elif turn_ends[0] == st["ends"]:
                     st["rid"] = None
                     return
-                turn_id = running[0]
         if rid is not None:
             named(turn_id, rid)
 
@@ -1110,11 +1115,10 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
                 # refused a message). Starts still wait for their own answers.
                 with queue_lock:
                     turn_id = t.get("id")
+                    turn_ends[0] += 1
                     if turn_id in running:
                         running.remove(turn_id)
                     else:
-                        if turn_id is None:
-                            del running[:]
                         starts[:] = [st for st in starts if st["rid"] is not None]
                     if turn_id:
                         finished.add(turn_id)

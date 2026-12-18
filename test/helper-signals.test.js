@@ -96,13 +96,20 @@ for line in lines:
 // `<the turn>`" while a turn runs, else "no active turn to steer". During a
 // compaction it is answered once Codex has set the compaction up or dropped
 // it: as its script says the turn started (or ended, for one that never says
-// it started), or at the script's end. In a script with "nosteer", this Codex doesn't know turn/steer.
+// it started), or at the script's end.
+//
+// With "nosteer" in any of its scripts, this Codex doesn't know turn/steer:
+// it answers every one with an error. With "steer" steps, each turn/steer
+// waits for the next "steer" step to be answered, so a test can place the
+// answer before or after a turn's events.
 const REFUSED = "refused by the stand-in";
 const NOT_STEERABLE = "failed to submit turn input: ActiveTurnNotSteerable { turn_kind: Compact }";
 const CODEX = `#!/usr/bin/env python3
 import json, os, queue, sys, threading, time
 base = sys.argv[0]${GATE}
 scripts = json.load(open(base + ".script"))
+nosteer = any("nosteer" in s for s in scripts)
+steps_steer = any("steer" in s for s in scripts)
 seen = open(base + ".requests", "a")
 writing = threading.Lock()
 def out(o):
@@ -121,9 +128,10 @@ def turn_of(script):
     return None
 # The thread, as the requests handled while scripts play see it: the answers
 # out, the compaction whose script plays, the main turn running, a turn/start
-# held for "busy", a turn/steer waiting for the compaction, and Stops seen.
+# held for "busy", a turn/steer waiting for the compaction, those waiting
+# for "steer" steps, and Stops seen.
 now = threading.Condition()
-thread = {"answered": set(), "compaction": None, "turn": None, "held": None, "probe": None, "interrupts": 0}
+thread = {"answered": set(), "compaction": None, "turn": None, "held": None, "probe": None, "steers": [], "interrupts": 0}
 answers = queue.Queue()
 requests = queue.Queue()
 turns = queue.Queue()
@@ -136,7 +144,9 @@ def refuse(rid, code, message):
     answer({"jsonrpc": "2.0", "id": rid, "error": {"code": code, "message": message}})
 def steer_answer(m):
     """Under now."""
-    if thread["turn"]:
+    if nosteer:
+        refuse(m["id"], -32601, "unknown method turn/steer")
+    elif thread["turn"]:
         refuse(m["id"], -32600, "expected active turn id \`%s\` but found \`%s\`" % (m["params"]["expectedTurnId"], thread["turn"]))
     else:
         refuse(m["id"], -32600, "no active turn to steer")
@@ -173,8 +183,11 @@ def dispatching():
                 now.notify_all()
                 continue
             if method == "turn/steer":
-                if c is not None and c["nosteer"]:
-                    refuse(rid, -32601, "unknown method turn/steer")
+                if steps_steer:
+                    thread["steers"].append(m)
+                    now.notify_all()
+                elif nosteer:
+                    steer_answer(m)
                 elif c is not None and not c["known"]:
                     thread["probe"] = m
                 else:
@@ -196,8 +209,7 @@ def play(m, script):
     words = {s for s in script if isinstance(s, str)}
     with now:
         if compaction:
-            thread["compaction"] = {"real": tid is not None, "over": False, "busy": "busy" in words,
-                                    "nosteer": "nosteer" in words, "known": False}
+            thread["compaction"] = {"real": tid is not None, "over": False, "busy": "busy" in words, "known": False}
     if not {"reply", "refuse", "unanswered"} & words:
         answer(reply)
     for step in script:
@@ -223,6 +235,10 @@ def play(m, script):
             refuse(held["id"], -32603, "${NOT_STEERABLE}")
             with now:
                 thread["held"] = None
+        elif step == "steer":
+            with now:
+                now.wait_for(lambda: thread["steers"])
+                steer_answer(thread["steers"].pop(0))
         elif step in ("unanswered", "nosteer"):
             pass
         elif step == "exit":
@@ -1317,27 +1333,38 @@ test("Codex: an error before Codex has said whether it compacts shows, and doesn
   }
 });
 
-// A Codex without turn/steer ("nosteer") answers the probe with an error
-// that says nothing, so the queue goes on, and Codex refuses the message
-// while the compaction runs ("busy", before it says the turn started, or
-// with no turn/started at all). The message waits for that turn's end. A
-// Stop pressed for it before the refusal goes to that turn.
+// A Codex without turn/steer ("nosteer") answers each probe with an error
+// that says nothing. The /compact's probe then says nothing, so the queue
+// goes on, and Codex refuses the message while the compaction runs ("busy").
+// The helper asks again which turn refused it; the "steer" steps place that
+// answer before the compaction's turn starts, while it runs, or after it has
+// ended (also for one that never says it started). The message waits for
+// that turn's end, and goes again then, or at once if the turn has ended. A
+// Stop pressed while Codex holds the message goes to that turn, whenever the
+// turn starts and the refusal comes.
 test("Codex: on a Codex without turn/steer, a message it refuses during a compaction waits for that turn's end, and takes its Stop there", async () => {
-  const older = (compaction, more = []) => run("codex", [["nosteer", gate("stopped"), "busy", ...compaction], hellosTurn],
-    [...behindCompact, ...more], { gates: { stopped: (s) => s.queued === 0 && s.state === "working" && (more.length === 0 || s.stopped) }, done: (s) => s.turns === 2 });
-  const stop = [{ c: "interrupt", when: (s) => s.queued === 0 && s.state === "working" }];
-  const [named, unnamed, stopped] = await Promise.all([
-    older([turn("main", "C1"), turn("main", "C1", "completed")]),
-    older([turn("main", "C1", "completed")]),
-    older([turn("main", "C1"), "interrupt", turn("main", "C1", "interrupted")], stop),
-  ]);
-  for (const [how, { states, events, requests }] of [["named", named], ["unnamed", unnamed], ["stopped", stopped]]) {
+  const C1 = turn("main", "C1");
+  const older = (compaction, stop = false) => run("codex", [["nosteer", gate("queued"), "reply", "steer", ...(stop ? [gate("stopped")] : []), ...compaction], hellosTurn],
+    [...behindCompact, ...(stop ? [{ c: "interrupt", when: (s, i, all) => s.queued === 0 && all.slice(0, i).some((x) => x.queued === 1) }] : [])],
+    { gates: { queued: (s) => s.queued === 1, stopped: (s) => s.stopped }, done: (s) => s.turns === 2 });
+  const stopped = ["interrupt", turn("main", "C1", "interrupted")];
+  const runs = await Promise.all([
+    ["named, answered before it starts", older(["busy", "steer", C1, turn("main", "C1", "completed")])],
+    ["named, answered as it runs", older(["busy", C1, "steer", turn("main", "C1", "completed")])],
+    ["named, answered once it's over", older(["busy", C1, turn("main", "C1", "completed"), "steer"])],
+    ["unnamed, answered before it ends", older(["busy", "steer", turn("main", "C1", "completed")])],
+    ["unnamed, answered once it's over", older(["busy", turn("main", "C1", "completed"), "steer"])],
+    ["stopped, answered before it starts", older(["busy", "steer", C1, ...stopped], true)],
+    ["stopped, answered as it runs", older(["busy", C1, "steer", ...stopped], true)],
+    ["stopped, refused as it runs", older([C1, "busy", ...stopped], true)],
+  ].map(async ([how, r]) => [how, await r]));
+  for (const [how, { states, events, requests }] of runs) {
     assert.deepEqual(starts(requests), [COMPACT_SENT, "hello", "hello"], how);
     assert.deepEqual(trail(events).filter((t) => t.startsWith("error")), [], `${how}: put back, unsaid`);
+    assert.deepEqual(requests.filter((r) => r.method === "turn/interrupt").map((r) => r.params),
+      how.startsWith("stopped") ? [{ threadId: "main", turnId: "C1" }] : [], `${how}: only a Stop stops the compaction`);
     assert.deepEqual(settled(states.at(-1)), idle(2), how);
   }
-  assert.deepEqual(named.requests.filter((r) => r.method === "turn/interrupt"), []);
-  assert.deepEqual(stopped.requests.filter((r) => r.method === "turn/interrupt").map((r) => r.params), [{ threadId: "main", turnId: "C1" }], "the Stop stops the compaction");
 });
 
 // HOLD stops the commands thread as the session ends, just before it stops
