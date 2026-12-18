@@ -1039,9 +1039,9 @@ test("Codex: a sub-agent's turn end withdraws its questions too: idle once the m
   const waiting = (s) => s.state === "waiting";
   const [afterMain, duringMain] = await Promise.all([
     run("codex", [[turn("main", "T1"), turn("sub-1", "S1"), subApproval(5, "make sub"), gate("waiting"), turn("main", "T1", "completed"), gate("pause"),
-      turn("sub-1", "S1", "completed")]], [send()], { gates: { waiting, pause: (s) => s.turns === 1 } }),
+      turn("sub-1", "S1", "completed")]], [send()], { gates: { waiting, pause: (s) => s.turns === 1 }, done: (s) => s.turns === 1 && s.background.length === 0 }),
     run("codex", [[turn("main", "T1"), turn("sub-1", "S1"), subApproval(5, "make sub"), gate("waiting"), turn("sub-1", "S1", "completed"), gate("subDone"),
-      turn("main", "T1", "completed")]], [send()], { gates: { waiting, subDone: (s) => s.background.length === 0 && s.asks.length === 0 } }),
+      turn("main", "T1", "completed")]], [send()], { gates: { waiting, subDone: (s) => s.background.length === 0 && s.asks.length === 0 }, done: (s) => s.turns === 1 }),
   ]);
   assert.deepEqual(settled(afterMain.states.find((s) => s.turns === 1)), { ...idle(1), state: "waiting", asks: [{ id: 5, text: "Wants to run make sub" }], background: ["agent"] });
   assert.deepEqual(trail(afterMain.events), ["status idle", "status working", "ask 5", "status waiting", "asked 5 cancelled", "status idle"]);
