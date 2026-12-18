@@ -111,7 +111,7 @@ describe("the sidebar's groups", () => {
     render(<App />);
     await waitFor(() => expect(rows()).toEqual(["Fix checkout", "Cut the release"]));
     fireEvent.click(screen.getByTitle("Close every session in Release week…"));
-    expect(await screen.findByText("2 Claude Code sessions end and their terminals are removed. The conversation stays in its log: you can resume it from Archived (⌘⇧F). A shell among them ends with anything still running in it.")).toBeTruthy();
+    expect(await screen.findByText("2 Claude Code sessions end and their terminals are removed. The conversation stays in its log: you can resume it from Archived (⇧⌘F). A shell among them ends with anything still running in it.")).toBeTruthy();
   });
 
   it("closing a group of agents alone says nothing of a shell", async () => {
@@ -123,6 +123,6 @@ describe("the sidebar's groups", () => {
     render(<App />);
     await waitFor(() => expect(rows()).toEqual(["Fix checkout", "Ship it"]));
     fireEvent.click(screen.getByTitle("Close every session in Release week…"));
-    expect(await screen.findByText("2 Claude Code sessions end and their terminals are removed. The conversation stays in its log: you can resume it from Archived (⌘⇧F).")).toBeTruthy();
+    expect(await screen.findByText("2 Claude Code sessions end and their terminals are removed. The conversation stays in its log: you can resume it from Archived (⇧⌘F).")).toBeTruthy();
   });
 });
