@@ -100,11 +100,9 @@ test("a session on an older helper is moved to this one only when a restart woul
     t("old, unused", { version: 6, turns: 0 }), t("old, used", { version: 6 }), t("unversioned", { version: null, turns: 0 }),
   ];
   assert.deepEqual(outdatedHelpers(next, 8).map((x) => x.address), ["idle", "old, unused"]);
-  // This version: 7's sessions (and older), as they are when this Sheepy is
-  // installed: those that say nothing runs move now.
-  assert.equal(HELPER_VERSION, 8);
-  assert.deepEqual(outdatedHelpers([t("seven, idle"), t("seven, working", { state: "working" }), t("seven, queued", { queued: 1 }),
-    t("old, unused", { version: 6, turns: 0 }), t("old, used", { version: 6 }), t("this", { version: 8 })]).map((x) => x.address), ["seven, idle", "old, unused"]);
+  // This version: 6's sessions, as they are when this Sheepy is installed.
+  assert.equal(HELPER_VERSION, 7);
+  assert.deepEqual(outdatedHelpers([t("old, unused", { version: 6, turns: 0 }), t("old, used", { version: 6 }), t("this", { version: 7 })]).map((x) => x.address), ["old, unused"]);
 });
 
 test("Codex's questions are answered by each question's id; an MCP server's request accepted or declined", () => {
