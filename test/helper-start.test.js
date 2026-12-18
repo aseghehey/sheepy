@@ -14,6 +14,7 @@ const HELPER = new URL("../src-tauri/src/sheepy_agent.py", import.meta.url).path
 // A Codex that answers initialize, then refuses the thread (or quits).
 const CODEX = (thread) => `#!/usr/bin/env python3
 import json, sys
+open(sys.argv[0] + ".first", "w").close()
 for line in sys.stdin:
     m = json.loads(line)
     if "id" not in m:
@@ -25,16 +26,22 @@ for line in sys.stdin:
         open(sys.argv[0] + ".last", "w").close()
 `;
 
-// Its agent's last word (written just before it quits or refuses) to the
-// helper's "exited": within half of the 20 s Sheepy gives a start before it
-// falls back on a terminal (agentd.rs), however long the agent took to get
-// there. A helper that waited for a limit of its own would be over it.
-const AT_ONCE = 10_000;
+// "At once": the helper starts its agent, and says "exited" once the agent
+// has quit, within 3 s of what it waits on, measured where the helper's own
+// part begins: from the helper's start (its folder made) to the agent's
+// first word, and from the agent's last word (written just before it quits
+// or refuses) to the helper's "exited". How long Python or the agent take
+// to start doesn't count, so a busy computer doesn't fail it, and a helper
+// that waits seconds of its own (a limit, a retry) does. Sheepy gives a
+// start 20 s before it falls back on a terminal (agentd.rs).
+const AT_ONCE = 3000;
+const FIRST = ': > "$0.first"';
 const LAST = ': > "$0.last"';
 
 // Runs the helper until its state says exited and the helper has ended (or
-// PATIENT): the state, how long from the agent's last word to "exited", and
-// whether the helper itself ended.
+// PATIENT): the state, how long from the helper's start to its agent's
+// first word and from the agent's last word to "exited", and whether the
+// helper itself ended.
 async function start(agent, script, extra = []) {
   const dir = mkdtempSync(join(tmpdir(), "sheepy-start-"));
   const program = join(dir, agent);
@@ -56,25 +63,32 @@ async function start(agent, script, extra = []) {
   } finally {
     if (!ended) p.kill();
   }
-  const last = program + ".last";
-  const after = state?.state_at && existsSync(last) ? state.state_at - statSync(last).mtimeMs : null;
-  return { state, after, ended };
+  const at = (file) => (existsSync(file) ? statSync(file).mtimeMs : null);
+  const [helperStart, first, last] = [at(join(dir, "agent", "inbox")), at(program + ".first"), at(program + ".last")];
+  const spawned = helperStart !== null && first !== null ? first - helperStart : null;
+  const after = state?.state_at && last !== null ? state.state_at - last : null;
+  return { state, spawned, after, ended };
 }
-const atOnce = (after) => assert.ok(after !== null && after < AT_ONCE, `exited ${after} ms after its agent's last word`);
+const atOnce = ({ spawned, after }) => {
+  assert.ok(spawned !== null && spawned < AT_ONCE, `its agent started ${spawned} ms after the helper did`);
+  assert.ok(after !== null && after < AT_ONCE, `exited ${after} ms after its agent's last word`);
+};
 
 test("Codex refusing to resume the thread: exited at once, with its reason", async () => {
-  const { state, after, ended } = await start("codex", CODEX(`print(json.dumps({"jsonrpc": "2.0", "id": m["id"], "error": {"message": "no rollout found for thread old-thread"}}), flush=True)`), ["--resume", "old-thread"]);
+  const run = await start("codex", CODEX(`print(json.dumps({"jsonrpc": "2.0", "id": m["id"], "error": {"message": "no rollout found for thread old-thread"}}), flush=True)`), ["--resume", "old-thread"]);
+  const { state, ended } = run;
   assert.equal(state?.state, "exited");
   assert.equal(state.error, "no rollout found for thread old-thread");
-  atOnce(after);
+  atOnce(run);
   assert.ok(ended, "the helper ends too, not left waiting for a message");
 });
 
 test("Codex quitting as it starts: exited at once, its last words the reason", async () => {
-  const { state, after, ended } = await start("codex", `#!/bin/sh\necho "codex: unknown subcommand app-server" >&2\n${LAST}\nexit 2\n`);
+  const run = await start("codex", `#!/bin/sh\n${FIRST}\necho "codex: unknown subcommand app-server" >&2\n${LAST}\nexit 2\n`);
+  const { state, ended } = run;
   assert.equal(state?.state, "exited");
   assert.equal(state.error, "codex: unknown subcommand app-server");
-  atOnce(after);
+  atOnce(run);
   assert.ok(ended);
 });
 
@@ -96,10 +110,11 @@ test("Claude Code quitting as it starts with a word on stderr: that's the reason
 });
 
 test("Claude Code quitting as it starts, silently: exited at once, with its exit code", async () => {
-  const { state, after, ended } = await start("claude", `#!/bin/sh\n${LAST}\nexit 3\n`, ["--resume", "0412402d-2239-43de-b2a4-2e360538da88"]);
+  const run = await start("claude", `#!/bin/sh\n${FIRST}\n${LAST}\nexit 3\n`, ["--resume", "0412402d-2239-43de-b2a4-2e360538da88"]);
+  const { state, ended } = run;
   assert.equal(state?.state, "exited");
   assert.match(state.error, /exit code 3/);
-  atOnce(after);
+  atOnce(run);
   assert.ok(ended);
 });
 
@@ -124,10 +139,11 @@ test("a Codex that got going and quit later isn't called a failed start", async 
 // (a broken pipe), and its last words are still the reason.
 for (const agent of ["claude", "codex"]) {
   test(`${agent === "claude" ? "Claude Code" : "Codex"} gone before its first message: its last words, not a broken pipe`, async () => {
-    const { state, after, ended } = await start(agent, `#!/bin/sh\nexec 0<&-\necho "${agent}: not signed in" >&2\n${LAST}\nexit 2\n`);
+    const run = await start(agent, `#!/bin/sh\n${FIRST}\nexec 0<&-\necho "${agent}: not signed in" >&2\n${LAST}\nexit 2\n`);
+    const { state, ended } = run;
     assert.equal(state?.state, "exited");
     assert.equal(state.error, `${agent}: not signed in`);
-    atOnce(after);
+    atOnce(run);
     assert.ok(ended);
   });
 }

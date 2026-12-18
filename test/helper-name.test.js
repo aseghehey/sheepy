@@ -41,11 +41,21 @@ for line in sys.stdin:
 // MCP servers, which it asks for on its own as soon as it is.
 const ready = ({ state, events }) => state?.ready_ms && events.some((e) => e.t === "mcp");
 
+// How long the helper takes, of its own, from its start (its folder made)
+// to starting its agent: reading the shell's environment comes between.
+// Python's own start and the stand-in's don't count, so a busy computer
+// doesn't fail it; a helper that waited out a limit (the shell's 10 s) does.
+const AT_ONCE = 3000;
+// ready_ms's bound, as before: the stand-in answers at once, so a helper
+// that says it's ready seconds later waited on something of its own.
+const READY_LIMIT = 5000;
+
 /**
  * Starts the helper on the stand-in, puts `inbox`'s commands in its inbox one
  * at a time once it's ready, each once it took the one before, and stops it
  * once `done` holds of its state and events (by default, once it's ready).
- * `waited`: how long, from the start, until the test saw it ready.
+ * `waited`: how long, from the start, until the test saw it ready;
+ * `spawned`: from the helper's start to the stand-in's first word.
  */
 async function run(extra, env = undefined, inbox = [], cwd = undefined, done = ready) {
   const dir = mkdtempSync(join(tmpdir(), "sheepy-helper-"));
@@ -64,10 +74,12 @@ async function run(extra, env = undefined, inbox = [], cwd = undefined, done = r
   // As Sheepy starts it (agentd.rs): in the session's folder, which it's told is ".".
   const p = spawn("python3", [HELPER, folder, "claude", ".", program, ...extra], { cwd: cwd ?? dir, stdio: "ignore", env: { ...process.env, SHEEPY_SHELL_ENV: "0", ...PATIENCE_ENV, ...env } });
   const exited = new Promise((r) => p.on("exit", r));
-  let waited;
+  let waited, spawned;
   try {
     await until("the helper to be ready", () => existsSync(program + ".args") && ready(seen()));
     waited = Date.now() - began;
+    // Before any command goes in its inbox, which would change the folder's time.
+    spawned = statSync(program + ".env").mtimeMs - statSync(join(folder, "inbox")).mtimeMs;
     for (const [i, cmd] of inbox.entries()) {
       const file = join(folder, "inbox", `${String(i).padStart(3, "0")}.json`);
       writeFileSync(file + ".part", JSON.stringify(cmd));
@@ -81,7 +93,7 @@ async function run(extra, env = undefined, inbox = [], cwd = undefined, done = r
   }
   const { state, events, reconnected } = seen();
   const agentEnv = JSON.parse(readFileSync(program + ".env", "utf8"));
-  return { args: JSON.parse(readFileSync(program + ".args", "utf8")), state, events, reconnected, agentEnv, waited };
+  return { args: JSON.parse(readFileSync(program + ".args", "utf8")), state, events, reconnected, agentEnv, waited, spawned };
 }
 
 test("a new session's name: given to Claude Code, and its title from the start", async () => {
@@ -101,7 +113,7 @@ test("a resumed session keeps the name in its log: no --name", async () => {
 test("ready: the helper says how long its agent took to take messages", async () => {
   const { state, waited } = await run([]);
   assert.equal(state.state, "idle");
-  assert.ok(Number.isInteger(state.ready_ms) && state.ready_ms > 0, `ready_ms ${state.ready_ms}`);
+  assert.ok(Number.isInteger(state.ready_ms) && state.ready_ms > 0 && state.ready_ms < READY_LIMIT, `ready_ms ${state.ready_ms}`);
   assert.ok(state.ready_ms <= waited, `in milliseconds, from its own start: ${state.ready_ms} ms, seen ready after ${waited} ms`);
 });
 
@@ -401,8 +413,9 @@ function endJob(shell) {
 test("a startup file that leaves a job running: the shell's environment at once, not after its 10 s", async () => {
   const dir = shellDir();
   const shell = standIn(dir, '#!/bin/sh\nsleep 3600 &\necho $! > "$0.job"\nexport FROM_SHELL=yes\neval "$4"\n');
-  const { agentEnv } = await run([], reading(dir, shell));
+  const { agentEnv, spawned } = await run([], reading(dir, shell));
   assert.equal(agentEnv.FROM_SHELL, "yes");
+  assert.ok(spawned < AT_ONCE, `its agent started ${spawned} ms after the helper did`);
   assert.equal(endJob(shell), true, "the shell's output was still open when it was read");
 });
 

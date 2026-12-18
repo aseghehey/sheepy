@@ -18,11 +18,13 @@ import { PATIENCE_ENV, PATIENT, jsonLines, until } from "./patience.js";
 const HELPER = new URL("../src-tauri/src/sheepy_agent.py", import.meta.url).pathname;
 
 // Time limits, so a helper that hangs fails its test, saying so, instead of
-// hanging the run: the helper's exit once it's told to stop, a helper run to
-// its end, and each test, which waits for several things. Long enough that
-// only a helper that won't do it runs one out (test/patience.js).
-const EXIT_LIMIT = PATIENT;
+// hanging the run: a helper run to its end, and each test, which waits for
+// several things. Long enough that only a helper that won't do it runs one
+// out (test/patience.js).
 const RUN_LIMIT = PATIENT;
+// The helper's exit once it's told to stop, from when Sheepy tells it: Sheepy
+// gives up on it after 20 s (agentd.rs), so it has to be over by then.
+const EXIT_LIMIT = 20_000;
 const TEST_LIMIT = 5 * PATIENT;
 const test = (name, fn) => nodeTest(name, { timeout: TEST_LIMIT }, fn);
 
@@ -190,10 +192,11 @@ function chat(t, agent, plan, { args = [], home, cwd } = {}) {
   };
   const event = (what, match) => until(what, () => events().find(match));
   const request = (what, match) => until(what, () => requests().find(match));
-  /** Stops it as Sheepy does, and its exit code once it has ended. */
+  /** Stops it as Sheepy does, and its exit code once it has ended, within EXIT_LIMIT of the stop. */
   const stop = async () => {
+    const exit = within(exited, EXIT_LIMIT, "the helper's exit after stop");
     await command({ c: "stop" });
-    return within(exited, EXIT_LIMIT, "the helper's exit after stop");
+    return exit;
   };
   return { root, home, folder, program, events, state, requests, command, event, request, stop, exited };
 }
