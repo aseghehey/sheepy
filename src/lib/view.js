@@ -4,19 +4,28 @@ import { NAMINGS } from "./names.js";
 // localStorage; anything stored that isn't a known choice falls back to the
 // default. Tested in test/view.test.js.
 
+// `em`: how wide a letter of ordinary English is in the font, on average, as
+// a share of the text size (measured on macOS), to turn characters into pixels.
 export const FONTS = [
-  { id: "system", label: "System", css: '-apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", sans-serif' },
-  { id: "rounded", label: "Rounded", css: 'ui-rounded, "SF Pro Rounded", -apple-system, sans-serif' },
-  { id: "serif", label: "New York", css: 'ui-serif, "New York", Georgia, serif' },
-  { id: "avenir", label: "Avenir", css: '"Avenir Next", Avenir, -apple-system, sans-serif' },
-  { id: "mono", label: "Monospace", css: 'ui-monospace, "SF Mono", Menlo, monospace' },
+  { id: "system", label: "System", css: '-apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", sans-serif', em: 0.453 },
+  { id: "rounded", label: "Rounded", css: 'ui-rounded, "SF Pro Rounded", -apple-system, sans-serif', em: 0.437 },
+  { id: "serif", label: "New York", css: 'ui-serif, "New York", Georgia, serif', em: 0.458 },
+  { id: "avenir", label: "Avenir", css: '"Avenir Next", Avenir, -apple-system, sans-serif', em: 0.444 },
+  { id: "mono", label: "Monospace", css: 'ui-monospace, "SF Mono", Menlo, monospace', em: 0.618 },
 ];
 
+// The conversation's column. Readability is about how many letters fit on a
+// line, so each width is a number of characters (at the chosen font and text
+// size) and a share of the room the conversation has: the three stay apart at
+// any window size, and Wide fills the window until lines get too long to read.
 export const WIDTHS = [
-  { id: "small", label: "Small", px: 640 },
-  { id: "medium", label: "Medium", px: 820 },
-  { id: "wide", label: "Wide", px: 1120 },
+  { id: "small", label: "Small", chars: 70, share: 70 },
+  { id: "medium", label: "Medium", chars: 90, share: 85 },
+  { id: "wide", label: "Wide", chars: 120, share: 100 },
 ];
+
+/** The space either side of a message's text (.entry's padding). */
+export const COL_PAD = 56;
 
 export const ZOOMS = [0.8, 0.9, 1, 1.1, 1.25, 1.5, 1.75];
 
@@ -108,7 +117,16 @@ export function viewStyle(v) {
   const font = FONTS.find((f) => f.id === v.font) ?? FONTS[0];
   const width = WIDTHS.find((w) => w.id === v.width) ?? WIDTHS[1];
   const size = SIZES.includes(v.size) ? v.size : DEFAULT_VIEW.size;
-  return { "--chat-font": font.css, "--col": `${width.px}px`, "--zoom": String(v.zoom), "--chat-size": `${size}px` };
+  return { "--chat-font": font.css, "--col": colWidth(width, font, size), "--zoom": String(v.zoom), "--chat-size": `${size}px` };
+}
+
+/**
+ * The column's widest, as CSS: enough for `width.chars` letters of `font` at
+ * `size` pixels, or `width.share` of the room, whichever is narrower.
+ */
+export function colWidth(width, font, size) {
+  const px = Math.round(width.chars * font.em * size) + COL_PAD;
+  return width.share >= 100 ? `min(${px}px, 100%)` : `min(${px}px, ${width.share}%)`;
 }
 
 /** The next zoom step up (+1) or down (-1), staying within the steps. */

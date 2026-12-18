@@ -4,7 +4,7 @@ import { readFileSync } from "node:fs";
 
 const css = readFileSync(new URL("../src/styles.css", import.meta.url), "utf8");
 // Every rule's selectors and body.
-const all = [...css.matchAll(/([^{}]+)\{([^}]*)\}/g)].map((m) => ({ sel: m[1].split(",").map((x) => x.trim().split(/\s+/).pop()), body: m[2] }));
+const all = [...css.matchAll(/([^{}]+)\{([^}]*)\}/g)].map((m) => ({ full: m[1].trim().replace(/\/\*[\s\S]*?\*\//g, "").trim(), sel: m[1].split(",").map((x) => x.trim().split(/\s+/).pop()), body: m[2] }));
 const bodyOf = (name) => all.filter((r) => r.sel.includes(name)).map((r) => r.body).join(";");
 
 test("the conversation is zoomed as a whole, never row by row: the list measures what it draws", () => {
@@ -24,6 +24,16 @@ test("a table column is never narrower than its longest word: cells break betwee
   assert.doesNotMatch(cell, /overflow-wrap:\s*anywhere/);
   assert.match(bodyOf("th"), /overflow-wrap:\s*break-word/);
   assert.match(bodyOf("table"), /overflow-x:\s*auto/, "a table too wide for the chat scrolls sideways");
+});
+
+test("a chat table's frame is as wide as its columns, not the whole message", () => {
+  // Drawn as a block (so a wide table scrolls), a table would otherwise stretch its
+  // border across the chat while the cells keep to the left.
+  const chat = all.filter((r) => /(^|,)\s*\.md table\s*(,|$)/.test(r.full)).map((r) => r.body).join(";");
+  assert.match(chat, /display:\s*block/);
+  assert.match(chat, /border:\s*1px/);
+  assert.match(chat, /width:\s*max-content/);
+  assert.match(chat, /max-width:\s*100%/, "never wider than the message: it scrolls instead");
 });
 
 test("the window's buttons, the sidebar's buttons and the chat's header share one centre line", () => {
