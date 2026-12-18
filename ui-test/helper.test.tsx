@@ -176,6 +176,39 @@ describe("a Codex session in the chat", () => {
     events({ t: "queue", texts: [] });
     await waitFor(() => expect(screen.queryByText(/^◷ Queued/)).toBeNull());
   });
+
+  // The helper's queue is exactly what it hasn't sent Codex yet, so all of it shows.
+  const said = (text: string) => emit("log", { id: "session:devdesk/t7", first: true, from: 0, to: 1, lines: [{ at: 0, line: JSON.stringify(
+    { type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text }] } }) }] });
+  const queuedBubbles = () => [...document.querySelectorAll(".bubble.queued")].map((b) => b.textContent);
+  const sends = (text: string) => `${text}◷ Queued · sends when Codex is ready`;
+  it.each([
+    ["a text the person sent before", "continue", ["continue"]],
+    ["the same command twice", "Fix checkout", ["/compact", "/compact"]],
+    ["a text a recent message holds", "please run the tests again now", ["run the tests"]],
+  ])("lists what its helper has queued as it is: %s", async (_, before, queued) => {
+    serveCodex("working");
+    await openIt();
+    said(before);
+    expect(await screen.findByText(before, { selector: ".bubble *" })).toBeTruthy();
+    events({ t: "queue", texts: queued });
+    await waitFor(() => expect(queuedBubbles()).toEqual(queued.map((q) => q.startsWith("/") ? `${q}◷ Queued · runs when Codex is ready` : sends(q))));
+  });
+
+  // Sent again from here, "continue" is in the conversation already, so the
+  // window's own list hides it; the helper's queue shows it, once.
+  it("shows a message sent from here again once its helper lists it, once", async () => {
+    serveCodex("working");
+    await openIt();
+    said("continue");
+    expect(await screen.findByText("continue", { selector: ".bubble *" })).toBeTruthy();
+    const box = await screen.findByPlaceholderText("Message Codex (it's queued until Codex is ready)");
+    fireEvent.change(box, { target: { value: "continue" } });
+    fireEvent.keyDown(box, { key: "Enter" });
+    await waitFor(() => expect(callsOf("agent_command").slice(-1)[0]!.command).toEqual({ c: "send", text: "continue" }));
+    events({ t: "queue", texts: ["continue"] });
+    await waitFor(() => expect(queuedBubbles()).toEqual([sends("continue")]));
+  });
 });
 
 describe("a conversation's reading errors", () => {

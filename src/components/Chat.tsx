@@ -936,7 +936,7 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
             footer: (
               <div className="queued-list">
                 {forkedAt != null && forkedAt > 0 && forkedAt >= entries.length && forkedFrom}
-                {queuedView(pending, entries, [...(transcript?.queue ?? []), ...(helper ? helped.queue : [])], busy).map((m: any) => (
+                {queuedView(pending, entries, transcript?.queue ?? [], busy, helper ? helped.queue : []).map((m: any) => (
                   <div key={m.id} className="entry">
                     <div className="msg-row mine">
                       <div className={`bubble queued ${m.state}`}>
