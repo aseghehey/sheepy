@@ -70,9 +70,16 @@ for line in lines:
 // Codex's app-server: answers initialize and the thread, then plays a
 // script for each turn/start (or /compact, a turn of its own): lines out, a wait (ms), a gate, "answer"
 // (until Sheepy answers one of its requests), "interrupt" (until Sheepy asks
-// it to stop the turn), "exit", "reply" (its answer to the turn/start, there
-// rather than first) or "refuse" (an error answer instead; its words are REFUSED).
+// it to stop the turn), "busy" (until Sheepy sends a turn/start, which it
+// refuses), "exit", "reply" (its answer to the turn/start, there rather than
+// first), "refuse" (an error answer instead; its words are REFUSED) or
+// "unanswered" (no answer at all).
+// While a compaction's script plays, a turn/start it reads is refused at once
+// with Codex 0.178's words (NOT_STEERABLE), as Codex refuses one while a
+// compaction runs: codex-rs/core/src/session/turn_input.rs:1147-1158, answered
+// as app-server/src/request_processors/turn_processor.rs:853-860.
 const REFUSED = "refused by the stand-in";
+const NOT_STEERABLE = "failed to submit turn input: ActiveTurnNotSteerable { turn_kind: Compact }";
 const CODEX = `#!/usr/bin/env python3
 import json, os, sys, time
 base = sys.argv[0]${GATE}
@@ -80,6 +87,15 @@ scripts = json.load(open(base + ".script"))
 seen = open(base + ".requests", "a")
 def out(o): print(json.dumps(o), flush=True)
 lines = iter(sys.stdin)
+def until(wanted, compaction):
+    for l in lines:
+        seen.write(l); seen.flush()
+        got = json.loads(l)
+        refused = compaction and got.get("method") == "turn/start"
+        if refused:
+            out({"jsonrpc": "2.0", "id": got["id"], "error": {"code": -32603, "message": "${NOT_STEERABLE}"}})
+        if wanted(got, refused):
+            return got
 for line in lines:
     seen.write(line); seen.flush()
     m = json.loads(line)
@@ -88,9 +104,10 @@ for line in lines:
     if m["method"] == "thread/start":
         out({"jsonrpc": "2.0", "id": m["id"], "result": {"thread": {"id": "main", "path": "/tmp/rollout.jsonl"}, "model": "gpt"}})
     elif m["method"] in ("turn/start", "thread/compact/start"):
-        reply = {"jsonrpc": "2.0", "id": m["id"], "result": {"turn": {"id": "T1"}} if m["method"] == "turn/start" else {}}
+        compaction = m["method"] == "thread/compact/start"
+        reply = {"jsonrpc": "2.0", "id": m["id"], "result": {} if compaction else {"turn": {"id": "T1"}}}
         script = scripts.pop(0) if scripts else []
-        if "reply" not in script and "refuse" not in script:
+        if not {"reply", "refuse", "unanswered"} & {s for s in script if isinstance(s, str)}:
             out(reply)
         for step in script:
             if isinstance(step, (int, float)):
@@ -102,18 +119,15 @@ for line in lines:
             elif step == "refuse":
                 out({"jsonrpc": "2.0", "id": m["id"], "error": {"code": -32600, "message": "${REFUSED}"}})
             elif step == "answer":
-                for l in lines:
-                    seen.write(l); seen.flush()
-                    got = json.loads(l)
-                    if "id" in got and "method" not in got:
-                        break
+                until(lambda got, refused: "id" in got and "method" not in got, compaction)
             elif step == "interrupt":
-                for l in lines:
-                    seen.write(l); seen.flush()
-                    got = json.loads(l)
-                    if got.get("method") == "turn/interrupt":
-                        out({"jsonrpc": "2.0", "id": got["id"], "result": {}})
-                        break
+                got = until(lambda got, refused: got.get("method") == "turn/interrupt", compaction)
+                if got:
+                    out({"jsonrpc": "2.0", "id": got["id"], "result": {}})
+            elif step == "busy":
+                until(lambda got, refused: refused, compaction)
+            elif step == "unanswered":
+                pass
             elif step == "exit":
                 os._exit(1)
             else:
