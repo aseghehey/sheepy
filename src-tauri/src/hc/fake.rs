@@ -345,9 +345,11 @@ done
 /// the processes the test states (`lsof -p <pid>[,<pid>…] -Fn`): the files
 /// each has open (`Process::open`), as lsof prints them, `p<pid>`, then
 /// `f<fd>` and `n<path>` for each; with `-d cwd` (agents.py, where it
-/// works), one's folder (`Process::cwd`). Of any other process, nothing,
-/// and it fails at the end, as lsof does; anything else fails, saying why.
-/// Each call's arguments are noted, a line each (`lsof_calls`).
+/// works), one's folder (`Process::cwd`). Of any other process, and of a
+/// process of another account (as lsof run by an account that isn't root
+/// can't read one: Sheepy runs as the person's), nothing, and it fails at
+/// the end, as lsof does; anything else fails, saying why. Each call's
+/// arguments are noted, a line each (`lsof_calls`).
 const LSOF: &str = r#"#!/bin/sh
 printf '%s\n' "$*" >> "$HOME/.harness/lsof-calls"
 pids= prev= only=
@@ -358,19 +360,23 @@ for a in "$@"; do
 done
 no() { echo "lsof (the test harness's): $*" >&2; exit 1; }
 [ -n "$pids" ] || no "no process asked"
+me=$(id -u)
+# Whether stated process folder $1 runs as this account.
+ours() { [ "$(sed -n 's/^Uid:[[:space:]]*\([0-9]*\).*/\1/p' "$1/status")" = "$me" ]; }
 case $only in
 '') unknown=
     for pid in $(printf '%s' "$pids" | tr , ' '); do
       dir=$HOME/.harness/proc/$pid
-      [ -d "$dir" ] || { unknown="$unknown $pid"; continue; }
+      [ -d "$dir" ] && ours "$dir" || { unknown="$unknown $pid"; continue; }
       printf 'p%s\n' "$pid"
       for fd in "$dir"/fd/*; do
         [ -L "$fd" ] && printf 'f%s\nn%s\n' "${fd##*/}" "$(readlink "$fd")"
       done
     done
-    [ -z "$unknown" ] || no "not processes the test states:$unknown" ;;
+    [ -z "$unknown" ] || no "not processes of this account the test states:$unknown" ;;
 cwd) dir=$HOME/.harness/proc/$pids
     [ -d "$dir" ] || no "process $pids isn't one the test states"
+    ours "$dir" || no "process $pids is another account's"
     [ -L "$dir/cwd" ] || no "process $pids's folder isn't stated"
     printf 'p%s\nfcwd\nn%s\n' "$pids" "$(readlink "$dir/cwd")" ;;
 *) no "-d $only isn't answered" ;;
@@ -2159,7 +2165,8 @@ mod tests {
 
     /// `lsof` on a test machine answers the files the test states for its
     /// processes, one or a list of them, and where one works (`-d cwd`);
-    /// anything else fails, saying why, and never reaches the system's
+    /// of another account's, nothing, as for an account that isn't root
+    /// (pr-79-round12.md, defect 1); anything else fails, saying why, and never reaches the system's
     /// lsof, which reads the computer's processes (pr-79-round9.md, defect
     /// 9). Each call is noted.
     #[test]
@@ -2170,7 +2177,13 @@ mod tests {
         p.cwd = Some("/h/w");
         let mut q = Process::new(my_uid(), 41, 1, "codex");
         q.open = &["/h/c.lock"];
-        processes(&home, &[p, q, Process::new(my_uid(), 42, 1, "codex")]);
+        let mut theirs = Process::new(my_uid() + 1, 43, 1, "codex");
+        theirs.open = &["/h/d.lock"];
+        theirs.cwd = Some("/h/t");
+        processes(
+            &home,
+            &[p, q, Process::new(my_uid(), 42, 1, "codex"), theirs],
+        );
         let lsof = |args: &[&str]| {
             let out = command(home.join(".harness/bin/lsof"))
                 .args(args)
@@ -2212,7 +2225,19 @@ mod tests {
         let this_one = std::process::id().to_string();
         assert_eq!(
             lsof(&["-p", &this_one, "-Fn"]),
-            refused(&format!("not processes the test states: {this_one}"))
+            refused(&format!(
+                "not processes of this account the test states: {this_one}"
+            ))
+        );
+        let (out, why, code) = lsof(&["-p", "40,43", "-Fn"]);
+        assert_eq!(
+            (out.as_str(), code),
+            ("p40\nf3\nn/h/a.jsonl\nf4\nn/h/b b.md\n", Some(1)),
+            "another account's: {why}"
+        );
+        assert_eq!(
+            lsof(&["-a", "-d", "cwd", "-p", "43", "-Fn"]),
+            refused("process 43 is another account's")
         );
         let (out, why, code) = lsof(&["-p", &format!("41,{this_one}"), "-Fn"]);
         assert_eq!(
@@ -2234,7 +2259,7 @@ mod tests {
             refused("-d txt isn't answered")
         );
         let calls = lsof_calls(&home);
-        assert_eq!(calls.len(), 9);
+        assert_eq!(calls.len(), 11);
         assert_eq!(calls[1], "-w -p 41,40,42 -Fn");
     }
 
