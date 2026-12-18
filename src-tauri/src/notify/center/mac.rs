@@ -1,13 +1,10 @@
-//! Notifications through macOS's own notification center
-//! (UNUserNotificationCenter), for an app started from its bundle. Only
-//! macOS builds this file (center.rs), so CI's Linux build never measures
-//! it, and scripts/rust-coverage.mjs counts its lines as untested. The words
-//! and ids it uses are in notify.rs, where the Linux tests reach them.
+//! macOS's own notification center (UNUserNotificationCenter), for an app
+//! started from its bundle. Only macOS builds this file (center.rs), so
+//! CI's Linux build never measures it, and scripts/rust-coverage.mjs counts
+//! its lines as untested. So it only passes on calls whose values notify.rs
+//! decided, where the Linux tests reach them.
 
-use crate::notify::{
-    Note, Sent, UNSUPPORTED, address_of_thread, clip, is_app_bundle, request_id, settings_url,
-    status_name, thread_of,
-};
+use crate::notify::{Bundle, Center, Delivered, Request};
 use block2::RcBlock;
 use objc2::rc::Retained;
 use objc2::runtime::{Bool, ProtocolObject};
@@ -16,28 +13,20 @@ use objc2_foundation::{NSArray, NSBundle, NSError, NSObject, NSObjectProtocol, N
 use objc2_user_notifications::{
     UNAuthorizationOptions, UNMutableNotificationContent, UNNotification,
     UNNotificationPresentationOptions, UNNotificationRequest, UNNotificationResponse,
-    UNNotificationSound, UNUserNotificationCenter, UNUserNotificationCenterDelegate,
+    UNNotificationSettings, UNNotificationSound, UNUserNotificationCenter,
+    UNUserNotificationCenterDelegate,
 };
 use std::ptr::NonNull;
 use std::sync::OnceLock;
-use std::sync::mpsc;
-use std::time::Duration;
-use tauri::{AppHandle, Emitter, Manager};
 
-static APP: OnceLock<AppHandle> = OnceLock::new();
-static NATIVE: OnceLock<bool> = OnceLock::new();
+pub const PLATFORM: Option<&'static dyn Center> = Some(&Mac);
 
-pub fn native() -> bool {
-    *NATIVE.get_or_init(|| {
-        let bundle = NSBundle::mainBundle();
-        bundle.bundleIdentifier().is_some() && is_app_bundle(&bundle.bundlePath().to_string())
-    })
-}
+struct Mac;
+
+/// Who hears of a click (`Center::listen`).
+static CLICKED: OnceLock<fn(&str)> = OnceLock::new();
 
 define_class!(
-    // Shows Sheepy's notifications even while it's in front (it only
-    // sends them when the person is elsewhere), and opens the session
-    // one was about when it's clicked.
     #[unsafe(super(NSObject))]
     #[name = "SheepyNotificationDelegate"]
     struct Delegate;
@@ -64,196 +53,94 @@ define_class!(
             response: &UNNotificationResponse,
             handler: &block2::DynBlock<dyn Fn()>,
         ) {
-            let thread = response
-                .notification()
-                .request()
-                .content()
-                .threadIdentifier()
-                .to_string();
-            if let Some(app) = APP.get() {
-                if let Some(w) = app.get_webview_window("main") {
-                    let _ = w.unminimize();
-                    let _ = w.show();
-                    let _ = w.set_focus();
-                }
-                let _ = app.emit("sheepy:notification-open", address_of_thread(&thread));
+            let content = response.notification().request().content();
+            if let Some(clicked) = CLICKED.get() {
+                clicked(&content.threadIdentifier().to_string());
             }
             handler.call(());
         }
     }
 );
 
-/// At launch, so a click that starts Sheepy still reaches it.
-pub fn init(app: &AppHandle) {
-    let _ = APP.set(app.clone());
-    if !native() {
-        return;
-    }
-    let delegate: Retained<Delegate> = unsafe { msg_send![Delegate::alloc(), init] };
+fn center() -> Retained<UNUserNotificationCenter> {
     UNUserNotificationCenter::currentNotificationCenter()
-        .setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
-    // The center holds its delegate weakly; this one lives as long as Sheepy.
-    std::mem::forget(delegate);
 }
 
-fn post(note: &Note) {
-    let content = UNMutableNotificationContent::new();
-    content.setTitle(&NSString::from_str(&clip(&note.title, 120)));
-    content.setBody(&NSString::from_str(&clip(&note.body, 240)));
-    content.setThreadIdentifier(&NSString::from_str(&thread_of(note.address.as_deref())));
-    if note.sound {
-        content.setSound(Some(&UNNotificationSound::defaultSound()));
-    }
-    let id = request_id(note.address.as_deref(), &note.id);
-    let request = UNNotificationRequest::requestWithIdentifier_content_trigger(
-        &NSString::from_str(&id),
-        &content,
-        None,
-    );
-    // The first time, macOS asks the person; after that it answers at once.
-    let ask = RcBlock::new(move |granted: Bool, error: *mut NSError| {
-        if !granted.as_bool() {
-            let why = unsafe { error.as_ref() }.map(|e| e.localizedDescription().to_string());
-            log::warn!(
-                "notify: {id} not shown: notifications aren't allowed{}",
-                why.map(|w| format!(" ({w})")).unwrap_or_default()
-            );
-            return;
+fn described(error: *mut NSError) -> Option<String> {
+    unsafe { error.as_ref() }.map(|e| e.localizedDescription().to_string())
+}
+
+fn strings(texts: &[String]) -> Retained<NSArray<NSString>> {
+    let all: Vec<Retained<NSString>> = texts.iter().map(|t| NSString::from_str(t)).collect();
+    NSArray::from_retained_slice(&all)
+}
+
+impl Center for Mac {
+    fn bundle(&self) -> Bundle {
+        let bundle = NSBundle::mainBundle();
+        let id = bundle.bundleIdentifier().map(|b| b.to_string());
+        Bundle {
+            id,
+            path: bundle.bundlePath().to_string(),
         }
-        let id = id.clone();
-        let done = RcBlock::new(move |error: *mut NSError| {
-            if let Some(e) = unsafe { error.as_ref() } {
-                log::warn!("notify: {id} not shown: {}", e.localizedDescription());
-            }
+    }
+
+    fn listen(&self, clicked: fn(&str)) {
+        let _ = CLICKED.set(clicked);
+        let delegate: Retained<Delegate> = unsafe { msg_send![Delegate::alloc(), init] };
+        center().setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
+        // The center holds its delegate weakly; this one lives as long as Sheepy.
+        std::mem::forget(delegate);
+    }
+
+    fn authorize(&self, done: Box<dyn Fn(bool, Option<String>) + Send>) {
+        let block = RcBlock::new(move |allowed: Bool, error: *mut NSError| {
+            done(allowed.as_bool(), described(error))
         });
-        UNUserNotificationCenter::currentNotificationCenter()
-            .addNotificationRequest_withCompletionHandler(&request, Some(&done));
-    });
-    UNUserNotificationCenter::currentNotificationCenter()
-        .requestAuthorizationWithOptions_completionHandler(
-            UNAuthorizationOptions::Alert
-                | UNAuthorizationOptions::Sound
-                | UNAuthorizationOptions::Badge,
-            &ask,
-        );
-}
-
-/// What macOS allows Sheepy now (it answers on another thread).
-fn status_now() -> String {
-    let (tx, rx) = mpsc::channel();
-    let block = RcBlock::new(
-        move |settings: NonNull<objc2_user_notifications::UNNotificationSettings>| {
-            let _ = tx.send(unsafe { settings.as_ref() }.authorizationStatus().0);
-        },
-    );
-    UNUserNotificationCenter::currentNotificationCenter()
-        .getNotificationSettingsWithCompletionHandler(&block);
-    rx.recv_timeout(Duration::from_secs(3))
-        .map(status_name)
-        .unwrap_or("unknown")
-        .to_string()
-}
-
-/// Asks the person (macOS's own prompt, the first time), then says where that left it.
-fn ask() -> String {
-    let (tx, rx) = mpsc::channel();
-    let block = RcBlock::new(move |_granted: Bool, _error: *mut NSError| {
-        let _ = tx.send(());
-    });
-    UNUserNotificationCenter::currentNotificationCenter()
-        .requestAuthorizationWithOptions_completionHandler(
-            UNAuthorizationOptions::Alert
-                | UNAuthorizationOptions::Sound
-                | UNAuthorizationOptions::Badge,
-            &block,
-        );
-    // The prompt waits on the person: as long as they take, within reason.
-    let _ = rx.recv_timeout(Duration::from_secs(120));
-    status_now()
-}
-
-fn bundle_id() -> Option<String> {
-    NSBundle::mainBundle()
-        .bundleIdentifier()
-        .map(|b| b.to_string())
-}
-
-fn take_back(sent: &[Sent], session: Option<&str>) {
-    let center = UNUserNotificationCenter::currentNotificationCenter();
-    if !sent.is_empty() {
-        let ids: Vec<Retained<NSString>> = sent
-            .iter()
-            .map(|s| NSString::from_str(&request_id(s.address.as_deref(), &s.id)))
-            .collect();
-        center.removeDeliveredNotificationsWithIdentifiers(&NSArray::from_retained_slice(&ids));
+        let options = UNAuthorizationOptions::Alert
+            | UNAuthorizationOptions::Sound
+            | UNAuthorizationOptions::Badge;
+        center().requestAuthorizationWithOptions_completionHandler(options, &block);
     }
-    let Some(session) = session else { return };
-    let thread = thread_of(Some(session));
-    let block = RcBlock::new(move |list: NonNull<NSArray<UNNotification>>| {
-        let list = unsafe { list.as_ref() };
-        let ids: Vec<Retained<NSString>> = list
-            .iter()
-            .filter(|n| n.request().content().threadIdentifier().to_string() == thread)
-            .map(|n| n.request().identifier())
-            .collect();
-        if !ids.is_empty() {
-            UNUserNotificationCenter::currentNotificationCenter()
-                .removeDeliveredNotificationsWithIdentifiers(&NSArray::from_retained_slice(&ids));
+
+    fn add(&self, request: &Request, done: Box<dyn Fn(Option<String>) + Send>) {
+        let content = UNMutableNotificationContent::new();
+        content.setTitle(&NSString::from_str(&request.title));
+        content.setBody(&NSString::from_str(&request.body));
+        content.setThreadIdentifier(&NSString::from_str(&request.thread));
+        if request.sound {
+            content.setSound(Some(&UNNotificationSound::defaultSound()));
         }
-    });
-    center.getDeliveredNotificationsWithCompletionHandler(&block);
-}
-
-/// Sends `note` from Sheepy's own center; false when Sheepy can't (not
-/// started from its bundle), and the window then uses the plugin.
-pub fn send(note: &Note) -> bool {
-    if !native() {
-        return false;
+        let id = NSString::from_str(&request.id);
+        let request =
+            UNNotificationRequest::requestWithIdentifier_content_trigger(&id, &content, None);
+        let block = RcBlock::new(move |error: *mut NSError| done(described(error)));
+        center().addNotificationRequest_withCompletionHandler(&request, Some(&block));
     }
-    post(note);
-    true
-}
 
-/// What macOS allows Sheepy, or "unsupported" when Sheepy can't send its own.
-pub async fn status() -> String {
-    if !native() {
-        return UNSUPPORTED.into();
+    fn settings(&self, done: Box<dyn Fn(isize) + Send>) {
+        let block = RcBlock::new(move |settings: NonNull<UNNotificationSettings>| {
+            done(unsafe { settings.as_ref() }.authorizationStatus().0)
+        });
+        center().getNotificationSettingsWithCompletionHandler(&block);
     }
-    tauri::async_runtime::spawn_blocking(status_now)
-        .await
-        .unwrap_or_else(|_| "unknown".into())
-}
 
-/// Asks to send notifications (macOS prompts the first time), and says where that left it.
-pub async fn request() -> String {
-    if !native() {
-        return UNSUPPORTED.into();
+    fn remove(&self, ids: &[String]) {
+        center().removeDeliveredNotificationsWithIdentifiers(&strings(ids));
     }
-    tauri::async_runtime::spawn_blocking(ask)
-        .await
-        .unwrap_or_else(|_| "unknown".into())
-}
 
-/// Opens System Settings at Sheepy's notifications.
-pub async fn open_settings() -> Result<(), String> {
-    let url = settings_url(&bundle_id().unwrap_or_default());
-    let out = crate::hc::output_local(
-        crate::hc::local_command("/usr/bin/open")
-            .arg(url)
-            .stdin(std::process::Stdio::null()),
-    )
-    .await
-    .map_err(|e| e.to_string())?;
-    if out.status.success() {
-        Ok(())
-    } else {
-        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
-    }
-}
-
-/// Takes back delivered notifications: `sent`, and every one about `session`.
-pub fn withdraw(sent: &[Sent], session: Option<&str>) {
-    if native() {
-        take_back(sent, session);
+    fn delivered(&self, done: Box<dyn Fn(Vec<Delivered>) + Send>) {
+        let block = RcBlock::new(move |shown: NonNull<NSArray<UNNotification>>| {
+            let shown = unsafe { shown.as_ref() }.iter().map(|n| {
+                let request = n.request();
+                let thread = request.content().threadIdentifier().to_string();
+                Delivered {
+                    id: request.identifier().to_string(),
+                    thread,
+                }
+            });
+            done(shown.collect())
+        });
+        center().getDeliveredNotificationsWithCompletionHandler(&block);
     }
 }

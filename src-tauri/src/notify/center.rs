@@ -1,6 +1,6 @@
-//! Sheepy's own notification center: macOS's (mac.rs), or none (none.rs),
-//! where the window falls back to the notification plugin. Both have the
-//! same functions; notify.rs's commands call whichever this build has.
+//! This build's notification center (`PLATFORM`): macOS's (mac.rs), or none
+//! (none.rs), where the window falls back to the notification plugin.
+//! notify.rs decides every call and value; mac.rs only passes them on.
 //!
 //! Only declarations here, no functions: CI's coverage build (Linux) has no
 //! lines of this file to measure, and scripts/rust-coverage.mjs counts
@@ -9,9 +9,9 @@
 #[cfg(target_os = "macos")]
 mod mac;
 #[cfg(target_os = "macos")]
-pub use mac::*;
+pub use mac::PLATFORM;
 
 #[cfg(not(target_os = "macos"))]
 mod none;
 #[cfg(not(target_os = "macos"))]
-pub use none::*;
+pub use none::PLATFORM;
