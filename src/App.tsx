@@ -17,6 +17,7 @@ import { Setup } from "./components/Setup";
 import { Markdown, OpenFile } from "./components/Markdown";
 import { Viewer, useViewer } from "./components/Viewer";
 import { AgentSettings } from "./components/AgentSettings";
+import { ThemeGallery } from "./components/ThemeGallery";
 import { Timings } from "./components/Timings";
 import { useNotify, NotifyNotices, NotifyOffer, NotificationSettings } from "./components/Notifications";
 import { ShellPanel } from "./components/ShellPanel";
@@ -263,6 +264,13 @@ export default function App() {
   // The agents' own settings, per machine (⌘K or the sidebar's gear).
   const [settings, setSettings] = useState(false);
   const [timings, setTimings] = useState(false);
+  // Every theme drawn as the window (⌘K "Browse themes…", or the Aa menu).
+  const [gallery, setGallery] = useState(false);
+  useEffect(() => {
+    const open = () => setGallery(true);
+    window.addEventListener("sheepy:themes", open);
+    return () => window.removeEventListener("sheepy:themes", open);
+  }, []);
   useEffect(() => {
     const open = () => setTimings(true);
     window.addEventListener("sheepy:timings", open);
@@ -542,6 +550,7 @@ export default function App() {
       {notifySettings && <NotificationSettings settings={notify.settings} onChange={notify.setSettings} muted={notify.muted}
         onUnmute={(k) => notify.setMuted(notify.muted.filter((x) => x !== k))} terms={terms} onClose={() => setNotifySettings(false)}
         permission={notify.permission} onTurnOn={notify.turnOn} />}
+      {gallery && <ThemeGallery theme={view.theme} onPick={(theme) => setView({ theme })} onClose={() => setGallery(false)} />}
       <Palette open={search !== null} tab={search ?? "search"} onClose={() => setSearch(null)} machines={reachable} known={machines} terminals={facts?.terminals ?? []} onOpen={go} />
       <CommandPalette open={commands} onClose={() => setCommands(false)} hosts={list} view={view} setView={setView}
         onOpen={go} onSearch={(tab) => { setCommands(false); setSearch(tab); }} />

@@ -16,7 +16,7 @@ test("a stored view comes back, unknown values as defaults", () => {
 test("a view's CSS variables", () => {
   const s = viewStyle({ font: "mono", width: "small", zoom: 1.5, size: 16 });
   assert.match(s["--chat-font"], /monospace/);
-  assert.equal(s["--col"], "min(748px, 70%)", "70 monospace letters at 16 px, or 70% of the room");
+  assert.equal(s["--col"], "min(946px, 60%)", "90 monospace letters at 16 px, or 60% of the room");
   assert.equal(s["--zoom"], "1.5");
   assert.equal(s["--chat-size"], "16px");
   assert.equal(viewStyle({ font: "mono", width: "small", zoom: 1 })["--chat-size"], "14px", "views saved before there was a size");
@@ -120,41 +120,43 @@ const parts = (css) => {
   return { px: Number(m[1]), share: Number(m[2]) };
 };
 
-test("the column's width is in letters: it grows with the text size and the font", () => {
-  const at = (width, font, size) => parts(viewStyle({ font, width, zoom: 1, size })["--col"]).px;
-  for (const w of WIDTHS) {
-    for (const f of FONTS) {
-      const widths = SIZES.map((size) => at(w.id, f.id, size));
-      assert.deepEqual(widths, [...widths].sort((a, b) => a - b), `${w.id} ${f.id} grows with the text`);
-      assert.ok(widths[0] < widths.at(-1));
-    }
-    assert.ok(at(w.id, "mono", 14) > at(w.id, "system", 14), "monospace letters are wider");
+test("Small is in letters: it grows with the text size and the font", () => {
+  const at = (font, size) => parts(viewStyle({ font, width: "small", zoom: 1, size })["--col"]).px;
+  for (const f of FONTS) {
+    const widths = SIZES.map((size) => at(f.id, size));
+    assert.deepEqual(widths, [...widths].sort((a, b) => a - b), `${f.id} grows with the text`);
+    assert.ok(widths[0] < widths.at(-1));
   }
-  // At the usual 14 px system text: about 70, 90 and 120 letters a line.
-  assert.deepEqual(WIDTHS.map((w) => at(w.id, "system", 14)), [500, 627, 817]);
+  assert.ok(at("mono", 14) > at("system", 14), "monospace letters are wider");
+  assert.equal(at("system", 14), 627, "about 90 letters a line at 14 px");
 });
 
-test("each width is also a share of the room, so the three stay apart in any window", () => {
-  const room = (w, px) => { const c = parts(viewStyle({ font: "system", width: w, zoom: 1, size: 14 })["--col"]); return Math.min(c.px, (c.share / 100) * px); };
-  for (const px of [360, 500, 640, 800, 1000]) {
+test("Medium and Wide are shares of the room: 15% and 5% margins either side, in any font or size", () => {
+  for (const f of FONTS) for (const size of SIZES) {
+    assert.equal(colWidth(WIDTHS[1], f, size), "70%", `medium ${f.id} ${size}`);
+    assert.equal(colWidth(WIDTHS[2], f, size), "90%", `wide ${f.id} ${size}`);
+  }
+});
+
+test("the three stay apart in any window, and each keeps a margin", () => {
+  const room = (w, px) => {
+    const css = viewStyle({ font: "system", width: w, zoom: 1, size: 14 })["--col"];
+    const share = /^(\d+)%$/.exec(css);
+    if (share) return (Number(share[1]) / 100) * px;
+    const c = parts(css); return Math.min(c.px, (c.share / 100) * px);
+  };
+  for (const px of [360, 500, 640, 800, 1000, 1600, 2400]) {
     const [small, medium, wide] = ["small", "medium", "wide"].map((w) => room(w, px));
     assert.ok(small < medium && medium < wide, `apart at ${px} px: ${small} ${medium} ${wide}`);
-    assert.ok(wide <= px, "never wider than the room");
+    assert.ok(small <= 0.6 * px, `Small's margin at ${px} px`);
   }
-  assert.equal(room("wide", 600), 600, "Wide fills a small window");
-  assert.equal(room("wide", 2400), 817, "but stops where lines get too long, however wide the window");
-});
-
-test("Wide stays readable: no more than about 120 letters a line, in any font or size", () => {
-  for (const f of FONTS) for (const size of SIZES) {
-    const { px, share } = parts(colWidth(WIDTHS.at(-1), f, size));
-    const letters = (px - COL_PAD) / (f.em * size);
-    assert.ok(letters >= 119 && letters <= 121, `${f.id} ${size}: ${letters}`);
-    assert.equal(share, 100);
-  }
+  assert.equal(room("wide", 2000), 1800);
+  assert.equal(room("medium", 2000), 1400);
+  assert.equal(room("small", 2000), 627, "Small stops at about 90 letters");
+  assert.equal(room("small", 800), 480, "and keeps 20% either side in a smaller window");
 });
 
 test("a view with an unknown width or font gets the usual column", () => {
-  assert.equal(viewStyle({ font: "comic", width: "huge", zoom: 1, size: 14 })["--col"], "min(627px, 85%)");
-  assert.equal(viewStyle({ font: "system", width: "medium", zoom: 1, size: 99 })["--col"], "min(627px, 85%)", "an unknown size is 14 px");
+  assert.equal(viewStyle({ font: "comic", width: "huge", zoom: 1, size: 14 })["--col"], "70%");
+  assert.equal(viewStyle({ font: "system", width: "medium", zoom: 1, size: 99 })["--col"], "70%", "an unknown size is 14 px");
 });

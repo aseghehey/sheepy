@@ -1193,12 +1193,12 @@ mod tests {
     #[tokio::test]
     async fn without_a_home_programs_find_nothing_to_run() {
         let err = crate::hc::sh(None, "true", &[], 5).await.unwrap_err();
-        // Linux says the PATH entry isn't a directory; macOS that sh isn't
-        // there. Either way, nothing on PATH was run.
+        // The PATH entry is under /dev/null: Linux says it's not a
+        // directory, macOS that there's no sh in it. Either way, not run.
         assert!(
             [
                 "can't run sh: Not a directory (os error 20)",
-                "can't run sh: No such file or directory (os error 2)"
+                "can't run sh: No such file or directory (os error 2)",
             ]
             .contains(&err.as_str()),
             "{err}"

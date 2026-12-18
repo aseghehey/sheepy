@@ -14,7 +14,8 @@ describe("colour themes", () => {
     render(<Harness />);
     fireEvent.click(screen.getByTitle("Font, width, appearance, sidebar, names and zoom"));
     const pick = screen.getByLabelText("Theme") as HTMLSelectElement;
-    expect([...pick.querySelectorAll("optgroup")].map((g) => g.label)).toEqual(["Sheepy", "Catppuccin", "Nord", "Gruvbox", "Solarized", "Tokyo Night", "Rosé Pine", "Dracula"]);
+    expect([...pick.querySelectorAll("optgroup")].map((g) => g.label)).toEqual(["Sheepy", "Catppuccin", "Nord", "Gruvbox", "Solarized", "Tokyo Night", "Rosé Pine", "Dracula", "One", "GitHub", "Monokai", "Night Owl", "Ayu", "Everforest", "Kanagawa"]);
+    expect([...pick.querySelectorAll('optgroup[label="Rosé Pine"] option')].map((o) => o.textContent)).toEqual(["Rosé Pine", "Rosé Pine Moon", "Rosé Pine Dawn"]);
     expect([...pick.querySelectorAll('optgroup[label="Sheepy"] option')].map((o) => o.textContent)).toEqual(["System", "Light", "Dark"]);
     expect(pick.value).toBe("system");
     fireEvent.change(pick, { target: { value: "mocha" } });
@@ -28,5 +29,6 @@ describe("colour themes", () => {
 
   it("each sets the window's colours", () => {
     expect(themeCss()).toMatch(/:root\[data-theme="mocha"\] \{ --bg: #1e1e2e;/);
+    expect(themeCss()).toMatch(/:root\[data-theme="github-light"\] \{ --bg: #ffffff;[^}]*color-scheme: light;/);
   });
 });

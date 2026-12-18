@@ -74,6 +74,7 @@ export function ViewMenu({ view, setView }: { view: View; setView: (c: Partial<V
               ))}
             </select>
           </span>
+          <button className="link pop-link" onClick={() => { setOpen(false); window.dispatchEvent(new Event("sheepy:themes")); }}>All themes…</button>
           <div className="pop-heading">Sidebar</div>
           <div className="seg">
             {GROUPINGS.map((g) => (
