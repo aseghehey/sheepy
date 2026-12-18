@@ -146,7 +146,13 @@ and published, zipped with its checksum, as the next version: the latest
 release's patch plus one, or the `version` in `src-tauri/tauri.conf.json`
 when that's newer (bump it there for a minor or major release). `install.sh`
 installs it and the app's updater offers it. **Run workflow** in the
-Actions tab releases now the same way; a `v*` tag releases that tag.
+Actions tab releases now the same way. The workflow has no tag trigger,
+and a run started on a branch other than `main` stops before it builds.
+GitHub runs the workflow file of the commit or branch a run starts from,
+so a `v*` tag pushed on a commit from before 2026-12-18 (when the tag
+trigger was removed, cb6b491), or **Run workflow** on a branch not updated
+from `main` since then, can still release: don't do either. Anyone with write access can also publish or replace a release on
+purpose; nothing in the workflow can stop that.
 
 Every release's notes (`scripts/release-notes.mjs`) start with what's new,
 taken from the **Release notes** section of each pull request merged since

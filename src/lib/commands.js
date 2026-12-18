@@ -36,6 +36,7 @@ export function commandList(hosts, view) {
     { id: "zoom-reset", title: "Actual size", group: "View", keys: "⌘0", run: { kind: "view", change: { zoom: 1 } } },
     // Claude Code's /output-style, for the open session.
     ...OUTPUT_STYLES.map((o) => ({ id: `style-${o}`, title: `Output style: ${o}`, group: "Sessions", run: { kind: "session-command", text: `/output-style ${o}` } })),
+    { id: "themes", title: "Browse themes…", detail: "every theme, drawn as the window", group: "View", run: { kind: "event", name: "sheepy:themes" } },
     ...THEMES.map((t) => ({ id: `theme-${t.id}`, title: `Appearance: ${t.label}`, group: "View", run: { kind: "view", change: { theme: t.id } }, on: view?.theme === t.id })),
     ...GROUPINGS.map((g) => ({ id: `group-${g.id}`, title: `Sidebar: ${g.label}`, group: "View", run: { kind: "view", change: { groupBy: g.id } }, on: (view?.groupBy ?? "folder") === g.id })),
     ...WIDTHS.map((w) => ({ id: `width-${w.id}`, title: `Width: ${w.label}`, group: "View", run: { kind: "view", change: { width: w.id } }, on: view?.width === w.id })),
