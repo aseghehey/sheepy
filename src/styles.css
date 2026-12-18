@@ -189,7 +189,7 @@ button { font: inherit; color: inherit; background: none; border: 0; cursor: poi
 .crash-title { font-weight: 600; color: var(--blocked); }
 
 /* View options: font, width, zoom (set as variables on .chat) */
-.chat { --col: 820px; --zoom: 1; --chat-font: inherit; --chat-size: 14px; }
+.chat { --col: min(627px, 85%); --zoom: 1; --chat-font: inherit; --chat-size: 14px; }
 /* Zoom: the conversation as a whole, so the list that draws only what's in
    view measures what it draws (zoomed rows inside an unzoomed list put the
    last one over the message box); the message box and activity line too. */
@@ -669,7 +669,7 @@ kbd { display: inline-block; min-width: 18px; padding: 0 4px; margin-right: 2px;
 .question-keys button { border: 1px solid var(--border); background: transparent; }
 .question-keys button:hover { background: var(--hover); }
 .question-keys button.primary { border-color: transparent; }
-.chat > .banner, .chat .banner.ended-bar, .chat .banner.info { max-width: 780px; width: calc(100% - 40px); margin: 8px auto 0; padding: 8px 12px; border-radius: 10px; }
+.chat > .banner, .chat .banner.ended-bar, .chat .banner.info { max-width: calc(var(--col) - 40px); width: calc(100% - 40px); margin: 8px auto 0; padding: 8px 12px; border-radius: 10px; }
 .banner.info { background: var(--hover); color: var(--fg); }
 .chat-head { gap: 12px; }
 .chat-sub { font-size: 12px; }
@@ -813,7 +813,9 @@ html, body, .app { background: var(--sidebar); }
 .md pre { border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; font-size: 12.5px; }
 .md pre code { font-size: inherit; padding: 0; background: none; }
 /* Tables: one rounded frame, light rules, a tinted head row. */
-.md table { border-collapse: separate; border-spacing: 0; border: 1px solid var(--line); border-radius: 10px; font-size: 13px; line-height: 1.5; margin: 0.8em 0; max-width: 100%; }
+/* A table is drawn as a block so a wide one scrolls sideways; as wide as its
+   columns, so the frame hugs the cells instead of running across the chat. */
+.md table { border-collapse: separate; border-spacing: 0; border: 1px solid var(--line); border-radius: 10px; font-size: 13px; line-height: 1.5; margin: 0.8em 0; width: max-content; max-width: 100%; }
 .md th, .md td { border: 0; border-right: 1px solid var(--line); border-bottom: 1px solid var(--line); padding: 7px 12px; }
 .md tr > :last-child { border-right: 0; }
 .md tbody tr:last-child > * { border-bottom: 0; }
