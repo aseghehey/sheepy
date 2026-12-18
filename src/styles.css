@@ -535,6 +535,25 @@ kbd { display: inline-block; min-width: 18px; padding: 0 4px; margin-right: 2px;
 /* Agent settings: a palette with a row per common setting, or the file. */
 .agent-settings { width: min(600px, 92vw); }
 .timings { width: min(720px, 94vw); }
+/* Keyboard shortcuts: each action, its shortcuts as keycaps, and Change / Add / Reset on the right. */
+.shortcuts { width: min(620px, 94vw); }
+.shortcuts .palette-list { max-height: min(60vh, 520px); }
+.shortcut { display: flex; align-items: center; gap: 10px; min-height: 32px; padding: 0 10px; border-radius: 8px; font-size: 13px; }
+.shortcut:hover, .shortcut.on { background: var(--selected); }
+.shortcut .label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.shortcut-keys { display: flex; gap: 5px; flex: none; }
+.shortcut .keys { color: var(--dim); font-size: 12px; }
+.shortcut .chip { display: inline-flex; align-items: center; gap: 3px; padding: 1px 6px; border: 1px solid var(--border); border-radius: 5px; color: var(--fg); font-variant-numeric: tabular-nums; }
+/* Shown on hover, and while the keyboard is in the row; never hidden outright, so Tab and VoiceOver reach them. */
+.shortcut .chip-x { padding: 0 1px; font-size: 12px; line-height: 1; color: var(--dim); opacity: 0; }
+.shortcut .chip:hover .chip-x, .shortcut:focus-within .chip-x { opacity: 1; }
+.shortcut .recording { color: var(--accent); }
+.shortcut-actions { display: flex; gap: 10px; flex: none; min-width: 92px; justify-content: flex-end; font-size: 12px; }
+.shortcut-actions button { opacity: 0; }
+.shortcut:hover .shortcut-actions button, .shortcut.on .shortcut-actions button, .shortcut:focus-within .shortcut-actions button { opacity: 1; }
+.shortcut-note { padding: 6px 16px; }
+.shortcut-note.error { color: var(--blocked); }
+.shortcuts .form-actions { padding: 8px 12px 12px; justify-content: flex-end; }
 .timings table { width: 100%; border-collapse: collapse; font-size: 12.5px; margin: 4px 0 8px; }
 .timings th { text-align: left; font-weight: 600; color: var(--dim); font-size: 11.5px; padding: 6px 14px; border-bottom: 1px solid var(--border); }
 .timings td { padding: 7px 14px; vertical-align: top; font-variant-numeric: tabular-nums; }

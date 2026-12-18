@@ -284,3 +284,49 @@ export function sessionOfLog(file) {
   const claude = /^([0-9a-f-]{16,})\.jsonl$/i.exec(name);
   return claude ? claude[1] : null;
 }
+
+/**
+ * The sessions as the sidebar lists them, top to bottom: hosts in order,
+ * each host's groups in the person's order (`order`: host id → group ids),
+ * forks after their parents (`nest`: lib/forks.js nestForks). `folded`: the
+ * host and group ids folded away; their sessions are `hidden`. `closed`:
+ * addresses just closed, left out. [{ session, hidden, folds }], `folds`:
+ * the folded ids that hide it.
+ */
+export function sidebarSessions(hostList, { order = {}, folded = new Set(), closed = new Set(), nest = (s) => s.map((session) => ({ session })) } = {}) {
+  const out = [];
+  for (const h of hostList ?? []) {
+    for (const g of orderGroups(h.groups, order[h.id])) {
+      // The folded host or group a row is hidden in, to unfold for it.
+      const folds = [h.id, g.id].filter((id) => folded.has(id));
+      const list = (g.sessions ?? []).filter((s) => !closed.has(s.address));
+      for (const { session } of nest(list)) out.push({ session, hidden: folds.length > 0, folds });
+    }
+  }
+  return out;
+}
+
+/**
+ * The session `dir` (1: down, -1: up) from `current` in `list` (from
+ * sidebarSessions), going round at the ends. Only sessions `ok` takes,
+ * besides the current one; folded-away ones only when `folded` is true
+ * (unread ones are worth unfolding for). Null when there's none to go to.
+ * @param {{ session: any, hidden: boolean }[]} list
+ * @param {string | null} current
+ * @param {number} dir
+ * @param {{ ok?: (s: any) => boolean, folded?: boolean }} [options]
+ */
+export function stepSession(list, current, dir, { ok = (_s) => true, folded = false } = {}) {
+  const rows = list ?? [];
+  const n = rows.length;
+  if (!n) return null;
+  const at = rows.findIndex((r) => r.session.address === current);
+  const start = at < 0 ? (dir > 0 ? -1 : n) : at;
+  for (let i = 1; i <= n; i++) {
+    const r = rows[(((start + dir * i) % n) + n) % n];
+    if (r.session.address === current) continue;
+    if (r.hidden && !folded) continue;
+    if (ok(r.session)) return r.session;
+  }
+  return null;
+}

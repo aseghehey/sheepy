@@ -1,3 +1,4 @@
+import { useShortcutHint } from "./Shortcuts";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { isNarrow } from "../lib/placeholder.js";
 import { CheckIcon, ChevronIcon, CopyIcon, ForkIcon, TerminalIcon } from "./icons";
@@ -458,6 +459,7 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
 
   // Find in the conversation (⌘F): every entry with all the words; Enter goes
   // to the previous (older) match, Shift+Enter to the next.
+  const hint = { back: useShortcutHint("back"), forward: useShortcutHint("forward"), find: useShortcutHint("find"), shell: useShortcutHint("shell") };
   const [finding, setFinding] = useState(false);
   const [query, setQuery] = useState("");
   const [hit, setHit] = useState(-1);
@@ -466,12 +468,18 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
   const words: string[] = useMemo(() => (finding ? queryWords(query) : []), [finding, query]);
   useEffect(() => { if (!jump) setHit(-1); }, [query]);
   useEffect(() => {
-    const key = (e: KeyboardEvent) => {
-      if (e.metaKey && !e.shiftKey && e.key.toLowerCase() === "f") { e.preventDefault(); setFinding(true); setTimeout(() => findBox.current?.select(), 0); }
-      else if (e.metaKey && e.key === "g") { e.preventDefault(); go(e.shiftKey ? 1 : -1); }
+    // From the shortcuts (lib/keys.js) and the command palette.
+    const find = () => { setFinding(true); setTimeout(() => findBox.current?.select(), 0); };
+    const next = () => go(-1);
+    const previous = () => go(1);
+    window.addEventListener("sheepy:find", find);
+    window.addEventListener("sheepy:find-next", next);
+    window.addEventListener("sheepy:find-previous", previous);
+    return () => {
+      window.removeEventListener("sheepy:find", find);
+      window.removeEventListener("sheepy:find-next", next);
+      window.removeEventListener("sheepy:find-previous", previous);
     };
-    window.addEventListener("keydown", key);
-    return () => window.removeEventListener("keydown", key);
   });
   // Opened from a search hit: load back to it if it's older than what's
   // loaded, then go there with the searched words found.
@@ -797,10 +805,10 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
     <div className={`chat ${docked ? "docked" : ""} ${narrow ? "narrow" : ""}`} ref={chatEl} style={viewStyle(view) as React.CSSProperties}>
       <header className="chat-head" data-tauri-drag-region>
         <div className="history-btns" role="group" aria-label="History">
-          <button className="head-btn" title="Back (⌘[)" aria-label="Back" disabled={!onBack} onClick={onBack}>
+          <button className="head-btn" title={`Back${hint.back}`} aria-label="Back" disabled={!onBack} onClick={onBack}>
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round"><path d="m15 18-6-6 6-6" /></svg>
           </button>
-          <button className="head-btn" title="Forward (⌘])" aria-label="Forward" disabled={!onForward} onClick={onForward}>
+          <button className="head-btn" title={`Forward${hint.forward}`} aria-label="Forward" disabled={!onForward} onClick={onForward}>
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round"><path d="m9 18 6-6-6-6" /></svg>
           </button>
         </div>
@@ -822,7 +830,7 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
           const sub = isSub ? "sub-agent" : [ext ? ext.app ?? "Running elsewhere" : null, machine ?? "this computer", folder].filter(Boolean).join(" · ");
           return <div className="chat-sub" style={{ flex: 1 }} title={full ? full.replace(/^\/(local\/)?home\/[^/]+/, "~") : undefined}>{sub}</div>;
         })()}
-        <button className={`head-btn ${finding ? "on" : ""}`} title="Find in this conversation (⌘F)" onClick={() => { setFinding(!finding); setTimeout(() => findBox.current?.focus(), 0); }}>
+        <button className={`head-btn ${finding ? "on" : ""}`} title={`Find in this conversation${hint.find}`} onClick={() => { setFinding(!finding); setTimeout(() => findBox.current?.focus(), 0); }}>
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round"><circle cx="11" cy="11" r="7" /><path d="m20 20-3.5-3.5" /></svg>
         </button>
         {helper && (helper.session ?? helped.session) && (
@@ -849,7 +857,7 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round"><path d="M21 12a9 9 0 1 1-3-6.7L21 8" /><path d="M21 3v5h-5" /></svg>
           </button>
         )}
-        <button className={`head-btn ${shell ? "on" : ""}`} title="Terminal: a shell where this session runs (⌃`)" aria-label="Terminal panel" aria-pressed={Boolean(shell)}
+        <button className={`head-btn ${shell ? "on" : ""}`} title={`Terminal: a shell where this session runs${hint.shell}`} aria-label="Terminal panel" aria-pressed={Boolean(shell)}
           onClick={() => window.dispatchEvent(new Event("sheepy:toggle-shell"))}>
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><rect x="3" y="4" width="18" height="16" rx="2.5" /><path d="m7 9 3 3-3 3M13 15h4" /></svg>
         </button>

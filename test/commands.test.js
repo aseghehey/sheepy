@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { commandList, filterCommands } from "../src/lib/commands.js";
+import { keysOf } from "../src/lib/keys.js";
 
 const hosts = [
   { name: "This computer", groups: [{ name: "Random", sessions: [{ address: "t1", title: "Fix login", status: "idle" }] }] },
@@ -9,9 +10,11 @@ const hosts = [
 const view = { font: "system", width: "medium", zoom: 1, theme: "system" };
 
 test("actions and every session to go to", () => {
-  const list = commandList(hosts, view);
-  assert.ok(list.find((c) => c.id === "search" && c.keys === "⌘⇧F"));
+  const list = commandList(hosts, view, keysOf({}));
+  assert.ok(list.find((c) => c.id === "search" && c.keys === "⇧⌘F"));
   assert.ok(list.find((c) => c.id === "find" && c.keys === "⌘F"));
+  assert.deepEqual(list.find((c) => c.id === "find").run, { kind: "event", name: "sheepy:find" });
+  assert.ok(list.find((c) => c.id === "shortcuts" && c.keys === "⌘/"));
   assert.equal(list.find((c) => c.id === "zoom-in").run.change.zoom, 1.1);
   assert.equal(list.find((c) => c.id === "theme-system").on, true);
   const go = list.filter((c) => c.group === "Go to");
@@ -33,7 +36,7 @@ test("filtering: all words, titles starting with the query first", () => {
 });
 
 test("the palette hides the sidebar when it's shown, and shows it when it's hidden", () => {
-  const shown = commandList([], { sidebar: true, zoom: 1 }).find((c) => c.id === "sidebar");
+  const shown = commandList([], { sidebar: true, zoom: 1 }, keysOf({})).find((c) => c.id === "sidebar");
   assert.equal(shown.title, "Hide sidebar");
   assert.deepEqual(shown.run, { kind: "view", change: { sidebar: false } });
   assert.equal(shown.keys, "⌃⌘S");
@@ -70,4 +73,12 @@ test("⌘K has how long things take, as an event the window opens", () => {
   const t = commandList([], {}).find((c) => c.id === "timings");
   assert.equal(t.title, "How long things take…");
   assert.deepEqual(t.run, { kind: "event", name: "sheepy:timings" });
+});
+
+test("the palette shows each command's shortcut as the person set it, and none for one without", () => {
+  const list = commandList([], { zoom: 1 }, keysOf({ palette: ["cmd+p"], search: [], "theme-dark": ["ctrl+cmd+d"] }));
+  assert.equal(list.find((c) => c.id === "search").keys, undefined, "its shortcut removed");
+  assert.equal(list.find((c) => c.id === "theme-dark").keys, "⌃⌘D", "a shortcut given to a theme");
+  assert.equal(list.find((c) => c.id === "new").keys, "⌘N");
+  assert.equal(commandList([], { zoom: 1 }).find((c) => c.id === "new").keys, undefined, "no shortcuts given: none shown");
 });

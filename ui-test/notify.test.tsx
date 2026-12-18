@@ -173,6 +173,7 @@ describe("notifications", READS, () => {
 
   it("the settings: Done off, saved; and a muted session says nothing", async () => {
     stubFocus();
+    localStorage.setItem("keys", JSON.stringify({ palette: ["cmd+p"] }));
     serve([base(1), base(2)]);
     render(<App />);
     fireEvent.click(await side().findByText("Router work"));
@@ -201,6 +202,7 @@ describe("notifications", READS, () => {
     act(() => { window.dispatchEvent(new CustomEvent("sheepy:notifications")); });
     const again = await screen.findByRole("dialog", { name: "Notifications" });
     expect(within(again).getByText(/Router work/)).toBeTruthy();
+    expect(within(again).getByText("Mute the open one from Show commands (⌘P)")).toBeTruthy(); // the palette's key as set
     fireEvent.click(within(again).getByRole("button", { name: "Unmute Router work" }));
     expect(JSON.parse(localStorage.getItem("notify.muted")!)).toEqual([]);
   });

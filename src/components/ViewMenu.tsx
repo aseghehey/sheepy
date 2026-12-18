@@ -1,10 +1,11 @@
 import { useEffect, useRef, useState } from "react";
-import { FONTS, SIZES, WIDTHS, ZOOMS, THEMES, GROUPINGS, parseView, stepZoom, isSidebarKey, DEFAULT_VIEW } from "../lib/view.js";
+import { FONTS, SIZES, WIDTHS, ZOOMS, THEMES, GROUPINGS, parseView, DEFAULT_VIEW } from "../lib/view.js";
 import { NAMINGS } from "../lib/names.js";
+import { useShortcut } from "./Shortcuts";
 
 export type View = typeof DEFAULT_VIEW;
 
-/** The view, kept across sessions and restarts; ⌘+ / ⌘− / ⌘0 zoom the conversation. */
+/** The view, kept across sessions and restarts (its shortcuts, ⌘+ and the rest, are in lib/keys.js). */
 export function useView() {
   const [view, setViewState] = useState<View>(() => parseView(localStorage.getItem("view")));
   const setView = (change: Partial<View>) => setViewState((v) => {
@@ -12,18 +13,6 @@ export function useView() {
     localStorage.setItem("view", JSON.stringify(next));
     return next;
   });
-  useEffect(() => {
-    const key = (e: KeyboardEvent) => {
-      if (isSidebarKey(e)) { e.preventDefault(); setViewState((v) => save({ ...v, sidebar: !v.sidebar })); return; }
-      if (!e.metaKey || e.altKey || e.ctrlKey) return;
-      if (e.key === "=" || e.key === "+") { e.preventDefault(); setViewState((v) => save({ ...v, zoom: stepZoom(v.zoom, 1) })); }
-      else if (e.key === "-") { e.preventDefault(); setViewState((v) => save({ ...v, zoom: stepZoom(v.zoom, -1) })); }
-      else if (e.key === "0") { e.preventDefault(); setViewState((v) => save({ ...v, zoom: 1 })); }
-    };
-    const save = (v: View) => { localStorage.setItem("view", JSON.stringify(v)); return v; };
-    window.addEventListener("keydown", key);
-    return () => window.removeEventListener("keydown", key);
-  }, []);
   // Light, dark, or as the Mac is set.
   useEffect(() => { document.documentElement.dataset.theme = view.theme; }, [view.theme]);
   return [view, setView] as const;
@@ -94,9 +83,16 @@ export function ViewMenu({ view, setView }: { view: View; setView: (c: Partial<V
               {ZOOMS.map((z) => <option key={z} value={z}>{Math.round(z * 100)}%</option>)}
             </select>
           </div>
-          <div className="pop-hint">⌘+ and ⌘− zoom, ⌘0 resets</div>
+          <ZoomHint />
         </div>
       )}
     </div>
   );
+}
+
+// The zoom shortcuts as they're set now (lib/keys.js).
+function ZoomHint() {
+  const [zin, zout, reset] = [useShortcut("zoom-in"), useShortcut("zoom-out"), useShortcut("zoom-reset")];
+  const parts = [zin && zout ? `${zin} and ${zout} zoom` : zin ? `${zin} zooms in` : zout ? `${zout} zooms out` : "", reset ? `${reset} resets` : ""].filter(Boolean);
+  return parts.length ? <div className="pop-hint">{parts.join(", ")}</div> : null;
 }

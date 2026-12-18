@@ -8,6 +8,7 @@ import { decide, prime, dismissed, parseSettings, waitingCount, muteKey, release
 import { sessionTitle } from "../lib/sessions.js";
 import { useReturnFocus } from "./focus";
 import { BellIcon, BellOffIcon, CloseIcon } from "./icons";
+import { useShortcutHint } from "./Shortcuts";
 
 type Note = { kind: string; to: string; address: string | null; title: string; body: string; sound: boolean; id: string };
 type Settings = ReturnType<typeof parseSettings>;
@@ -233,6 +234,7 @@ export function NotificationSettings({ settings, onChange, muted, onUnmute, term
   useReturnFocus(true);
   const set = (kind: string, change: any) => onChange({ ...settings, [kind]: { ...(settings as any)[kind], ...change } });
   const names = useMemo(() => Object.fromEntries(terms.map((t) => [muteKey(t), sessionTitle(t) || t.address])), [terms]);
+  const paletteHint = useShortcutHint("palette"); // the person can move ⌘K
   return (
     <div className="palette-backdrop" onMouseDown={(e) => { if (e.target === e.currentTarget) onClose(); }}
       onKeyDown={(e) => { if (e.key === "Escape") { e.preventDefault(); onClose(); } }}>
@@ -275,7 +277,7 @@ export function NotificationSettings({ settings, onChange, muted, onUnmute, term
             <div className="notify-row">
               <div className="notify-what">
                 <span className="notify-name">Muted</span>
-                <span className="notify-help">Mute the open one from ⌘K</span>
+                <span className="notify-help">Mute the open one from Show commands{paletteHint}</span>
               </div>
               <div className="notify-muted">
                 {muted.map((k) => (
