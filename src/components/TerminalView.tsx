@@ -7,11 +7,12 @@ import { core } from "../lib/core";
 // A session's own terminal screen: the agent's UI as it draws it, attached
 // over herdr-core (src-tauri/src/pty.rs). Typing goes to it; it fits the
 // pane; closing it only detaches. Its colours follow the window's theme.
-export function TerminalView({ address }: { address: string }) {
+// `onTyped`: each key typed into it, as xterm sends it.
+export function TerminalView({ address, onTyped }: { address: string; onTyped?: (data: string) => void }) {
   const [ended, setEnded] = useState(false);
   return (
     <div className="terminal-view">
-      <Screen name={`pty:${address}`} start={(id, cols, rows) => core.terminalOpen(id, address, cols, rows)} onEnded={setEnded} />
+      <Screen name={`pty:${address}`} start={(id, cols, rows) => core.terminalOpen(id, address, cols, rows)} onEnded={setEnded} onTyped={onTyped} />
       {ended && <div className="terminal-ended">The terminal ended or was detached.</div>}
     </div>
   );
@@ -24,12 +25,13 @@ export function TerminalView({ address }: { address: string }) {
  * `again` changes, which starts a new one). While not `shown` it keeps
  * running unseen, and isn't resized to nothing.
  */
-export function Screen({ name, start, shown = true, again = 0, onEnded }: {
+export function Screen({ name, start, shown = true, again = 0, onEnded, onTyped }: {
   name: string;
   start: (id: string, cols: number, rows: number) => Promise<void>;
   shown?: boolean;
   again?: number;
   onEnded?: (ended: boolean) => void;
+  onTyped?: (data: string) => void;
 }) {
   const box = useRef<HTMLDivElement>(null);
   const termRef = useRef<Terminal | null>(null);
@@ -37,6 +39,8 @@ export function Screen({ name, start, shown = true, again = 0, onEnded }: {
   startRef.current = start;
   const endedRef = useRef(onEnded);
   endedRef.current = onEnded;
+  const typedRef = useRef(onTyped);
+  typedRef.current = onTyped;
   useEffect(() => {
     const el = box.current;
     if (!el) return;
@@ -68,7 +72,7 @@ export function Screen({ name, start, shown = true, again = 0, onEnded }: {
       if (e.exit) endedRef.current?.(true);
     });
     startRef.current(id, term.cols, term.rows).catch((err) => { term.write(`\r\n${String(err)}\r\n`); endedRef.current?.(true); });
-    const typed = term.onData((d) => { core.terminalInput(id, d).catch(() => {}); });
+    const typed = term.onData((d) => { typedRef.current?.(d); core.terminalInput(id, d).catch(() => {}); });
     const resized = new ResizeObserver(() => {
       // Hidden (the panel closed): left at its size, not squeezed to nothing.
       if (el.clientWidth === 0 && el.clientHeight === 0) return;

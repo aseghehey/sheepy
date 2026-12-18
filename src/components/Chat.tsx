@@ -29,6 +29,7 @@ import { plainError } from "../lib/errors.js";
 import { randomName } from "../lib/names.js";
 import { asEarlier, forkBoundary, parentLog } from "../lib/forkjoin.js";
 import { savedImages } from "../lib/images.js";
+import { terminalDraft, clearKeys, typedDraft } from "../lib/draft.js";
 import { AskCard } from "./AskCard";
 import { StatusCard, contextText } from "./StatusCard";
 import { TerminalView } from "./TerminalView";
@@ -690,6 +691,24 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
   useEffect(() => setTermViewState(localStorage.getItem(termKey) === "1"), [termKey]);
   const setTermView = (on: boolean) => { setTermViewState(on); if (on) localStorage.setItem(termKey, "1"); else localStorage.removeItem(termKey); };
   const showTerminal = canTerminal && termView;
+  // What's typed in the terminal and not sent comes to the message box when
+  // going back to the chat, and leaves the terminal: a terminal holds one
+  // draft, and a send from here would wait while it's there. Only after
+  // typing there (a suggestion Claude Code shows greyed isn't a draft).
+  const typedThere = useRef(false);
+  const [brought, setBrought] = useState<{ id: number; text: string } | null>(null);
+  useEffect(() => { typedThere.current = false; setBrought(null); }, [target.address]);
+  const toChatView = async () => {
+    setTermView(false);
+    if (!typedThere.current || agent !== "claude") return;
+    typedThere.current = false;
+    try {
+      const draft = terminalDraft(await core.screen(target.address, 0));
+      if (!draft) return;
+      setBrought({ id: Date.now(), text: draft });
+      await core.keys(target.address, clearKeys(draft));
+    } catch { /* left in the terminal */ }
+  };
   // The message box floats over the conversation's bottom: its height (as
   // --dock-h on the chat) is the room left under the last message.
   const chatEl = useRef<HTMLDivElement>(null);
@@ -831,8 +850,8 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
         )}
         {canTerminal && (
           <div className="view-switch" role="group" aria-label="Show">
-            <button className={termView ? "" : "on"} aria-pressed={!termView} onClick={() => setTermView(false)} title="The conversation, read from its log">Chat</button>
-            <button className={termView ? "on" : ""} aria-pressed={termView} onClick={() => setTermView(true)} title="The agent's own screen, live: type into it here">Terminal</button>
+            <button className={termView ? "" : "on"} aria-pressed={!termView} onClick={toChatView} title="The conversation, read from its log">Chat</button>
+            <button className={termView ? "on" : ""} aria-pressed={termView} onClick={() => { setBrought(null); setTermView(true); }} title="The agent's own screen, live: type into it here">Terminal</button>
           </div>
         )}
         {moving && !helper && !ended && <span className="chat-sub" role="status">{moving}</span>}
@@ -894,7 +913,7 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
           {truncated && <span className="find-note">Searches what's loaded</span>}
         </div>
       )}
-      {showTerminal ? <TerminalView address={target.address} /> : (<div className={`conversation ${fading ? "fading" : ""}`} ref={conv}>
+      {showTerminal ? <TerminalView address={target.address} onTyped={(d) => { typedThere.current = typedDraft(typedThere.current, d); }} /> : (<div className={`conversation ${fading ? "fading" : ""}`} ref={conv}>
         {!isSub && !ext && <QuoteLayer root={conv} onAdd={notes.add} />}
         {(locateError || error || renameError) && <div className="banner">{error ?? locateError ?? renameError}</div>}
         {loading && file && <div className="hint center">Loading…</div>}
@@ -989,7 +1008,7 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
             onReconnect={(name) => tell({ c: "mcp_reconnect", name }).catch((e) => setRenameError(plainError(e)))}
             onClose={() => setMcpOpen(false)} />}
           <AnnotationTray {...notes} />
-          <Composer agent={agent} agentName={agentName} address={target.address} narrow={narrow}
+          <Composer agent={agent} agentName={agentName} address={target.address} narrow={narrow} brought={brought}
             sendVia={helper ? (text, images) => tell(images.length ? { c: "send", text, images } : { c: "send", text }) : undefined}
             stopVia={helper ? () => tell({ c: "interrupt" }) : undefined}
             commands={helper ? (helped.commands ? withMcp(helped.commands) : agent === "codex" ? CODEX_IN_CHAT : null) : null}

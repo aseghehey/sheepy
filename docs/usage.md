@@ -21,6 +21,11 @@ Everything Sheepy does, part by part. For a first look, see the [README](../READ
   model and effort, and for Claude Code changes them (`/model`, `/effort`). In
   the chat, `/mcp` lists the session's MCP servers (state, tools, errors)
   and reconnects them, on any machine, without switching to its terminal.
+- **Chat and Terminal**: a session Sheepy runs in a terminal shows as a
+  chat or as the agent's own screen (the header's *Chat* and *Terminal*).
+  For Claude Code, what you typed in the terminal and didn't send comes
+  to the chat's message box when you go back to *Chat*, and leaves the
+  terminal, so a message sent from the chat isn't held behind it.
 - **Outline**: hover the conversation, then the ticks at its right edge,
   for a list of your prompts; the one in view is marked, and clicking one
   goes to it.

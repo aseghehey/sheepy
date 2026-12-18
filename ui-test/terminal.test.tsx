@@ -35,3 +35,48 @@ describe("a session's terminal", () => {
     expect(await screen.findByPlaceholderText("Message Claude")).toBeTruthy();
   });
 });
+
+describe("what's typed in the terminal and not sent", () => {
+  const draftScreen = ["", "─".repeat(80), "❯ fix the cache", "  and its tests", "─".repeat(80), "  ⏵⏵ auto mode on"].join("\n");
+
+  it("comes to the message box when going back to the chat, and leaves the terminal", async () => {
+    serve();
+    handlers.screen = () => draftScreen;
+    render(<App />);
+    fireEvent.click(await side().findByText("Tune cache"));
+    fireEvent.click(await screen.findByText("Terminal"));
+    await waitFor(() => expect(callsOf("terminal_open").length).toBe(1));
+    const term = (globalThis as any).__term;
+    term.typed("f");
+    fireEvent.click(screen.getByText("Chat"));
+    const box = (await screen.findByPlaceholderText("Message Claude")) as HTMLTextAreaElement;
+    await waitFor(() => expect(box.value).toBe("fix the cache\nand its tests"));
+    await waitFor(() => expect(callsOf("keys").length).toBe(1));
+    const { address, keys } = callsOf("keys")[0];
+    expect(address).toBe("t1");
+    expect(keys.length).toBeGreaterThanOrEqual(5);
+    expect(new Set(keys)).toEqual(new Set(["ctrl+u"]));
+  });
+
+  it("isn't looked for without typing there, or after it was sent", async () => {
+    serve();
+    handlers.screen = () => draftScreen;
+    render(<App />);
+    fireEvent.click(await side().findByText("Tune cache"));
+    fireEvent.click(await screen.findByText("Terminal"));
+    await waitFor(() => expect(callsOf("terminal_open").length).toBe(1));
+    fireEvent.click(screen.getByText("Chat"));
+    const box = (await screen.findByPlaceholderText("Message Claude")) as HTMLTextAreaElement;
+    fireEvent.click(screen.getByText("Terminal"));
+    await waitFor(() => expect(callsOf("terminal_open").length).toBe(2));
+    const term = (globalThis as any).__term;
+    term.typed("y");
+    term.typed("\r");
+    fireEvent.click(screen.getByText("Chat"));
+    await screen.findByPlaceholderText("Message Claude");
+    await new Promise((r) => setTimeout(r, 30));
+    expect(callsOf("screen")).toEqual([]);
+    expect(callsOf("keys")).toEqual([]);
+    expect(box.value).toBe("");
+  });
+});

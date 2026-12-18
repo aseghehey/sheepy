@@ -33,11 +33,12 @@ export type PastedImage = { ext: string; data: string };
 // interruptions through it; `commands`: that agent's own slash commands.
 // `local`: commands Sheepy answers itself (in its chat, /status and the
 // like): true when it took the text.
-export function Composer({ agent = "claude", agentName = "Claude", address, working, blocked = false, annos = [], onSentAnnos, onSent, sendVia, stopVia, commands = null, local, narrow = false }: {
+export function Composer({ agent = "claude", agentName = "Claude", address, working, blocked = false, annos = [], onSentAnnos, onSent, sendVia, stopVia, commands = null, local, narrow = false, brought }: {
   agent?: "claude" | "codex"; agentName?: string; address: string; working: boolean; blocked?: boolean; annos?: Anno[];
   onSentAnnos?: () => void; onSent?: (text: string, working: boolean) => void;
   sendVia?: (text: string, images: PastedImage[]) => Promise<void>; stopVia?: () => Promise<void>; commands?: { name: string; help: string; args?: string }[] | null;
   local?: (text: string) => boolean; narrow?: boolean;
+  brought?: { id: number; text: string } | null;
 }) {
   const key = `draft:${address}`;
   const [text, setText] = useState(() => localStorage.getItem(key) ?? "");
@@ -55,6 +56,15 @@ export function Composer({ agent = "claude", agentName = "Claude", address, work
     }
   };
   useEffect(() => { setImages([]); }, [address]);
+  // What was typed in this session's terminal and not sent, brought here
+  // (once each: by its id), after what's already typed.
+  const took = useRef<number | null>(null);
+  useEffect(() => {
+    if (!brought?.text || took.current === brought.id) return;
+    took.current = brought.id;
+    setText((t) => (t.trim() ? `${t.trimEnd()}\n${brought.text}` : brought.text));
+    box.current?.focus();
+  }, [brought?.id]);
   useEffect(() => { setPick(0); setHidden(false); }, [text]);
   const suggestions = hidden || annos.length ? [] : slashMatches(agent, text, commands);
 
