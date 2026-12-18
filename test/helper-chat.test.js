@@ -332,10 +332,15 @@ test("Claude Code: a resumed session's name is the person's latest own from its 
 });
 
 test("Claude Code: Sheepy's commands become its control requests and messages; ones it can't take are errors", async (t) => {
-  const s = chat(t, "claude", { answers: { ...READY, set_model: [{ error: "Model claude-sonnet-9 isn't available" }, {}], mcp_reconnect: [{ error: "Server github not found" }] } });
+  const s = chat(t, "claude", { answers: { ...READY, set_model: [{ error: "Model claude-sonnet-9 isn't available" }, { error: "" }, {}], mcp_reconnect: [{ error: "Server github not found" }] } },
+    { args: ["--model", "opus"] });
   await s.event("the MCP servers", (e) => e.t === "mcp");
   await s.command({ c: "model", model: "claude-sonnet-9" });
   await s.event("the refused model", (e) => e.t === "error");
+  assert.equal(s.state().model, "opus", "a model Claude Code refused isn't the session's: still the one in use");
+  await s.command({ c: "model", model: "claude-haiku-9" });
+  await s.event("the model refused without a reason", (e) => e.t === "error" && e.text === "Claude Code refused the model");
+  assert.equal(s.state().model, "opus", "nor one refused without a reason");
   await s.command({ c: "model", model: "claude-sonnet-4-5" });
   await s.command({ c: "mode", mode: "plan" });
   await s.command({ c: "send", text: "/rename Checkout fix" });
@@ -356,23 +361,25 @@ test("Claude Code: Sheepy's commands become its control requests and messages; o
     control(1, "initialize", { hooks: null }),
     control(2, "mcp_status"),
     control(3, "set_model", { model: "claude-sonnet-9" }),
-    control(4, "set_model", { model: "claude-sonnet-4-5" }),
-    control(5, "set_permission_mode", { mode: "plan" }),
+    control(4, "set_model", { model: "claude-haiku-9" }),
+    control(5, "set_model", { model: "claude-sonnet-4-5" }),
+    control(6, "set_permission_mode", { mode: "plan" }),
     { type: "user", message: { role: "user", content: "/rename Checkout fix" } },
     { type: "user", message: { role: "user", content: [{ type: "text", text: "what's this?" }, { type: "image", source: { type: "base64", media_type: "image/png", data: "aGk=" } },
       { type: "image", source: { type: "base64", media_type: "image/jpeg", data: "/9j/" } }] } },
-    control(6, "interrupt"),
-    control(7, "mcp_reconnect", { serverName: "github" }),
+    control(7, "interrupt"),
+    control(8, "mcp_reconnect", { serverName: "github" }),
   ]);
   assert.deepEqual(s.events("ready", "commands", "mcp", "error"), [
-    { t: "ready", session: null, log: null, model: null },
+    { t: "ready", session: null, log: null, model: "opus" },
     COMMANDS,
     { t: "mcp", servers: [] },
     { t: "error", text: "Model claude-sonnet-9 isn't available" },
+    { t: "error", text: "Claude Code refused the model" },
     { t: "mcp", error: "Server github not found", server: "github" },
     { t: "error", text: "that question was already answered" },
     { t: "error", text: "unknown command 'dance'" },
-    { t: "error", text: "unreadable command 0010.json: Expecting property name enclosed in double quotes: line 1 column 2 (char 1)" },
+    { t: "error", text: "unreadable command 0011.json: Expecting property name enclosed in double quotes: line 1 column 2 (char 1)" },
   ]);
   assert.deepEqual(pick(s.state(), ["state", "model", "mode", "title", "stopped"]), { state: "exited", model: "claude-sonnet-4-5", mode: "plan", title: "Checkout fix", stopped: true });
   assert.deepEqual(readdirSync(join(s.folder, "inbox")), ["notes.txt"], "only commands are taken");

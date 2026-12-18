@@ -370,7 +370,8 @@ impl CoreError {
 
     /// The exit code herdr-core gives with an error of `kind`
     /// (crates/herdr-core/src/rpc.rs, `RpcError::exit_code`; any other
-    /// kind, unreachable, spawn_failed and internal among them: 1).
+    /// kind, unreachable, spawn_failed, internal and live (`rm` of a
+    /// terminal still running, api.rs `terminal_rm`) among them: 1).
     pub fn exit_code_of(kind: &str) -> i32 {
         match kind {
             "usage" => 2,

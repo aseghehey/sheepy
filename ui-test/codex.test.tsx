@@ -47,6 +47,19 @@ describe("Codex sessions", () => {
     expect(screen.queryByLabelText("Model")).toBeNull();
   });
 
+  it("whose log can't be told yet are asked about again until it can, then read from it", async () => {
+    // agents.py gives none for a Codex resumed by a label until its log is written to.
+    serve();
+    let asked = 0;
+    handlers.locate = () => (++asked < 2 ? null : LOG);
+    render(<App />);
+    const side = within(document.querySelector("aside.sidebar") as HTMLElement);
+    fireEvent.click(await side.findByText("api", { selector: ".row .label" }));
+    await waitFor(() => expect(callsOf("follow").length).toBe(1), { timeout: 5000 });
+    expect(callsOf("follow")[0]).toMatchObject({ file: LOG });
+    expect(callsOf("locate").length).toBe(2);
+  }, 10000);
+
   it("start from the palette with one of Codex's own models and efforts", async () => {
     handlers.list_dirs = () => ({ state: "dir", path: "/home/me", dirs: [] });
     handlers.new_session = () => "t9";
@@ -136,7 +149,7 @@ describe("a Codex conversation locked to another copy", () => {
     expect(alert.textContent).toContain("(in ssh)");
     handlers.screen = () => "› Ask Codex to do anything";
     fireEvent.click(screen.getByText("End the other copy"));
-    await waitFor(() => expect(callsOf("end_outside")).toEqual([{ machine: "devdesk", pid: 10872, agent: "codex" }]));
+    await waitFor(() => expect(callsOf("end_outside")).toEqual([{ machine: "devdesk", pid: 10872, agent: "codex", session: "01a23391-ddb5-7183-a25d-c6052d8c7d86" }]));
     await waitFor(() => expect(callsOf("keys").slice(-1)[0]).toEqual({ address: "devdesk/t2d", keys: ["r"] }));
     await waitFor(() => expect(screen.queryByText(/locked to another copy/)).toBeNull(), { timeout: 4000 });
   });

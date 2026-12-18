@@ -231,33 +231,115 @@ pid=$(printf '%s' "$s" | sed -n 's/.*"pid": *\([0-9][0-9]*\).*/\1/p')
 [ -n "$pid" ] && ! kill -0 "$pid" 2>/dev/null && echo gone
 exit 0"#;
 
-/// Waits up to `secs` for the helper of `key` to take messages: its state,
-/// read often (a session starts as soon as it can). How long its agent took
-/// to get going, as the helper saw it, when it says. An error when it
-/// stopped (no agent there, say) or didn't get going: the session then
-/// starts in a terminal instead.
+/// Waits up to `secs` for the helper of `key`, running in `terminal`, to
+/// take messages: its state, read often (a session starts as soon as it
+/// can). How long its agent took to get going, as the helper saw it, when
+/// it says. An error as soon as it's known it won't: the helper said it
+/// stopped (no agent there, say), its process is gone, or its terminal
+/// ended or went before it wrote a word (a python3 that can't run). A read
+/// that fails (the machine not answering for a moment) says nothing of the
+/// helper, so the wait goes on; the last such error is told at its end.
 pub async fn wait_ready(
     machine: Option<&str>,
     key: &str,
+    terminal: &str,
     secs: u64,
 ) -> Result<Option<u64>, String> {
     if !valid_key(key) {
         return Err("not a helper's key".into());
     }
     let until = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+    let mut failed = None;
     while std::time::Instant::now() < until {
         tokio::time::sleep(std::time::Duration::from_millis(150)).await;
         let out = match hc::sh(machine, STATE_OF, &[key], 10).await {
             Ok(o) => o,
-            Err(_) => continue,
+            Err(e) => {
+                failed = Some(e);
+                continue;
+            }
         };
+        failed = None;
+        let state = out.stdout.lines().next().unwrap_or("");
         match start_of(&out.stdout) {
             Some(Ok(ms)) => return Ok(ms),
-            Some(Err(e)) => return Err(e),
+            // Its state's own reason.
+            Some(Err(e)) if ready_of(state).is_some() => return Err(e),
+            // Its process is gone: its state is final now.
+            Some(Err(e)) => return Err(last_word(machine, key, e).await),
             None => {}
         }
+        // No state yet: only its terminal can say the helper is gone.
+        if out.stdout.trim().is_empty()
+            && let Some(e) = ended(terminal).await
+        {
+            return Err(last_word(machine, key, e).await);
+        }
     }
-    Err(format!("the chat didn't start in {secs} s"))
+    Err(match failed {
+        Some(e) => format!("the chat didn't start in {secs} s: {e}"),
+        None => format!("the chat didn't start in {secs} s"),
+    })
+}
+
+/// Why the helper of `key` stopped as it started, once its process has
+/// ended (`seen`: how that was seen): the reason its state gives, which is
+/// final now, else `seen`. The helper writes its reason just before it
+/// exits (sheepy_agent.py), so a read before its end may miss it.
+async fn last_word(machine: Option<&str>, key: &str, seen: String) -> String {
+    match hc::sh(machine, STATE_OF, &[key], 10).await {
+        Ok(out) => match ready_of(out.stdout.lines().next().unwrap_or("")) {
+            Some(Err(why)) => why,
+            _ => seen,
+        },
+        Err(_) => seen,
+    }
+}
+
+/// How terminal `address` ended, when it has (herdr-core's `get`): its
+/// program's exit code or signal, or the terminal is gone (removed). None
+/// while it runs, or when that can't be read.
+async fn ended(address: &str) -> Option<String> {
+    let got = hc::run(&["get", address, "--json"]).await.ok()?;
+    if hc::CoreError::parse(&got.stderr).is_some_and(|e| e.kind == "not_found") {
+        return Some("the chat's helper's terminal is gone".into());
+    }
+    let t: Value = serde_json::from_str(got.stdout.trim()).ok()?;
+    if t.get("state").and_then(Value::as_str) != Some("finished") {
+        return None;
+    }
+    let how = match (
+        t.get("exit_code").and_then(Value::as_i64),
+        t.get("signal").and_then(Value::as_i64),
+    ) {
+        (Some(code), _) => format!(" (exit code {code})"),
+        (None, Some(signal)) => format!(" (signal {signal})"),
+        _ => String::new(),
+    };
+    Some(format!("the chat's helper ended before it started{how}"))
+}
+
+// The keys of the helpers still running conversation $1: their state says
+// so (not exited) and their process is there.
+pub(crate) const RUNNING_WITH: &str = r#"for f in "$HOME"/.sheepy/agents/*/state; do [ -f "$f" ] || continue; s=$(tr -d '\n' < "$f"); case "$s" in *"\"session\": \"$1\""*) ;; *) continue ;; esac; case "$s" in *'"state": "exited"'*) continue ;; esac; pid=$(printf '%s' "$s" | sed -n 's/.*"pid": *\([0-9][0-9]*\).*/\1/p'); [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null || continue; k=${f%/state}; echo "${k##*/}"; done"#;
+
+/// The key of a helper on `machine` still running conversation `session`,
+/// if one is.
+pub async fn running_with(machine: Option<&str>, session: &str) -> Result<Option<String>, String> {
+    if session.is_empty()
+        || !session
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-')
+    {
+        return Err("not a session id".into());
+    }
+    let out = hc::sh(machine, RUNNING_WITH, &[session], 20).await?;
+    Ok(out
+        .stdout
+        .lines()
+        .map(str::trim)
+        .find(|k| valid_key(k))
+        .map(String::from))
 }
 
 /// What a helper's state says of its start: taking messages (with how long
@@ -393,6 +475,75 @@ mod tests {
             (0, ""),
             "no state yet"
         );
+    }
+
+    /// A helper whose terminal is gone (removed as it started) has nothing
+    /// to wait for: that's known at once, by its own reason, not after the
+    /// whole wait (long enough here that its end would fail the test).
+    #[tokio::test]
+    async fn a_helper_whose_terminal_is_gone_is_given_up_on_at_once() {
+        let _home = hc::fake::Home::new();
+        let _herdr = hc::fake::Herdr::with_terminals("");
+        let r = wait_ready(None, &new_key(), "t9", 600).await;
+        assert_eq!(r, Err("the chat's helper's terminal is gone".into()));
+    }
+
+    /// A helper that writes why it stopped and exits just as Sheepy looks:
+    /// the first read finds no state, then its terminal has ended. Its state
+    /// is final once its process has ended, so its own reason is read then,
+    /// not "ended before it started".
+    #[tokio::test]
+    async fn a_helpers_reason_is_read_once_it_has_ended() {
+        use hc::fake::answer::Answer;
+        let home = hc::fake::Home::new();
+        let key = new_key();
+        let folder = home.join(format!(".sheepy/agents/{key}"));
+        let exited = r#"{"state": "exited", "error": "Invalid API key"}"#;
+        let finished = Answer::ok(&serde_json::json!({
+            "address": "t1", "state": "finished", "exit_code": 0, "reason": "exited"
+        }));
+        // herdr-core's `get` of the helper's terminal: by then the helper
+        // has written its state and exited.
+        let _herdr = hc::fake::Herdr::new(&format!(
+            "mkdir -p '{}' && printf '%s' '{exited}' > '{}/state'\n{}",
+            folder.display(),
+            folder.display(),
+            finished.script()
+        ));
+        let r = wait_ready(None, &key, "t1", 600).await;
+        assert_eq!(
+            r,
+            Err("the chat stopped as it started: Invalid API key".into())
+        );
+    }
+
+    /// A conversation is open in a helper only while that helper runs: a
+    /// state left by one that was killed (herdr-core restarted) or that
+    /// stopped doesn't count.
+    #[tokio::test]
+    async fn a_conversation_is_open_only_in_a_helper_still_running() {
+        let home = hc::fake::Home::new();
+        let mut child = local("true").spawn().unwrap();
+        let dead = child.id();
+        child.wait().unwrap();
+        let live = std::process::id();
+        for (key, session, state, pid) in [
+            ("aaaa0001", "s-1", "idle", dead),
+            ("aaaa0002", "s-1", "exited", live),
+            ("aaaa0003", "s-2", "working", live),
+            ("aaaa0004", "s-1x", "idle", live),
+        ] {
+            home.write(
+                &format!(".sheepy/agents/{key}/state"),
+                &format!("{{\"state\": \"{state}\", \"session\": \"{session}\", \"pid\": {pid}}}"),
+            );
+        }
+        assert_eq!(running_with(None, "s-1").await.unwrap(), None);
+        assert_eq!(
+            running_with(None, "s-2").await.unwrap().as_deref(),
+            Some("aaaa0003")
+        );
+        assert!(running_with(None, "s-1\"*").await.is_err(), "not an id");
     }
 
     #[test]
@@ -960,7 +1111,7 @@ esac"#,
         .script();
         let herdr = answering_in_turn(&[starting, idle]);
         assert_eq!(
-            wait_ready(Some("vps"), "abc12345", 20).await,
+            wait_ready(Some("vps"), "abc12345", "vps/t1", 20).await,
             Ok(Some(2140))
         );
         let look: &[&str] = &[
@@ -998,7 +1149,10 @@ esac"#,
             .answer()
             .script();
         let herdr = answering_in_turn(&[unreachable, waiting]);
-        assert_eq!(wait_ready(Some("vps"), "abc12345", 20).await, Ok(None));
+        assert_eq!(
+            wait_ready(Some("vps"), "abc12345", "vps/t1", 20).await,
+            Ok(None)
+        );
         let look: &[&str] = &[
             "exec",
             "--json",
@@ -1022,7 +1176,7 @@ esac"#,
             let exited = helper_state("exited", r#", "error": "codex: no such thread""#);
             let _herdr = Herdr::answering(&Exec::exited(0, &format!("{exited}\n"), "").answer());
             assert_eq!(
-                wait_ready(Some("vps"), "abc12345", 20).await,
+                wait_ready(Some("vps"), "abc12345", "vps/t1", 20).await,
                 Err("the chat stopped as it started: codex: no such thread".to_string())
             );
         }
@@ -1031,7 +1185,7 @@ esac"#,
             let gone = format!("{}\ngone\n", helper_state("starting", ""));
             let _herdr = Herdr::answering(&Exec::exited(0, &gone, "").answer());
             assert_eq!(
-                wait_ready(Some("vps"), "abc12345", 20).await,
+                wait_ready(Some("vps"), "abc12345", "vps/t1", 20).await,
                 Err("the chat's helper stopped as it started".to_string())
             );
         }
@@ -1041,11 +1195,11 @@ esac"#,
     async fn waiting_for_a_helper_ends_at_its_time_and_needs_a_key() {
         let herdr = Herdr::new("");
         assert_eq!(
-            wait_ready(Some("vps"), "abc12345", 0).await,
+            wait_ready(Some("vps"), "abc12345", "vps/t1", 0).await,
             Err("the chat didn't start in 0 s".to_string())
         );
         assert_eq!(
-            wait_ready(Some("vps"), "nope", 20).await,
+            wait_ready(Some("vps"), "nope", "vps/t1", 20).await,
             Err("not a helper's key".to_string())
         );
         assert_eq!(herdr.calls(), Vec::<Vec<String>>::new());

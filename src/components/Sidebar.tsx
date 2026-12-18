@@ -18,7 +18,8 @@ export type Target =
   | { kind: "subagent"; address: string; id: string; file: string; title: string; parentTitle: string }
   | { kind: "external"; address: string; machine: string | null; pid: number; file: string; agent: string; title: string; app: string | null; cwd: string; session: string; duplicate?: boolean };
 
-interface Session { address: string; title: string; status: string; activity: string | null; machine: string | null; cwd?: string | null; terminal?: any; agent?: string }
+// `shell`: a shell Sheepy left when it moved the conversation on (lib/sessions.js isLeftShell).
+interface Session { address: string; title: string; status: string; activity: string | null; machine: string | null; cwd?: string | null; terminal?: any; agent?: string | null; shell?: boolean }
 // A group: the person's own (`own`), a folder's (`folder`), or all of a host's (neither).
 interface Win { id: string; name: string; machine: string | null; status: string; own?: boolean; folder?: string | null; sessions: Session[] }
 
@@ -139,10 +140,12 @@ export function Sidebar({ hosts, target, logs, forked, forkParents, onSelect, on
     return n;
   });
   const folders = (machine: string | null) => [...new Set(hosts.filter((h) => h.machine === machine).flatMap((h) => h.groups.flatMap((g) => g.sessions.map((s) => s.cwd ?? "")))).values()].filter(Boolean).sort();
+  const shellEnds = "Its shell ends, with anything still running in it, and its terminal is removed.";
   const closeSessions = (list: Session[], what: string) => setConfirm({
     title: `Close ${what}?`,
-    body: `${list.length === 1 ? "Its Claude Code session ends" : `${list.length} Claude Code sessions end`} and ${list.length === 1 ? "its terminal is" : "their terminals are"} removed. The conversation stays in its log: you can resume it from Archived (⌘⇧F).`,
-    action: list.length === 1 ? "Close session" : `Close ${list.length} sessions`,
+    body: list.length === 1 && list[0].shell ? shellEnds
+      : `${list.length === 1 ? "Its Claude Code session ends" : `${list.length} Claude Code sessions end`} and ${list.length === 1 ? "its terminal is" : "their terminals are"} removed. The conversation stays in its log: you can resume it from Archived (⌘⇧F).${list.some((s) => s.shell) ? " A shell among them ends with anything still running in it." : ""}`,
+    action: list.length === 1 ? (list[0].shell ? "Close terminal" : "Close session") : `Close ${list.length} sessions`,
     run: async () => {
       const addresses = list.map((s) => s.address);
       mark(setClosing, addresses, true);
@@ -248,6 +251,7 @@ export function Sidebar({ hosts, target, logs, forked, forkParents, onSelect, on
                 {s.status === "working" || s.status === "blocked" || s.status === "error" ? <StatusDot status={s.status} /> : <span className="dot-space" aria-hidden="true" />}
                 <span className="label">{isClosing ? `Closing ${s.title}…` : s.title}</span>
                 {forked?.has(s.address) && !isClosing && <span className="row-tag" title="A fork of another conversation">Forked</span>}
+                {s.shell && !isClosing && <span className="row-tag" title="A shell Sheepy left here when it moved the conversation on: close it once what runs in it is done">Shell</span>}
                 <span className="slot">{isNew && <span className="unread-dot" aria-label="Unread" />}</span>
                 {!isClosing && (onMarkRead || onMarkUnread) && (
                   <span className="row-x row-mark" title={isNew ? "Mark as read" : "Mark as unread"} aria-label={isNew ? "Mark as read" : "Mark as unread"}

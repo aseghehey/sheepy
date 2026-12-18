@@ -4,9 +4,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn, execFileSync } from "node:child_process";
-import { mkdtempSync, writeFileSync, readFileSync, chmodSync, existsSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { writeFileSync, readFileSync, chmodSync, existsSync } from "node:fs";
 import { join } from "node:path";
+import { scratch } from "./scratch.js";
 
 const HELPER = new URL("../src-tauri/src/sheepy_agent.py", import.meta.url).pathname;
 
@@ -26,7 +26,7 @@ for line in sys.stdin:
 // Runs the helper until its state says exited (or 8 s): the state, how long
 // it took, and whether the helper itself ended.
 async function start(agent, script, extra = []) {
-  const dir = mkdtempSync(join(tmpdir(), "sheepy-start-"));
+  const dir = scratch("sheepy-start-");
   const program = join(dir, agent);
   writeFileSync(program, script);
   chmodSync(program, 0o755);
@@ -89,7 +89,7 @@ test("Claude Code quitting as it starts, silently: exited at once, with its exit
 });
 
 test("a program that isn't there: exited, saying so", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "sheepy-start-"));
+  const dir = scratch("sheepy-start-");
   const p = spawn("python3", [HELPER, join(dir, "agent"), "codex", dir, join(dir, "no-such-codex")], { stdio: "ignore", env: { ...process.env, SHEEPY_SHELL_ENV: "0" } });
   await new Promise((r) => p.on("exit", r));
   const state = JSON.parse(readFileSync(join(dir, "agent", "state"), "utf8"));
@@ -150,7 +150,7 @@ print(json.dumps(h.state))
 `;
 for (const [agent, said] of [["codex", "codex: not signed in; run codex login"], ["claude", "error: unknown option --input-format"]]) {
   test(`${agent === "codex" ? "Codex" : "Claude Code"} already gone at the first request: its own words, every time`, () => {
-    const dir = mkdtempSync(join(tmpdir(), "sheepy-race-"));
+    const dir = scratch("sheepy-race-");
     const out = execFileSync("python3", ["-c", GONE, HELPER, join(dir, "agent"), agent, said], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
     const state = JSON.parse(out.trim().split("\n").pop());
     assert.equal(state.state, "exited");
