@@ -1167,7 +1167,8 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
                 # Codex's slash commands aren't words to it here: its own requests, or said.
                 if text.startswith("/"):
                     name = text.split()[0]
-                    if not (name == COMPACT and thread[0]):
+                    # Before the thread is ready it waits, as a message does.
+                    if name != COMPACT:
                         h.emit("error", text="Codex's %s isn't available in Sheepy's chat: open the session in a terminal to use it." % name)
                         continue
                     # A turn of its own, so it starts or waits as a message does.

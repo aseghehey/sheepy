@@ -1250,6 +1250,18 @@ test("Codex: a message's turn that ends before its answer, after Codex dropped a
   }
 });
 
+// HOLD stops the reader as the thread comes, before the helper has it, and
+// sends /compact then: it waits for the thread, as a message does.
+test("Codex: a /compact sent before the thread is ready waits for it, as a message does", async () => {
+  const { states, events, requests, stderr, held } = await run("codex", [[turn("main", "C1"), turn("main", "C1", "completed")]], [],
+    { hold: { hold: { at: 'line:thread[0] = t.get("id")', thread: "reader", write: send("/compact"), until: "queue" } } });
+  assert.equal(stderr, "");
+  assert.equal(held, "met", "queued while the thread came");
+  assert.deepEqual(trail(events).filter((t) => t.startsWith("error")), []);
+  assert.deepEqual(starts(requests), [COMPACT_SENT]);
+  assert.deepEqual(settled(states.at(-1)), idle(1));
+});
+
 // HOLD stops the reader at a compaction's end, which named no turn, just
 // after it has ended the wait. The person's next message starts then, and
 // the wait's timer fires (HOLD waits its second out): the timer must find the
