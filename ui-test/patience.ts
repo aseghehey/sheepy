@@ -1,12 +1,10 @@
-// How long a window test waits for something it expects to happen: what
-// Testing Library's waitFor and findBy* wait by default (ui-test/setup.ts),
-// and what a test that waits longer than that gives itself. A guard against
-// a test that would hang, not a measure: a wait ends as soon as what it
-// waits for is there. On a busy computer (the suites run in parallel, and
-// Sheepy's own Rust and Python tests may be running beside them) a render or
-// a 2.5 s poll can take several times longer than it does on an idle one,
-// and a short limit would then decide the test instead of what it tests.
-export const PATIENT = 30_000;
+// How long a window test waits for something it expects to happen, when it
+// waits longer than setup.ts's 5 s default: for example across several of the
+// window's 2.5 s polls. A guard against a test that would hang, not a measure:
+// a wait ends as soon as what it waits for is there. It stays under
+// vitest.config.ts's 20 s testTimeout, so a failed wait reports what it
+// waited for instead of the test timing out.
+export const PATIENT = 15_000;
 
 /** `{ timeout }` for waitFor and findBy*, for a test that names one. */
 export const WAIT = { timeout: PATIENT };

@@ -2,11 +2,12 @@
 // and the browser bits jsdom doesn't have.
 import { afterEach, vi } from "vitest";
 import { cleanup, configure } from "@testing-library/react";
-import { PATIENT } from "./patience";
 import { reset } from "./tauri";
 
-// waitFor and findBy* wait this long at most (ui-test/patience.ts), not 1 s.
-configure({ asyncUtilTimeout: PATIENT });
+// findBy… and waitFor give up after this long. Testing Library's 1 s is
+// shorter than a render takes on a loaded machine or under coverage, which
+// failed tests that were right; a passing wait returns as soon as it passes.
+configure({ asyncUtilTimeout: 5000 });
 
 vi.mock("@tauri-apps/api/core", async () => {
   const t = await import("./tauri");
@@ -18,17 +19,8 @@ vi.mock("@tauri-apps/api/event", async () => {
 });
 vi.mock("@tauri-apps/plugin-log", () => ({ error: async () => {}, warn: async () => {}, info: async () => {} }));
 vi.mock("@tauri-apps/plugin-opener", () => ({ openUrl: async () => {}, revealItemInDir: async () => {} }));
-// Notifications and the window's own calls (the dock's badge, a bounce, focus),
-// kept in globalThis.__notify for tests to look at; onAction's listener in __notify.click.
-const notifyLog = () => ((globalThis as any).__notify ??= { sent: [], window: [], click: null, granted: true });
 vi.mock("@tauri-apps/plugin-notification", () => ({
-  isPermissionGranted: async () => notifyLog().granted, requestPermission: async () => (notifyLog().granted ? "granted" : "denied"),
-  sendNotification: (n: any) => { notifyLog().sent.push(n); },
-  onAction: async (fn: any) => { notifyLog().click = fn; return { unregister: async () => {} }; },
-}));
-vi.mock("@tauri-apps/api/window", () => ({
-  UserAttentionType: { Critical: 1, Informational: 2 },
-  getCurrentWindow: () => new Proxy({}, { get: (_t, name: string) => async (...args: any[]) => { notifyLog().window.push([name, ...args]); } }),
+  isPermissionGranted: async () => false, requestPermission: async () => "denied", sendNotification: () => {},
 }));
 
 // The message list is virtualized, and jsdom has no layout to measure: a
@@ -59,7 +51,6 @@ afterEach(() => {
   cleanup();
   reset();
   (globalThis as any).__scrolledTo = [];
-  (globalThis as any).__notify = { sent: [], window: [], click: null, granted: true };
   localStorage.clear();
 });
 

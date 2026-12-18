@@ -14,6 +14,7 @@
     "test": "node --test test/*.test.js && vitest run",
     "test:logic": "node --test test/*.test.js",
     "test:ui": "vitest run",
+    "coverage": "vitest run --coverage && node scripts/coverage.mjs",
     "typecheck": "tsc --noEmit",
     "check": "npm run typecheck && npm test && cd src-tauri && cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked"
   },
@@ -39,6 +40,8 @@
     "@types/react": "^19.1.8",
     "@types/react-dom": "^19.1.6",
     "@vitejs/plugin-react": "^6.0.2",
+    "@vitest/coverage-v8": "^5.1.2",
+    "ast-v8-to-istanbul": "^1.1.1",
     "html-to-image": "^1.11.13",
     "jsdom": "^31.0.1",
     "typescript": "~6.0.3",

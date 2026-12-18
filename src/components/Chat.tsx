@@ -4,7 +4,7 @@ import { CheckIcon, ChevronIcon, CopyIcon, ForkIcon, TerminalIcon } from "./icon
 import { useFindHighlights, canHighlight } from "./findHighlights";
 import { Virtuoso, type VirtuosoHandle } from "react-virtuoso";
 import { Outline } from "./Outline";
-import { outlineOf, currentOf, jumpKind } from "../lib/outline.js";
+import { outlineOf, readingOf, jumpKind } from "../lib/outline.js";
 import { core, machineOf, type Terminal, type SubAgent } from "../lib/core";
 import { Transcript } from "../lib/parse.js";
 import { statusOf, activityOf, subagentRow, agentOf, lockedElsewhere, sessionOfLog } from "../lib/sessions.js";
@@ -395,10 +395,11 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
     settling.current = [50, 250, 700].map((ms) => window.setTimeout(end, ms));
   }, [loading, entries.length, file, stopSettling]);
   const [atBottom, setAtBottom] = useState(true);
-  // The outline: the person's prompts, and the one the view is in (the
-  // first message showing at the top of the list).
+  // The outline: the person's prompts, and the one the view is reading
+  // (readingOf: the last at the end; else the first in the view's upper half;
+  // else the one the message at its top answers).
   const outline = useMemo(() => outlineOf(entries), [entries]);
-  const [topEntry, setTopEntry] = useState(0);
+  const [reading, setReading] = useState(0);
   const [scroller, setScroller] = useState<HTMLElement | null>(null);
   const scrollerRef = useCallback((el: HTMLElement | Window | null) => setScroller(el instanceof HTMLElement ? el : null), []);
   useEffect(() => {
@@ -407,9 +408,13 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
     const find = () => {
       frame = 0;
       const top = scroller.getBoundingClientRect().top;
-      for (const el of scroller.querySelectorAll<HTMLElement>(".entry[data-index]")) {
-        if (el.getBoundingClientRect().bottom > top + 8) { setTopEntry(Number(el.dataset.index)); return; }
-      }
+      const rows = [...scroller.querySelectorAll<HTMLElement>(".entry[data-index]")].map((el) => {
+        const r = el.getBoundingClientRect();
+        return { index: Number(el.dataset.index), top: r.top - top, bottom: r.bottom - top };
+      });
+      const { scrollTop, scrollHeight, clientHeight } = scroller;
+      const atEnd = scrollHeight > clientHeight + 1 && scrollTop + clientHeight >= scrollHeight - 4;
+      setReading(readingOf(outline, rows, clientHeight, atEnd));
     };
     const onScroll = () => { if (!frame) frame = requestAnimationFrame(find); };
     scroller.addEventListener("scroll", onScroll, { passive: true });
@@ -422,7 +427,7 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
       moved.forEach((ev) => scroller.removeEventListener(ev, stopSettling));
       cancelAnimationFrame(frame);
     };
-  }, [scroller, entries.length, stopSettling]);
+  }, [scroller, entries.length, outline, stopSettling]);
   // Going to a prompt from the outline: a smooth scroll when it's near; else
   // the conversation fades out, goes there, and fades back in. Either way
   // the prompt glows a moment where it lands.
@@ -958,7 +963,7 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
           )}
           computeItemKey={(_, e) => e.key}
         />}
-        {!loading && <Outline items={outline} current={currentOf(outline, topEntry)} onJump={jumpTo} />}
+        {!loading && <Outline items={outline} current={Math.min(reading, outline.length - 1)} onJump={jumpTo} />}
         {!atBottom && (
           <button className="to-latest" onClick={() => list.current?.scrollToIndex({ index: entries.length - 1, behavior: "smooth", align: "end" })}>↓ Latest</button>
         )}

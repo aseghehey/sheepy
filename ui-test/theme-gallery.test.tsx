@@ -6,6 +6,8 @@ import { useEffect } from "react";
 import { ThemeGallery } from "../src/components/ThemeGallery";
 import { ViewMenu, useView } from "../src/components/ViewMenu";
 import { THEMES } from "../src/lib/view.js";
+import App from "../src/App";
+import { handlers } from "./tauri";
 
 function Harness({ open = true }: { open?: boolean }) {
   const [view, setView] = useView();
@@ -95,5 +97,28 @@ describe("theme gallery", () => {
     fireEvent.click(screen.getByRole("button", { name: "All themes…" }));
     expect(opened).toBe(1);
     expect(screen.queryByLabelText("Theme")).toBeNull();
+  });
+
+  it("opens from the command palette: ⌘K, \"gallery\", Enter", async () => {
+    handlers.terminals = () => ({ terminals: [] });
+    handlers.machines = () => ({ machines: [] });
+    handlers.ssh_hosts = () => [];
+    handlers.models = () => [];
+    handlers.locate = () => null;
+    handlers.discover = () => ({ sessions: [] });
+    render(<App />);
+    fireEvent.keyDown(window, { key: "k", metaKey: true });
+    const palette = await screen.findByRole("dialog", { name: "Commands" });
+    const box = within(palette).getByRole("combobox");
+    fireEvent.change(box, { target: { value: "gallery" } });
+    await waitFor(() => expect(within(palette).getAllByRole("option")[0].textContent).toContain("Appearance: Theme gallery…"));
+    fireEvent.keyDown(box, { key: "Enter" });
+    const gallery = await screen.findByRole("dialog", { name: "Themes" });
+    expect(screen.queryByRole("dialog", { name: "Commands" })).toBeNull();
+    fireEvent.click(within(gallery).getByRole("button", { name: "Night Owl" }));
+    await waitFor(() => expect(saved()).toBe("night-owl"));
+    fireEvent.click(within(gallery).getByRole("button", { name: "Done" }));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Themes" })).toBeNull());
+    expect(theme()).toBe("night-owl");
   });
 });
