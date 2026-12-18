@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { isClaude, statusOf, activityOf, sessionTitle, whereOf, windows, subagentRow } from "../src/lib/sessions.js";
+import { isClaude, isLeftShell, statusOf, activityOf, sessionTitle, whereOf, windows, subagentRow } from "../src/lib/sessions.js";
 
 const term = (address, extra = {}) => ({
   address, state: "live", agent: "claude-code", title: "", cwd: "/home/me",
@@ -169,6 +169,28 @@ test("Codex sessions are listed with Claude Code's; other programs aren't", () =
   ]);
   const listed = ws.flatMap((w) => w.sessions.map((s) => [s.address, s.agent]));
   assert.deepEqual(listed, [["t1", "claude"], ["t2", "codex"]]);
+});
+
+test("a shell Sheepy left is listed as one, in its group; nothing else without an agent is", () => {
+  const live = (address, extra) => ({ address, state: "live", labels: {}, ...extra });
+  const left = { "sheepy.left": "0412402d-2239-43de-b2a4-2e360538da88", "sheepy.title": "API work" };
+  const ws = windows([
+    live("t1", { foreground: { name: "claude", cwd: "/w" } }),
+    live("t2", { foreground: { name: "sh", cwd: "/w" }, labels: left }),
+    live("t3", { foreground: { name: "sh", cwd: "/w" }, labels: { ...left, "sheepy.group": "Release" } }),
+    live("t4", { foreground: { name: "zsh", cwd: "/w" } }),
+    { ...live("t5", { foreground: null, labels: left }), state: "finished" },
+    // Its agent started again in it: a session, not a shell.
+    live("t6", { foreground: { name: "claude", cwd: "/w" }, labels: left }),
+  ]);
+  const listed = ws.map((w) => [w.name, w.sessions.map((s) => [s.address, s.title, s.agent, s.shell])]);
+  assert.deepEqual(listed, [
+    ["Release", [["t3", "API work", null, true]]],
+    ["w", [["t1", "w", "claude", false], ["t2", "API work", null, true], ["t6", "API work", "claude", false]]],
+  ]);
+  assert.ok(isLeftShell(live("t2", { foreground: { name: "sh" }, labels: left })));
+  assert.ok(!isLeftShell(live("t4", { foreground: { name: "zsh" } })));
+  assert.ok(!isLeftShell(null));
 });
 
 import { lockedElsewhere, sessionOfLog } from "../src/lib/sessions.js";

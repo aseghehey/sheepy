@@ -41,7 +41,9 @@ herdr-core or a machine to reach.
 The Rust tests never reach your home folder, your shell or herdr-core: each
 test makes a fake home and a stand-in for herdr-core as it needs them
 (`src-tauri/src/hc/fake.rs` says how). That holds for the library's own
-unit tests only, so add Rust tests there, not in `src-tauri/tests/`.
+unit tests only, so add Rust tests there, not in `src-tauri/tests/`. The few
+that check how Sheepy reads Linux's `/proc` itself run on Linux only; the rest
+run on a Mac too.
 
 CI (`.github/workflows/ci.yml`) runs all of it on every pull request and
 push to `main`; a failure blocks the merge.

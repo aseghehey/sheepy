@@ -250,14 +250,21 @@ mod tests {
     fn a_clock_times_each_step_from_the_last() {
         let mut c = Clock::new();
         std::thread::sleep(std::time::Duration::from_millis(20));
+        let before_look = Instant::now();
         c.step("look");
         c.add("agent", 1234);
         c.step("start");
+        // At most the time since just before "look", however slow the
+        // machine; from the start it would be 20 ms more.
+        let since_look = before_look.elapsed().as_millis() as u64;
         let s = c.steps();
         assert_eq!(s.len(), 3);
         assert!(s[0].1 >= 20);
         assert_eq!(s[1], ("agent".into(), 1234));
-        assert!(s[2].1 < 20, "from the step before, not from the start");
+        assert!(
+            s[2].1 <= since_look,
+            "from the step before, not from the start"
+        );
         assert!(c.ms() >= 20);
     }
 

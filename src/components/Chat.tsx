@@ -7,7 +7,7 @@ import { Outline } from "./Outline";
 import { outlineOf, readingOf, jumpKind } from "../lib/outline.js";
 import { core, machineOf, type Terminal, type SubAgent } from "../lib/core";
 import { Transcript } from "../lib/parse.js";
-import { statusOf, activityOf, subagentRow, agentOf, lockedElsewhere, sessionOfLog } from "../lib/sessions.js";
+import { statusOf, activityOf, subagentRow, agentOf, lockedElsewhere, sessionOfLog, isLeftShell } from "../lib/sessions.js";
 import { Markdown, copyToClipboard, FilePlace } from "./Markdown";
 import { Composer } from "./Composer";
 import { QuestionCard } from "./QuestionCard";
@@ -610,7 +610,7 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
   const unlock = async (endOther: boolean) => {
     setUnlocking(endOther ? "Ending the other copy…" : "Retrying…");
     try {
-      if (endOther && otherCopy) await core.endOutside(machine, otherCopy.pid, otherCopy.agent);
+      if (endOther && otherCopy) await core.endOutside(machine, otherCopy.pid, otherCopy.agent, otherCopy.session);
       await core.keys(target.address, ["r"]);
       setTimeout(() => core.screen(target.address, 0).then((scr) => setLocked(lockedElsewhere(scr))).catch(() => {}), 1500);
     } catch (e) { setRenameError(plainError(e)); } finally { setUnlocking(null); }
@@ -689,7 +689,9 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
   const [termView, setTermViewState] = useState(false);
   useEffect(() => setTermViewState(localStorage.getItem(termKey) === "1"), [termKey]);
   const setTermView = (on: boolean) => { setTermViewState(on); if (on) localStorage.setItem(termKey, "1"); else localStorage.removeItem(termKey); };
-  const showTerminal = canTerminal && termView;
+  // A shell Sheepy left has no conversation of its own: only its screen.
+  const leftShell = canTerminal && isLeftShell(terminal);
+  const showTerminal = canTerminal && (termView || leftShell);
   // The message box floats over the conversation's bottom: its height (as
   // --dock-h on the chat) is the room left under the last message.
   const chatEl = useRef<HTMLDivElement>(null);
@@ -829,7 +831,7 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
             <TerminalIcon size={13} /><span className="label">{moving ?? "Open in terminal"}</span>
           </button>
         )}
-        {canTerminal && (
+        {canTerminal && !leftShell && (
           <div className="view-switch" role="group" aria-label="Show">
             <button className={termView ? "" : "on"} aria-pressed={!termView} onClick={() => setTermView(false)} title="The conversation, read from its log">Chat</button>
             <button className={termView ? "on" : ""} aria-pressed={termView} onClick={() => setTermView(true)} title="The agent's own screen, live: type into it here">Terminal</button>
@@ -1017,7 +1019,7 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
               run: async () => {
                 setContinuing(true);
                 setTakeError(null);
-                try { await core.endOutside(machine, ext.pid, ext.agent); core.refreshNow().catch(() => {}); }
+                try { await core.endOutside(machine, ext.pid, ext.agent, ext.session); core.refreshNow().catch(() => {}); }
                 catch (e) { setTakeError(String(e)); } finally { setContinuing(false); }
               },
             })}>{continuing ? "Ending…" : "End this copy"}</button>
