@@ -4,9 +4,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn, execFileSync } from "node:child_process";
-import { mkdtempSync, writeFileSync, readFileSync, chmodSync, existsSync, mkdirSync, appendFileSync, readlinkSync, realpathSync, statSync, utimesSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { writeFileSync, readFileSync, chmodSync, existsSync, mkdirSync, appendFileSync, readlinkSync, realpathSync, statSync, utimesSync } from "node:fs";
 import { join, dirname } from "node:path";
+import { scratch } from "./scratch.js";
 
 const HELPER = new URL("../src-tauri/src/sheepy_agent.py", import.meta.url).pathname;
 
@@ -33,7 +33,7 @@ for line in sys.stdin:
 `;
 
 async function run(extra, env = undefined, inbox = [], cwd = undefined) {
-  const dir = mkdtempSync(join(tmpdir(), "sheepy-helper-"));
+  const dir = scratch("sheepy-helper-");
   const program = join(dir, "claude");
   writeFileSync(program, FAKE);
   chmodSync(program, 0o755);
@@ -99,7 +99,7 @@ test("a plain resume isn't a fork", async () => {
 });
 
 test("a fork shows the conversation as it was when forked, not the original going on", async () => {
-  const home = mkdtempSync(join(tmpdir(), "sheepy-home-"));
+  const home = scratch("sheepy-home-");
   const id = "0412402d-2239-43de-b2a4-2e360538da88";
   const project = join(home, ".claude", "projects", "-srv-api");
   mkdirSync(join(project, id, "subagents"), { recursive: true });
@@ -115,7 +115,7 @@ test("a fork shows the conversation as it was when forked, not the original goin
 });
 
 test("a plain resume shows the conversation's own log", async () => {
-  const home = mkdtempSync(join(tmpdir(), "sheepy-home-"));
+  const home = scratch("sheepy-home-");
   const id = "0412402d-2239-43de-b2a4-2e360538da88";
   const project = join(home, ".claude", "projects", "-srv-api");
   mkdirSync(project, { recursive: true });
@@ -125,7 +125,7 @@ test("a plain resume shows the conversation's own log", async () => {
 });
 
 test("a fork from a point: Claude Code resumes through that reply, and the fork shows the conversation up to it", async () => {
-  const home = mkdtempSync(join(tmpdir(), "sheepy-home-"));
+  const home = scratch("sheepy-home-");
   const id = "0412402d-2239-43de-b2a4-2e360538da88";
   const project = join(home, ".claude", "projects", "-srv-api");
   mkdirSync(project, { recursive: true });
@@ -149,7 +149,7 @@ test("a fork from a point: Claude Code resumes through that reply, and the fork 
 });
 
 test("a fork from a point that isn't in the log shows all of it; a point without a fork is no fork", async () => {
-  const home = mkdtempSync(join(tmpdir(), "sheepy-home-"));
+  const home = scratch("sheepy-home-");
   const id = "0412402d-2239-43de-b2a4-2e360538da88";
   const project = join(home, ".claude", "projects", "-srv-api");
   mkdirSync(project, { recursive: true });
@@ -192,7 +192,7 @@ echo "and one after"
 
 // A home and temporary folder for a shell test, by its real path: the helper
 // keeps folders by theirs, and on a Mac the temporary folder is under a symlink.
-const shellDir = () => realpathSync(mkdtempSync(join(tmpdir(), "sheepy-shell-")));
+const shellDir = () => realpathSync(scratch("sheepy-shell-"));
 
 // The environment for a start that reads the shell: `dir` is the home folder
 // and the private temporary folder (mkdtemp's are the person's only).

@@ -9,9 +9,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, chmodSync, existsSync, openSync, closeSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { writeFileSync, readFileSync, chmodSync, existsSync, openSync, closeSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
+import { scratch } from "./scratch.js";
 
 const HELPER = new URL("../src-tauri/src/sheepy_agent.py", import.meta.url).pathname;
 
@@ -298,7 +298,7 @@ const init = sys("init", { session_id: SESSION, model: "claude-test", permission
  * program }.
  */
 async function run(agent, scripts, commands, { gap = 300, settle = 600, gates = {}, hold = null } = {}) {
-  const dir = mkdtempSync(join(tmpdir(), `sheepy-signals-${agent}-`));
+  const dir = scratch(`sheepy-signals-${agent}-`);
   const program = join(dir, agent);
   writeFileSync(program, agent === "claude" ? CLAUDE : CODEX);
   writeFileSync(program + ".script", JSON.stringify(scripts));
@@ -375,7 +375,7 @@ test("Claude Code is asked for its session state, as its Agent SDK asks", async 
 
 // An agent that says nothing: the helper's state as it starts, before any change.
 async function starting(agent) {
-  const dir = mkdtempSync(join(tmpdir(), `sheepy-signals-${agent}-`));
+  const dir = scratch(`sheepy-signals-${agent}-`);
   const program = join(dir, agent);
   writeFileSync(program, "#!/usr/bin/env python3\nimport sys\nfor _ in sys.stdin:\n    pass\n");
   chmodSync(program, 0o755);

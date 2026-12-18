@@ -4,9 +4,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdtempSync, writeFileSync, readFileSync, chmodSync, existsSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { writeFileSync, readFileSync, chmodSync, existsSync } from "node:fs";
 import { join } from "node:path";
+import { scratch } from "./scratch.js";
 
 const HELPER = new URL("../src-tauri/src/sheepy_agent.py", import.meta.url).pathname;
 
@@ -30,7 +30,7 @@ for line in sys.stdin:
 `;
 
 async function run(extra) {
-  const dir = mkdtempSync(join(tmpdir(), "sheepy-codex-"));
+  const dir = scratch("sheepy-codex-");
   const program = join(dir, "codex");
   writeFileSync(program, FAKE);
   chmodSync(program, 0o755);
