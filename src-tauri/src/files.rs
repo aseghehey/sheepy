@@ -362,7 +362,8 @@ pub async fn find_written(
 ///   (the nearest folder up with a .git in it), each from itself, so its
 ///   depth limit counts from it as FIND_WRITTEN's does. A folder inside
 ///   another is left out of the outer one's look, so each file is gone
-///   through once. FIND_WRITTEN's skips apply, and each path keeps its
+///   through once. A folder whose real path has a control character (a
+///   newline would split the list of folders) isn't gone through. FIND_WRITTEN's skips apply, and each path keeps its
 ///   first 20 files, as FIND_WRITTEN keeps for one.
 /// - The whole disk, the home folder and the folders above it (compared as
 ///   resolved, links followed) are too much to go through. A folder of the
@@ -392,13 +393,16 @@ done
 [ -n "$wanted" ] && [ -n "$places" ] || exit 0
 home=$([ -n "$HOME" ] && cd "$HOME" 2>/dev/null && pwd -P)
 too_much() { [ "$1" = / ] || case $home/ in "$1"/*) true ;; *) false ;; esac; }
-IFS='
+nl='
 '
+IFS=$nl
 dirs=''
 all=1
 for r in $places; do
   r=$(x "$r")
-  r=$(cd "$r" 2>/dev/null && pwd -P) || continue
+  r=$(cd "$r" 2>/dev/null && pwd -P && echo .) || continue
+  r=${r%"$nl."}
+  case $r in *[[:cntrl:]]*) all=''; continue ;; esac
   if too_much "$r"; then all=''; continue; fi
   top=$r
   while [ -n "$top" ] && [ ! -e "$top/.git" ]; do top=${top%/*}; done
@@ -419,13 +423,15 @@ done
 set --
 for w in $wanted; do set -- "$@" -o -path "*/$w"; done
 shift
+esc=$(printf '%s' "$roots" | sed 's/[][*?\\]/\\&/g')
 for d in $roots; do
   inner=''
+  rest=${esc#"$nl"}
   for i in $roots; do
-    case $i in "$d"/*) inner="$inner
--o
--path
-$(printf '%s\n' "$i" | sed 's/[][*?\\]/\\&/g')" ;; esac
+    e=${rest%%"$nl"*}
+    rest=${rest#"$e"}
+    rest=${rest#"$nl"}
+    case $i in "$d"/*) inner="$inner$nl-o$nl-path$nl$e" ;; esac
   done
   find "$d" -maxdepth 12 \( -name .git -o -name node_modules -o -name target -o -name .venv $inner \) -prune -o -type f \( "$@" \) -print 2>/dev/null
 done | WANTED=$wanted awk -v most=20 -v all="$all" '
@@ -456,9 +462,10 @@ const LOCATE_SECS: u64 = 10;
 /// (none: it isn't there). A full path is looked at as it is. A relative
 /// one is looked for in `places` (where the agent worked), as find_written
 /// does. A path that wasn't checked is left out: past MOST_PATHS, one that
-/// can't be looked for, one the automounter serves (`mounted`), a relative
-/// one with no places, or a relative one not found when a place was too
-/// much to go through (WHERE) or is one the automounter serves.
+/// can't be looked for, one the automounter serves (`mounted`) or with a
+/// `..` part (`climbs`), a relative one with no places, or a relative one
+/// not found when a place was too much to go through (WHERE), is one the
+/// automounter serves or climbs.
 pub async fn locate(
     on: Option<&str>,
     places: &[String],
@@ -469,7 +476,7 @@ pub async fn locate(
         .map(String::as_str)
         .filter(|p| place_ok(p))
         .take(MOST_PLACES)
-        .partition(|p| mounted(p));
+        .partition(|p| mounted(p) || climbs(p));
     // Each path as the script gets it, with the paths asked for ("./x" and
     // "x" are both "x").
     let mut asked_for = std::collections::HashMap::<&str, Vec<&str>>::new();
@@ -540,12 +547,19 @@ fn mounted(path: &str) -> bool {
             .is_some_and(|top| MOUNTED.iter().any(|m| top.eq_ignore_ascii_case(m)))
 }
 
+/// Whether `path` has a `..` part: it may climb anywhere, the folders the
+/// automounter serves too (`~/../../net/host`), so it's not looked at.
+fn climbs(path: &str) -> bool {
+    path.split('/').any(|part| part == "..")
+}
+
 /// `path` as WHERE looks for it, if it can: a full path as it is (not one
-/// the automounter serves: the text names it, no one clicked); a relative
-/// one (when there are places to look in) as find_written takes it.
+/// the automounter serves, or one that climbs: the text names it, no one
+/// clicked); a relative one (when there are places to look in) as
+/// find_written takes it.
 fn as_looked_for(path: &str, has_places: bool) -> Option<&str> {
     if path.starts_with('/') || path.starts_with('~') {
-        return (place_ok(path) && !mounted(path)).then_some(path);
+        return (place_ok(path) && !mounted(path) && !climbs(path)).then_some(path);
     }
     let written = path.strip_prefix("./").unwrap_or(path);
     (has_places && written_ok(written)).then_some(written)
@@ -1277,8 +1291,46 @@ mod tests {
             "/NET/attacker.example/x.md",
             "//net/x.md",
             "/./network/x.md",
+            "~/../../../net/attacker.example/x.md",
+            "~/../../NET/x.md",
+            "/srv/../net/x.md",
         ]);
         assert!(locate(None, &[], &spelled).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_folder_whose_real_path_has_a_control_character_isnt_gone_through() {
+        let dir = crate::hc::fake::Home::new();
+        let s = |p: &std::path::Path| p.to_string_lossy().into_owned();
+        let plan = put(&dir, "shop/docs/plan.md");
+        // Links in a cloned repository to folders named to split the list
+        // of folders: find would take "-L" as an option, and the others as
+        // folders to go through.
+        let mut places = vec![];
+        for (i, name) in ["x\n-L", "y\n/net/attacker.example", "z\tq", "w\n"]
+            .iter()
+            .enumerate()
+        {
+            let target = dir.join("clone").join(name);
+            put(&target, "docs/gone.md");
+            let link = dir.join("clone").join(format!("link{i}"));
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            places.push(s(&link));
+        }
+        places.push(s(&dir.join("shop")));
+        let found = locate(
+            None,
+            &places,
+            &strings(&["docs/plan.md", "docs/gone.md", "docs/none.md"]),
+        )
+        .await
+        .unwrap();
+        // What the other folder has is found; what isn't found might be in
+        // a folder left out, so it's left unchecked.
+        assert_eq!(found["docs/plan.md"].len(), 1, "{found:?}");
+        assert_eq!(real(&found["docs/plan.md"][0]), real(&plan));
+        assert!(!found.contains_key("docs/gone.md"), "{found:?}");
+        assert!(!found.contains_key("docs/none.md"), "{found:?}");
     }
 
     #[tokio::test]
@@ -1292,6 +1344,8 @@ mod tests {
             "/net/attacker.example/proj",
             "/NET/attacker.example",
             "/Network/Servers/x",
+            "~/../../../net/attacker.example",
+            "~/../../NET",
         ];
         let mut places = strings(&mounted);
         places.push(s(&dir.join("shop")));
@@ -1304,6 +1358,13 @@ mod tests {
         // With only those: no relative path is checked.
         let found = locate(None, &strings(&mounted), &wanted).await.unwrap();
         assert_eq!(found.keys().collect::<Vec<_>>(), [&plan]);
+        // Each way alone, with a folder that's looked through.
+        for way in mounted {
+            let found = locate(None, &[way.to_string(), s(&dir.join("shop"))], &wanted)
+                .await
+                .unwrap();
+            assert!(!found.contains_key("docs/gone.md"), "{way}: {found:?}");
+        }
     }
 
     #[tokio::test]
