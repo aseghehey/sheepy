@@ -1,7 +1,7 @@
 // Notifications' rules (src/lib/notify.js): signals, not noise.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { decide, prime, parseSettings, asksOf, waitingCount, doneState, fold, releaseNote, muteKey, DEFAULTS, MIN_WORK, COMMAND_HOLD, FOLD } from "../src/lib/notify.js";
+import { decide, prime, parseSettings, asksOf, waitingCount, doneState, fold, releaseNote, muteKey, offerOf, DEFAULTS, MIN_WORK, COMMAND_HOLD, FOLD } from "../src/lib/notify.js";
 
 const T0 = 1_000_000;
 // A session the helper runs, as withHelperStates gives it.
@@ -203,4 +203,20 @@ test("a session that comes after Sheepy started is news; one whose state isn't r
   // Its state read: then taken as it is (at startup), so an old question isn't replayed.
   const read = prime(waiting, [s("u", { state: "waiting", asks: q })]);
   assert.deepEqual(decide(read, [s("u", { state: "waiting", asks: q })], ctx()).out, []);
+});
+
+test("asking to turn on Mac notifications: only when something goes to the Mac, and not after 'not now'", () => {
+  const on = parseSettings(null);
+  assert.equal(offerOf({ status: "unasked", settings: on, declined: false }), "ask");
+  assert.equal(offerOf({ status: "off", settings: on, declined: false }), "settings");
+  // Allowed, not known yet, or sent by the plugin (tauri dev): nothing to ask.
+  for (const status of ["allowed", "unknown", "unsupported", null, undefined]) assert.equal(offerOf({ status, settings: on, declined: false }), null);
+  assert.equal(offerOf({ status: "off", settings: on, declined: true }), null);
+  // Everything in Sheepy only, or off: the Mac isn't wanted.
+  const none = parseSettings(JSON.stringify({ needs: { how: "app" }, done: { how: "off" }, stopped: { how: "app" }, release: { how: "app" } }));
+  assert.equal(offerOf({ status: "off", settings: none, declined: false }), null);
+  // One kind to the Mac is enough.
+  const one = parseSettings(JSON.stringify({ needs: { how: "app" }, done: { how: "off" }, stopped: { how: "both" }, release: { how: "app" } }));
+  assert.equal(offerOf({ status: "off", settings: one, declined: false }), "settings");
+  assert.equal(offerOf({ status: "off", settings: undefined, declined: false }), null);
 });

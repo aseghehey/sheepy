@@ -199,3 +199,17 @@ export function releaseNote(version, { focused, settings, told }) {
   if (!version || version === told || focused || settings.release.how !== "both") return null;
   return { kind: "release", to: "mac", address: null, title: `Sheepy ${String(version).replace(/^v/, "")} is ready`, body: "Open Sheepy to update.", sound: settings.release.sound, id: `release:${version}` };
 }
+
+/**
+ * Whether to ask the person to turn on Mac notifications, and how: "ask"
+ * (macOS's own prompt), "settings" (they're off: System Settings), or null
+ * (allowed, not known, nothing set to go to the Mac, or they said not now).
+ */
+export function offerOf({ status, settings, declined }) {
+  if (declined) return null;
+  const mac = Object.values(settings ?? {}).some((s) => s?.how === "both");
+  if (!mac) return null;
+  if (status === "unasked") return "ask";
+  if (status === "off") return "settings";
+  return null;
+}

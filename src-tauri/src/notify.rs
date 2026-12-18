@@ -70,6 +70,22 @@ pub fn clip(s: &str, n: usize) -> String {
     out
 }
 
+/// What macOS allows Sheepy, in the window's words: "allowed", "off" (the
+/// person turned them off, or said no), "unasked", or "unknown".
+pub fn status_name(code: isize) -> &'static str {
+    match code {
+        0 => "unasked",
+        1 => "off",
+        2..=4 => "allowed",
+        _ => "unknown",
+    }
+}
+
+/// System Settings, at this app's notifications.
+pub fn settings_url(bundle: &str) -> String {
+    format!("x-apple.systempreferences:com.apple.Notifications-Settings.extension?id={bundle}")
+}
+
 /// Whether a path is an app bundle's (what the notification center needs).
 pub fn is_app_bundle(path: &str) -> bool {
     path.trim_end_matches('/').ends_with(".app")
@@ -90,6 +106,8 @@ mod mac {
     };
     use std::ptr::NonNull;
     use std::sync::OnceLock;
+    use std::sync::mpsc;
+    use std::time::Duration;
     use tauri::{AppHandle, Emitter, Manager};
 
     static APP: OnceLock<AppHandle> = OnceLock::new();
@@ -206,6 +224,46 @@ mod mac {
             );
     }
 
+    /// What macOS allows Sheepy now (it answers on another thread).
+    pub fn status() -> String {
+        let (tx, rx) = mpsc::channel();
+        let block = RcBlock::new(
+            move |settings: NonNull<objc2_user_notifications::UNNotificationSettings>| {
+                let _ = tx.send(unsafe { settings.as_ref() }.authorizationStatus().0);
+            },
+        );
+        UNUserNotificationCenter::currentNotificationCenter()
+            .getNotificationSettingsWithCompletionHandler(&block);
+        rx.recv_timeout(Duration::from_secs(3))
+            .map(status_name)
+            .unwrap_or("unknown")
+            .to_string()
+    }
+
+    /// Asks the person (macOS's own prompt, the first time), then says where that left it.
+    pub fn request() -> String {
+        let (tx, rx) = mpsc::channel();
+        let block = RcBlock::new(move |_granted: Bool, _error: *mut NSError| {
+            let _ = tx.send(());
+        });
+        UNUserNotificationCenter::currentNotificationCenter()
+            .requestAuthorizationWithOptions_completionHandler(
+                UNAuthorizationOptions::Alert
+                    | UNAuthorizationOptions::Sound
+                    | UNAuthorizationOptions::Badge,
+                &block,
+            );
+        // The prompt waits on the person: as long as they take, within reason.
+        let _ = rx.recv_timeout(Duration::from_secs(120));
+        status()
+    }
+
+    pub fn bundle_id() -> Option<String> {
+        NSBundle::mainBundle()
+            .bundleIdentifier()
+            .map(|b| b.to_string())
+    }
+
     pub fn withdraw(sent: &[Sent], session: Option<&str>) {
         let center = UNUserNotificationCenter::currentNotificationCenter();
         if !sent.is_empty() {
@@ -263,6 +321,47 @@ pub fn notify_send(note: Note) -> bool {
     }
     let _ = note;
     false
+}
+
+/// What macOS allows Sheepy: "allowed", "off", "unasked", "unknown", or
+/// "unsupported" when Sheepy can't send its own (the plugin's, then).
+#[tauri::command]
+pub async fn notify_status() -> String {
+    #[cfg(target_os = "macos")]
+    if mac::native() {
+        return tauri::async_runtime::spawn_blocking(mac::status)
+            .await
+            .unwrap_or_else(|_| "unknown".into());
+    }
+    "unsupported".into()
+}
+
+/// Asks to send notifications (macOS prompts the first time), and says where that left it.
+#[tauri::command]
+pub async fn notify_request() -> String {
+    #[cfg(target_os = "macos")]
+    if mac::native() {
+        return tauri::async_runtime::spawn_blocking(mac::request)
+            .await
+            .unwrap_or_else(|_| "unknown".into());
+    }
+    "unsupported".into()
+}
+
+/// Opens System Settings at Sheepy's notifications, to turn them on.
+#[tauri::command]
+pub fn notify_open_settings() -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        let url = settings_url(&mac::bundle_id().unwrap_or_default());
+        std::process::Command::new("/usr/bin/open")
+            .arg(url)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+    #[cfg(not(target_os = "macos"))]
+    Err("only on macOS".into())
 }
 
 /// Takes back notifications that are stale: questions answered, and
@@ -325,6 +424,26 @@ mod tests {
     }
 
     #[test]
+    fn what_macos_allows_in_words() {
+        assert_eq!(status_name(0), "unasked");
+        assert_eq!(status_name(1), "off");
+        // Authorized, provisional (quietly), ephemeral: all may send.
+        assert_eq!(status_name(2), "allowed");
+        assert_eq!(status_name(3), "allowed");
+        assert_eq!(status_name(4), "allowed");
+        assert_eq!(status_name(5), "unknown");
+        assert_eq!(status_name(-1), "unknown");
+    }
+
+    #[test]
+    fn settings_open_at_this_app() {
+        assert_eq!(
+            settings_url("dev.sheepy.chat"),
+            "x-apple.systempreferences:com.apple.Notifications-Settings.extension?id=dev.sheepy.chat"
+        );
+    }
+
+    #[test]
     fn only_an_app_bundle_has_a_notification_center() {
         assert!(is_app_bundle("/Applications/Sheepy.app"));
         assert!(is_app_bundle(
@@ -365,5 +484,10 @@ mod tests {
             address: None
         }));
         notify_withdraw(vec![], Some("t3n".into()));
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        assert_eq!(rt.block_on(notify_status()), "unsupported");
+        assert_eq!(rt.block_on(notify_request()), "unsupported");
     }
 }

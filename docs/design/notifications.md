@@ -45,7 +45,7 @@ Codex's own terminal app makes the same call: it notifies on a finished turn onl
 
 Each signal goes to one place, picked by where the person is:
 - **Sheepy in the background**: a macOS notification, sent through macOS's own notification center (UNUserNotificationCenter, `src-tauri/src/notify.rs`), as are the machine-health alerts. Clicking it opens the session. The notification plugin's older API never registers the app with Notification Center, so its banners don't show; it is kept only for `tauri dev`, which doesn't run from an app bundle.
-- **Sheepy in front, another session**: a small in-app notice at the edge of the window, which also opens the session. No macOS banner, so it never shows twice.
+- **Sheepy in front, another session**: a small in-app notice at the edge of the window, which also opens the session. It goes by itself after 8 s (held while the pointer is on it), so notices never pile up. No macOS banner, so it never shows twice.
 - **Sheepy in front, this session**: nothing; the person is looking at it.
 
 Also:
@@ -53,6 +53,7 @@ Also:
 - **Withdrawn when stale**: opening the session, answering, or the agent resuming removes its notification. Questions answered and sessions opened are taken back from Notification Center.
 - **Once more on leaving**: if a Needs you was shown in-app and is still unanswered when the person switches away from Sheepy, it's sent once as a macOS notification.
 - **Sound**: the macOS notification sound, for Needs you only by default.
+- **Permission**: macOS refuses an app that is off in System Settings without asking, and an ad-hoc signed app can lose its permission when an update changes its signature. So Sheepy looks at what macOS allows when it starts and whenever it comes to the front. If something is set to go to the Mac and it isn't allowed, a card says so: "Turn on" brings macOS's prompt, or "Open Settings" goes to Sheepy's notifications in System Settings. "Not now" hides it for good; the Notifications panel still says so. The app bundle is signed ad hoc as a whole (`bundle.macOS.signingIdentity: "-"`): with only the linker's signature on the binary, macOS refuses its notifications.
 - **Dock**: the badge counts the sessions that need you (unread replies don't count; the sidebar shows those). The icon bounces once for Needs you while Sheepy is in the background.
 
 ## Settings

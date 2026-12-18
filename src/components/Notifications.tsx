@@ -4,7 +4,7 @@ import { getCurrentWindow, UserAttentionType } from "@tauri-apps/api/window";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { info as logInfo, warn as logWarn } from "@tauri-apps/plugin-log";
-import { decide, prime, parseSettings, waitingCount, muteKey, releaseNote, asksOf, STARTUP, WAITS, DEFAULTS } from "../lib/notify.js";
+import { decide, prime, parseSettings, waitingCount, muteKey, releaseNote, asksOf, offerOf, STARTUP, WAITS, DEFAULTS } from "../lib/notify.js";
 import { sessionTitle } from "../lib/sessions.js";
 import { useReturnFocus } from "./focus";
 import { BellIcon, BellOffIcon, CloseIcon } from "./icons";
@@ -59,6 +59,24 @@ export function useNotify({ terms, open, unread, onOpen, release }: {
     return () => { window.removeEventListener("focus", again); window.removeEventListener("blur", again); };
   }, []);
 
+  // What macOS allows Sheepy ("unsupported" when the plugin sends): looked at
+  // when Sheepy starts and comes to the front, so turning them on in System
+  // Settings shows here without a restart.
+  const [permission, setPermission] = useState<string | null>(null);
+  const [declined, setDeclined] = useState(() => localStorage.getItem("notify.offer") === "declined");
+  const look = () => { invoke<string>("notify_status").then((s) => setPermission(s ?? null)).catch(() => {}); };
+  useEffect(() => {
+    look();
+    window.addEventListener("focus", look);
+    return () => window.removeEventListener("focus", look);
+  }, []);
+  const offer = offerOf({ status: permission, settings, declined });
+  const turnOn = () => {
+    if (permission === "unasked") invoke<string>("notify_request").then((s) => setPermission(s ?? null)).catch(() => {});
+    else invoke("notify_open_settings").catch(() => {});
+  };
+  const notNow = () => { localStorage.setItem("notify.offer", "declined"); setDeclined(true); };
+
   // What went to the Mac, so it can be taken back once stale: a question
   // answered, or a session the person has opened.
   const sent = useRef<{ address: string; id: string; kind: string }[]>([]);
@@ -74,7 +92,7 @@ export function useNotify({ terms, open, unread, onOpen, release }: {
       told(n);
       if (n.to === "mac") {
         if (n.address) sent.current.push({ address: n.address, id: n.id, kind: n.kind });
-        toMac(n).catch((e) => logWarn(`notify: ${n.kind} for ${n.address ?? "several"} failed: ${e}`).catch(() => {}));
+        toMac(n).then(() => setTimeout(look, 1000)).catch((e) => logWarn(`notify: ${n.kind} for ${n.address ?? "several"} failed: ${e}`).catch(() => {}));
         if (n.kind === "needs") getCurrentWindow().requestUserAttention(UserAttentionType.Informational).catch(() => {});
       } else {
         setNotices((x) => [...x.filter((y) => !(y.address === n.address && y.kind === n.kind)), n].slice(-3));
@@ -138,21 +156,47 @@ export function useNotify({ terms, open, unread, onOpen, release }: {
     if (!k) return;
     setMuted(muted.includes(k) ? muted.filter((x) => x !== k) : [...muted, k]);
   };
-  return { notices, dismiss: (id: string) => setNotices((x) => x.filter((n) => n.id !== id)), settings, setSettings, muted, setMuted, toggleMute };
+  return { offer, permission, turnOn, notNow, notices, dismiss: (id: string) => setNotices((x) => x.filter((n) => n.id !== id)), settings, setSettings, muted, setMuted, toggleMute };
 }
 
-/** The notices in the window: a session that needs you, is done, or stopped, with a way to it. */
-export function NotifyNotices({ notices, onOpen, onDismiss }: { notices: Note[]; onOpen: (address: string) => void; onDismiss: (id: string) => void }) {
+/** Asks the person to turn on Mac notifications: macOS's prompt, or System Settings when they're off. Stays until done or "Not now". */
+export function NotifyOffer({ offer, onTurnOn, onNotNow }: { offer: string | null; onTurnOn: () => void; onNotNow: () => void }) {
+  if (!offer) return null;
   return (
-    <>
-      {notices.map((n) => (
-        <div key={n.id} className={`banner notify ${n.kind}`} role="status">
-          <span className="notify-text"><strong>{n.title}</strong>{n.body && <span className="notify-body">{n.body}</span>}</span>
-          {n.address && <button onClick={() => { onOpen(n.address!); onDismiss(n.id); }}>Open</button>}
-          <button className="link" aria-label={`Dismiss: ${n.title}`} onClick={() => onDismiss(n.id)}>Dismiss</button>
-        </div>
-      ))}
-    </>
+    <div className="banner notify offer" role="status">
+      <span className="notify-text">
+        <strong>Turn on notifications</strong>
+        <span className="notify-body">{offer === "settings" ? "They're off for Sheepy in System Settings, so nothing reaches your Mac." : "Get a Mac notification when an agent needs you."}</span>
+      </span>
+      <button onClick={onTurnOn}>{offer === "settings" ? "Open Settings" : "Turn on"}</button>
+      <button className="link" onClick={onNotNow}>Not now</button>
+    </div>
+  );
+}
+
+/** How long a notice in the window stays: long enough to read, not so long they pile up. */
+export const NOTICE_FOR = 8000;
+
+/** The notices in the window: a session that needs you, is done, or stopped, with a way to it. Each goes by itself after a few seconds, unless the pointer is on it. */
+export function NotifyNotices({ notices, onOpen, onDismiss }: { notices: Note[]; onOpen: (address: string) => void; onDismiss: (id: string) => void }) {
+  return <>{notices.map((n) => <Notice key={n.id} n={n} onOpen={onOpen} onDismiss={onDismiss} />)}</>;
+}
+
+function Notice({ n, onOpen, onDismiss }: { n: Note; onOpen: (address: string) => void; onDismiss: (id: string) => void }) {
+  const [held, setHeld] = useState(false);
+  const gone = useRef(onDismiss);
+  gone.current = onDismiss;
+  useEffect(() => {
+    if (held) return;
+    const t = setTimeout(() => gone.current(n.id), NOTICE_FOR);
+    return () => clearTimeout(t);
+  }, [held, n.id]);
+  return (
+    <div className={`banner notify ${n.kind}`} role="status" onMouseEnter={() => setHeld(true)} onMouseLeave={() => setHeld(false)}>
+      <span className="notify-text"><strong>{n.title}</strong>{n.body && <span className="notify-body">{n.body}</span>}</span>
+      {n.address && <button onClick={() => { onOpen(n.address!); onDismiss(n.id); }}>Open</button>}
+      <button className="link" aria-label={`Dismiss: ${n.title}`} onClick={() => onDismiss(n.id)}>Dismiss</button>
+    </div>
   );
 }
 
@@ -175,8 +219,9 @@ function Seg({ label, value, options, onChange }: { label: string; value: any; o
 }
 
 /** ⌘K → Notifications…: where each signal reaches you, its sound, and the sessions muted. */
-export function NotificationSettings({ settings, onChange, muted, onUnmute, terms, onClose }: {
+export function NotificationSettings({ settings, onChange, muted, onUnmute, terms, onClose, permission = null, onTurnOn = () => {} }: {
   settings: Settings; onChange: (s: Settings) => void; muted: string[]; onUnmute: (key: string) => void; terms: any[]; onClose: () => void;
+  permission?: string | null; onTurnOn?: () => void;
 }) {
   useReturnFocus(true);
   const set = (kind: string, change: any) => onChange({ ...settings, [kind]: { ...(settings as any)[kind], ...change } });
@@ -186,6 +231,12 @@ export function NotificationSettings({ settings, onChange, muted, onUnmute, term
       onKeyDown={(e) => { if (e.key === "Escape") { e.preventDefault(); onClose(); } }}>
       <div className="palette notify-settings" role="dialog" aria-modal="true" aria-label="Notifications">
         <div className="palette-title">Notifications</div>
+        {(permission === "off" || permission === "unasked") && (
+          <div className="notify-allow" role="status">
+            <span>{permission === "off" ? "Mac notifications are off for Sheepy in System Settings." : "Sheepy hasn't asked to send Mac notifications yet."}</span>
+            <button onClick={onTurnOn}>{permission === "off" ? "Open Settings" : "Turn on"}</button>
+          </div>
+        )}
         <div className="notify-list">
           {ROWS.map((r) => {
             const s = (settings as any)[r.kind];

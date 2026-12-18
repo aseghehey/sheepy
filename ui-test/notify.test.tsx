@@ -6,6 +6,8 @@ import { render, screen, fireEvent, waitFor, within, act } from "@testing-librar
 import App from "../src/App";
 import { handlers, callsOf, emit } from "./tauri";
 import { HELPER_VERSION } from "../src/lib/helper.js";
+import * as React from "react";
+import { NotifyNotices, NOTICE_FOR } from "../src/components/Notifications";
 
 const term = (n: number, title: string) => ({ address: `t${n}`, state: "live", agent: null, title: "", status: null,
   labels: { "sheepy.helper": `6b13387${n}abcd`, "sheepy.agent": "claude", "sheepy.title": title },
@@ -141,5 +143,101 @@ describe("notifications", () => {
     expect(within(again).getByText(/Router work/)).toBeTruthy();
     fireEvent.click(within(again).getByRole("button", { name: "Unmute Router work" }));
     expect(JSON.parse(localStorage.getItem("notify.muted")!)).toEqual([]);
+  }, 15000);
+});
+
+describe("notices in the window", () => {
+  const note = (id: string, title: string) => ({ kind: "done", to: "app", address: "t1", title, body: "", sound: false, id });
+  function Host({ initial }: { initial: any[] }) {
+    const [notes, setNotes] = React.useState(initial);
+    return <NotifyNotices notices={notes} onOpen={() => {}} onDismiss={(id) => setNotes((x) => x.filter((n) => n.id !== id))} />;
+  }
+  afterEach(() => { vi.useRealTimers(); });
+
+  it("go by themselves after a few seconds, each on its own clock", () => {
+    vi.useFakeTimers();
+    render(<Host initial={[note("a", "First is done"), note("b", "Second is done")]} />);
+    act(() => { vi.advanceTimersByTime(NOTICE_FOR - 100); });
+    expect(screen.getByText("First is done")).toBeTruthy();
+    act(() => { vi.advanceTimersByTime(200); });
+    expect(screen.queryByText("First is done")).toBeNull();
+    expect(screen.queryByText("Second is done")).toBeNull();
+  });
+
+  it("stay while the pointer is on one, and go a while after it leaves", () => {
+    vi.useFakeTimers();
+    render(<Host initial={[note("a", "Held is done")]} />);
+    const card = screen.getByText("Held is done").closest(".banner") as HTMLElement;
+    act(() => { vi.advanceTimersByTime(NOTICE_FOR / 2); });
+    fireEvent.mouseEnter(card);
+    act(() => { vi.advanceTimersByTime(NOTICE_FOR * 3); });
+    expect(screen.getByText("Held is done")).toBeTruthy();
+    fireEvent.mouseLeave(card);
+    act(() => { vi.advanceTimersByTime(NOTICE_FOR - 100); });
+    expect(screen.getByText("Held is done")).toBeTruthy(); // a full stay again, not what was left
+    act(() => { vi.advanceTimersByTime(200); });
+    expect(screen.queryByText("Held is done")).toBeNull();
+  });
+});
+
+describe("turning on Mac notifications", () => {
+  it("off in System Settings: a card that opens them, gone once they're on; and in the settings too", async () => {
+    let status = "off";
+    serve([base(1), base(2)]);
+    handlers.notify_status = () => status;
+    render(<App />);
+    const card = (await screen.findByText("Turn on notifications")).closest(".banner") as HTMLElement;
+    expect(card.textContent).toContain("off for Sheepy in System Settings");
+    fireEvent.click(within(card).getByText("Open Settings"));
+    await waitFor(() => expect(callsOf("notify_open_settings")).toHaveLength(1));
+    act(() => { window.dispatchEvent(new CustomEvent("sheepy:notifications")); });
+    const dialog = await screen.findByRole("dialog", { name: "Notifications" });
+    expect(within(dialog).getByText(/Mac notifications are off/)).toBeTruthy();
+    // Turned on there; back in Sheepy, it's looked at again.
+    status = "allowed";
+    act(() => { window.dispatchEvent(new Event("focus")); });
+    await waitFor(() => expect(screen.queryByText("Turn on notifications")).toBeNull());
+    expect(within(dialog).queryByText(/Mac notifications are off/)).toBeNull();
+  }, 15000);
+
+  it("never asked: Turn on brings macOS's prompt; allowed, the card goes", async () => {
+    serve([base(1), base(2)]);
+    handlers.notify_status = () => "unasked";
+    handlers.notify_request = () => "allowed";
+    render(<App />);
+    const card = (await screen.findByText("Turn on notifications")).closest(".banner") as HTMLElement;
+    fireEvent.click(within(card).getByText("Turn on"));
+    await waitFor(() => expect(screen.queryByText("Turn on notifications")).toBeNull());
+    expect(callsOf("notify_request")).toHaveLength(1);
+    expect(callsOf("notify_open_settings")).toHaveLength(0);
+  }, 15000);
+
+  it("Not now: gone, and not asked again", async () => {
+    serve([base(1), base(2)]);
+    handlers.notify_status = () => "off";
+    const first = render(<App />);
+    fireEvent.click(within((await screen.findByText("Turn on notifications")).closest(".banner") as HTMLElement).getByText("Not now"));
+    expect(screen.queryByText("Turn on notifications")).toBeNull();
+    expect(localStorage.getItem("notify.offer")).toBe("declined");
+    first.unmount();
+    render(<App />);
+    await side().findByText("Fix checkout");
+    await new Promise((r) => setTimeout(r, 500));
+    expect(screen.queryByText("Turn on notifications")).toBeNull();
+  }, 15000);
+
+  it("nothing asked when allowed, under tauri dev, or with nothing going to the Mac", async () => {
+    for (const [status, settings] of [["allowed", null], ["unsupported", null], ["off", { needs: { how: "app" }, done: { how: "app" }, stopped: { how: "off" }, release: { how: "app" } }]] as const) {
+      if (settings) localStorage.setItem("notify.settings", JSON.stringify(settings));
+      serve([base(1), base(2)]);
+      handlers.notify_status = () => status;
+      const r = render(<App />);
+      await side().findByText("Fix checkout");
+      await waitFor(() => expect(callsOf("notify_status").length).toBeGreaterThan(0));
+      await new Promise((r) => setTimeout(r, 300));
+      expect(screen.queryByText("Turn on notifications")).toBeNull();
+      r.unmount();
+      localStorage.clear();
+    }
   }, 15000);
 });

@@ -18,7 +18,7 @@ import { Markdown, OpenFile } from "./components/Markdown";
 import { Viewer, useViewer } from "./components/Viewer";
 import { AgentSettings } from "./components/AgentSettings";
 import { Timings } from "./components/Timings";
-import { useNotify, NotifyNotices, NotificationSettings } from "./components/Notifications";
+import { useNotify, NotifyNotices, NotifyOffer, NotificationSettings } from "./components/Notifications";
 import { ShellPanel } from "./components/ShellPanel";
 import { isShellKey } from "./lib/view.js";
 import { EMPTY_HISTORY, navigate, goBack, goForward, forget, moved, historyKey } from "./lib/history.js";
@@ -513,8 +513,9 @@ export default function App() {
       {(setup === "first" || setup === "asked") && (
         <Setup onReady={() => (setup === "first" ? window.location.reload() : setSetup("hidden"))} onClose={setup === "asked" ? () => setSetup("hidden") : undefined} />
       )}
-      {(notices.length > 0 || notify.notices.length > 0) && (
+      {(notices.length > 0 || notify.notices.length > 0 || notify.offer) && (
         <div className="notices" role="status">
+          <NotifyOffer offer={notify.offer} onTurnOn={notify.turnOn} onNotNow={notify.notNow} />
           <NotifyNotices notices={notify.notices} onOpen={openSession} onDismiss={notify.dismiss} />
           {notices.map((n) => (
             <div key={n.id} className={`banner ${n.failed ? "" : "info"}`}>
@@ -538,7 +539,8 @@ export default function App() {
       {settings && <AgentSettings machines={reachable} onClose={() => setSettings(false)} />}
       {timings && <Timings onClose={() => setTimings(false)} />}
       {notifySettings && <NotificationSettings settings={notify.settings} onChange={notify.setSettings} muted={notify.muted}
-        onUnmute={(k) => notify.setMuted(notify.muted.filter((x) => x !== k))} terms={terms} onClose={() => setNotifySettings(false)} />}
+        onUnmute={(k) => notify.setMuted(notify.muted.filter((x) => x !== k))} terms={terms} onClose={() => setNotifySettings(false)}
+        permission={notify.permission} onTurnOn={notify.turnOn} />}
       <Palette open={search !== null} tab={search ?? "search"} onClose={() => setSearch(null)} machines={reachable} known={machines} terminals={facts?.terminals ?? []} onOpen={go} />
       <CommandPalette open={commands} onClose={() => setCommands(false)} hosts={list} view={view} setView={setView}
         onOpen={go} onSearch={(tab) => { setCommands(false); setSearch(tab); }} />
