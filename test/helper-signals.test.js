@@ -9,7 +9,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, chmodSync, existsSync, openSync, closeSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, renameSync, chmodSync, existsSync, openSync, closeSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -388,7 +388,10 @@ async function run(agent, scripts, commands, { gap = 300, settle = 600, gates = 
   let n = 0;
   for (const c of commands) {
     if (c.when) await until(() => states.some(c.when));
-    writeFileSync(join(home, "inbox", `${String(++n).padStart(4, "0")}.json`), JSON.stringify(c));
+    // Whole, then renamed into place, as Sheepy writes one (src-tauri/src/agentd.rs:74-76).
+    const name = String(++n).padStart(4, "0");
+    writeFileSync(join(home, "inbox", `.${name}`), JSON.stringify(c));
+    renameSync(join(home, "inbox", `.${name}`), join(home, "inbox", `${name}.json`));
     await new Promise((r) => setTimeout(r, gap));
   }
   if (hold?.hold) await until(() => existsSync(program + ".held"));
