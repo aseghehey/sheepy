@@ -8,7 +8,7 @@ import { outlineOf, readingOf, jumpKind } from "../lib/outline.js";
 import { core, machineOf, type Terminal, type SubAgent } from "../lib/core";
 import { Transcript } from "../lib/parse.js";
 import { statusOf, activityOf, subagentRow, agentOf, lockedElsewhere, sessionOfLog } from "../lib/sessions.js";
-import { Markdown, copyToClipboard, FilePlace } from "./Markdown";
+import { Markdown, copyToClipboard, FilePlace, filesMayHaveChanged } from "./Markdown";
 import { Composer } from "./Composer";
 import { QuestionCard } from "./QuestionCard";
 import { isSlash, CODEX_IN_CHAT, withMcp } from "../lib/slash.js";
@@ -768,6 +768,9 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
   const placesNow = useRef<string[]>([]);
   placesNow.current = transcript?.places ?? [];
   const place = useMemo(() => ({ machine, folder: placeFolder, address: placeAddress, places: () => placesNow.current }), [machine, placeFolder, placeAddress]);
+  // New lines in the log (the agent may have written a file it named): the
+  // links drawn as missing check again.
+  useEffect(() => { filesMayHaveChanged(); }, [version]);
   const moveToTerminal = async () => {
     const session = helper?.session ?? helped.session;
     if (!helper || !session) return;

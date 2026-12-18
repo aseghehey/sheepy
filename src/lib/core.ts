@@ -65,10 +65,11 @@ export const core = {
   // folders it worked in) on its machine: the full paths of the files found.
   findWritten: (machine: string | null, places: string[], written: string) =>
     invoke<string[]>("find_written", { machine, places, written }),
-  // Where the files the links in an agent's message name are (relative ones
-  // from `base`, else `places`): the files found for each, the rest left out.
-  locateFiles: (machine: string | null, base: string, places: string[], paths: string[]) =>
-    invoke<Record<string, string[]>>("locate_files", { machine, base, places, paths }),
+  // Whether the files the links in an agent's message name are there (full
+  // paths where they are, relative ones in `places`): for each path checked,
+  // the files it is (none: not there); one not checked is left out.
+  locateFiles: (machine: string | null, places: string[], paths: string[]) =>
+    invoke<Record<string, string[]>>("locate_files", { machine, places, paths }),
   // Comments on a file in the viewer (src-tauri/src/comments.rs): lines
   // appended to ~/.sheepy/comments/<name> on the file's machine; its full path.
   commentsAppend: (machine: string | null, name: string, records: Record<string, unknown>[]) =>

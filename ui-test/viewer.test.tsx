@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { render, screen, fireEvent, waitFor, within, act } from "@testing-library/react";
 import App from "../src/App";
 import { handlers, emit, callsOf } from "./tauri";
+import { CLICK_WAIT_MS, MISSING_MS } from "../src/lib/located.js";
 
 const web = vi.hoisted(() => ({ opened: [] as string[] }));
 vi.mock("@tauri-apps/plugin-opener", () => ({ openUrl: async (u: string) => { web.opened.push(u); }, revealItemInDir: async () => {} }));
@@ -217,54 +218,170 @@ describe("the viewer", () => {
     await waitFor(() => expect(callsOf("find_written").length).toBe(2));
   });
 
-  it("a path that isn't on the machine is drawn as text, and nothing is read", async () => {
+  // locate_files as the machine answers it (files::locate) over `files`:
+  // each full path checked; a relative one looked for in `places`; one it
+  // can't look for (with "..", a wildcard) and those past the first 200
+  // left out, as not checked.
+  function disk(files: string[]) {
+    return ({ places, paths }: any) => {
+      const out: Record<string, string[]> = {};
+      for (const p of paths.slice(0, 200)) {
+        if (/^[/~]/.test(p)) out[p] = files.includes(p) ? [p] : [];
+        else if (places.length && !/[*?[\]\\]|(^|\/)\.\.(\/|$)/.test(p)) {
+          const w = p.replace(/^\.\//, "");
+          out[p] = files.filter((f) => places.some((d: string) => f.startsWith(`${d}/`)) && f.endsWith(`/${w}`));
+        }
+      }
+      return out;
+    };
+  }
+  const missing = () => [...document.querySelectorAll(".md .file-missing")].map((a) => a.textContent);
+
+  it("a path the machine checked and didn't find is drawn as missing, nothing is read, and a click looks again", async () => {
     serve();
-    handlers.locate_files = ({ paths }: any) => (paths.includes("/srv/shop/PLAN.md") ? { "/srv/shop/PLAN.md": ["/srv/shop/PLAN.md"] } : {});
+    handlers.locate_files = disk(["/srv/shop/PLAN.md"]);
     await conversation([["assistant", "Wrote /srv/shop/PLAN.md, not `src/ops/gone.py`, nor [the notes](/srv/shop/NOTES.md)."]]);
-    // Looked up together: where each is said to be, then the relative one
-    // that isn't there in the folders the agent worked in (here, only the
-    // session's own).
-    await waitFor(() => expect(document.querySelectorAll(".file-missing").length).toBe(2));
+    // Asked together: where each says (a relative one from the session's
+    // folder), then the relative one that isn't there in the folders the
+    // agent worked in (here, only the session's own).
+    await waitFor(() => expect(missing()).toEqual(["src/ops/gone.py", "the notes"]));
     expect(callsOf("locate_files")).toEqual([
-      { machine: null, base: "/srv/shop", places: [], paths: ["/srv/shop/PLAN.md", "src/ops/gone.py", "/srv/shop/NOTES.md"] },
-      { machine: null, base: "/srv/shop", places: ["/srv/shop"], paths: ["src/ops/gone.py"] },
+      { machine: null, places: [], paths: ["/srv/shop/PLAN.md", "/srv/shop/src/ops/gone.py", "/srv/shop/NOTES.md"] },
+      { machine: null, places: ["/srv/shop"], paths: ["src/ops/gone.py"] },
     ]);
-    await waitFor(() => expect(screen.getByText("src/ops/gone.py").closest("a")).toBeNull());
-    expect(screen.getByText("the notes").closest("a")).toBeNull();
-    expect(screen.getByText("src/ops/gone.py").closest(".file-missing")!.getAttribute("title")).toBe("Sheepy didn't find src/ops/gone.py on this computer");
-    expect(screen.getByText("/srv/shop/PLAN.md").tagName).toBe("A");
-    fireEvent.click(screen.getByText("src/ops/gone.py"));
-    fireEvent.click(screen.getByText("the notes"));
-    await new Promise((r) => setTimeout(r, 60));
+    const gone = screen.getByText("src/ops/gone.py").closest("a")!;
+    expect(gone.getAttribute("title")).toBe("Sheepy didn't find src/ops/gone.py on this computer. Click to look again.");
+    expect(screen.getByText("the notes").closest("a")!.getAttribute("title")).toBe("Sheepy didn't find /srv/shop/NOTES.md on this computer. Click to look again.");
+    expect(screen.getByText("/srv/shop/PLAN.md").className).not.toContain("file-missing");
+    fireEvent.click(gone);
+    // Looked at again, and still not there: nothing opens.
+    await waitFor(() => expect(callsOf("locate_files").length).toBe(4));
+    expect(callsOf("locate_files").slice(2).map((c: any) => c.paths)).toEqual([["/srv/shop/src/ops/gone.py"], ["src/ops/gone.py"]]);
+    await waitFor(() => expect(gone.className).not.toContain("looking"));
     expect(document.querySelector("aside.viewer")).toBeNull();
     expect(reads()).toEqual([]);
     await openLink(screen.getByText("/srv/shop/PLAN.md"));
     expect(await viewer().findByRole("heading", { name: "Shop plan" })).toBeTruthy();
   });
 
+  it("paths with .. or brackets that are there are links, and open the file a click always opened", async () => {
+    serve("t1", { "/srv/README.md": "# Readme", "/srv/shop/app/[id]/page.tsx": "export default 1;" });
+    handlers.locate_files = disk(["/srv/README.md", "/srv/shop/app/[id]/page.tsx"]);
+    await conversation([["assistant", "See `../README.md` and `app/[id]/page.tsx`."]]);
+    await openLink(screen.getByText("../README.md"));
+    expect(await viewer().findByRole("heading", { name: "Readme" })).toBeTruthy();
+    expect(reads().map((r: any) => r.path)).toEqual(["/srv/README.md"]);
+    // Asked about as a click opens them: from the session's folder.
+    expect(callsOf("locate_files")).toEqual([{ machine: null, places: [], paths: ["/srv/README.md", "/srv/shop/app/[id]/page.tsx"] }]);
+    fireEvent.click(screen.getByText("app/[id]/page.tsx"));
+    await waitFor(() => expect(reads().map((r: any) => r.path)).toContain("/srv/shop/app/[id]/page.tsx"));
+    expect(missing()).toEqual([]);
+  });
+
+  it("a path drawn missing is a link again once the agent has written it and the conversation goes on", async () => {
+    serve("t1", { "/srv/shop/docs/plan.md": "# Docs plan" });
+    const there = ["/srv/shop/README.md"];
+    handlers.locate_files = disk(there);
+    vi.useFakeTimers({ toFake: ["Date"] });
+    await conversation([["assistant", "I'll write the plan to `docs/plan.md`."]]);
+    await waitFor(() => expect(missing()).toEqual(["docs/plan.md"]));
+    const asked = callsOf("locate_files").length;
+    there.push("/srv/shop/docs/plan.md");
+    // A new line soon after: the answer is still current, so not asked again.
+    emit("log", { id: "session:t1", from: 100, to: 200, lines: [{ at: 100, line: line("user", "Go on") }] });
+    await waitFor(() => expect(document.querySelectorAll(".conversation .msg-row").length).toBe(2));
+    expect(callsOf("locate_files").length).toBe(asked);
+    // Once it's old enough, the next line has it checked again.
+    vi.setSystemTime(Date.now() + MISSING_MS);
+    emit("log", { id: "session:t1", from: 200, to: 300, lines: [{ at: 200, line: line("assistant", "Done.") }] });
+    await waitFor(() => expect(missing()).toEqual([]));
+    expect(callsOf("locate_files").length).toBe(asked + 1);
+    await openLink(screen.getByText("docs/plan.md"));
+    expect(await viewer().findByRole("heading", { name: "Docs plan" })).toBeTruthy();
+    expect(reads().map((r: any) => r.path)).toEqual(["/srv/shop/docs/plan.md"]);
+  });
+
+  it("a click on a path drawn missing opens it once it's there", async () => {
+    serve("t1", { "/srv/shop/PLAN2.md": "# Plan two" });
+    const there: string[] = [];
+    handlers.locate_files = disk(there);
+    await conversation([["assistant", "Wrote /srv/shop/PLAN2.md for you."]]);
+    await waitFor(() => expect(missing()).toEqual(["/srv/shop/PLAN2.md"]));
+    there.push("/srv/shop/PLAN2.md");
+    await openLink(screen.getByText("/srv/shop/PLAN2.md"));
+    expect(await viewer().findByRole("heading", { name: "Plan two" })).toBeTruthy();
+    expect(missing()).toEqual([]);
+  });
+
+  it("a link clicked before the answer waits a moment, then opens as it always did, and isn't asked about twice", async () => {
+    serve("t1", { "/srv/shop/docs/plan.md": "# Docs plan" });
+    handlers.locate_files = () => new Promise(() => {});
+    await reviewed("See `docs/plan.md`.");
+    await waitFor(() => expect(callsOf("locate_files").length).toBe(1));
+    const link = screen.getByText("docs/plan.md").closest("a")!;
+    fireEvent.click(link);
+    await waitFor(() => expect(link.className).toContain("looking"));
+    expect(link.getAttribute("title")).toBe("Looking for it…");
+    fireEvent.click(link);
+    await waitFor(() => expect(document.querySelector("aside.viewer")).toBeTruthy(), { timeout: 3 * CLICK_WAIT_MS });
+    expect(await viewer().findByRole("heading", { name: "Docs plan" })).toBeTruthy();
+    // As written, from the session's folder, with where the agent worked.
+    expect(reads()[0].path).toBe("/srv/shop/docs/plan.md");
+    expect(callsOf("locate_files").length).toBe(1);
+    await waitFor(() => expect(link.className).not.toContain("looking"));
+  });
+
   it("a link clicked before it's looked up waits for the answer: a missing file isn't opened", async () => {
     serve("devdesk/t1", {});
     let answer: (v: any) => void = () => {};
-    handlers.locate_files = ({ places }: any) => (places.length ? {} : new Promise((r) => { answer = r; }));
+    handlers.locate_files = ({ places, paths }: any) => (places.length ? { [paths[0]]: [] } : new Promise((r) => { answer = r; }));
     await conversation([["assistant", "See `docs/gone.md`."]], "devdesk/t1");
     fireEvent.click(screen.getByText("docs/gone.md"));
     await waitFor(() => expect(callsOf("locate_files").length).toBe(1));
     await waitFor(() => expect(screen.getByText("docs/gone.md").closest("a")!.className).toContain("looking"));
     expect(callsOf("locate_files")[0].machine).toBe("devdesk");
-    answer({});
-    await waitFor(() => expect(screen.getByText("docs/gone.md").closest("a")).toBeNull());
-    expect(screen.getByText("docs/gone.md").closest(".file-missing")!.getAttribute("title")).toBe("Sheepy didn't find docs/gone.md on devdesk");
+    answer({ "/srv/shop/docs/gone.md": [] });
+    await waitFor(() => expect(missing()).toEqual(["docs/gone.md"]));
+    expect(screen.getByText("docs/gone.md").closest("a")!.getAttribute("title")).toBe("Sheepy didn't find docs/gone.md on devdesk. Click to look again.");
     expect(document.querySelector("aside.viewer")).toBeNull();
     expect(reads()).toEqual([]);
+  });
+
+  it("a focused link keeps its focus when it's found missing", async () => {
+    serve();
+    let answer: (v: any) => void = () => {};
+    handlers.locate_files = () => new Promise((r) => { answer = r; });
+    await conversation([["assistant", "Wrote /srv/shop/GONE.md for you."]]);
+    const link = screen.getByText("/srv/shop/GONE.md");
+    link.focus();
+    expect(document.activeElement).toBe(link);
+    await waitFor(() => expect(callsOf("locate_files").length).toBe(1));
+    answer({ "/srv/shop/GONE.md": [] });
+    await waitFor(() => expect(missing()).toEqual(["/srv/shop/GONE.md"]));
+    expect(document.activeElement).toBe(link);
+    expect(link.tagName).toBe("A");
+  });
+
+  it("past the paths the machine checks at once, the rest are asked about next, not drawn missing", async () => {
+    serve();
+    const paths = Array.from({ length: 250 }, (_, i) => `/srv/shop/f${i}.md`);
+    handlers.locate_files = disk(paths);
+    await conversation([["assistant", `Changed ${paths.join(" ")}`]]);
+    // The last one is found, and opens.
+    await openLink(screen.getByText("/srv/shop/f249.md"));
+    await waitFor(() => expect(reads().map((r: any) => r.path)).toEqual(["/srv/shop/f249.md"]));
+    expect(callsOf("locate_files").map((c: any) => c.paths.length)).toEqual([200, 50]);
+    expect(missing()).toEqual([]);
+    expect(document.querySelectorAll(".md a.file-link").length).toBe(250);
   });
 
   it("a relative path found in a folder the agent worked in opens from there, without a failed read", async () => {
     const real = "/srv/review/r8/src/Shop/crates/api/src/configuration/mod.rs";
     serve("t1", { [real]: "// the real one" });
-    handlers.locate_files = ({ places, paths }: any) => (places.length ? { [paths[0]]: [real] } : {});
+    handlers.locate_files = disk([real]);
     await reviewed("See `configuration/mod.rs`.");
     await waitFor(() => expect(callsOf("locate_files").length).toBe(2));
-    expect(callsOf("locate_files")[1]).toMatchObject({ base: "/srv/shop", places: ["/srv/review/r8/src/Shop", "/srv/review/r7/src/Shop", "/srv/shop"], paths: ["configuration/mod.rs"] });
+    expect(callsOf("locate_files")[1]).toEqual({ machine: null, places: ["/srv/review/r8/src/Shop", "/srv/review/r7/src/Shop", "/srv/shop"], paths: ["configuration/mod.rs"] });
     await openLink(screen.getByText("configuration/mod.rs"));
     expect(await viewer().findByText("// the real one")).toBeTruthy();
     expect(reads().map((r: any) => r.path)).toEqual([real]);

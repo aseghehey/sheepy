@@ -1,93 +1,206 @@
 // Whether the files an agent's message links to are there, so a path that
-// isn't is drawn as text rather than a link that can't open. The links a
-// conversation draws at once are looked up together (one call to the
-// machine), and what's learned is kept a while. Plain functions, tested in
+// isn't is drawn as missing rather than as a link that can't open. A link
+// asks up to two questions of its session's machine:
+//   - Is the file where the path says? A relative path is resolved from the
+//     session's folder first, as a click opens it.
+//   - If not, for a relative path: where is it in the folders the agent
+//     worked in? That is the search a click's viewer runs (find_written).
+// Only an answer the machine says it checked can make a link missing.
+// Anything else (not asked yet, not checked, no answer) leaves it a link,
+// which opens as it always did. Plain functions, tested in
 // test/located.test.js.
 
-/** How long to gather links before looking them up together. */
+import { resolvePath } from "./artifacts.js";
+import { searchOrder } from "./workplaces.js";
+
+/** How long to gather questions before asking them together. */
 export const GATHER_MS = 40;
-/** How long a file found is taken as there. */
+/** How long a file found is taken as there before it's checked again. */
 export const FOUND_MS = 5 * 60_000;
-/** How long one not found is taken as missing (an agent may write it soon). */
+/**
+ * How long a file not found is taken as missing before it's checked again
+ * (the agent may be about to write it). A link drawn missing checks again
+ * when the conversation changes after this (`changed`), or when clicked.
+ */
 export const MISSING_MS = 15_000;
-/** How long a lookup that failed (the machine not answering) is left before trying again. */
+/** How long before a machine that didn't answer is asked again. */
 export const FAILED_MS = 10_000;
+/**
+ * How long before a search of the agent's folders that failed is tried
+ * again. It fails when it takes too long (files.rs LOCATE_SECS), and a
+ * folder that big will be as big next time. A click still searches.
+ */
+export const SEARCH_FAILED_MS = 5 * 60_000;
+/** The most paths in one question to the machine (files.rs MOST_PATHS). */
+export const MOST_PATHS = 200;
+/**
+ * The most answers kept, the oldest dropped first: enough for several
+ * conversations' links. Each is kept under its path and a number for the
+ * folders searched, so they hold about 4000 paths' text.
+ */
+export const MOST_KEPT = 4000;
+/**
+ * How long a question may go unanswered before it's taken as failed, so
+ * those after it go on. The machine ends its look after 10 s (files.rs
+ * LOCATE_SECS); twice that leaves time to reach it over ssh.
+ */
+export const ASK_LIMIT_MS = 20_000;
+/**
+ * How long a click waits for the answer before opening the file as it
+ * always did (the viewer then looks for it itself). About a second, the
+ * longest wait that still feels like a direct response.
+ */
+export const CLICK_WAIT_MS = 1000;
+
+const HERE = "here";
+const SEARCH = "search";
 
 /**
- * What a lookup said of a path: { at } (the one file it is), { choices }
- * (several, for a relative path found in more than one folder),
- * { missing: true }, or { unknown: true } when the machine couldn't be asked.
+ * What a machine's answer says of one path: { at } (the one file it is),
+ * { choices } (several, for a relative path found in more than one
+ * place), { missing: true } (checked, and not there) or { unknown: true }
+ * (not checked: left out of the answer, or no answer).
  */
 export function placeOf(files) {
-  if (!Array.isArray(files) || !files.length) return { missing: true };
+  if (!Array.isArray(files)) return { unknown: true };
+  if (!files.length) return { missing: true };
   return files.length === 1 ? { at: files[0] } : { choices: [...files] };
 }
 
 /**
- * A locator: `locate(machine, base, places, path)` promises where `path`
- * is (placeOf's answers), `known(...)` says it now when it's known.
- * `lookUp(machine, base, places, paths)` promises { [path]: files } for the
- * paths found. Lookups from the same machine, folder and places within
- * GATHER_MS go together: first with no places (each where it's said to
- * be, quick), then the relative ones not found there with the places.
+ * What a link asks: the file `path` (as written in the text) or `target`
+ * (a Markdown link's full path) names, on `machine`. `full`: where it
+ * says, a relative path resolved from `folder`. `written`: a relative
+ * path as written, `places` where to look for it (searchOrder: the agent's
+ * folders, then the session's). Null when there's nothing to ask.
+ */
+export function questionOf({ machine, folder, places, path, target }) {
+  const written = path && !/^[/~]/.test(path) ? path : null;
+  const full = path ? resolvePath(path, folder) : target;
+  if (!full) return null;
+  return { machine: machine ?? null, full, written, places: written ? searchOrder(places ?? [], folder) : [] };
+}
+
+/** Which file a question is about, whatever folders it's looked for in. */
+export function fileOf(question) {
+  return `${question.machine ?? ""}\u0000${question.full}\u0000${question.written ?? ""}`;
+}
+
+/**
+ * A locator, asking `lookUp(machine, places, paths)`: a promise of the
+ * machine's answer, { [path]: files } for each path it checked.
+ * - `locate(question, { fresh })` promises where the file is (placeOf's
+ *   answers). What's known and still current is answered at once, unless
+ *   `fresh`. A question already being asked waits for that answer.
+ * - `known(question)` is the last answer, however old (null: none yet), so
+ *   a link drawn again starts as it was.
+ * - `soon(answer)` is `answer` if it comes within CLICK_WAIT_MS, else
+ *   { unknown: true }.
+ * - `watch(f)` calls `f` on each `changed()` (the conversation changed, so
+ *   a missing file may be there now) until the function it returns is
+ *   called.
+ * Questions to one machine within GATHER_MS go in one call, at most
+ * MOST_PATHS paths. Each kind of question (here, search) is asked of a
+ * machine one call at a time; those that come meanwhile wait and go
+ * together in the next call.
  */
 export function locator(lookUp, { now = () => Date.now(), later = (f, ms) => setTimeout(f, ms) } = {}) {
-  const kept = new Map();
-  const waiting = new Map();
-  const groupOf = (machine, base, places) => `${machine ?? ""}\u0000${base ?? ""}\u0000${(places ?? []).join("\n")}`;
-  const known = (machine, base, places, path) => {
-    const k = kept.get(`${groupOf(machine, base, places)}\u0001${path}`);
-    if (!k) return null;
-    if (k.until <= now()) return null;
-    return k.place;
+  let kept = new Map();
+  let asking = new Map();
+  let gathering = new Map();
+  let lanes = new Map();
+  // Which forget() it is: answers to questions asked before it aren't kept.
+  let generation = 0;
+  const watchers = new Set();
+
+  // Each set of folders searched (in any order), by a number: a key holds
+  // that, not the folders, however long their names.
+  const folderSets = new Map();
+  const folderSetOf = (places) => {
+    const set = [...places].sort().join("\n");
+    if (!folderSets.has(set)) folderSets.set(set, folderSets.size);
+    return folderSets.get(set);
   };
-  const keep = (group, path, place) => {
-    const ms = place.unknown ? FAILED_MS : place.missing ? MISSING_MS : FOUND_MS;
-    kept.set(`${group}\u0001${path}`, { place, until: now() + ms });
-    if (kept.size > 4000) kept.delete(kept.keys().next().value);
+  // The questions of one kind to one machine about the same folders go
+  // together; each path is one question among them.
+  const groupOf = (kind, machine, places) => `${kind}\u0000${machine ?? ""}\u0000${folderSetOf(places)}`;
+  const keyOf = (kind, machine, places, path) => `${groupOf(kind, machine, places)}\u0000${path}`;
+  const lifetime = (kind, place) => {
+    if (place.unknown) return kind === SEARCH ? SEARCH_FAILED_MS : FAILED_MS;
+    return place.missing ? MISSING_MS : FOUND_MS;
   };
-  const locate = (machine, base, places, path) => {
-    const had = known(machine, base, places, path);
-    if (had) return Promise.resolve(had);
-    const group = groupOf(machine, base, places);
-    let batch = waiting.get(group);
-    if (!batch) {
-      batch = { paths: new Map() };
-      waiting.set(group, batch);
-      later(async () => {
-        waiting.delete(group);
-        const paths = [...batch.paths.keys()];
-        const answer = (p, place) => {
-          keep(group, p, place);
-          for (const done of batch.paths.get(p)) done(place);
-        };
-        const ask = async (where, these) => {
-          try {
-            const found = await lookUp(machine ?? null, base ?? "", where, these);
-            return found && typeof found === "object" ? found : null;
-          } catch { return null; }
-        };
-        // First where they're said to be (quick), then, for relative ones
-        // not there, the folders the agent worked in (a longer look).
-        const here = await ask([], paths);
-        const rest = [];
-        for (const p of paths) {
-          if (!here) answer(p, { unknown: true });
-          else if (here[p]?.length || /^[/~]/.test(p) || !places?.length) answer(p, placeOf(here[p]));
-          else rest.push(p);
+  const keep = (key, kind, place) => {
+    kept.delete(key);
+    kept.set(key, { place, until: now() + lifetime(kind, place) });
+    if (kept.size > MOST_KEPT) kept.delete(kept.keys().next().value);
+  };
+
+  // One call to the machine with a batch's paths, after the call before it
+  // of the same kind; every path answered, unknown when there's no answer.
+  const run = (batch) => {
+    const lane = `${batch.kind}\u0000${batch.machine ?? ""}`;
+    const mine = (lanes.get(lane) ?? Promise.resolve()).then(async () => {
+      if (gathering.get(batch.group) === batch) gathering.delete(batch.group);
+      const found = await within(ASK_LIMIT_MS, Promise.resolve().then(() => lookUp(batch.machine, batch.places, [...batch.paths.keys()])));
+      const answer = found && typeof found === "object" ? found : {};
+      for (const [path, { key, done }] of batch.paths) {
+        const place = placeOf(answer[path]);
+        if (batch.generation === generation) {
+          keep(key, batch.kind, place);
+          asking.delete(key);
         }
-        if (!rest.length) return;
-        const there = await ask(places, rest);
-        for (const p of rest) answer(p, there ? placeOf(there[p]) : { unknown: true });
-      }, GATHER_MS);
-    }
-    return new Promise((done) => {
-      const list = batch.paths.get(path) ?? [];
-      list.push(done);
-      batch.paths.set(path, list);
+        done(place);
+      }
     });
+    lanes.set(lane, mine);
+    mine.finally(() => { if (lanes.get(lane) === mine) lanes.delete(lane); });
   };
-  /** Forgets what's known (a file the person deleted, a machine reconnected). */
-  const forget = () => kept.clear();
-  return { locate, known, forget };
+  // `promise`'s value, or null if it fails or takes longer than `ms`.
+  const within = (ms, promise) => new Promise((done) => {
+    later(() => done(null), ms);
+    Promise.resolve(promise).then(done, () => done(null));
+  });
+
+  const ask = (kind, machine, places, path, fresh) => {
+    const key = keyOf(kind, machine, places, path);
+    const pending = asking.get(key);
+    if (pending) return pending;
+    const had = kept.get(key);
+    if (had && !fresh && had.until > now()) return Promise.resolve(had.place);
+    const group = groupOf(kind, machine, places);
+    const answer = new Promise((done) => {
+      let batch = gathering.get(group);
+      if (!batch) {
+        batch = { group, generation, kind, machine, places, paths: new Map() };
+        gathering.set(group, batch);
+        later(() => run(batch), GATHER_MS);
+      }
+      batch.paths.set(path, { key, done });
+      // Full: the next question starts another.
+      if (batch.paths.size >= MOST_PATHS) gathering.delete(group);
+    });
+    asking.set(key, answer);
+    return answer;
+  };
+  const last = (kind, machine, places, path) => kept.get(keyOf(kind, machine, places, path))?.place ?? null;
+  // A relative path not where it says is looked for in the agent's folders.
+  const needsSearch = (q, here) => Boolean(here?.missing && q.written && q.places.length);
+
+  const locate = async (q, { fresh = false } = {}) => {
+    const here = await ask(HERE, q.machine, [], q.full, fresh);
+    return needsSearch(q, here) ? ask(SEARCH, q.machine, q.places, q.written, fresh) : here;
+  };
+  const known = (q) => {
+    const here = last(HERE, q.machine, [], q.full);
+    return needsSearch(q, here) ? last(SEARCH, q.machine, q.places, q.written) : here;
+  };
+  const soon = async (answer) => (await within(CLICK_WAIT_MS, answer)) ?? { unknown: true };
+  const watch = (f) => { watchers.add(f); return () => { watchers.delete(f); }; };
+  const changed = () => { for (const f of [...watchers]) f(); };
+  /** Forgets everything, questions being asked included (tests start afresh). */
+  const forget = () => {
+    kept = new Map(); asking = new Map(); gathering = new Map(); lanes = new Map();
+    generation += 1;
+  };
+  return { locate, known, soon, watch, changed, forget };
 }

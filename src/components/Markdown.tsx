@@ -5,7 +5,7 @@ import rehypeHighlight from "rehype-highlight";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { linkPaths, linkTarget, resolvePath } from "../lib/artifacts.js";
 import { searchOrder } from "../lib/workplaces.js";
-import { locator } from "../lib/located.js";
+import { fileOf, locator, questionOf } from "../lib/located.js";
 import { core } from "../lib/core";
 
 /**
@@ -80,74 +80,101 @@ function remarkFileLinks() {
   return (tree: any) => { linkPaths(tree); };
 }
 
-// Where the files messages link to are, looked up together (lib/located.js).
-const files = locator((machine: string | null, base: string, places: string[], paths: string[]) => core.locateFiles(machine, base, places, paths));
-/** Forgets where files were found (tests start afresh). */
+// Whether the files messages link to are there (lib/located.js).
+const files = locator((machine: string | null, places: string[], paths: string[]) => core.locateFiles(machine, places, paths));
+/** Forgets what's known of the files links name (tests start afresh). */
 export const forgetFiles = () => files.forget();
+/**
+ * The conversation changed (the agent may have written a file): links
+ * drawn as missing check again, once their answer is old enough
+ * (MISSING_MS).
+ */
+export const filesMayHaveChanged = () => files.changed();
+
+type Where = { at?: string; choices?: string[]; missing?: boolean; unknown?: boolean };
+type Question = { machine: string | null; full: string; written: string | null; places: string[] };
 
 // A link in a message: web links open in the browser, files (paths in an
 // agent's message, links to them) in the viewer, where the conversation's
 // place is known. In the person's own message (`typed`), only web links.
-// A file link is looked up first: one that isn't on the session's machine
-// is drawn as text, and one found elsewhere (in a folder the agent worked
-// in) opens from there.
+// A file link checks whether the file is there (lib/located.js). One the
+// machine checked and didn't find is drawn as missing, and a click looks
+// again. One found elsewhere (in a folder the agent worked in) opens from
+// there. Anything else opens as written, and the viewer looks for it.
 function linkFor(typed: boolean) {
   return function Link({ href, children, className, ...rest }: any) {
     const place = useContext(FilePlace);
     const open = useContext(OpenFile);
     const here = !typed && place && open ? { ...place, open } : null;
     const path = (rest as Record<string, unknown>)["data-path"] as string | undefined;
-    // What's looked up: a path in the text as written (relative ones from
-    // the session's folder, else the folders the agent worked in), or the
-    // file a Markdown link goes to.
-    const to = path ? null : linkTarget(href, here?.folder ?? null);
-    const asked = here ? (path ?? (to?.kind === "file" ? to.path : null)) : null;
-    const written = path && !/^[/~]/.test(path) ? path : null;
-    const lookIn = () => (here ? searchOrder(here.places?.() ?? [], here.folder) : []);
-    const [where, setWhere] = useState<Where | null>(() => (asked && here ? files.known(here.machine, here.folder, lookIn(), asked) : null));
     const machine = here?.machine ?? null;
     const folder = here?.folder ?? "";
-    // Clicked before it was looked up: it says it's looking.
+    const to = path ? null : linkTarget(href, here?.folder ?? null);
+    // Asked with the folders the agent worked in as they are now.
+    const question = (): Question | null => (here
+      ? questionOf({ machine, folder, places: here.places?.() ?? [], path, target: to?.kind === "file" ? to.path : null })
+      : null);
+    const now = question();
+    const file = now ? fileOf(now) : null;
+    // The last answer, for the file it was about: another folder or
+    // machine is another file, with nothing known of it yet.
+    const [seen, setSeen] = useState<{ file: string; where: Where | null } | null>(() => (now && file ? { file, where: files.known(now) } : null));
+    const where: Where | null = seen && seen.file === file ? seen.where : now ? files.known(now) : null;
+    const show = (q: Question, w: Where) => setSeen((s) => (s?.file === fileOf(q) && s.where === w ? s : { file: fileOf(q), where: w }));
+    // Clicked before the answer: it says it's looking.
     const [looking, setLooking] = useState(false);
     useEffect(() => {
-      if (!asked || !here) return;
+      if (!file) return;
       let alive = true;
-      files.locate(machine, folder, lookIn(), asked).then((w: Where) => { if (alive) setWhere(w); });
-      return () => { alive = false; };
-    }, [asked, machine, folder]);
-    if (asked && where?.missing) {
-      return <span className="file-missing" title={`Sheepy didn't find ${asked} ${machine ? `on ${machine}` : "on this computer"}`}>{children}</span>;
-    }
-    const click = async () => {
+      const look = () => {
+        const q = question();
+        if (q) files.locate(q).then((w: Where) => { if (alive) show(q, w); });
+      };
+      look();
+      const stop = files.watch(look);
+      return () => { alive = false; stop(); };
+    }, [file]);
+    // As it always opened: as written, from the session's folder (the viewer
+    // looks in the agent's folders and says what it found), or where a
+    // Markdown link goes.
+    const openAsWritten = () => {
       const from = here?.address ?? null;
-      if (asked && here) {
-        let w: Where = where as Where;
-        if (!w) {
-          setLooking(true);
-          w = await files.locate(machine, folder, lookIn(), asked);
-          setLooking(false);
-        }
-        if (w.missing) return setWhere(w);
-        if (w.at) return here.open({ machine, path: w.at, anchor: to?.kind === "file" ? to.anchor : null, from });
-      }
-      // Not looked up (the machine didn't answer), or found in several
-      // places: as written, from the session's folder; the viewer looks
-      // in the agent's folders and says what it found.
       if (path && here) {
-        const places = written ? lookIn() : null;
+        const written = /^[/~]/.test(path) ? null : path;
+        const places = written ? searchOrder(here.places?.() ?? [], folder) : null;
         return here.open({ machine, path: resolvePath(path, folder) ?? path, from, written, places });
       }
       if (to?.kind === "web") openUrl(to.url);
       else if (to?.kind === "file" && here) here.open({ machine, path: to.path, anchor: to.anchor, from });
     };
+    const click = async () => {
+      const q = question();
+      if (!q || !here || where?.unknown || where?.choices) return openAsWritten();
+      let w = where;
+      if (!w?.at) {
+        // Not answered yet, or missing (a click looks again).
+        const answer = files.locate(q, { fresh: Boolean(w?.missing) });
+        answer.then((a: Where) => show(q, a));
+        setLooking(true);
+        w = await files.soon(answer);
+        setLooking(false);
+      }
+      if (w?.missing) return;
+      if (w?.at) return here.open({ machine, path: w.at, anchor: to?.kind === "file" ? to.anchor : null, from: here.address ?? null });
+      openAsWritten();
+    };
+    const missing = Boolean(where?.missing);
+    const on = machine ? `on ${machine}` : "on this computer";
+    const title = looking ? "Looking for it…"
+      : missing ? `Sheepy didn't find ${now?.written ?? now?.full} ${on}. Click to look again.`
+        : path ? `Open ${path} beside the conversation` : undefined;
+    const classes = [className, missing ? "file-missing" : null, looking ? "looking" : null].filter(Boolean).join(" ") || undefined;
     return (
-      <a href={href} className={looking ? `${className ?? ""} looking`.trim() : className} aria-busy={looking || undefined}
-        title={looking ? "Looking for it…" : path ? `Open ${path} beside the conversation` : undefined}
+      <a href={href} className={classes} aria-busy={looking || undefined} title={title}
         onClick={(e) => { e.preventDefault(); click(); }}>{children}</a>
     );
   };
 }
-type Where = { at?: string; choices?: string[]; missing?: boolean; unknown?: boolean };
 const Pre = ({ children }: { children?: ReactNode }) => <CodeBlock>{children}</CodeBlock>;
 const PARTS = { pre: Pre, a: linkFor(false) };
 const PARTS_TYPED = { pre: Pre, a: linkFor(true) };
