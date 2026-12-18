@@ -8,7 +8,7 @@
 // and agents.py asks lsof (the stand-in) for their folders on both.
 import { test as nodeTest } from "node:test";
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawnSync, execFileSync } from "node:child_process";
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, copyFileSync, chmodSync, utimesSync, realpathSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
@@ -143,6 +143,11 @@ function machine(t, procs = []) {
     paths.forEach((path, i) => symlinkSync(path, join(fd, String(i + 3))));
   };
   const noProc = () => { env.SHEEPY_PROC = join(root, "no-proc"); };
+  // Patient, as Sheepy's own tests are (src-tauri/src/hc/fake.rs PATIENT):
+  // on a busy computer a stand-in can take longer than agents.py's limits.
+  // A test of a limit itself makes it impatient: agents.py's own limits.
+  let patience = PATIENCE_ENV;
+  const impatient = () => { patience = {}; };
   for (const [name, script] of [["ps", PS], ["lsof", LSOF]]) {
     writeFileSync(join(bin, name), script);
     chmodSync(join(bin, name), 0o755);
@@ -160,16 +165,14 @@ function machine(t, procs = []) {
     const done = spawnSync("python3", pythonArgs(AGENTS, args), {
       encoding: "utf8",
       timeout: RUN_LIMIT,
-      // Patient, as Sheepy's own tests are (src-tauri/src/hc/fake.rs PATIENT):
-      // on a busy computer a stand-in can take longer than agents.py's limits.
-      env: { ...process.env, ...env, HOME: home, PATH: `${bin}:${process.env.PATH}`, PYTHONDONTWRITEBYTECODE: "1", ...PATIENCE_ENV },
+      env: { ...process.env, ...env, HOME: home, PATH: `${bin}:${process.env.PATH}`, PYTHONDONTWRITEBYTECODE: "1", ...patience },
     });
     assert.equal(done.error?.code, undefined, `agents.py ${args.join(" ")} ended within ${RUN_LIMIT / 1000} s`);
     assert.equal(done.stderr, "", "agents.py said nothing on stderr");
     return { code: done.status, out: done.stdout };
   };
   t.after(() => rmSync(root, { recursive: true, force: true }));
-  return { root, home, bin, env, write, run, holds, noProc };
+  return { root, home, bin, env, write, run, holds, noProc, impatient };
 }
 
 const lines = (...records) => records.map((r) => JSON.stringify(r) + "\n").join("");
@@ -947,6 +950,7 @@ test("discover: lsof is asked once a run, for every Codex, and each process's st
   assert.deepEqual(starts, [...new Set(starts)], "each process's start asked once");
   writeFileSync(join(m.bin, "calls.log"), "");
   writeFileSync(join(m.bin, "lsof-hangs"), "");
+  m.impatient();
   const [hung, took] = timed();
   assert.equal(hung.code, 0);
   assert.ok(took - normal < 10, `with lsof hanging, discover took ${took} s, ${normal} s without: one 5 s limit, not one for each Codex`);
