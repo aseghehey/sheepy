@@ -31,6 +31,12 @@ test("a link asks about the file a click opens", () => {
     { machine: null, full: "/srv/shop/NOTES.md", written: null, places: [] });
   // No folder to resolve it from: nothing to ask.
   assert.equal(questionOf({ machine: null, folder: "", places, path: "docs/plan.md" }), null);
+  // Climbing above the home folder could reach anywhere (/net): not asked,
+  // nor looked for in a folder that does.
+  assert.equal(questionOf({ machine: null, folder: "/srv/shop", places, path: "~/../../../net/host/x.md" }), null);
+  assert.equal(questionOf({ machine: null, folder: "/srv/shop", places, path: undefined, target: "~/../../net/host/x.md" }), null);
+  assert.deepEqual(questionOf({ machine: null, folder: "/srv/shop", places: ["~/../../../NET/host", "/srv/review/a"], path: "docs/plan.md" }).places,
+    ["/srv/review/a", "/srv/shop"]);
   // The file, whatever folders it's looked for in.
   const q = questionOf({ machine: "devdesk", folder: "/srv/shop", places, path: "docs/plan.md" });
   assert.equal(fileOf(q), fileOf({ ...q, places: ["/elsewhere"] }));
@@ -48,7 +54,8 @@ function rig(answer) {
   // When each call was made, in ms from the start.
   const asked = [];
   const lookUp = (...args) => { calls.push(args); asked.push(t - 1000); return answer(...args); };
-  const l = locator(lookUp, { now: () => t, later: (f, ms) => { timers.push({ f, ms, at: t + ms }); } });
+  // A timer is for later: one due now or before is a mistake.
+  const l = locator(lookUp, { now: () => t, later: (f, ms) => { assert.ok(ms > 0, `a timer for ${ms} ms`); timers.push({ f, ms, at: t + ms }); } });
   // Runs the timers set for `ms`, and those for `ms` that follow from them.
   const fire = async (ms) => {
     for (;;) {
@@ -368,6 +375,136 @@ test("a file named while it's being asked about is checked again after that answ
   await r.pass(0);
   assert.deepEqual(r.l.known(plan), { at: plan.full });
   assert.equal(r.calls.length, 2);
+});
+
+test("a file named again while the check for its first naming is asked is checked again after", async () => {
+  const there = new Set();
+  const held = [];
+  const r = rig((m, where, paths) => new Promise((go) => held.push(() => go(Object.fromEntries(paths.map((p) => [p, there.has(p) ? [p] : []]))))));
+  const plan = here("/srv/shop/docs/plan.md");
+  const look = () => r.l.locate(plan);
+  look();
+  r.l.watch(() => plan, look);
+  await r.pass(GATHER_MS);
+  held.shift()();
+  await r.pass(HERE_MISSING_MS / 2);
+  r.l.changed("I'll write plan.md");
+  // Its answer ends: asked again (the second call), and while that's
+  // asked, the agent writes it and says so; the machine had looked.
+  await r.pass(HERE_MISSING_MS / 2 + GATHER_MS);
+  assert.equal(r.calls.length, 2);
+  r.l.changed("Wrote plan.md");
+  held.shift()();
+  there.add(plan.full);
+  await r.pass(0);
+  assert.deepEqual(r.l.known(plan), { missing: true });
+  // So it's checked again when that answer ends (kept 2 s, the second miss).
+  await r.pass(2 * HERE_MISSING_MS + GATHER_MS);
+  assert.equal(r.calls.length, 3);
+  held.shift()();
+  await r.pass(0);
+  assert.deepEqual(r.l.known(plan), { at: plan.full });
+});
+
+test("a file named while no link watched it is checked again when one does", async () => {
+  const there = new Set();
+  const r = rig((m, where, paths) => Object.fromEntries(paths.map((p) => [p, there.has(p) ? [p] : []])));
+  const plan = here("/srv/shop/db/migration.sql");
+  const look = () => r.l.locate(plan);
+  look();
+  const stop = r.l.watch(() => plan, look);
+  await r.pass(GATHER_MS);
+  // Off screen: the agent writes it and says so.
+  stop();
+  there.add(plan.full);
+  r.l.changed("File created successfully at: /srv/shop/db/migration.sql");
+  await r.pass(HERE_MISSING_MS / 4);
+  assert.equal(r.calls.length, 1);
+  // Drawn again while it's still taken as missing: checked when that ends.
+  look();
+  r.l.watch(() => plan, look);
+  await r.pass(0);
+  assert.equal(r.calls.length, 1);
+  await r.pass(HERE_MISSING_MS + GATHER_MS);
+  assert.equal(r.calls.length, 2);
+  assert.deepEqual(r.l.known(plan), { at: plan.full });
+});
+
+test("new lines cost a look per link watching a file they name, not one per link for each file", async () => {
+  const r = rig((m, where, paths) => Object.fromEntries(paths.map((p) => [p, []])));
+  let asked = 0;
+  const links = Array.from({ length: 400 }, (_, i) => here(`/srv/shop/f${i}.rs`));
+  for (const q of links) {
+    const question = () => { asked += 1; return q; };
+    const look = () => r.l.locate(question());
+    look();
+    r.l.watch(question, look);
+  }
+  await r.pass(GATHER_MS);
+  asked = 0;
+  // One batch naming every one of them, and the checks it leads to.
+  r.l.changed(links.map((q) => q.full).join("\n"));
+  await r.pass(HERE_MISSING_MS + GATHER_MS);
+  // Each asked again when its answer ended, 200 a call.
+  assert.equal(r.calls.length, 4);
+  assert.ok(asked <= 6 * links.length, `${asked} looks`);
+  // A batch naming none of them asks none.
+  asked = 0;
+  r.l.changed("compiling…");
+  assert.equal(asked, 0);
+});
+
+test("what's remembered of files watched is bounded, never one watched now", async () => {
+  const r = rig((m, where, paths) => Object.fromEntries(paths.map((p) => [p, []])));
+  const watched = (q) => { r.l.locate(q); return r.l.watch(() => q, () => r.l.locate(q)); };
+  const kept = here("/srv/shop/KEPT.md");
+  watched(kept);
+  const first = here("/srv/shop/FIRST.md");
+  watched(first)();
+  for (let i = 0; i < MOST_KEPT; i++) watched(here(`/srv/shop/f${i}.rs`))();
+  await r.pass(GATHER_MS);
+  const before = r.calls.length;
+  // The first one dropped: named while off screen, it isn't checked when
+  // drawn again. The one watched all along still is.
+  r.l.changed("FIRST.md KEPT.md f1.rs");
+  await r.pass(HERE_MISSING_MS / 4);
+  r.l.watch(() => here("/srv/shop/f1.rs"), () => r.l.locate(here("/srv/shop/f1.rs")));
+  r.l.watch(() => first, () => r.l.locate(first));
+  await r.pass(HERE_MISSING_MS + GATHER_MS);
+  const paths = r.calls.slice(before).flatMap((c) => c[2]).sort();
+  assert.deepEqual(paths, ["/srv/shop/KEPT.md", "/srv/shop/f1.rs"]);
+});
+
+test("a file named when its search has ended is searched for at once, and checked where it says when that ends", async () => {
+  const r = rig((m, where, paths) => Object.fromEntries(paths.map((p) => [p, []])));
+  const q = rel("/srv/shop/docs/plan.md", "docs/plan.md", ["/srv/shop"]);
+  r.l.locate(q);
+  r.l.watch(() => q, () => r.l.locate(q));
+  await r.pass(2 * GATHER_MS);
+  // Clicked again and again: where it says is kept missing 32 s now, the
+  // search still 15 s from the first.
+  for (let i = 0; i < 5; i++) { r.l.locate(q, { freshHere: true }); await r.pass(GATHER_MS); }
+  await r.pass(MISSING_MS);
+  const before = r.calls.length;
+  const start = r.asked.at(-1);
+  r.l.changed("plan.md");
+  await r.pass(GATHER_MS);
+  assert.deepEqual(r.calls.slice(before).map((c) => c[1].length ? "search" : "here"), ["search"]);
+  await r.pass(32 * HERE_MISSING_MS);
+  assert.deepEqual(r.calls.slice(before).map((c) => c[1].length ? "search" : "here"), ["search", "here"]);
+  assert.ok(r.asked.at(-1) > start);
+});
+
+test("a check waiting when everything is forgotten doesn't happen", async () => {
+  const r = rig((m, where, paths) => Object.fromEntries(paths.map((p) => [p, []])));
+  const plan = here("/srv/shop/docs/plan.md");
+  r.l.locate(plan);
+  r.l.watch(() => plan, () => r.l.locate(plan));
+  await r.pass(GATHER_MS);
+  r.l.changed("plan.md");
+  r.l.forget();
+  await r.pass(MOST_MISSING_MS);
+  assert.equal(r.calls.length, 1);
 });
 
 test("one found by the search only is checked again when the search's answer ends", async () => {

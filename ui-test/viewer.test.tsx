@@ -361,6 +361,18 @@ describe("the viewer", () => {
     expect(missing().slice(-1)).toEqual([paths[MOST_CHECKED_PER_MESSAGE - 1]]);
   }, 60_000);
 
+  it("a Markdown link to a file the machine couldn't check opens as written", async () => {
+    serve("t1", { "/srv/shop/docs/plan.md": "# Docs plan\n\n## Steps\n\nOne." });
+    handlers.locate_files = () => { throw "couldn't look for files"; };
+    await conversation([["assistant", "See [the plan](docs/plan.md#steps)."]]);
+    await waitFor(() => expect(callsOf("locate_files").length).toBe(1));
+    const link = talk().getByText("the plan");
+    expect(link.className).not.toContain("file-missing");
+    await openLink(link);
+    expect(await viewer().findByRole("heading", { name: "Docs plan" })).toBeTruthy();
+    expect(reads().map((r: any) => r.path)).toEqual(["/srv/shop/docs/plan.md"]);
+  });
+
   it("a file found, then moved, is looked for by the viewer when clicked, as main does", async () => {
     const files: Record<string, string> = { "/srv/shop/docs/plan.md": "# Docs plan" };
     serve("t1", files);

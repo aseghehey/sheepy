@@ -103,15 +103,25 @@ export function placeOf(files) {
  * (a Markdown link's full path) names, on `machine`. `full`: where it
  * says, a relative path resolved from `folder`. `written`: a relative
  * path as written, `places` where to look for it (searchOrder: the agent's
- * folders, then the session's). Null when there's nothing to ask, or when
- * it's not to be `checked` (past MOST_CHECKED_PER_MESSAGE).
+ * folders, then the session's, none that `climbs`). Null when there's
+ * nothing to ask, when it's not to be `checked` (past
+ * MOST_CHECKED_PER_MESSAGE), or when the file's path climbs.
  */
 export function questionOf({ machine, folder, places, path, target, checked = true }) {
   if (!checked) return null;
   const written = path && !/^[/~]/.test(path) ? path : null;
   const full = path ? resolvePath(path, folder) : target;
-  if (!full) return null;
-  return { machine: machine ?? null, full, written, places: written ? searchOrder(places ?? [], folder) : [] };
+  if (!full || climbs(full)) return null;
+  return { machine: machine ?? null, full, written, places: written ? searchOrder(places ?? [], folder).filter((p) => !climbs(p)) : [] };
+}
+
+/**
+ * Whether a path has a `..` part (resolvePath leaves one only right after
+ * `~`): it may climb anywhere, to the folders the automounter serves too
+ * (`~/../../net/host`), so it isn't looked at unasked.
+ */
+function climbs(path) {
+  return path.split("/").includes("..");
 }
 
 /**
@@ -167,13 +177,16 @@ export function locator(lookUp, { now = () => Date.now(), later = (f, ms) => set
   let lanes = new Map();
   // Which forget() it is: answers to questions asked before it aren't kept.
   let generation = 0;
-  const watchers = new Set();
   // Per machine, how many paths wait for a search (gathered or queued).
   let searchesWaiting = new Map();
-  // Files new lines named while an answer about them asked before was still
-  // current: when they were last named (`since`), and the one check
-  // waiting (`at`: the time it's due, or the answer being asked).
-  let named = new Map();
+  // The files links have watched (the most recent MOST_KEPT, and all those
+  // watched now), by fileOf: `name` as new lines would name it, the links
+  // `watching` it, when lines last named it (`since`, null: not since it
+  // was first watched), and the one check waiting (`at`: when it's due, or
+  // the answer being asked).
+  let files = new Map();
+  // Those files by name, so new lines are looked through once per name.
+  let byName = new Map();
 
   // Each set of folders searched (in any order), by a number: a key holds
   // that, not the folders, however long their names. A number is never
@@ -285,23 +298,50 @@ export function locator(lookUp, { now = () => Date.now(), later = (f, ms) => set
     return needsSearch(q, here) ? last(SEARCH, q.machine, q.places, q.written) : here;
   };
   const soon = async (answer) => (await within(CLICK_WAIT_MS, answer)) ?? { unknown: true };
+  // `file`'s entry (see `files`), made the most recent.
+  const remember = (file, name) => {
+    let entry = files.get(file);
+    if (entry) files.delete(file);
+    else {
+      entry = { name, watching: new Set(), since: null, at: null };
+      byName.set(name, (byName.get(name) ?? new Set()).add(file));
+    }
+    files.set(file, entry);
+    // Too many: the least recently watched that no link watches now goes.
+    if (files.size > MOST_KEPT) {
+      for (const [old, gone] of files) {
+        if (gone.watching.size) continue;
+        files.delete(old);
+        byName.get(gone.name).delete(old);
+        if (!byName.get(gone.name).size) byName.delete(gone.name);
+        break;
+      }
+    }
+    return entry;
+  };
   const watch = (question, f) => {
+    const q = question();
+    if (!q) return () => {};
+    const file = fileOf(q);
+    const entry = remember(file, nameOf(q));
     const watcher = { question, f };
-    watchers.add(watcher);
-    return () => { watchers.delete(watcher); };
+    entry.watching.add(watcher);
+    // Named while no link was watching (drawn off screen): as if one were.
+    if (entry.since !== null) settle(file);
+    return () => { entry.watching.delete(watcher); };
   };
   // The links watching for `file` that haven't found it, with their questions.
-  const lookingFor = (file) => [...watchers].flatMap(({ question, f }) => {
+  const lookingFor = (entry) => [...entry.watching].flatMap(({ question, f }) => {
     const q = question();
     const was = q && known(q);
-    return q && fileOf(q) === file && !was?.at && !was?.choices ? [{ q, f }] : [];
+    return q && !was?.at && !was?.choices ? [{ q, f }] : [];
   });
   // The links looking for a file named at `since` look again: what has
   // ended is asked anew. An answer asked by then and still current, or one
   // being asked, is waited for (one at a time), and then they look again.
   const settle = (file) => {
-    const wait = named.get(file);
-    const looking = lookingFor(file);
+    const wait = files.get(file);
+    const looking = lookingFor(wait);
     for (const { f } of looking) f();
     let ends = Infinity;
     let landing = null;
@@ -314,35 +354,33 @@ export function locator(lookUp, { now = () => Date.now(), later = (f, ms) => set
     }
     const due = landing ?? (ends < Infinity ? ends : null);
     if (due === null) {
-      named.delete(file);
+      wait.at = null;
       return;
     }
     // The check already waiting covers it: the same answer, or a time no later.
     const covered = landing ? wait.at === landing : typeof wait.at === "number" && wait.at <= ends;
     if (covered) return;
     wait.at = due;
-    const again = () => { if (named.get(file) === wait && wait.at === due) { wait.at = null; settle(file); } };
+    const again = () => { if (files.get(file) === wait && wait.at === due) { wait.at = null; settle(file); } };
     if (landing) landing.then(again);
     else later(again, ends - now());
   };
-  // New lines could have made a file not found if they name it.
+  // New lines could have made a file not found if they name it: looked
+  // through once per name, and each file's own links asked.
   const changed = (text) => {
-    const files = new Set();
-    for (const { question } of watchers) {
-      const q = question();
-      if (q && text.includes(nameOf(q))) files.add(fileOf(q));
-    }
-    for (const file of files) {
-      const wait = named.get(file);
-      if (wait) wait.since = now();
-      else named.set(file, { since: now(), at: null });
-      settle(file);
+    for (const [name, same] of byName) {
+      if (!text.includes(name)) continue;
+      for (const file of same) {
+        const entry = files.get(file);
+        entry.since = now();
+        if (entry.watching.size) settle(file);
+      }
     }
   };
   /** Forgets everything, questions being asked included (tests start afresh). */
   const forget = () => {
     kept = new Map(); asking = new Map(); gathering = new Map(); lanes = new Map(); folderSets = new Map();
-    searchesWaiting = new Map(); named = new Map();
+    searchesWaiting = new Map(); files = new Map(); byName = new Map();
     generation += 1;
   };
   return { locate, known, soon, watch, changed, forget };
