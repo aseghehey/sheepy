@@ -149,7 +149,7 @@ describe("a Codex conversation locked to another copy", () => {
     expect(alert.textContent).toContain("(in ssh)");
     handlers.screen = () => "› Ask Codex to do anything";
     fireEvent.click(screen.getByText("End the other copy"));
-    await waitFor(() => expect(callsOf("end_outside")).toEqual([{ machine: "devdesk", pid: 10872, agent: "codex" }]));
+    await waitFor(() => expect(callsOf("end_outside")).toEqual([{ machine: "devdesk", pid: 10872, agent: "codex", session: "01a23391-ddb5-7183-a25d-c6052d8c7d86" }]));
     await waitFor(() => expect(callsOf("keys").slice(-1)[0]).toEqual({ address: "devdesk/t2d", keys: ["r"] }));
     await waitFor(() => expect(screen.queryByText(/locked to another copy/)).toBeNull(), { timeout: 4000 });
   });

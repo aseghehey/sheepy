@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { core, machineOf, type Facts } from "./lib/core";
-import { hosts, mergeFacts, withMoves, pendingMoves, agentOf } from "./lib/sessions.js";
+import { hosts, mergeFacts, withMoves, pendingMoves, agentOf, isLeftShell } from "./lib/sessions.js";
 import { withHelperStates, helperMachines, helperOf, outdatedHelpers } from "./lib/helper.js";
 import { openSessions, observe, missing, settle, holderStale, toReopen, markClosing, closeFailed, fromMemory, applied, recordAt } from "./lib/revive.js";
 import { Sidebar, type Target } from "./components/Sidebar";
@@ -579,8 +579,9 @@ export default function App() {
             onModelChanged={(c) => { models.changed(target.address, c); setTimeout(models.read, 1500); }}
             outside={(outside[target.kind === "external" ? target.machine ?? "" : (target.address.includes("/") ? target.address.split("/")[0] : "")] ?? [])}
             // A session that's no longer running there (its terminal gone, or a
-            // shell now): what Sheepy remembered of it, to resume it.
-            ended={target.kind === "session" && facts && !(terminal && agentOf(terminal)) ? recordAt(records, target.address) : null}
+            // shell now): what Sheepy remembered of it, to resume it. Not a
+            // shell Sheepy left, whose conversation it moved on.
+            ended={target.kind === "session" && facts && !(terminal && (agentOf(terminal) || isLeftShell(terminal))) ? recordAt(records, target.address) : null}
             forkOf={forkLink}
             names={names}
             onOpenParent={openParent}

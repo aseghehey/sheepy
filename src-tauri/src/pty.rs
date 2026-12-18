@@ -262,7 +262,7 @@ fn ssh_args(target: &str, cwd: Option<&str>) -> Vec<String> {
 }
 
 /// `s` as one word for a POSIX shell.
-fn shell_quote(s: &str) -> String {
+pub(crate) fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 

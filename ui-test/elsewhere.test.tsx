@@ -1,6 +1,6 @@
 // Sessions running outside Sheepy: found, read, and continued here.
 import { describe, expect, it } from "vitest";
-import { render, screen, fireEvent, waitFor, within } from "@testing-library/react";
+import { act, render, screen, fireEvent, waitFor, within } from "@testing-library/react";
 import App from "../src/App";
 import { handlers, emit, callsOf } from "./tauri";
 
@@ -74,6 +74,38 @@ describe("sessions running elsewhere", () => {
     expect(screen.getByText("Continue in Sheepy")).toBeTruthy();
   });
 
+  it("are continued once however often it's clicked, and say where it was left when it fails", async () => {
+    serve();
+    let fail: (why: string) => void = () => {};
+    handlers.take_over = () => new Promise((_, reject) => { fail = reject; });
+    render(<App />);
+    await side().findByText("Sessions outside Sheepy");
+    fireEvent.click(side().getByText("API work"));
+    fireEvent.click(await screen.findByText("Continue in Sheepy"));
+    fireEvent.click(screen.getByText("Continue here"));
+    const busy = await screen.findByText("Continuing…");
+    expect((busy as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.click(busy);
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    expect(callsOf("take_over")).toHaveLength(1);
+    fail("It ended there, but couldn't start here: no folder /srv/api. The conversation is kept: resume it from Archived (⌘⇧F).");
+    expect(await screen.findByText(/It ended there, but couldn't start here: no folder \/srv\/api\. .*Archived \(⌘⇧F\)/)).toBeTruthy();
+    expect((screen.getByText("Continue in Sheepy") as HTMLButtonElement).disabled).toBe(false);
+    expect(callsOf("take_over")).toHaveLength(1);
+  });
+
+  it("stay listed when a later look fails", async () => {
+    serve();
+    render(<App />);
+    await side().findByText("API work");
+    handlers.discover = () => { throw "cannot reach vps: ssh: connect to host vps port 22: Connection refused"; };
+    const before = callsOf("discover").length;
+    fireEvent.focus(window);
+    await waitFor(() => expect(callsOf("discover").length).toBeGreaterThan(before));
+    await act(async () => {}); // the failed look handled
+    expect(side().getByText("API work")).toBeTruthy();
+  });
+
   it("show nothing when a machine has none, or can't be asked", async () => {
     serve();
     handlers.discover = () => { throw "python3 missing"; };
@@ -114,7 +146,7 @@ describe("a conversation running twice", () => {
     expect(screen.queryByText("Continue in Sheepy")).toBeNull();
     fireEvent.click(screen.getByText("End this copy"));
     fireEvent.click(within(screen.getByRole("alertdialog")).getByText("End this copy"));
-    await waitFor(() => expect(callsOf("end_outside")).toEqual([{ machine: null, pid: 10, agent: "codex" }]));
+    await waitFor(() => expect(callsOf("end_outside")).toEqual([{ machine: null, pid: 10, agent: "codex", session: "c1" }]));
     expect(callsOf("take_over")).toEqual([]);
   });
 });
