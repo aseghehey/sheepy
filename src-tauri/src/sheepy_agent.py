@@ -882,8 +882,8 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
     def began(turn_id, rid=None):
         """A turn of its own runs: Codex answered the turn/start `rid`, or
         said turn/started (drop_oldest). Codex refuses a message while a turn
-        runs, so the starts asked for before one it took have none running. A Stop pressed before Codex named the
-        turn stops it now."""
+        runs, so the starts asked for before one it took have none running.
+        A Stop pressed before Codex named the turn stops it now."""
         with queue_lock:
             if rid is not None:
                 asked.pop(rid, None)
