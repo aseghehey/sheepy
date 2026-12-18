@@ -3,7 +3,7 @@
 import { describe, expect, it } from "vitest";
 import { render, screen, fireEvent, waitFor } from "@testing-library/react";
 import App from "../src/App";
-import { handlers } from "./tauri";
+import { handlers, callsOf } from "./tauri";
 
 const t = (address: string, cwd: string, ms: number, labels: Record<string, string> = {}, title = "") => ({
   address, state: "live", agent: "claude", title, labels, status_ms: ms,
@@ -65,5 +65,64 @@ describe("the sidebar's groups", () => {
     await waitFor(() => expect(heads()).toEqual(["Sessions", "Release week"]));
     expect(rows()).toEqual(["Add health check", "Tune cache", "Fix checkout", "Old work", "Cut the release"]);
     expect(JSON.parse(localStorage.getItem("view") ?? "{}").groupBy).toBe("none");
+  });
+
+  it("list a shell Sheepy left in its group, as a shell: its screen opens, and closing it says what ends", async () => {
+    serve();
+    handlers.terminals = () => ({ terminals: [
+      t("t1", "/w/shop", 100, { "sheepy.group": "Release week" }, "Fix checkout"),
+      { address: "t2", state: "live", title: "", status_ms: 50, status: null,
+        labels: { "sheepy.group": "Release week", "sheepy.title": "Cut the release", "sheepy.left": "0412402d-2239-43de-b2a4-2e360538da88" },
+        foreground: { name: "sh", argv: ["sh"], pid: 9, cwd: "/w/infra" } },
+      // A shell of the person's own: not Sheepy's to list.
+      { address: "t3", state: "live", title: "", labels: {}, foreground: { name: "zsh", argv: ["zsh"], pid: 8, cwd: "/w/infra" } },
+    ] });
+    // What Sheepy remembered of the conversation that ran there: it went on elsewhere.
+    handlers.store_sessions = () => [{ session: "0412402d-2239-43de-b2a4-2e360538da88", machine: null, agent: "claude", address: "t2",
+      cwd: "/w/infra", title: "Cut the release", group: "Release week", state: "quit", why: "its agent ended", holder: "L", seen: 1, changed: 1 }];
+    handlers.store_apply = () => null;
+    handlers.herdr_holder = () => "L";
+    render(<App />);
+    await waitFor(() => expect(callsOf("store_sessions").length).toBe(1));
+    await waitFor(() => expect(rows()).toEqual(["Fix checkout", "Cut the release"]));
+    expect(heads()).toEqual(["Release week"]);
+    const row = screen.getByText("Cut the release", { selector: ".row .label" }).closest(".row")!;
+    expect(row.querySelector(".row-tag")?.textContent).toBe("Shell");
+    expect(screen.getByText("Fix checkout", { selector: ".row .label" }).closest(".row")!.querySelector(".row-tag")).toBeNull();
+    fireEvent.click(row);
+    await waitFor(() => expect(callsOf("terminal_open")[0]).toMatchObject({ address: "t2" }));
+    expect(screen.queryByText("Chat", { selector: ".view-switch button" })).toBeNull();
+    expect(screen.queryByText(/isn't running any more/)).toBeNull();
+    handlers.close_session = () => null;
+    fireEvent.click(screen.getByLabelText("Close Cut the release"));
+    expect(await screen.findByText("Its shell ends, with anything still running in it, and its terminal is removed.")).toBeTruthy();
+    fireEvent.click(screen.getByText("Close terminal"));
+    await waitFor(() => expect(callsOf("close_session")).toEqual([{ address: "t2" }]));
+  });
+
+  it("closing a group with a shell Sheepy left in it says the shell's work ends too", async () => {
+    serve();
+    handlers.terminals = () => ({ terminals: [
+      t("t1", "/w/shop", 100, { "sheepy.group": "Release week" }, "Fix checkout"),
+      { address: "t2", state: "live", title: "", status_ms: 50, status: null,
+        labels: { "sheepy.group": "Release week", "sheepy.title": "Cut the release", "sheepy.left": "0412402d-2239-43de-b2a4-2e360538da88" },
+        foreground: { name: "sh", argv: ["sh"], pid: 9, cwd: "/w/infra" } },
+    ] });
+    render(<App />);
+    await waitFor(() => expect(rows()).toEqual(["Fix checkout", "Cut the release"]));
+    fireEvent.click(screen.getByTitle("Close every session in Release week…"));
+    expect(await screen.findByText("2 Claude Code sessions end and their terminals are removed. The conversation stays in its log: you can resume it from Archived (⌘⇧F). A shell among them ends with anything still running in it.")).toBeTruthy();
+  });
+
+  it("closing a group of agents alone says nothing of a shell", async () => {
+    serve();
+    handlers.terminals = () => ({ terminals: [
+      t("t1", "/w/shop", 100, { "sheepy.group": "Release week" }, "Fix checkout"),
+      t("t4", "/w/shop", 90, { "sheepy.group": "Release week" }, "Ship it"),
+    ] });
+    render(<App />);
+    await waitFor(() => expect(rows()).toEqual(["Fix checkout", "Ship it"]));
+    fireEvent.click(screen.getByTitle("Close every session in Release week…"));
+    expect(await screen.findByText("2 Claude Code sessions end and their terminals are removed. The conversation stays in its log: you can resume it from Archived (⌘⇧F).")).toBeTruthy();
   });
 });

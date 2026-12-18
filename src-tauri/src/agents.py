@@ -117,7 +117,8 @@ def meta_of(path):
     try:
         with open(path) as f:
             first = json.loads(f.readline())
-        return first.get("payload") if first.get("type") == "session_meta" else None
+        meta = first.get("payload") if first.get("type") == "session_meta" else None
+        return meta if isinstance(meta, dict) else None
     except Exception:
         return None
 
@@ -336,9 +337,24 @@ def session_logs(session):
             + glob.glob(os.path.join(days, "rollout-*%s_*.jsonl" % session)))
 
 
+def written(path):
+    """When `path` was last written, or None once it's gone: a log can go
+    between listing and reading it (Claude Code deletes old ones, Codex moves
+    the ones archived)."""
+    try:
+        return os.path.getmtime(path)
+    except OSError:
+        return None
+
+
 def newest(paths):
-    """The one written last, or None."""
-    return max(paths, key=os.path.getmtime) if paths else None
+    """The most recently written of `paths` that are still there, or None."""
+    best = None
+    for path in paths:
+        t = written(path)
+        if t is not None and (best is None or t > best[0]):
+            best = (t, path)
+    return best[1] if best else None
 
 
 def resumed_log(session, pid):
@@ -355,7 +371,8 @@ def resumed_log(session, pid):
     this is can't be told."""
     log = newest(session_logs(session))
     start = started_at(pid)
-    if not log or start is None or os.path.getmtime(log) < start - CLOCK_SLACK:
+    t = written(log) if log else None
+    if t is None or start is None or t < start - CLOCK_SLACK:
         return None
     new = begun_with(pid)
     if new and new != log:
@@ -840,11 +857,11 @@ def discover():
         if pid not in procs or d.get("kind", "interactive") != "interactive":
             continue
         sid = d.get("sessionId") or ""
-        logs = glob.glob(os.path.expanduser("~/.claude/projects/*/%s.jsonl" % sid)) if sid else []
+        log = newest(glob.glob(os.path.expanduser("~/.claude/projects/*/%s.jsonl" % sid))) if sid else None
         chain = above(pid, procs)
         app = "VS Code" if str(d.get("entrypoint", "")).endswith("vscode") else app_of(chain, procs)
         found.append({"agent": "claude", "pid": pid, "ancestors": chain, "cwd": d.get("cwd"),
-                      "session": sid, "log": max(logs, key=os.path.getmtime) if logs else None,
+                      "session": sid, "log": log,
                       "title": d.get("name"), "status": d.get("status"), "app": app})
     # Codex: interactive codex processes (on a terminal), the outermost one,
     # named as Codex names the task.

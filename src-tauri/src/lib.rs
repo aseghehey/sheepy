@@ -11,6 +11,9 @@ mod settings;
 mod setup;
 mod stay;
 mod store;
+/// Bringing sessions into Sheepy, end to end: discover, take over, resume.
+#[cfg(test)]
+mod tests_bring_in;
 mod timing;
 
 use serde_json::Value;
@@ -484,6 +487,20 @@ impl Agent {
             Agent::Codex => "codex",
         }
     }
+    /// Its name, as the person knows it.
+    fn name(self) -> &'static str {
+        match self {
+            Agent::Claude => "Claude Code",
+            Agent::Codex => "Codex",
+        }
+    }
+    /// What the person types in it to quit it.
+    fn quit(self) -> &'static str {
+        match self {
+            Agent::Claude => "/exit",
+            Agent::Codex => "/quit",
+        }
+    }
     /// The arguments that go on a conversation again.
     fn resume_args(self, session: &str) -> Vec<String> {
         match self {
@@ -528,9 +545,11 @@ pub(crate) async fn find_program(machine: Option<&str>, program: &str) -> Option
 /// (`whence -p` in zsh, `type -P` in bash, `command -v` in a shell with
 /// neither, like dash: a name that isn't a path is then refused), since its
 /// PATH is the one the user has. The name goes to it in SHEEPY_PROGRAM, not
-/// as $1: startup files can reset a shell's arguments (`set --`).
-/// Prints the answer after SHEEPY-PATH:, or nothing.
-const PROGRAM_LOOK: &str = r#"p=""; IFS=:; for d in $PATH; do if [ -f "$d/$1" ] && [ -x "$d/$1" ]; then p="$d/$1"; break; fi; done; [ -n "$p" ] || p=$(SHEEPY_PROGRAM="$1" "${SHELL:-/bin/sh}" -lic 'whence -p "$SHEEPY_PROGRAM" 2>/dev/null || type -P "$SHEEPY_PROGRAM" 2>/dev/null || command -v "$SHEEPY_PROGRAM" 2>/dev/null' 2>/dev/null | tail -1); printf 'SHEEPY-PATH:%s\n' "$p""#;
+/// as $1: startup files can reset a shell's arguments (`set --`). Without
+/// $SHELL (a Sheepy or herdr-core started by launchd), the shell the account
+/// database lists (getent on Linux, dscl on macOS), as the helper reads it,
+/// else /bin/sh. Prints the answer after SHEEPY-PATH:, or nothing.
+const PROGRAM_LOOK: &str = r#"p=""; IFS=:; for d in $PATH; do if [ -f "$d/$1" ] && [ -x "$d/$1" ]; then p="$d/$1"; break; fi; done; unset IFS; s=${SHELL:-}; [ -n "$s" ] || s=$( { getent passwd "$(id -un)" || dscl . -read "/Users/$(id -un)" UserShell; } 2>/dev/null | sed -n '1s/.*[: ]//p'); [ -x "$s" ] || s=/bin/sh; [ -n "$p" ] || p=$(SHEEPY_PROGRAM="$1" "$s" -lic 'whence -p "$SHEEPY_PROGRAM" 2>/dev/null || type -P "$SHEEPY_PROGRAM" 2>/dev/null || command -v "$SHEEPY_PROGRAM" 2>/dev/null' 2>/dev/null | tail -1); printf 'SHEEPY-PATH:%s\n' "$p""#;
 
 /// The programs found so far, by machine and name, for the whole app. In
 /// tests, for the test's thread only, so one test's answers don't leak
@@ -552,11 +571,22 @@ fn found_programs<R>(f: impl FnOnce(&mut std::collections::HashMap<String, Strin
     }
 }
 
+/// Where `agent`'s program on `machine` is kept among the programs found.
+fn program_key(machine: Option<&str>, agent: Agent) -> String {
+    format!("{}\u{0}{}", machine.unwrap_or(""), agent.program())
+}
+
+/// Forgets where `agent`'s program on `machine` was found, so it's looked
+/// up again: it may have moved since (an update through a version manager).
+fn forget_program(machine: Option<&str>, agent: Agent) {
+    found_programs(|found| found.remove(&program_key(machine, agent)));
+}
+
 /// How to start an agent on `machine`: its path there, found once (a login
 /// shell's PATH when herdr-core's own lacks it), and the flags it always gets.
 async fn agent_argv(machine: Option<&str>, agent: Agent) -> Vec<String> {
     let program = agent.program();
-    let key = format!("{}\u{0}{program}", machine.unwrap_or(""));
+    let key = program_key(machine, agent);
     let cached = found_programs(|found| found.get(&key).cloned());
     let path = match cached {
         Some(p) => p,
@@ -753,46 +783,139 @@ fn started(out: &hc::Out, machine: Option<&str>, folder: Option<&str>) -> Result
 
 /// Ends a session: its program (Claude Code), then its terminal. Its log
 /// stays, so it can be resumed later (Archived).
-///
-/// A terminal started with --keep (as Sheepy starts sessions) gets a shell
-/// in place of a program that ends, and only a finished terminal can be
-/// removed: so keep goes off first, and removing waits for it to finish.
 #[tauri::command]
 async fn close_session(address: String) -> Result<(), String> {
-    let _ = hc::run(&["keep", &address, "--off"]).await;
-    let kill = hc::run(&["kill", &address]).await?;
-    let mut finished = false;
-    for _ in 0..30 {
-        let got = hc::run(&["get", &address, "--json"]).await?;
-        let state = serde_json::from_str::<Value>(got.stdout.trim())
-            .ok()
-            .and_then(|v| v.get("state").and_then(Value::as_str).map(String::from));
-        // Gone already, or no longer running.
-        if !got.ok() || state.as_deref().is_some_and(|s| s != "live") {
-            finished = true;
+    remove_terminal(&address).await.map_err(|e| {
+        log::warn!("closing {address} failed: {e}");
+        format!("Couldn't close it: {e}")
+    })
+}
+
+/// How often, and how far apart, `remove_terminal` looks whether a killed
+/// terminal has finished: 6 s in all.
+const FINISH_CHECKS: u32 = 30;
+const FINISH_CHECK_GAP: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// Ends terminal `address` and removes it, confirmed: what's running there
+/// has ended once this is Ok (a terminal that's gone already counts). Else
+/// why not, and it may still run.
+///
+/// As herdr-core does it (crates/herdr-core/src): only a finished terminal
+/// can be removed (api.rs:405-420); `kill` finishes one, kept or not
+/// (api.rs:393-403, runtime.rs:371-372). A kept terminal lost to a signal
+/// gets a shell in its place (runtime.rs:373-374, terminals.rs:351-356,
+/// kept.rs:122), so keep goes off first; `keep` refuses a terminal that
+/// isn't live (api.rs:427-429), which has nothing left to keep or kill.
+async fn remove_terminal(address: &str) -> Result<(), String> {
+    let keep = hc::run(&["keep", address, "--off"]).await?;
+    let mut now = if error_kind(&keep).as_deref() == Some("invalid_params") {
+        TerminalNow::Finished
+    } else {
+        terminal_now(&keep)?
+    };
+    if now == TerminalNow::Live {
+        now = terminal_now(&hc::run(&["kill", address]).await?)?;
+    }
+    // The kill may answer before the terminal has finished.
+    for _ in 0..FINISH_CHECKS {
+        if now != TerminalNow::Live {
             break;
         }
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        tokio::time::sleep(FINISH_CHECK_GAP).await;
+        now = terminal_now(&hc::run(&["get", address, "--json"]).await?)?;
     }
-    let rm = hc::run(&["rm", &address]).await?;
-    let gone = rm.ok() || core_error(&rm).contains("no terminal");
-    log::info!(
-        "closing {address}: kill {}, finished {finished}, rm {}",
-        kill.code,
-        rm.code
-    );
-    if gone {
+    match now {
+        TerminalNow::Gone => return Ok(()),
+        TerminalNow::Live => return Err(format!("{address} is still running")),
+        TerminalNow::Finished => {}
+    }
+    let rm = hc::run(&["rm", address]).await?;
+    log::info!("removed {address}: rm {}", rm.code);
+    if rm.ok() || is_not_found(&rm) {
         Ok(())
     } else {
-        let e = core_error(&rm);
-        log::warn!("closing {address} failed: {e}");
-        Err(format!("Couldn't close it: {e}"))
+        Err(core_error(&rm))
     }
+}
+
+/// What herdr-core's answer with a terminal's record says of it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TerminalNow {
+    /// Running, or not known to have ended.
+    Live,
+    Finished,
+    /// There's no such terminal.
+    Gone,
+}
+
+fn terminal_now(out: &hc::Out) -> Result<TerminalNow, String> {
+    if is_not_found(out) {
+        return Ok(TerminalNow::Gone);
+    }
+    if !out.ok() {
+        return Err(core_error(out));
+    }
+    let state = serde_json::from_str::<Value>(out.stdout.trim())
+        .ok()
+        .and_then(|v| v.get("state").and_then(Value::as_str).map(String::from));
+    Ok(match state {
+        Some(s) if s != "live" => TerminalNow::Finished,
+        _ => TerminalNow::Live,
+    })
+}
+
+/// The kind of herdr-core's error in `out`, if it answered one.
+fn error_kind(out: &hc::Out) -> Option<String> {
+    hc::CoreError::parse(&out.stderr).map(|e| e.kind)
+}
+
+/// Whether herdr-core answered that there's no such terminal.
+fn is_not_found(out: &hc::Out) -> bool {
+    error_kind(out).as_deref() == Some("not_found")
+}
+
+/// Why nothing else was started: the agent in terminal `address` ended,
+/// but the terminal couldn't be closed (`e`).
+fn not_closed(address: &str, e: &str) -> String {
+    format!(
+        "It ended in {address}, but Sheepy couldn't close that terminal ({e}), so nothing else \
+         was started: resume it from Archived (⌘⇧F) to go on."
+    )
+}
+
+/// What the person reads when a conversation that ended where it ran (a
+/// session ended there, a chat stopped) couldn't go on (`e`).
+fn after_it_ended(e: NotStarted) -> String {
+    match e {
+        NotStarted::Failed(e) => format!(
+            "It ended there, but couldn't start here. {} The conversation is kept: \
+             resume it from Archived (⌘⇧F).",
+            sentence(&e)
+        ),
+        NotStarted::Held(e) => format!("It ended there. {e}"),
+    }
+}
+
+/// `text` as a sentence of its own: a capital first, a full stop last.
+fn sentence(text: &str) -> String {
+    let text = text.trim();
+    let mut chars = text.chars();
+    let mut s: String = chars
+        .next()
+        .map(|c| c.to_uppercase().chain(chars).collect())
+        .unwrap_or_default();
+    if !s.ends_with(['.', '!', '?']) {
+        s.push('.');
+    }
+    s
 }
 
 /// Restarts a session: ends its Claude Code and starts it again on the same
 /// conversation (--resume), in the same folder, machine, group and window
 /// labels. `log`: the session's log, whose name is its id. The new address.
+/// Only an agent that's its terminal's own program is ended (closing the
+/// terminal ends all that runs there), and it starts again only if nothing
+/// else runs the conversation there.
 #[tauri::command]
 async fn restart_session<R: Runtime>(
     app: AppHandle<R>,
@@ -816,6 +939,10 @@ async fn restart_timed(
     effort: Option<String>,
 ) -> Result<String, String> {
     let (agent, session) = Agent::of_log(&log).ok_or("couldn't tell which conversation this is")?;
+    let machine = hc::machine_of(&address).map(String::from);
+    // One move of it at a time: a restart beside "Move to Sheepy's chat"
+    // would start it twice.
+    let _moving = Moving::start(machine.as_deref(), &session)?;
     // A model or effort to restart with (Codex changes its effort only at start).
     let flags = match agent {
         Agent::Claude => launch_flags(model.as_deref(), effort.as_deref())?,
@@ -823,7 +950,11 @@ async fn restart_timed(
     };
     let got = hc::run(&["get", &address, "--json"]).await?;
     let t: Value = serde_json::from_str(got.stdout.trim()).map_err(|_| core_error(&got))?;
-    let machine = hc::machine_of(&address).map(String::from);
+    // Closing the terminal ends all that runs there: only when that's the
+    // agent alone.
+    if !runs_as_its_program(&t, agent) {
+        return Err(runs_under(&t, agent, &address));
+    }
     let folder = t
         .pointer("/foreground/cwd")
         .or(t.get("cwd"))
@@ -843,6 +974,23 @@ async fn restart_timed(
                 .collect()
         })
         .unwrap_or_default();
+    // Before anything ends: a refusal then leaves it running as it was. A
+    // Codex started again as it was rejoins the conversation Codex's
+    // shared background server runs; with another model or effort it
+    // would meet the server's hold on it (pr-79-round10.md, defect 2).
+    let served = if flags.is_empty() {
+        IfServed::Rejoin
+    } else {
+        IfServed::Refuse
+    };
+    nothing_else_runs(
+        machine.as_deref(),
+        &session,
+        &own_processes(&t),
+        &LEFT_IN_ITS_TERMINAL,
+        served,
+    )
+    .await?;
     clock.step("look");
     close_session(address.clone()).await?;
     clock.step("close");
@@ -862,6 +1010,7 @@ async fn restart_timed(
     for l in labels {
         args.extend(["--label".into(), l]);
     }
+    args.extend(["--label".into(), format!("{SESSION_LABEL}={session}")]);
     args.push("--".into());
     args.extend(agent_argv(machine.as_deref(), agent).await);
     args.extend(agent.resume_args(&session));
@@ -935,7 +1084,7 @@ async fn fork_timed(
     )
     .await?;
     clock.step("start");
-    if let Err(e) = ready(clock, machine.as_deref(), &key).await {
+    if let Err(e) = ready(clock, machine.as_deref(), &key, &new).await {
         let _ = hc::run(&["kill", &new]).await;
         let _ = hc::run(&["rm", &new]).await;
         return Err(format!("the fork didn't start: {e}"));
@@ -944,26 +1093,227 @@ async fn fork_timed(
     Ok(new)
 }
 
+/// Codex's options before a subcommand that take the next word as their
+/// value (codex-rs at rust-v0.179.0: utils/cli/src/shared_options.rs,
+/// config_override.rs and cloud_options.rs; cli/src/main.rs:1008-1030,
+/// `--enable`, `--disable`, `--remote` and `--remote-auth-token-env`),
+/// between spaces: for `codex_first_word`, and the shell's `app_servers`
+/// (`process_tools`).
+macro_rules! codex_options_with_value {
+    () => {
+        "--enable --disable --remote --remote-auth-token-env -c --config -i --image -m --model \
+         --local-provider -p --profile -s --sandbox -a --ask-for-approval -C --cd --add-dir --env"
+    };
+}
+
+/// Options of node and bun that take the next word as their value, so it
+/// isn't the entry point (`node --require /x/hook.js /x/claude.js`). From
+/// `node --help` (22) and `bun --help` (1.2): bun's `-c` is `--config`,
+/// node's (`--check`) takes none and runs nothing either way. Between
+/// spaces: for `program_at`, and the shell's `app_servers`
+/// (`process_tools`).
+macro_rules! runtime_options_with_value {
+    () => {
+        "-r --require --import --loader --experimental-loader --max-old-space-size --stack-size \
+         --title --inspect-port -C --conditions --env-file --env-file-if-exists --input-type \
+         --watch-path --disable-warning --redirect-warnings --preload --cwd -c --config -d \
+         --define -l"
+    };
+}
+
+/// Shell functions for scripts that read processes (STOP, RESUMERS).
+///
+/// `argv <args>`: a macOS command line, as ps joins its words with spaces,
+/// split again (\037 between them). Its program comes first; a path to it
+/// may hold spaces of its own (an app's folder), so it's the shortest start
+/// of the line that is a file, and else its first word.
+///
+/// `app_servers`: the Codex app-servers among the processes of the `A <pid>
+/// <uid> <argv>` lines on stdin (argv split by \037, else at spaces), each
+/// once, as `codex_app_server` tells them: `<pid> <uid> shared` for Codex's
+/// shared background server, `<pid> <uid> daemon` for one of its helpers,
+/// `<pid> <uid> other` for another program's (an editor's, the desktop
+/// app's, Sheepy's chats'). That is Codex's own program, or node or bun
+/// running it, with `app-server` the first word past Codex's options.
+macro_rules! process_tools {
+    () => {
+        concat!(
+            "codex_takes='",
+            codex_options_with_value!(),
+            "'\nruntime_takes='",
+            runtime_options_with_value!(),
+            "'\n",
+            r#"argv() {
+  prog=${1%% *}
+  case $1 in /*)
+    part= left=$1
+    while [ -n "$left" ]; do
+      case $left in
+      *' '*) part=$part${left%% *}; left=${left#* } ;;
+      *) part=$part$left; left= ;;
+      esac
+      [ -f "$part" ] && { prog=$part; break; }
+      part="$part "
+    done ;;
+  esac
+  printf '%s\037' "$prog"
+  printf '%s' "${1#"$prog"}" | tr ' ' '\037'
+}
+app_servers() {
+  awk -v codex_takes="$codex_takes" -v runtime_takes="$runtime_takes" '
+  function name(w) { sub(/.*\//, "", w); w = tolower(w); sub(/\.(js|mjs|cjs)$/, "", w); return w }
+  BEGIN {
+    us = sprintf("%c", 31)
+    k = split(codex_takes, t, " "); for (i = 1; i <= k; i++) ctakes[t[i]] = 1
+    k = split(runtime_takes, t, " "); for (i = 1; i <= k; i++) rtakes[t[i]] = 1
+  }
+  /^A / {
+    line = substr($0, 3)
+    pid = line; sub(/ .*/, "", pid); line = substr(line, length(pid) + 2)
+    uid = line; sub(/ .*/, "", uid); line = substr(line, length(uid) + 2)
+    k = index(line, us) ? split(line, part, us) : split(line, part)
+    n = 0
+    for (i = 1; i <= k; i++) if (part[i] != "") w[++n] = part[i]
+    if (n == 0) next
+    at = 1; rt = name(w[1])
+    if (rt == "node" || rt == "nodejs" || rt == "bun") {
+      for (at = 2; at <= n; at++) {
+        if (w[at] in rtakes) { at++; continue }
+        if (w[at] !~ /^-/ && w[at] != "run") break
+      }
+      if (at > n) next
+      if (rt == "bun" && w[at] !~ /\// && w[at] !~ /\.(js|mjs|cjs)$/) next
+    }
+    p = name(w[at])
+    if (p != "codex" && p !~ /^codex-(x86_64|aarch64)-/) next
+    for (i = at + 1; i <= n; i++) {
+      if (w[i] in ctakes) { i++; continue }
+      if (w[i] !~ /^-/) break
+    }
+    if (i > n || w[i] != "app-server") next
+    kind = (i < n && w[i + 1] == "daemon") ? "daemon" : "other"
+    for (i = 1; i <= n; i++)
+      if (w[i] == "--managed-daemon" || (w[i] == "--listen" && i < n && index(w[i + 1], "unix://") == 1)) kind = "shared"
+    if (!seen[pid]++) print pid, uid, kind
+  }'
+}
+"#
+        )
+    };
+}
+
+/// Where STOP reads a Linux machine's processes (`$proc`): its /proc. In
+/// tests, a folder of links made for this run to just the processes the
+/// test itself started (the test binary's descendants, as the harness's
+/// `ps` tells them), so STOP never reads, or signals, any other process of
+/// the computer it runs on, whatever pid a test passes it.
+#[cfg(not(test))]
+macro_rules! stop_root {
+    () => {
+        "proc=/proc\n"
+    };
+}
+#[cfg(test)]
+macro_rules! stop_root {
+    () => {
+        r#"proc=$(mktemp -d "$HOME/.tmp/started.XXXXXX") || exit 5
+trap 'rm -rf "$proc"' EXIT
+ln -s /proc/self "$proc/self"
+for real in /bin/ps /usr/bin/ps; do [ -x "$real" ] && break; done
+"$real" -e -o pid= -o ppid= | awk -v root="$SHEEPY_TEST_PROCESS" '
+  { up[$1] = $2; pid[NR] = $1 }
+  END {
+    for (i = 1; i <= NR; i++) {
+      q = up[pid[i]]; n = 0
+      while (q != "" && q != root && q + 0 > 1 && n < 1000) { q = up[q]; n++ }
+      if (q == root) print pid[i]
+    }
+  }' | while read -r p; do ln -s "/proc/$p" "$proc/$p"; done
+"#
+    };
+}
+
 /// Ends process $1, if it's still program $2, and everything it started:
 /// an agent is often a launcher with the real program (and its MCP servers)
 /// below it, and ending only the launcher would leave the program running
 /// on its own. SIGTERM to all of them, then up to 10 s for all to go (a
-/// zombie, ended but not yet reaped, counts as gone). Exit 0: stopped (or
-/// already gone); 3: it's something else now; 4: something still runs.
-const STOP: &str = r#"a=$(ps -o args= -p "$1" 2>/dev/null) || { echo gone; exit 0; }
-case "$a" in *"$2"*) ;; *) echo "not $2"; exit 3 ;; esac
-tree=$(ps -e -o pid= -o ppid=)
-all=$1; next=$1
+/// zombie, ended but not yet reaped, counts as gone). Linux reads /proc,
+/// with no ps (BusyBox's has no `-p`, a slim image has none); elsewhere
+/// (macOS) ps, once it's seen to list this script's own process. A process
+/// that can't be checked is never "gone": only a /proc folder that isn't
+/// there (or a ps that lists nothing for it) is. $3, when given, is the
+/// start time (/proc/<pid>/stat field 22) the look for copies saw it with:
+/// another start is another process that got the pid since (exit 3).
+/// Never Codex's shared background server or its helpers (`app_servers`:
+/// `shared` and `daemon`), nor anything below one, whichever move ends a
+/// process it's under: the server runs other terminals' conversations, its
+/// update helper restarts it, and the terminal `codex` that started them is
+/// their parent (codex-rs at rust-v0.179.0:
+/// app-server-daemon/src/backend/pid_start.rs:130-241, a `setsid` and no
+/// second fork; backend/pid.rs:414-418, the helper's `app-server daemon
+/// pid-update-loop`; pr-79-round10.md, defect 1; pr-79-round11.md, defect
+/// 1).
+/// Exit 0: stopped (or already gone); 3: it's something else now; 4:
+/// something still runs; 5: its processes can't be read; 6: it's Codex's
+/// shared background server or one of its helpers.
+const STOP: &str = concat!(
+    stop_root!(),
+    process_tools!(),
+    r#"pid=$1 want=$2 started=${3-}
+if [ "$(uname -s)" = Linux ]; then
+  [ -r "$proc/self/stat" ] || { echo "/proc can't be read" >&2; exit 5; }
+  statline() { s=$(cat "$proc/$1/stat" 2>/dev/null) || return 1; printf '%s' "${s##*) }"; }
+  unreadable() { echo "process $1 can't be read" >&2; exit 5; }
+  s=$(statline "$pid") || { [ -d "$proc/$pid" ] && unreadable "$pid"; echo gone; exit 0; }
+  [ "${s%% *}" = Z ] && { echo gone; exit 0; }
+  if [ -n "$started" ]; then
+    set -- $s; shift 19
+    [ "${1-}" = "$started" ] || { echo "not $want"; exit 3; }
+  fi
+  a=$(tr '\000' ' ' 2>/dev/null < "$proc/$pid/cmdline") || {
+    [ -d "$proc/$pid" ] && unreadable "$pid"; echo gone; exit 0
+  }
+  # Read by xargs in batches: one argument list of every process may be
+  # longer than a command can take.
+  command -v xargs > /dev/null || { echo "xargs isn't installed (findutils has it)" >&2; exit 5; }
+  tree=$(printf '%s\n' "$proc"/[0-9]*/stat | xargs cat 2>/dev/null)
+  [ $? -lt 124 ] || { echo "/proc can't be read" >&2; exit 5; }
+  tree=$(printf '%s\n' "$tree" | sed -n 's/^\([0-9]*\) (.*) . \([0-9]*\) .*/\1 \2/p')
+  found=$(printf '%s\n' "$proc"/[0-9]*/cmdline | xargs grep -lF -- app-server 2>/dev/null)
+  [ $? -lt 124 ] || { echo "/proc can't be read" >&2; exit 5; }
+  servers=$(printf '%s\n' "$found" | sed -n 's|^.*/\([0-9]*\)/cmdline$|\1|p' | while read -r p; do
+    printf 'A %s - %s\n' "$p" "$(tr '\000\n' '\037 ' 2>/dev/null < "$proc/$p/cmdline")"
+  done | app_servers)
+  alive() { if s=$(statline "$1"); then [ "${s%% *}" != Z ]; else [ -d "$proc/$1" ]; fi; }
+else
+  ps -o pid= -p $$ > /dev/null 2>&1 || { echo "ps can't list processes" >&2; exit 5; }
+  a=$(ps -o args= -p "$pid" 2>/dev/null) || { echo gone; exit 0; }
+  listed=$(ps -ww -A -o pid= -o ppid= -o args=) || { echo "ps can't list processes" >&2; exit 5; }
+  tree=$(printf '%s\n' "$listed" | awk '{ print $1, $2 }')
+  servers=$(printf '%s\n' "$listed" | grep -F -- app-server | while read -r p _ args; do
+    printf 'A %s - %s\n' "$p" "$(argv "$args")"
+  done | app_servers)
+  alive() { kill -0 "$1" 2>/dev/null && case "$(ps -o stat= -p "$1" 2>/dev/null)" in Z*) false ;; *) true ;; esac; }
+fi
+case "$a" in *"$want"*) ;; *) echo "not $want"; exit 3 ;; esac
+# Codex's shared background servers and their helpers: never signalled,
+# nor what's below one.
+servers=" $(printf '%s\n' "$servers" | awk '$3 != "other" { printf "%s ", $1 }')"
+case $servers in *" $pid "*)
+  echo "process $pid is Codex's shared background server or one of its helpers, which serve other conversations too" >&2
+  exit 6 ;;
+esac
+all=$pid; next=$pid
 while [ -n "$next" ]; do
-  kids=$(printf '%s\n' "$tree" | awk -v want=" $next " 'index(want, " " $2 " ") { print $1 }' | tr '\n' ' ')
+  kids=$(printf '%s\n' "$tree" | awk -v want=" $next " -v servers="$servers" 'index(want, " " $2 " ") && !index(servers, " " $1 " ") { print $1 }' | tr '\n' ' ')
   all="$all $kids"; next=$(echo $kids)
 done
-alive() { kill -0 "$1" 2>/dev/null && case "$(ps -o stat= -p "$1" 2>/dev/null)" in Z*) false ;; *) true ;; esac; }
 any() { for p in $all; do alive "$p" && return 0; done; return 1; }
 kill -TERM $all 2>/dev/null
 i=0; while any && [ $i -lt 40 ]; do sleep 0.25; i=$((i+1)); done
 any && { echo running; exit 4; }
-echo stopped"#;
+echo stopped"#
+);
 
 /// An agent's settings file on a machine ("claude": ~/.claude/settings.json,
 /// "codex": ~/.codex/config.toml): { path, text, exists }.
@@ -1096,15 +1446,35 @@ async fn codex_models(machine: Option<String>) -> Result<Value, String> {
 }
 
 /// Ends a session running outside Sheepy (it and everything it started),
-/// without resuming it here: for a second copy of a conversation Sheepy
-/// already has.
+/// without resuming it here: for a second copy of conversation `session`
+/// Sheepy already has. Only once the look for copies sees `pid` still
+/// running it (`still_runs_it`): the window's pid may be another
+/// program's by now.
 #[tauri::command]
-async fn end_outside(machine: Option<String>, pid: u64, agent: String) -> Result<String, String> {
+async fn end_outside(
+    machine: Option<String>,
+    pid: u64,
+    agent: String,
+    session: String,
+) -> Result<String, String> {
     let kind = Agent::parse(Some(&agent))?;
     if pid < 2 {
         return Err("not a process".into());
     }
-    stop_agent(machine.as_deref(), pid, kind, "quit it where it runs").await?;
+    if !valid_session_id(&session) {
+        return Err("not a session".into());
+    }
+    let machine = machine.as_deref();
+    let place = machine.unwrap_or("this computer");
+    let copies = look_for_copies(machine, &session, &[pid])
+        .await
+        .map_err(|e| {
+            let whether = format!("process {pid} on {place} still runs it");
+            cant_tell_whether(machine, &whether, &e, &ENDING_IT)
+        })?;
+    let held = still_runs_it(machine, &copies, pid, kind, &ENDING_IT)?;
+    let quit_it = "quit it where it runs";
+    stop_agent(machine, pid, kind, held.started.as_deref(), quit_it).await?;
     log::info!("ended {} {pid} outside Sheepy", kind.program());
     Ok("ended".into())
 }
@@ -1116,9 +1486,26 @@ async fn stop_agent(
     machine: Option<&str>,
     pid: u64,
     kind: Agent,
+    started: Option<&str>,
     quit_it: &str,
 ) -> Result<(), String> {
-    let out = hc::sh(machine, STOP, &[&pid.to_string(), kind.program()], 30).await?;
+    let args = stop_args(pid, kind, started);
+    let out = hc::sh(machine, STOP, &args.each_ref().map(String::as_str), 30).await?;
+    stop_said(&out, pid, kind, quit_it)
+}
+
+/// STOP's arguments for process `pid` of `kind`, seen started at `started`
+/// (empty: not known, as on macOS, or not looked for).
+fn stop_args(pid: u64, kind: Agent, started: Option<&str>) -> [String; 3] {
+    [
+        pid.to_string(),
+        kind.program().to_string(),
+        started.unwrap_or("").to_string(),
+    ]
+}
+
+/// What STOP's answer `out` says of process `pid`: stopped, or why not.
+fn stop_said(out: &hc::Out, pid: u64, kind: Agent, quit_it: &str) -> Result<(), String> {
     match out.code {
         0 => Ok(()),
         3 => Err(format!("process {pid} isn't {} any more", kind.program())),
@@ -1141,13 +1528,30 @@ async fn codex_tasks(machine: Option<String>) -> Result<Value, String> {
     logs::codex_tasks(machine.as_deref()).await
 }
 
-/// Continues a session that runs outside Sheepy here: ends its process
+/// Continues a session that runs outside Sheepy here. First checks it can
+/// (`can_take_over`), leaving it running when not; then ends its process
 /// there (a polite SIGTERM, only if it's still that agent), waits for it to
-/// go, then resumes the same conversation in a Sheepy terminal in its
-/// folder. The new address.
+/// go, and resumes the same conversation in its folder, in Sheepy's chat or
+/// else a terminal (`chat_else_terminal`). The new address.
 #[tauri::command]
 async fn take_over<R: Runtime>(
     app: AppHandle<R>,
+    machine: Option<String>,
+    pid: u64,
+    agent: String,
+    session: String,
+    cwd: String,
+    title: Option<String>,
+) -> Result<String, String> {
+    let mut clock = timing::Clock::new();
+    let on = machine.clone();
+    let r = take_over_timed(&mut clock, machine, pid, agent, session, cwd, title).await;
+    timing::timed(&app, "resume", on.as_deref(), &r, &clock);
+    r
+}
+
+async fn take_over_timed(
+    clock: &mut timing::Clock,
     machine: Option<String>,
     pid: u64,
     agent: String,
@@ -1159,15 +1563,1704 @@ async fn take_over<R: Runtime>(
     if pid < 2 {
         return Err("not a process".into());
     }
-    stop_agent(
+    if !valid_session_id(&session) {
+        return Err("not a session".into());
+    }
+    let _moving = Moving::start(machine.as_deref(), &session)?;
+    let taking = can_take_over(machine.as_deref(), kind, &session, &cwd, pid).await?;
+    // It goes ahead: before it ends anything there.
+    untie(
         machine.as_deref(),
-        pid,
-        kind,
-        "quit it where it runs, then try again",
+        &session,
+        &taking.leftovers,
+        &TAKING_OVER,
     )
     .await?;
+    clock.step("look");
+    let place = machine.as_deref().unwrap_or("this computer");
+    let args = stop_args(pid, kind, taking.started.as_deref());
+    let out = hc::sh(
+        machine.as_deref(),
+        STOP,
+        &args.each_ref().map(String::as_str),
+        30,
+    )
+    .await
+    .map_err(|e| {
+        format!(
+            "Sheepy lost touch with {place} while ending it, so it may have ended there or \
+             still be running: {e}"
+        )
+    })?;
+    stop_said(&out, pid, kind, "quit it where it runs, then try again")?;
+    clock.step("stop");
     log::info!("took over {} {pid} ({session})", kind.program());
-    resume(app, machine, cwd, session, title, Some(agent)).await
+    chat_else_terminal(
+        clock,
+        machine.as_deref(),
+        &cwd,
+        None,
+        kind,
+        &session,
+        Chat::Unnamed,
+        title,
+        &taking.left_out,
+    )
+    .await
+    .map_err(after_it_ended)
+}
+
+/// Whether conversation `session` of `agent`, running outside Sheepy in
+/// `cwd` on `machine` as process `pid`, can go on here, checked before it's
+/// ended there: it isn't open in Sheepy already, its folder is there (an
+/// agent finds a conversation from its folder), and so is its agent's
+/// program, looked up again. Sheepy's terminals on it to untie when it goes
+/// ahead (`Found::leftovers`); else why not, the session left running.
+async fn can_take_over(
+    machine: Option<&str>,
+    agent: Agent,
+    session: &str,
+    cwd: &str,
+    pid: u64,
+) -> Result<TakingOver, String> {
+    let place = machine.unwrap_or("this computer");
+    forget_program(machine, agent);
+    let taken_over = [pid];
+    let (found, folder, program) = tokio::join!(
+        open_in(machine, session, &taken_over),
+        async {
+            match cwd {
+                "" => None,
+                f => Some(folder_state_on(machine, f).await),
+            }
+        },
+        agent_argv(machine, agent)
+    );
+    let found = found.map_err(|e| cant_tell(machine, &e, &TAKING_OVER))?;
+    if let Some(at) = found.open {
+        return Err(format!(
+            "It's open in Sheepy already ({at}), so it was left running there."
+        ));
+    }
+    if let Some(elsewhere) = found.copies.elsewhere() {
+        return Err(runs_already(machine, elsewhere, &TAKING_OVER));
+    }
+    let held = still_runs_it(machine, &found.copies, pid, agent, &TAKING_OVER)?;
+    if let Some(state) = folder {
+        let (state, path) = state.map_err(|e| format!("couldn't check {cwd} on {place}: {e}"))?;
+        if state != "dir" {
+            return Err(format!(
+                "There's no folder {path} on {place}, so it was left running there."
+            ));
+        }
+    }
+    if !program[0].contains('/') {
+        return Err(format!(
+            "{} isn't installed on {place} ({} wasn't found), so it was left running there.",
+            agent.name(),
+            agent.program()
+        ));
+    }
+    Ok(TakingOver {
+        started: held.started.clone(),
+        leftovers: found.leftovers,
+        left_out: found.copies.left_out,
+    })
+}
+
+/// What a take-over that can go ahead (`can_take_over`) knows.
+struct TakingOver {
+    /// Sheepy's terminals on it to untie (`Found::leftovers`).
+    leftovers: Vec<String>,
+    /// The processes the look left out, for the look after it ended.
+    left_out: Vec<u64>,
+    /// Its start time, for STOP to check it's still that process.
+    started: Option<String>,
+}
+
+/// The look's sighting of `pid` running the conversation as `agent`
+/// (`Copies::held`), before a move ends it; else nothing ends, and the
+/// person reads why: a Codex that runs other conversations too
+/// (`Copies::busy`), one not written to yet (`Copies::unsent`), or work it
+/// can't tie to one (`Copies::untied`), or
+/// one whose conversation Codex's shared background server runs
+/// (`Copies::served`); else that Sheepy can't confirm it (the
+/// pid may have been given to another program since the window saw it, or
+/// the agent gone on with another conversation). With what `then` left,
+/// and the way on, which looking again isn't.
+fn still_runs_it<'a>(
+    machine: Option<&str>,
+    copies: &'a Copies,
+    pid: u64,
+    agent: Agent,
+    then: &Then,
+) -> Result<&'a Held, String> {
+    let place = machine.unwrap_or("this computer");
+    let way = match then.after_quit {
+        Some(next) => format!("quit it where it runs, then {next}"),
+        None => "quit it where it runs".into(),
+    };
+    let codex = agent == Agent::Codex;
+    copies
+        .held
+        .iter()
+        .find(|h| h.pid == pid && h.agent == agent)
+        .ok_or_else(|| {
+            if codex && copies.busy.contains(&pid) {
+                format!(
+                    "Process {pid} on {place} runs other Codex conversations besides this one \
+                     (after /new or /resume in it), so Sheepy can't end just this one, and {}: \
+                     {way}.",
+                    then.left
+                )
+            } else if codex && copies.unsent.contains(&pid) {
+                format!(
+                    "Process {pid} on {place} has a conversation besides this one that hasn't \
+                     had a message yet (one /new started there), so Sheepy can't end just this \
+                     one, and {}: {way}.",
+                    then.left
+                )
+            } else if codex && copies.untied.contains(&pid) {
+                format!(
+                    "Process {pid} on {place} has Codex work besides this conversation that \
+                     Sheepy can't tie to it (a sub-agent of a conversation it hasn't loaded), \
+                     so Sheepy can't end just this one, and {}: {way}.",
+                    then.left
+                )
+            } else if codex && copies.served {
+                in_codex_server(machine, then)
+            } else {
+                format!(
+                    "Sheepy can't confirm that process {pid} on {place} still runs it, so {}: \
+                     {way}.",
+                    then.left
+                )
+            }
+        })
+}
+
+/// How long to wait once a conversation was `left` ("quit") in what shows
+/// it, before its Codex app-server lets go of it: a minute after its last
+/// screen left it,
+/// or after the turn it runs ends, whichever is later (codex-rs at
+/// rust-v0.179.0: thread_unload_delay, 60 s by default,
+/// core/src/config/mod.rs:4487-4488; the timer,
+/// app-server/src/request_processors/thread_lifecycle.rs:75-91;
+/// pr-79-round11.md, defect 4).
+fn until_codex_lets_go(left: &str) -> String {
+    format!(
+        "wait until about a minute after its answer finishes, and a minute at least after it's {left}"
+    )
+}
+
+/// Why a move stopped short of a conversation that Codex's shared
+/// background server runs (`Elsewhere::CodexServer`), and the way on:
+/// quit it in its terminal, wait, then what `then` says; the server lets go
+/// of it a minute after its last terminal left it, or after the turn it
+/// runs ends, whichever is later (codex-rs at rust-v0.179.0:
+/// thread_unload_delay, 60 s by default, core/src/config/mod.rs:4487-4488;
+/// the timer, app-server/src/request_processors/thread_lifecycle.rs:75-91).
+fn in_codex_server(machine: Option<&str>, then: &Then) -> String {
+    let quit = match then.after_quit {
+        Some(next) => format!(
+            "quit it in its terminal (/quit), {}, then {next}",
+            until_codex_lets_go("quit")
+        ),
+        None => "quit it in its terminal (/quit)".into(),
+    };
+    format!(
+        "It runs in Codex's shared background server on {}, which runs all of Codex's \
+         conversations there, so Sheepy can't end just this one, and {}: {quit}.",
+        machine.unwrap_or("this computer"),
+        then.left
+    )
+}
+
+/// The label Sheepy puts on every terminal it starts on a conversation
+/// (a chat's helper, or the agent's own screen): the conversation's id.
+/// herdr-core keeps labels for a terminal's life, also once a shell took
+/// its program's place, which changes its argv (kept.rs:116-123).
+const SESSION_LABEL: &str = "sheepy.session";
+
+/// Why `open_in` couldn't say whether a conversation is open.
+enum NotKnown {
+    /// The machine's list, or a terminal's record, didn't come: herdr-core,
+    /// or the machine, didn't answer.
+    Unanswered(String),
+    /// It came, but made no sense to Sheepy.
+    Unreadable(String),
+    /// The machine answered, but this account can't read its processes
+    /// there (/proc, or ps on macOS): waiting won't help.
+    Unlisted(String),
+    /// The machine answered, but has no xargs, which the look reads its
+    /// processes with on Linux.
+    NoXargs(String),
+    /// The machine answered, but the files its processes have open
+    /// couldn't be read: lsof failed or didn't answer in time (macOS;
+    /// pr-79-round11.md, defect 6).
+    FilesUnread(String),
+}
+
+/// How a move that stopped short says what it left, and how to go on.
+struct Then {
+    /// What it didn't do ("nothing was started").
+    left: &'static str,
+    /// What the person does once the way is clear ("resume it again").
+    again: &'static str,
+    /// What the person does once they quit what runs it where it runs
+    /// ("resume it again"), if anything: ending it, that's all.
+    after_quit: Option<&'static str>,
+}
+
+const RESUMING: Then = Then {
+    left: "nothing was started",
+    again: "resume it again",
+    after_quit: Some("resume it again"),
+};
+
+const TAKING_OVER: Then = Then {
+    left: "it was left running there",
+    again: "take it over again",
+    after_quit: Some("resume it from Archived (⌘⇧F)"),
+};
+
+/// A chat's move that would end it to start it again (Open in terminal, a
+/// helper's restart), before it ends anything.
+const LEFT_AS_IT_WAS: Then = Then {
+    left: "it was left running as it was",
+    again: "try again",
+    after_quit: Some("try again"),
+};
+
+/// A move of a terminal's agent that would end it to start it again
+/// (Restart, Back to Sheepy's chat), before it ends anything. Once it's
+/// quit in that terminal the move can't be tried again, but the
+/// conversation can be resumed (pr-79-round10.md, defect 2).
+const LEFT_IN_ITS_TERMINAL: Then = Then {
+    left: "it was left running as it was",
+    again: "try again",
+    after_quit: Some("resume it from Archived (⌘⇧F)"),
+};
+
+/// Ending a second copy outside Sheepy (`end_outside`), before it ends it.
+const ENDING_IT: Then = Then {
+    left: "it was left running",
+    again: "end it again",
+    after_quit: None,
+};
+
+/// A chat that couldn't start, about to go on in a terminal instead.
+const FALLING_BACK: Then = Then {
+    left: "nothing else was started",
+    again: "resume it from Archived (⌘⇧F)",
+    after_quit: Some("resume it from Archived (⌘⇧F)"),
+};
+
+/// Why it can't be told whether a conversation is open on `machine` (`e`),
+/// what that left (`then`), and how the person goes on.
+fn cant_tell(machine: Option<&str>, e: &NotKnown, then: &Then) -> String {
+    let place = machine.unwrap_or("this computer");
+    cant_tell_whether(machine, &format!("it's open on {place} already"), e, then)
+}
+
+/// Why Sheepy can't tell `whether` ("it's open on X already") on `machine`
+/// (`e`), what that left (`then`), and how the person goes on.
+fn cant_tell_whether(machine: Option<&str>, whether: &str, e: &NotKnown, then: &Then) -> String {
+    let place = machine.unwrap_or("this computer");
+    let (why, way) = match e {
+        NotKnown::Unanswered(why) => (
+            why,
+            format!(
+                "{} once {} answers",
+                then.again,
+                machine.unwrap_or("herdr-core")
+            ),
+        ),
+        NotKnown::Unreadable(why) => (
+            why,
+            format!(
+                "check that herdr-core on {place} is up to date for this Sheepy, then {}",
+                then.again
+            ),
+        ),
+        NotKnown::Unlisted(why) => (
+            why,
+            format!(
+                "let this account read the processes on {place} (/proc on Linux, ps on a Mac), \
+                 then {}",
+                then.again
+            ),
+        ),
+        NotKnown::NoXargs(why) => (
+            why,
+            format!("install findutils on {place}, then {}", then.again),
+        ),
+        NotKnown::FilesUnread(why) => (
+            why,
+            format!(
+                "{} in a moment; if it says so again, a drive on {place} that doesn't answer \
+                 may be holding lsof up: eject it, then {}",
+                then.again, then.again
+            ),
+        ),
+    };
+    format!(
+        "Sheepy can't tell whether {whether} ({why}), so {}: {way}.",
+        then.left
+    )
+}
+
+/// What a live terminal's record says of conversation `session`.
+#[derive(PartialEq, Eq)]
+enum Holds {
+    /// What runs there goes on with it (or, in a terminal of Sheepy's on
+    /// it, is an agent the person started again there).
+    Open,
+    /// A terminal of Sheepy's on it with its shell at its prompt in front:
+    /// the agent was lost, and herdr-core kept the terminal with a shell in
+    /// its place (terminals.rs:349-377, kept.rs:116-123). Nothing runs the
+    /// conversation there, but the shell may run anything else (jobs in
+    /// the background or stopped): it's only untied (`untie`).
+    Leftover,
+    Nothing,
+}
+
+/// What terminal record `t` (herdr-core's `get`, live) says of `session`.
+/// What herdr-core started there (`argv`) runs there till it ends: a kept
+/// terminal's program lost gives way to a shell, whose argv takes its place
+/// (kept.rs:116-123). What's in front is the foreground process group's
+/// leader, read about twice a second (foreground.rs:1-20, 225-231), so
+/// there's none in a terminal's first moments (terminals.rs:321) or just
+/// after a loss (terminals.rs:375): then only `argv` says.
+fn holds(t: &Value, session: &str) -> Holds {
+    let front = &t["foreground"];
+    let resumes_it = |argv: &Value| {
+        argv.as_array().is_some_and(|a| {
+            let words: Vec<&str> = a.iter().filter_map(Value::as_str).collect();
+            resumes(&words, session)
+        })
+    };
+    let sheepys = t["labels"][SESSION_LABEL] == session;
+    if resumes_it(&t["argv"]) || resumes_it(&front["argv"]) || (sheepys && agent_in_front(front)) {
+        return Holds::Open;
+    }
+    if sheepys && at_its_shell(t) {
+        return Holds::Leftover;
+    }
+    Holds::Nothing
+}
+
+/// herdr-core's own test that terminal `t` is at its shell's prompt
+/// (foreground.rs:246-247): what's in front is its own program (no job
+/// has the terminal), and that's a shell (`shell_root`). Where the
+/// foreground can't tell jobs apart (Windows' pseudo console), herdr-core
+/// never says so; Sheepy's machines are Linux and macOS.
+fn at_its_shell(t: &Value) -> bool {
+    let front = &t["foreground"];
+    front["pid"].as_u64().is_some() && front["pid"] == t["pid"] && shell_root(front)
+}
+
+/// Whether the program in front (a record's `foreground`) is a shell with
+/// nothing to run: a shell's name, and no command, script or `-c` among
+/// its arguments, as herdr-core tells it (foreground.rs:168-183).
+fn shell_root(front: &Value) -> bool {
+    let argv: Vec<&str> = front["argv"]
+        .as_array()
+        .map(|a| a.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    let runs_something = argv.iter().skip(1).any(|arg| {
+        (!arg.starts_with('-') && !arg.starts_with('+'))
+            || matches!(arg.split('=').next(), Some("--command" | "--commands"))
+            || (arg.starts_with('-') && !arg.starts_with("--") && arg[1..].contains('c'))
+    });
+    if runs_something {
+        return false;
+    }
+    let program = match front["name"].as_str().unwrap_or("") {
+        "" => argv.first().copied().unwrap_or(""),
+        name => name,
+    };
+    is_a_shell(program.rsplit(['/', '\\']).next().unwrap_or(program))
+}
+
+/// Whether program `name` (no folder) is a shell's (`SHELLS`).
+fn is_a_shell(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    SHELLS.contains(&lower.strip_suffix(".exe").unwrap_or(&lower))
+}
+
+/// The shells herdr-core knows by name (foreground.rs:182).
+const SHELLS: [&str; 11] = [
+    "sh",
+    "bash",
+    "zsh",
+    "fish",
+    "nu",
+    "dash",
+    "ksh",
+    "tcsh",
+    "pwsh",
+    "powershell",
+    "cmd",
+];
+
+/// Whether the program in front of a terminal (its record's `foreground`)
+/// is one of the agents, by its name or its program's, as the window tells
+/// them (src/lib/sessions.js `agentOf`).
+fn agent_in_front(front: &Value) -> bool {
+    let program = front["argv"][0].as_str().unwrap_or("");
+    let names = [
+        front["name"].as_str().unwrap_or(""),
+        program.rsplit('/').next().unwrap_or(""),
+    ];
+    names.iter().any(|n| {
+        let n = n.to_ascii_lowercase();
+        n == "claude-code"
+            || [Agent::Claude, Agent::Codex]
+                .iter()
+                .any(|a| n == a.program())
+    })
+}
+
+/// Whether `agent` is terminal record `t`'s own program: what herdr-core
+/// started there (its argv), so ending the terminal ends that agent and
+/// nothing else. A kept terminal whose program was lost has its shell's
+/// argv in its place (kept.rs:116-123): an agent the person started in that
+/// shell is one of its jobs.
+fn runs_as_its_program(t: &Value, agent: Agent) -> bool {
+    let name = program_name(t).to_ascii_lowercase();
+    name == agent.program() || (agent == Agent::Claude && name == "claude-code")
+}
+
+/// The processes of terminal record `t`: its own program's and the one in
+/// front, which a move that ends it leaves out of its look for other
+/// copies, with all under them.
+fn own_processes(t: &Value) -> Vec<u64> {
+    let mut pids: Vec<u64> = [&t["pid"], &t["foreground"]["pid"]]
+        .iter()
+        .filter_map(|p| p.as_u64())
+        .collect();
+    pids.dedup();
+    pids
+}
+
+/// The processes of terminal `address` (`own_processes`), read before a
+/// move ends it: none once it's gone.
+async fn processes_of(address: &str) -> Result<Vec<u64>, String> {
+    let got = hc::run(&["get", address, "--json"]).await?;
+    if is_not_found(&got) {
+        return Ok(vec![]);
+    }
+    if !got.ok() {
+        return Err(format!("couldn't check {address}: {}", core_error(&got)));
+    }
+    let t = serde_json::from_str::<Value>(got.stdout.trim()).map_err(|_| core_error(&got))?;
+    Ok(own_processes(&t))
+}
+
+/// The name of the program herdr-core started in terminal record `t`.
+fn program_name(t: &Value) -> &str {
+    let program = t["argv"][0].as_str().unwrap_or("");
+    program.rsplit(['/', '\\']).next().unwrap_or(program)
+}
+
+/// Why a move leaves terminal `address` (record `t`) as it is: `agent` runs
+/// under another program there (a shell, with whatever else it runs), which
+/// ending the terminal would end too. What the person does instead: once
+/// they quit it, its shell is at its prompt, and a resume unties it
+/// (`untie`) and goes on.
+fn runs_under(t: &Value, agent: Agent, address: &str) -> String {
+    let name = program_name(t);
+    // The terminal's own program is an agent too, but not this one.
+    if let Some(outer) = [Agent::Claude, Agent::Codex]
+        .into_iter()
+        .find(|&a| runs_as_its_program(t, a))
+    {
+        if t["pid"].is_null() {
+            return format!("{address} is still starting: try again in a moment.");
+        }
+        let quit = if outer == agent {
+            agent.quit().to_string()
+        } else {
+            format!("{}, then {}", agent.quit(), outer.quit())
+        };
+        return format!(
+            "{} runs inside another {} in {address}: quit both there ({quit}), then resume it \
+             from Archived (⌘⇧F).",
+            agent.name(),
+            outer.name()
+        );
+    }
+    let under = if is_a_shell(name) {
+        "in a shell".to_string()
+    } else if name.is_empty() {
+        "under another program".to_string()
+    } else {
+        format!("under {name}")
+    };
+    format!(
+        "{} runs {under} in {address}: quit it there ({}), then resume it from Archived (⌘⇧F).",
+        agent.name(),
+        agent.quit()
+    )
+}
+
+/// What runs conversation `session` on a machine, as `open_in` found it.
+struct Found {
+    /// Where it's open, if it is.
+    open: Option<String>,
+    /// Sheepy's terminals on it that only a shell runs now
+    /// (`Holds::Leftover`), in the list's order: to untie (`untie`) once a
+    /// move of it goes ahead, and not before.
+    leftovers: Vec<String>,
+    /// What the look for what runs it though nothing of Sheepy's shows it
+    /// found (`look_for_copies`).
+    copies: Copies,
+}
+
+/// Where conversation `session` is open on `machine`, if it is: a live
+/// terminal there whose program goes on with it (`holds`), or else a chat
+/// whose helper's state says it runs it. `except`: processes being taken
+/// over or that just ended, whose own terminals (and own processes) don't
+/// count. With a process there that runs it though nothing of Sheepy's
+/// shows it (`look_for_copies`), and the terminals Sheepy left on it that only a
+/// shell runs now. Nothing is changed. An error when it can't be told: the
+/// machine's list, a terminal's record, its helpers' states or its
+/// processes didn't come or can't be read.
+///
+/// A machine is asked alone (`ls --on`), which answers its own list or an
+/// error; the list of every machine leaves out one that's slow to answer
+/// (api.rs:359-368). `ls` sums each terminal up without its labels or argv
+/// (cli/output.rs:147-160), so each live one's record is read (`get`).
+async fn open_in(machine: Option<&str>, session: &str, except: &[u64]) -> Result<Found, NotKnown> {
+    let mut ls = vec!["ls", "--json"];
+    if let Some(m) = machine {
+        ls.extend(["--on", m]);
+    }
+    let (helper, list, elsewhere) = tokio::join!(
+        agentd::running_with(machine, session),
+        hc::run(&ls),
+        look_for_copies(machine, session, except)
+    );
+    // herdr-core's own answers first: a machine whose herdr-core needs an
+    // update fails every call there, and says so only to these.
+    let list = list.map_err(NotKnown::Unanswered)?;
+    if !list.ok() {
+        return Err(not_known(&list));
+    }
+    let unreadable =
+        || NotKnown::Unreadable("herdr-core's list of terminals couldn't be read".into());
+    let list: Value = serde_json::from_str(list.stdout.trim()).map_err(|_| unreadable())?;
+    let live: Vec<String> = list["terminals"]
+        .as_array()
+        .ok_or_else(unreadable)?
+        .iter()
+        .filter(|t| t["state"] == "live")
+        .filter_map(|t| t["address"].as_str())
+        .filter(|a| hc::machine_of(a) == machine)
+        .map(String::from)
+        .collect();
+    let mut records = tokio::task::JoinSet::new();
+    for (i, address) in live.iter().cloned().enumerate() {
+        records.spawn(async move { (i, hc::run(&["get", &address, "--json"]).await) });
+    }
+    let (mut open, mut leftovers) = (None, vec![]);
+    while let Some(got) = records.join_next().await {
+        let (i, got) = got.map_err(|e| NotKnown::Unanswered(e.to_string()))?;
+        let got = got.map_err(NotKnown::Unanswered)?;
+        match terminal_now(&got).map_err(|_| not_known(&got))? {
+            TerminalNow::Live => {}
+            // It ended since the list.
+            TerminalNow::Finished | TerminalNow::Gone => continue,
+        }
+        let t: Value = serde_json::from_str(got.stdout.trim())
+            .ok()
+            .filter(Value::is_object)
+            .ok_or_else(|| {
+                NotKnown::Unreadable(format!(
+                    "herdr-core's record of {} couldn't be read",
+                    live[i]
+                ))
+            })?;
+        let theirs = [&t["pid"], &t["foreground"]["pid"]]
+            .iter()
+            .any(|p| p.as_u64().is_some_and(|p| except.contains(&p)));
+        match holds(&t, session) {
+            // The first listed, whichever answered first.
+            Holds::Open if !theirs => open = Some(open.map_or(i, |o: usize| o.min(i))),
+            Holds::Leftover => leftovers.push(i),
+            Holds::Open | Holds::Nothing => {}
+        }
+    }
+    let helper = helper.map_err(NotKnown::Unanswered)?;
+    let copies = elsewhere?;
+    leftovers.sort_unstable();
+    Ok(Found {
+        open: match open {
+            Some(i) => Some(format!("in {}", live[i])),
+            None => helper.map(|_| "in a chat".into()),
+        },
+        leftovers: leftovers.into_iter().map(|i| live[i].clone()).collect(),
+        copies,
+    })
+}
+
+/// Why herdr-core's answer `out` (an error) says nothing of what runs: it
+/// didn't come from where it was asked (`Unanswered`), or herdr-core there
+/// speaks another generation of its protocol, which an update mends
+/// (`needs_update`, remote/route.rs:430-434: `Unreadable`).
+fn not_known(out: &hc::Out) -> NotKnown {
+    match error_kind(out).as_deref() {
+        Some(NEEDS_UPDATE) => NotKnown::Unreadable(core_error(out)),
+        _ => NotKnown::Unanswered(core_error(out)),
+    }
+}
+
+/// herdr-core's error for a machine whose herdr-core speaks another
+/// generation of its protocol (remote/route.rs:430-434).
+const NEEDS_UPDATE: &str = "needs_update";
+
+/// Where the look for other copies (`RESUMERS`) reads a Linux machine's
+/// processes: its /proc; in tests, the stand-in the test states
+/// (`fake::processes`), so no test reads the real process table.
+#[cfg(not(test))]
+macro_rules! proc_root {
+    () => {
+        "/proc"
+    };
+}
+#[cfg(test)]
+macro_rules! proc_root {
+    () => {
+        "$HOME/.harness/proc"
+    };
+}
+
+/// The processes on a machine that may run conversation `$1`, as discovery
+/// finds sessions (agents.py: the command line, and Claude Code's record of
+/// each session it runs, ~/.claude/sessions/<pid>.json), whatever has the
+/// terminal: a job of a shell, stopped or in the background, or another
+/// app's. herdr-core knows only what's in front of each of its terminals
+/// (foreground.rs:1-20).
+///
+/// Linux reads /proc, with no ps: BusyBox's has no `-w` or `-p`, and a slim
+/// image has none. Only the processes whose command line has the id (one
+/// `grep -F` over every cmdline, not a read per process) and those of its
+/// records are read; one that ended meanwhile, or a zombie (an empty
+/// cmdline), isn't listed. Elsewhere (macOS) one `ps` listing, filtered
+/// with `grep -F` before anything is read line by line. macOS's ps prints
+/// whole command lines when its output isn't a terminal, as here; `-ww`
+/// (supported) makes sure of it where it is (adv_cmds ps/ps.c:453-458,
+/// 484-487).
+///
+/// Lines: `U <uid>`, this account's; `R <pid> <record>`, each record of it;
+/// `A <pid> <uid> <argv>` for each process with the id, a record or
+/// `app-server` in its command line (Linux: argv split by \037). Linux:
+/// `S <stat>` (/proc/<pid>/stat) for each of those; macOS: none, but its
+/// arguments split again (`argv`) and `O <pid>` for each whose record it
+/// wrote itself (`own`). With `$2` (a process to leave out), also `P <pid>
+/// <ppid>` for every process, which `copies_in` follows to leave out the
+/// ones under it. For each process named (`$3`), and each Codex app-server
+/// of this account's (`app_servers`: Codex's shared background server, an
+/// editor's, the desktop app's), its Codex writer locks (`locks`): `F <pid>
+/// <path>` for this conversation's; for those named, `L <pid> <id>
+/// <parent>` for each other conversation's. Only those are read: on macOS
+/// with one lsof for them all (pr-79-round10.md, defect 3). Exit 3: its
+/// processes couldn't be read; 4: xargs, which reads them on Linux, isn't
+/// installed; 5: lsof, which reads open files on macOS, failed or didn't
+/// answer in time (pr-79-round11.md, defect 6).
+const RESUMERS: &str = concat!(
+    "proc=",
+    proc_root!(),
+    "\n",
+    process_tools!(),
+    r#"sid=$1 tree=$2 named=${3-}
+me=$(id -u) || exit 3
+printf 'U %s\n' "$me"
+recs=
+for f in "$HOME"/.claude/sessions/*.json; do
+  [ -f "$f" ] && grep -qF -- "\"$sid\"" "$f" || continue
+  p=${f##*/}; p=${p%.json}
+  case $p in ''|*[!0-9]*) continue ;; esac
+  printf 'R %s %s\n' "$p" "$(tr '\n' ' ' 2>/dev/null < "$f")"
+  recs="$recs $p"
+done
+# The record of process $1 (of whichever conversation), if it has one and
+# it wasn't listed yet: what it runs now, whatever its command line says.
+record() {
+  case " $recs " in *" $1 "*) return ;; esac
+  f="$HOME/.claude/sessions/$1.json"
+  [ -f "$f" ] && printf 'R %s %s\n' "$1" "$(tr '\n' ' ' 2>/dev/null < "$f")"
+}
+# Process $1's Codex writer locks among the files on stdin, the ones it
+# has open (a path a line; Linux notes one deleted since). Codex holds one
+# open for each conversation it has loaded, from before the conversation's
+# log is first written until it lets go of it, named by the conversation's
+# id, which the new log of an edited prompt keeps (codex-rs at
+# rust-v0.179.0: rollout/src/writer_lock.rs:81-101,
+# thread-store/src/local/live_writer.rs:72-100). Any other file there
+# (.coordination.lock, which Codex takes around a lock's changes) is no
+# conversation's (pr-79-round10.md, defect 5). F <pid> <path> for this
+# conversation's. With $2, L <pid> <id> <parent> for each other's, with
+# the conversation it's a sub-agent of (session_meta's parent_thread_id,
+# protocol/src/protocol.rs:3648) as the first line of its log says, if
+# the process has that log open: `-` for none, a conversation of its own;
+# `?` when its log isn't open (not written yet: a sub-agent starting, a
+# conversation /new started).
+locks() {
+  files=$(sed 's/ (deleted)$//')
+  printf '%s\n' "$files" | while read -r t; do
+    case $t in */thread-writer-locks/*.lock) ;; *) continue ;; esac
+    id=${t##*/}; id=${id%.lock}
+    case $id in ''|*[!0-9A-Za-z-]*) continue ;; esac
+    [ "$id" = "$sid" ] && { printf 'F %s %s\n' "$1" "$t"; continue; }
+    [ -n "${2-}" ] || continue
+    # Its log: rollout-<time>-<id>.jsonl, or after an edited prompt
+    # rollout-<time>-<id>_<rollout>.jsonl (rollout/src/rollout_file_name.rs).
+    log=$(printf '%s\n' "$files" | grep -e "/rollout-[^/]*-$id\.jsonl\$" -e "/rollout-[^/]*-${id}_[^/]*\.jsonl\$" | sed -n 1p)
+    parent='?'
+    if [ -f "$log" ]; then
+      parent=$(head -n 1 "$log" 2>/dev/null | sed -n 's/.*"parent_thread_id":"\([0-9A-Za-z-]*\)".*/\1/p')
+      parent=${parent:--}
+    fi
+    printf 'L %s %s %s\n' "$1" "$id" "$parent"
+  done
+}
+# This account's Codex app-servers among the processes of the A lines on
+# stdin (`app_servers`).
+mine() { app_servers | awk -v me="$me" '$2 == me { print $1 }'; }
+case $(uname -s) in
+Linux)
+  set -- "$proc"/[0-9]*/stat
+  [ -r "$1" ] || { echo "$proc can't be read" >&2; exit 3; }
+  command -v xargs > /dev/null || { echo "xargs isn't installed (findutils has it)" >&2; exit 4; }
+  # Every process's file read by xargs, in batches: one argument list of
+  # them all may be longer than a command can take. A batch's file gone
+  # meanwhile is no error (below 124); xargs failing is.
+  each() { f=$1; shift; printf '%s\n' "$proc"/[0-9]*/"$f" | xargs "$@" 2>/dev/null; }
+  if [ -n "$tree" ]; then
+    stats=$(each stat cat)
+    [ $? -lt 124 ] || { echo "$proc can't be read" >&2; exit 3; }
+    printf '%s\n' "$stats" | sed -n 's/^\([0-9]*\) (.*) . \([0-9]*\) .*/P \1 \2/p'
+  fi
+  hits=$(each cmdline grep -lF -e "$sid" -e app-server)
+  [ $? -lt 124 ] || { echo "$proc can't be read" >&2; exit 3; }
+  hits=$(printf '%s\n' "$hits" | sed 's|/cmdline$||; s|.*/||')
+  seen=$(for p in $recs $hits $named; do
+    a=$(tr '\000\n' '\037 ' 2>/dev/null < "$proc/$p/cmdline") || continue
+    s=$(cat "$proc/$p/stat" 2>/dev/null) || continue
+    u=$(sed -n 's/^Uid:[[:space:]]*\([0-9]*\).*/\1/p' "$proc/$p/status" 2>/dev/null)
+    printf 'S %s\n' "$s"
+    printf 'A %s %s %s\n' "$p" "$u" "$a"
+    record "$p"
+  done)
+  [ -z "$seen" ] || printf '%s\n' "$seen"
+  servers=$(printf '%s\n' "$seen" | mine)
+  opened() { ls -l "$proc/$1/fd" 2>/dev/null | sed -n 's/.* -> //p'; }
+  for p in $named; do opened "$p" | locks "$p" others; done
+  for p in $servers; do opened "$p" | locks "$p"; done ;;
+*)
+  all=$(ps -ww -A -o pid= -o ppid= -o uid= -o args=) || exit 3
+  [ -z "$tree" ] || printf '%s\n' "$all" | sed -n 's/^ *\([0-9]*\) *\([0-9]*\) .*/P \1 \2/p'
+  # Whether process $1's record was written since it started, so by that
+  # process: a pid used again leaves only an older one. Its age is ps's
+  # etime, [[dd-]hh:]mm:ss, in whole seconds, and the time is read after
+  # it: so a record from before the process started is never younger.
+  own() {
+    f="$HOME/.claude/sessions/$1.json"
+    [ -f "$f" ] || return 1
+    up=$(ps -o etime= -p "$1" 2>/dev/null | awk -F '[-:]' '{
+      s = $NF + 60 * $(NF - 1)
+      if (NF > 2) s += 3600 * $(NF - 2)
+      if (NF > 3) s += 86400 * $(NF - 3)
+      print s }')
+    now=$(date +%s)
+    # GNU stat, else BSD's (macOS).
+    at=$(stat -c %Y "$f" 2>/dev/null || stat -f %m "$f" 2>/dev/null)
+    case $up in ''|*[!0-9]*) return 1 ;; esac
+    case $at in ''|*[!0-9]*) return 1 ;; esac
+    [ "$up" -gt $((now - at)) ]
+  }
+  # The files the processes $@ have open, as lsof names them (`p<pid>`
+  # before each one's), with one lsof for them all, given 5 s (lsof can
+  # hang on a mount that doesn't answer). Those not listed have ended, and
+  # aren't asked: lsof fails for a process it can't find. Lsof failing or
+  # cut short is no answer, never "none" (exit 5).
+  opened() {
+    set -- $(for p in "$@"; do printf '%s\n' "$all" | grep -q "^ *$p " && echo "$p"; done)
+    [ $# -gt 0 ] || return 0
+    lsof -w -n -P -p "$(echo "$@" | tr ' ' ,)" -Fn & l=$!
+    (sleep 5; kill "$l") > /dev/null 2>&1 & w=$!
+    wait "$l"; s=$?
+    kill "$w" 2>/dev/null
+    [ $s -eq 0 ] && return 0
+    [ $s -gt 128 ] && echo "lsof didn't answer in 5 s" >&2 || echo "lsof failed (exit $s)" >&2
+    return 5
+  }
+  # Of those, process $1's.
+  of() { printf '%s\n' "$open" | awk -v p="p$1" '/^p/ { on = ($0 == p); next } on && /^n/ { print substr($0, 2) }'; }
+  pids() { printf '%s\n' "$all" | grep -F -- "$1" | sed 's/^ *\([0-9]*\).*/\1/'; }
+  seen=$(for p in $(pids "$sid") $recs $named $(pids app-server); do
+    printf '%s\n' "$all" | grep "^ *$p " | while read -r _ _ u a; do
+      printf 'A %s %s %s\n' "$p" "$u" "$(argv "$a")"
+    done
+    record "$p"
+    own "$p" && printf 'O %s\n' "$p"
+  done)
+  [ -z "$seen" ] || printf '%s\n' "$seen"
+  servers=$(printf '%s\n' "$seen" | mine)
+  open=$(opened $named $servers) || exit 5
+  for p in $named; do of "$p" | locks "$p" others; done
+  for p in $servers; do of "$p" | locks "$p"; done ;;
+esac
+exit 0"#
+);
+
+/// How long a look waits before it looks again at what may last only a
+/// moment (`Copies::may_pass`).
+const A_MOMENT: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// The look on `machine` for another copy of conversation `session`
+/// (`RESUMERS`), the processes `except` (one about to end or be taken over)
+/// and those above and below each left out; once more a moment later when
+/// what it found may last only a moment (`Copies::may_pass`), which then
+/// counts only if it's still there. Else why it can't be told.
+async fn look_for_copies(
+    machine: Option<&str>,
+    session: &str,
+    except: &[u64],
+) -> Result<Copies, NotKnown> {
+    let copies = look_once(machine, session, except).await?;
+    if !copies.may_pass() {
+        return Ok(copies);
+    }
+    tokio::time::sleep(A_MOMENT).await;
+    look_once(machine, session, except).await
+}
+
+/// One look for copies (`look_for_copies`).
+async fn look_once(
+    machine: Option<&str>,
+    session: &str,
+    except: &[u64],
+) -> Result<Copies, NotKnown> {
+    let tree = if except.is_empty() { "" } else { "tree" };
+    let named: Vec<String> = except.iter().map(u64::to_string).collect();
+    let out = hc::sh(machine, RESUMERS, &[session, tree, &named.join(" ")], 20)
+        .await
+        .map_err(NotKnown::Unanswered)?;
+    if !out.ok() {
+        let said = out.stderr.trim().lines().last().unwrap_or("ps failed");
+        let why = format!("its processes couldn't be listed: {said}");
+        // The machine answered: it can't read its processes (exit 3).
+        return Err(match out.code {
+            3 => NotKnown::Unlisted(why),
+            4 => NotKnown::NoXargs(why),
+            5 => NotKnown::FilesUnread(
+                out.stderr
+                    .trim()
+                    .lines()
+                    .last()
+                    .unwrap_or("lsof failed")
+                    .into(),
+            ),
+            _ => NotKnown::Unanswered(why),
+        });
+    }
+    Ok(copies_in(&out.stdout, session, except))
+}
+
+/// What a look for other copies found (`look_for_copies`).
+#[derive(Debug, PartialEq, Eq)]
+struct Copies {
+    /// Another copy, the lowest pid's, if any: an agent that runs it
+    /// (`Elsewhere::Process`), or another program's Codex app-server of
+    /// this account's with it loaded (`Elsewhere::OtherProgram`: an
+    /// editor's, the desktop app's; pr-79-round10.md, defect 4).
+    found: Option<Elsewhere>,
+    /// Whether Codex's shared background server (`AppServer::shared`)
+    /// has the conversation loaded (its writer lock): the server runs it,
+    /// not the terminal's `codex` that shows it, and is never ended for it.
+    served: bool,
+    /// The processes left out (`except`), those under them, and the copies
+    /// above them (a launcher that resumes it too): for a later look, once
+    /// they're ending, whose parent may be gone.
+    left_out: Vec<u64>,
+    /// Those of `except` seen running it themselves (`Held`).
+    held: Vec<Held>,
+    /// Those of `except`, interactive Codex with it loaded, that have
+    /// another conversation loaded too that isn't one of its sub-agents
+    /// (after /new or /resume in it): ending one would end that too.
+    busy: Vec<u64>,
+    /// Those of `except`, interactive Codex with it loaded, that have a
+    /// conversation loaded too that hasn't been written to yet
+    /// (`Besides::Unsent`).
+    unsent: Vec<u64>,
+    /// Those of `except`, interactive Codex with it loaded, that have
+    /// other work loaded too that Sheepy can't tie to it or to another
+    /// conversation (`Besides::Untied`; pr-79-round10.md, defect 7).
+    untied: Vec<u64>,
+}
+
+impl Copies {
+    /// What runs the conversation besides the processes left out, if
+    /// anything: another copy; else Codex's shared background server.
+    fn elsewhere(&self) -> Option<Elsewhere> {
+        self.found.or(self.served.then_some(Elsewhere::CodexServer))
+    }
+
+    /// Whether what it found may last only a moment, so a look a moment
+    /// later may find otherwise: another program's Codex app-server with
+    /// the conversation's lock open, which a Codex starting opens for a
+    /// moment, each conversation's (codex-rs at rust-v0.179.0:
+    /// rollout/src/writer_lock.rs:46-63, 175-221; pr-79-round11.md, defect
+    /// 2); or a conversation not written to yet beside it in a Codex to
+    /// end, which a sub-agent starting is until its first write
+    /// (rollout/src/recorder.rs:999, 1771-1800; defect 5).
+    fn may_pass(&self) -> bool {
+        matches!(self.found, Some(Elsewhere::OtherProgram(_))) || !self.unsent.is_empty()
+    }
+}
+
+/// What runs a conversation though nothing of Sheepy's shows it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Elsewhere {
+    /// Process `pid`, an agent the person can quit.
+    Process(u64),
+    /// Process `pid`, another program's Codex app-server with it loaded:
+    /// an editor's, the desktop app's, where the person can close it.
+    OtherProgram(u64),
+    /// Codex's shared background server, which runs every Codex
+    /// conversation of the terminals on it: never ended for one.
+    CodexServer,
+}
+
+/// A process the look was asked about (`except`), seen running the
+/// conversation: this account's Claude Code whose command line resumes it,
+/// or whose record names it; or this account's interactive Codex
+/// (`interactive_codex`) that has the conversation loaded, its writer lock
+/// open (Codex keeps no record, and its command line names only what it
+/// started with), and no other conversation but its sub-agents.
+#[derive(Debug, PartialEq, Eq)]
+struct Held {
+    pid: u64,
+    agent: Agent,
+    /// Its start time (/proc/<pid>/stat field 22), where the system tells
+    /// (Linux): for STOP to check it's still that process.
+    started: Option<String>,
+}
+
+/// The copies of `session` in `RESUMERS`' `listing`: this account's
+/// processes whose program is an agent (`an_agents`) that resumes it
+/// (`resumes`), not a wrapper or any other program with the id in its
+/// arguments (a tmux server, `bash -c`, `grep -r`); or whose pid one of its
+/// records names, while the same process runs it (`same_process`).
+/// `except`, those under them and those above them left out.
+fn copies_in(listing: &str, session: &str, except: &[u64]) -> Copies {
+    let mut me = None;
+    let mut parent = std::collections::HashMap::new();
+    let mut start = std::collections::HashMap::new();
+    let (mut agents, mut records) = (vec![], vec![]);
+    // Codex's shared background servers and their helpers, and other
+    // programs' Codex app-servers (`AppServer`).
+    let (mut servers, mut apps) = (vec![], vec![]);
+    // Those whose record the look saw written since they started (macOS),
+    // those with this conversation's Codex writer lock open, and the other
+    // conversations each has loaded, with the one each is a sub-agent of.
+    let (mut own, mut locks) = (
+        std::collections::HashSet::new(),
+        std::collections::HashSet::new(),
+    );
+    let mut others: std::collections::HashMap<u64, Vec<(&str, &str)>> =
+        std::collections::HashMap::new();
+    for line in listing.lines() {
+        let Some((kind, rest)) = line.split_once(' ') else {
+            continue;
+        };
+        match kind {
+            "U" => me = rest.trim().parse::<u64>().ok(),
+            "S" => {
+                if let Some((pid, ppid, started)) = stat_of(rest) {
+                    parent.insert(pid, ppid);
+                    start.insert(pid, started);
+                }
+            }
+            "P" => {
+                let mut w = rest.split_whitespace().map(|w| w.parse::<u64>().ok());
+                if let (Some(Some(pid)), Some(Some(ppid))) = (w.next(), w.next()) {
+                    parent.insert(pid, ppid);
+                }
+            }
+            "A" => {
+                let mut w = rest.trim_start().splitn(3, ' ');
+                let pid = w.next().and_then(|p| p.parse::<u64>().ok());
+                let uid = w.next().and_then(|u| u.parse::<u64>().ok());
+                let (Some(pid), Some(uid)) = (pid, uid) else {
+                    continue;
+                };
+                let argv = w.next().unwrap_or("");
+                // Split by \037, as RESUMERS prints them; else at spaces.
+                let args: Vec<&str> = if argv.contains('\x1f') {
+                    argv.split('\x1f').filter(|a| !a.is_empty()).collect()
+                } else {
+                    argv.split_whitespace().collect()
+                };
+                if Some(uid) == me
+                    && let Some(agent) = agent_of(&args)
+                {
+                    let interactive = interactive_codex(&args);
+                    agents.push((pid, agent, resumes(&args, session), interactive));
+                    match codex_app_server(&args) {
+                        Some(kind) if kind.shared() => servers.push(pid),
+                        Some(_) => apps.push(pid),
+                        None => {}
+                    }
+                }
+            }
+            "O" => own.extend(rest.trim().parse::<u64>().ok()),
+            "F" => locks.extend(rest.split(' ').next().and_then(|p| p.parse::<u64>().ok())),
+            "L" => {
+                let mut w = rest.split(' ');
+                if let (Some(Ok(pid)), Some(id)) = (w.next().map(str::parse::<u64>), w.next()) {
+                    let parent = w.next().unwrap_or("");
+                    others.entry(pid).or_default().push((id, parent));
+                }
+            }
+            "R" => {
+                let (pid, record) = rest.split_once(' ').unwrap_or((rest, ""));
+                if let (Ok(pid), Ok(record)) =
+                    (pid.parse::<u64>(), serde_json::from_str::<Value>(record))
+                {
+                    records.push((pid, record));
+                }
+            }
+            _ => {}
+        }
+    }
+    let started = |pid: &u64| start.get(pid).map(String::as_str);
+    // A record outlives a process that crashed: it counts while an agent
+    // of this account's runs as its pid, and is the process it was written
+    // by, where its start time tells.
+    let record_of = |pid: u64| {
+        records
+            .iter()
+            .find(|(p, r)| *p == pid && same_process(r, started(&pid)))
+            .map(|(_, r)| r)
+    };
+    // What a process runs: its record, when it's proven the same process's
+    // (Claude Code's current state: after /clear or /resume inside it, its
+    // command line names a conversation it has left); else what its
+    // command line resumes. With no record that proves anything, the
+    // command line counts, the safe side.
+    let runs_it = |pid: u64, resumes_it: bool| match record_of(pid) {
+        Some(r) if proven_same(r, started(&pid)) || own.contains(&pid) => r["sessionId"] == session,
+        Some(r) => resumes_it || r["sessionId"] == session,
+        None => resumes_it,
+    };
+    // The record that says what a process to end runs, if any: on Linux
+    // one of the same start (`record_of`); on macOS, which tells no start,
+    // one written since it started (`own`). One older than its process
+    // was left by another (pr-79-round9.md, defect 4).
+    let trusted =
+        |pid: u64| record_of(pid).filter(|_| started(&pid).is_some() || own.contains(&pid));
+    // A Codex app-server's that has it loaded, the shared server's aside,
+    // runs it too.
+    let runs: Vec<u64> = agents
+        .iter()
+        .filter(|&&(pid, _, resumes_it, _)| {
+            runs_it(pid, resumes_it) || (locks.contains(&pid) && !servers.contains(&pid))
+        })
+        .map(|&(pid, ..)| pid)
+        .collect();
+    // An interactive Codex with it loaded, and what else it has loaded.
+    let loaded = |pid: u64, interactive: bool| interactive && locks.contains(&pid);
+    let besides = |pid: u64| besides(others.get(&pid).map_or(&[][..], Vec::as_slice), session);
+    let alone = |pid: u64| besides(pid) == Besides::SubAgents;
+    let held = except
+        .iter()
+        .filter_map(|&e| {
+            let &(pid, agent, resumes_it, interactive) = agents.iter().find(|a| a.0 == e)?;
+            let runs = match agent {
+                Agent::Claude => trusted(pid).map_or(resumes_it, |r| r["sessionId"] == session),
+                // What it has loaded, not its command line: /new or
+                // /resume in it leaves the conversation that names.
+                Agent::Codex => loaded(pid, interactive) && alone(pid),
+            };
+            runs.then(|| Held {
+                pid,
+                agent,
+                started: start.get(&pid).cloned(),
+            })
+        })
+        .collect();
+    // Those of `except` that have it loaded with `what` besides.
+    let loaded_with = |what: Besides| -> Vec<u64> {
+        except
+            .iter()
+            .copied()
+            .filter(|&e| {
+                agents.iter().any(|&(pid, agent, _, interactive)| {
+                    pid == e
+                        && agent == Agent::Codex
+                        && loaded(pid, interactive)
+                        && besides(pid) == what
+                })
+            })
+            .collect()
+    };
+    let (busy, unsent, untied) = (
+        loaded_with(Besides::Others),
+        loaded_with(Besides::Unsent),
+        loaded_with(Besides::Untied),
+    );
+    let served = servers.iter().any(|pid| locks.contains(pid));
+    // Whether `p` is `of` or below it, at most 64 levels.
+    let under = |mut p: u64, of: u64| {
+        for _ in 0..64 {
+            if p == of {
+                return true;
+            }
+            match parent.get(&p) {
+                Some(&up) if up != p => p = up,
+                _ => return false,
+            }
+        }
+        false
+    };
+    let mut left_out: Vec<u64> = except.to_vec();
+    left_out.extend(
+        parent
+            .keys()
+            .filter(|&&p| !except.contains(&p) && except.iter().any(|&e| under(p, e))),
+    );
+    // The launchers above them that run it too: STOP ends what's below.
+    left_out.extend(
+        runs.iter()
+            .filter(|&&p| except.iter().any(|&e| under(e, p))),
+    );
+    left_out.sort_unstable();
+    left_out.dedup();
+    let found = runs
+        .into_iter()
+        .filter(|&p| !except.iter().any(|&e| under(p, e) || under(e, p)))
+        .min()
+        .map(|p| {
+            if apps.contains(&p) {
+                Elsewhere::OtherProgram(p)
+            } else {
+                Elsewhere::Process(p)
+            }
+        });
+    Copies {
+        found,
+        served,
+        left_out,
+        held,
+        busy,
+        unsent,
+        untied,
+    }
+}
+
+/// What a Codex has loaded besides a conversation (`besides`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Besides {
+    /// Nothing but its sub-agents, and theirs: what it runs for it.
+    SubAgents,
+    /// Another conversation of its own (after /new or /resume in it).
+    Others,
+    /// A conversation not written to yet, whose log isn't there (Codex
+    /// writes it first with its first message: one /new started, a
+    /// sub-agent starting), or a sub-agent of one.
+    Unsent,
+    /// Work Sheepy can't tie to it or to another: a sub-agent whose parent
+    /// isn't loaded.
+    Untied,
+}
+
+/// What `others` are besides conversation `session`: the other
+/// conversations a Codex has loaded, each with the one it's a sub-agent
+/// of, as RESUMERS' `L` lines give it (`-` for none, `?` for one whose log
+/// isn't open, nothing for not known). `Others` when one descends from no
+/// conversation, through sub-agents of sub-agents among them; else
+/// `Unsent` when one descends from one not written to yet; else `Untied`
+/// when one can't be tied; else `SubAgents`.
+fn besides(others: &[(&str, &str)], session: &str) -> Besides {
+    let each = others.iter().map(|&(id, _)| {
+        let mut at = id;
+        // At most one step per conversation: a loop never reaches it.
+        for _ in 0..others.len() {
+            match others.iter().find(|&&(o, _)| o == at) {
+                Some(&(_, parent)) if parent == session => return Besides::SubAgents,
+                Some(&(_, "-")) => return Besides::Others,
+                Some(&(_, "?")) => return Besides::Unsent,
+                Some(&(_, "")) | None => return Besides::Untied,
+                Some(&(_, parent)) => at = parent,
+            }
+        }
+        Besides::Untied
+    });
+    let each: Vec<Besides> = each.collect();
+    [Besides::Others, Besides::Unsent, Besides::Untied]
+        .into_iter()
+        .find(|b| each.contains(b))
+        .unwrap_or(Besides::SubAgents)
+}
+
+/// A process's pid, parent's pid and start time (field 22) from its
+/// /proc/<pid>/stat line, whose name (field 2, in brackets) may hold
+/// spaces and brackets of its own.
+fn stat_of(stat: &str) -> Option<(u64, u64, String)> {
+    let (pid, rest) = stat.trim_start().split_once(" (")?;
+    let (_, fields) = rest.rsplit_once(") ")?;
+    let fields: Vec<&str> = fields.split_whitespace().collect();
+    // Field 3 is fields[0].
+    let ppid = fields.get(1)?.parse().ok()?;
+    let started = fields.get(19)?.to_string();
+    Some((pid.parse().ok()?, ppid, started))
+}
+
+/// Whether Claude Code's `record` of a session was written by the process
+/// that runs as its pid now, started at `started` (its stat's field 22):
+/// it notes that start as `procStart`, to tell a pid used again from the
+/// same process (pr-79-round6.md, defect 5). A record without it, or where
+/// the start isn't known (macOS), can't tell, and counts.
+fn same_process(record: &Value, started: Option<&str>) -> bool {
+    let noted = match &record["procStart"] {
+        Value::String(s) => s.clone(),
+        Value::Number(n) => n.to_string(),
+        _ => return true,
+    };
+    match started {
+        Some(s) if noted.chars().all(|c| c.is_ascii_digit()) => noted == s,
+        _ => true,
+    }
+}
+
+/// Whether Claude Code's `record` was written by the process now running
+/// as its pid, started at `started`, as far as it can be proven: both its
+/// `procStart` and that start are known, and they're the same.
+fn proven_same(record: &Value, started: Option<&str>) -> bool {
+    let noted = match &record["procStart"] {
+        Value::String(s) => s.clone(),
+        Value::Number(n) => n.to_string(),
+        _ => return false,
+    };
+    started.is_some_and(|s| noted.chars().all(|c| c.is_ascii_digit()) && noted == s)
+}
+
+/// The JavaScript runtimes an agent's npm install runs under.
+const INTERPRETERS: &[&str] = &["node", "nodejs", "bun"];
+
+/// Options of node and bun that take the next word as their value
+/// (`runtime_options_with_value`).
+const OPTIONS_WITH_VALUE: &str = runtime_options_with_value!();
+
+/// The extensions of a JavaScript program's file.
+const JS_EXTENSIONS: [&str; 3] = [".js", ".mjs", ".cjs"];
+
+/// A command line word's program name: its base name, lowercase, without
+/// a JavaScript extension (`/x/bin/codex.js`: `codex`).
+fn command_name(word: &str) -> String {
+    let base = word.rsplit('/').next().unwrap_or(word).to_ascii_lowercase();
+    match JS_EXTENSIONS.iter().find_map(|x| base.strip_suffix(x)) {
+        Some(stem) => stem.to_string(),
+        None => base,
+    }
+}
+
+/// Where command line `args`'s program is: argv[0], or for a JavaScript
+/// runtime (`INTERPRETERS`) its entry point, past its options and their
+/// values (and bun's `run`). Not a name bun looks up as a package's script
+/// (`bun run claude`): an entry point is a file, a path or a `.js` one.
+fn program_at(args: &[&str]) -> Option<usize> {
+    let runtime = command_name(args.first()?);
+    if !INTERPRETERS.contains(&runtime.as_str()) {
+        return Some(0);
+    }
+    let mut i = 1;
+    while let Some(w) = args.get(i) {
+        if one_of(OPTIONS_WITH_VALUE, w) {
+            i += 1;
+        } else if !w.starts_with('-') && *w != "run" {
+            let a_file = w.contains('/') || JS_EXTENSIONS.iter().any(|x| w.ends_with(x));
+            return (runtime != "bun" || a_file).then_some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Which agent command line `args` is the own program of, as discovery
+/// tells them (agents.py `discover`: Codex by a name starting `codex`):
+/// its program (`program_at`) is named `claude`, `claude-code` or
+/// `codex…` (`node …/bin/codex.js`, from npm). Never a wrapper (a shell's
+/// `-c`, tmux, screen), whatever its arguments say.
+fn agent_of(args: &[&str]) -> Option<Agent> {
+    match command_name(args[program_at(args)?]).as_str() {
+        "claude" | "claude-code" => Some(Agent::Claude),
+        n if n.starts_with("codex") => Some(Agent::Codex),
+        _ => None,
+    }
+}
+
+/// Codex's subcommands that aren't its interactive terminal, which runs
+/// one conversation in front: they run none, or many (`app-server`,
+/// `mcp-server`, `agents`), or one on their own (`exec`). From `enum
+/// Subcommand` in codex-rs/cli/src/main.rs at rust-v0.179.0, with older
+/// releases' `mcp-server`, `apply`, `cloud` and `stdio-to-uds`.
+const CODEX_NOT_INTERACTIVE: &[&str] = &[
+    "agents",
+    "tcp-tunnel",
+    "exec",
+    "e",
+    "review",
+    "login",
+    "git-credential",
+    "logout",
+    "mcp",
+    "mcp-server",
+    "plugin",
+    "app-server",
+    "remote-control",
+    "app",
+    "completion",
+    "update",
+    "doctor",
+    "sandbox",
+    "debug",
+    "execpolicy",
+    "queue",
+    "archive",
+    "delete",
+    "migrate-rollouts",
+    "migrate-nfs-db",
+    "unarchive",
+    "responses-api-proxy",
+    "exec-server",
+    "features",
+    "apply",
+    "a",
+    "cloud",
+    "stdio-to-uds",
+    "help",
+];
+
+/// Codex's options before a subcommand that take the next word as their
+/// value (`codex_options_with_value`).
+const CODEX_OPTIONS_WITH_VALUE: &str = codex_options_with_value!();
+
+/// Whether `word` is one of `options` (words between spaces).
+fn one_of(options: &str, word: &str) -> bool {
+    options.split(' ').any(|o| o == word)
+}
+
+/// The architectures Codex's release binaries are built for, the start of
+/// the target triple in their names (`codex-aarch64-apple-darwin`:
+/// .github/workflows/rust-release.yml at rust-v0.179.0, and its Windows
+/// builds').
+const CODEX_ARCHITECTURES: [&str; 2] = ["x86_64-", "aarch64-"];
+
+/// Command line `args` from its first word past Codex's options on, its
+/// subcommand or prompt and what follows ([] for none), when it's Codex's
+/// own program: named `codex`, or `codex-<target triple>` as its release
+/// binaries are (cli/src/main.rs:119-122), never one of its helpers
+/// (`codex-linux-sandbox` runs a command for it); or node or bun running
+/// `codex.js`.
+fn codex_words<'a, 'b>(args: &'b [&'a str]) -> Option<&'b [&'a str]> {
+    let at = program_at(args)?;
+    let name = command_name(args[at]);
+    let platform = name
+        .strip_prefix("codex-")
+        .is_some_and(|triple| CODEX_ARCHITECTURES.iter().any(|a| triple.starts_with(a)));
+    if name != "codex" && !platform {
+        return None;
+    }
+    let mut i = at + 1;
+    while let Some(w) = args.get(i) {
+        if one_of(CODEX_OPTIONS_WITH_VALUE, w) {
+            i += 2;
+        } else if w.starts_with('-') {
+            i += 1;
+        } else {
+            return Some(&args[i..]);
+        }
+    }
+    Some(&[])
+}
+
+/// The first word of command line `args` past Codex's options, its
+/// subcommand or prompt ("" for none), when it's Codex's own program
+/// (`codex_words`).
+fn codex_first_word<'a>(args: &[&'a str]) -> Option<&'a str> {
+    codex_words(args).map(|w| w.first().copied().unwrap_or(""))
+}
+
+/// Whether command line `args` is Codex's interactive terminal: Codex's
+/// own program (`codex_first_word`) with no subcommand of
+/// `CODEX_NOT_INTERACTIVE` (a prompt, `resume` or `fork` are).
+fn interactive_codex(args: &[&str]) -> bool {
+    codex_first_word(args).is_some_and(|w| !CODEX_NOT_INTERACTIVE.contains(&w))
+}
+
+/// Which Codex app-server a process is (`codex_app_server`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AppServer {
+    /// Codex's shared background server, which runs the conversations of
+    /// every terminal `codex` on it: `codex app-server --listen unix://`,
+    /// as Codex starts it (codex-rs at rust-v0.179.0:
+    /// app-server-daemon/src/backend/pid.rs:401-413), with
+    /// `--managed-daemon` where it knows it (pid_start.rs:147-165).
+    Shared,
+    /// One of that server's helpers, `codex app-server daemon …`: the
+    /// update helper the server's starter starts beside it, which restarts
+    /// it after an update (pid-update-loop, backend/pid.rs:414-418;
+    /// app-server-daemon/src/lib.rs:1042-1080), or a `daemon` command of
+    /// the person's.
+    Daemon,
+    /// Another program's, which talks to that one program alone: an
+    /// editor's, the desktop app's, Sheepy's own chats'.
+    Other,
+}
+
+impl AppServer {
+    /// Whether it's of Codex's shared background server, which is never
+    /// ended for one conversation: the server or one of its helpers.
+    fn shared(self) -> bool {
+        self != AppServer::Other
+    }
+}
+
+/// Which Codex app-server command line `args` is, if it's one: Codex's own
+/// program (`codex_words`) with `app-server` its first word past Codex's
+/// options. The shell's `app_servers` (`process_tools`) tells them the same
+/// way, for STOP and RESUMERS.
+fn codex_app_server(args: &[&str]) -> Option<AppServer> {
+    let words = codex_words(args)?;
+    if words.first() != Some(&"app-server") {
+        return None;
+    }
+    let listens_on_socket = args
+        .windows(2)
+        .any(|w| w[0] == "--listen" && w[1].starts_with("unix://"));
+    Some(if listens_on_socket || args.contains(&"--managed-daemon") {
+        AppServer::Shared
+    } else if words.get(1) == Some(&"daemon") {
+        AppServer::Daemon
+    } else {
+        AppServer::Other
+    })
+}
+
+/// What a move does when Codex's shared background server has the
+/// conversation loaded (`Copies::served`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IfServed {
+    /// Stops short: what it starts would meet the server's hold on it.
+    Refuse,
+    /// Goes ahead: it starts a plain `codex resume`, which Codex hands to
+    /// the conversation the server has loaded, so one agent runs it still
+    /// (codex-rs at rust-v0.179.0:
+    /// app-server/src/request_processors/thread_processor.rs:596-607).
+    Rejoin,
+}
+
+/// That no process on `machine` runs conversation `session` before a move
+/// starts it (`look_for_copies`), `except` and those under them left out,
+/// Codex's shared background server as `served` says: the processes left
+/// out, for a later look. Else why not, as `then` says.
+async fn nothing_else_runs(
+    machine: Option<&str>,
+    session: &str,
+    except: &[u64],
+    then: &Then,
+    served: IfServed,
+) -> Result<Vec<u64>, String> {
+    let copies = look_for_copies(machine, session, except)
+        .await
+        .map_err(|e| cant_tell(machine, &e, then))?;
+    match copies.elsewhere() {
+        Some(Elsewhere::CodexServer) if served == IfServed::Rejoin => Ok(copies.left_out),
+        Some(elsewhere) => Err(runs_already(machine, elsewhere, then)),
+        None => Ok(copies.left_out),
+    }
+}
+
+/// Before a chat's move ends its terminal `address` on `machine` to start
+/// conversation `session` again: that nothing else runs it there, that
+/// terminal's processes left out (`processes_of`). The processes left out.
+async fn before_ending(
+    machine: Option<&str>,
+    session: &str,
+    address: &str,
+) -> Result<Vec<u64>, String> {
+    let mine = processes_of(address).await?;
+    nothing_else_runs(machine, session, &mine, &LEFT_AS_IT_WAS, IfServed::Refuse).await
+}
+
+/// Why a move stopped short: something on `machine` runs the conversation
+/// already, though nothing of Sheepy's shows it.
+fn runs_already(machine: Option<&str>, elsewhere: Elsewhere, then: &Then) -> String {
+    match elsewhere {
+        Elsewhere::Process(pid) => format!(
+            "Another copy of it runs on {} already, as process {pid}, so {}: quit that copy, \
+             then {}.",
+            machine.unwrap_or("this computer"),
+            then.left,
+            then.again
+        ),
+        Elsewhere::OtherProgram(pid) => format!(
+            "It's open in another program's Codex on {} (process {pid}: an editor's, or the \
+             Codex app's), so {}: close it there, {}, then {}.",
+            machine.unwrap_or("this computer"),
+            then.left,
+            until_codex_lets_go("closed"),
+            then.again
+        ),
+        Elsewhere::CodexServer => in_codex_server(machine, then),
+    }
+}
+
+/// The label a terminal Sheepy untied (`untie`) gets: the conversation it
+/// was on. It ties it to nothing (`holds` reads only `SESSION_LABEL`); the
+/// window lists it as a shell, in its group, for the person to close once
+/// its work is done (src/lib/sessions.js `windows`).
+const LEFT_LABEL: &str = "sheepy.left";
+
+/// Unties each terminal in `leftovers` on `machine` (Sheepy's on
+/// conversation `session`, that only a shell runs now) from it: its
+/// `sheepy.session` label goes, the only thing that ties a terminal to a
+/// conversation (`holds`; the window ties none without an agent in front,
+/// src/lib/sessions.js `agentOf`), and it's marked as left (`LEFT_LABEL`).
+/// Nothing is ended or changed in what runs there, keep included (off, the
+/// shell's jobs would end at herdr-core's next restart, kept.rs:81-88): a
+/// shell may run work of the person's. herdr-core's `label <t> key=`
+/// removes a label (cli.rs:59; terminals.rs:381-395), on any terminal; one
+/// gone already has nothing to untie. Else why not, `then` what the move
+/// left, and how to go on.
+async fn untie(
+    machine: Option<&str>,
+    session: &str,
+    leftovers: &[String],
+    then: &Then,
+) -> Result<(), String> {
+    let remove = format!("{SESSION_LABEL}=");
+    let left = format!("{LEFT_LABEL}={session}");
+    for address in leftovers {
+        let out = hc::run(&["label", address, &remove, &left]).await;
+        let place = machine.unwrap_or("this computer");
+        let (e, way) = match &out {
+            Ok(out) if out.ok() || is_not_found(out) => {
+                log::info!("untied {address}: a shell Sheepy left on {session}");
+                continue;
+            }
+            // herdr-core couldn't be run at all.
+            Err(e) => (
+                e.clone(),
+                format!(
+                    "set herdr-core up again with Check setup… (⌘K), then {}",
+                    then.again
+                ),
+            ),
+            Ok(out) => (
+                core_error(out),
+                match error_kind(out).as_deref() {
+                    // The machine, or herdr-core here, didn't answer: it's
+                    // untied once it does.
+                    Some("unavailable") => format!(
+                        "{} once {} answers",
+                        then.again,
+                        machine.unwrap_or("herdr-core")
+                    ),
+                    Some(NEEDS_UPDATE) => format!(
+                        "check that herdr-core on {place} is up to date for this Sheepy, then {}",
+                        then.again
+                    ),
+                    // Refused: the person unties it, with the herdr-core
+                    // Sheepy runs (`hc` may not be on their PATH).
+                    _ => format!(
+                        "untie it with `{} label {address} {remove}` in a terminal, then {}",
+                        shell_word(&hc::bin().to_string_lossy()),
+                        then.again
+                    ),
+                },
+            ),
+        };
+        return Err(format!(
+            "{address} is a terminal of Sheepy's on this conversation that only a shell runs \
+             now, and Sheepy couldn't untie it from the conversation ({e}), so {}: {way}.",
+            then.left
+        ));
+    }
+    Ok(())
+}
+
+/// `s` as one word for a shell the person types in: as it is when that's
+/// one already (a path of letters, digits and `/._-`), else quoted.
+fn shell_word(s: &str) -> String {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "/._-".contains(c);
+    if !s.is_empty() && s.chars().all(plain) {
+        s.to_string()
+    } else {
+        pty::shell_quote(s)
+    }
+}
+
+/// Whether a program's arguments `words` go on with conversation `session`
+/// (`--resume <id>`, `--resume=<id>`, `-r <id>`; Codex's `resume <id>`),
+/// the id a whole argument, not as a fork of it. Whatever the program: a
+/// terminal's is Sheepy's chat's helper (`agentd::helper_argv`) as well
+/// as an agent, and one that says so wrongly is there to see.
+fn resumes(words: &[&str], session: &str) -> bool {
+    !words.iter().any(|w| w.starts_with("--fork"))
+        && (words
+            .iter()
+            .any(|w| w.strip_prefix("--resume=") == Some(session))
+            || words
+                .windows(2)
+                .any(|w| matches!(w[0], "--resume" | "-r" | "resume") && w[1] == session))
+}
+
+/// A conversation being moved into Sheepy, by machine and id, for as long
+/// as this is kept: a second move of it meanwhile (a double click, another
+/// window) is refused, rather than two agents writing to it.
+struct Moving(String);
+
+/// The conversations being moved, for the whole app. In tests, for the
+/// test's thread only: tests running at once move the same conversation
+/// ids, each on a machine of its own.
+fn moving<R>(f: impl FnOnce(&mut std::collections::HashSet<String>) -> R) -> R {
+    #[cfg(not(test))]
+    {
+        static MOVING: std::sync::OnceLock<Mutex<std::collections::HashSet<String>>> =
+            std::sync::OnceLock::new();
+        f(&mut MOVING.get_or_init(Default::default).lock().unwrap())
+    }
+    #[cfg(test)]
+    {
+        thread_local! {
+            static MOVING: std::cell::RefCell<std::collections::HashSet<String>> =
+                Default::default();
+        }
+        MOVING.with(|m| f(&mut m.borrow_mut()))
+    }
+}
+
+impl Moving {
+    fn start(machine: Option<&str>, session: &str) -> Result<Moving, String> {
+        let id = format!("{}\u{0}{session}", machine.unwrap_or(""));
+        if !moving(|m| m.insert(id.clone())) {
+            return Err("Sheepy is already continuing this conversation".into());
+        }
+        Ok(Moving(id))
+    }
+}
+
+impl Drop for Moving {
+    fn drop(&mut self) {
+        let id = &self.0;
+        moving(|m| m.remove(id));
+    }
 }
 
 /// Where Sheepy writes its log.
@@ -1221,36 +3314,156 @@ async fn resume_timed(
     agent: Option<String>,
 ) -> Result<String, String> {
     let kind = Agent::parse(agent.as_deref())?;
-    // In Sheepy's chat first, in a terminal when that can't start.
-    if valid_session_id(&session) {
-        match start_helper(
-            machine.as_deref(),
-            &project,
-            None,
-            kind,
-            &session,
-            None,
-            None,
-        )
+    if !valid_session_id(&session) {
+        return Err("not a session id".into());
+    }
+    // One move of it at a time: two resumes at once (a reopen after a
+    // restart and a click, two windows) would both find it not open.
+    let _moving = Moving::start(machine.as_deref(), &session)?;
+    let found = open_in(machine.as_deref(), &session, &[])
         .await
-        {
+        .map_err(|e| cant_tell(machine.as_deref(), &e, &RESUMING))?;
+    if let Some(at) = found.open {
+        return Err(format!("It's open in Sheepy already ({at})."));
+    }
+    if let Some(elsewhere) = found.copies.elsewhere() {
+        return Err(runs_already(machine.as_deref(), elsewhere, &RESUMING));
+    }
+    untie(machine.as_deref(), &session, &found.leftovers, &RESUMING).await?;
+    Ok(chat_else_terminal(
+        clock,
+        machine.as_deref(),
+        &project,
+        None,
+        kind,
+        &session,
+        Chat::Unnamed,
+        title,
+        &[],
+    )
+    .await?)
+}
+
+/// Why a conversation didn't go on (`chat_else_terminal`), in words for the
+/// person.
+enum NotStarted {
+    /// It couldn't start: nothing of it runs.
+    Failed(String),
+    /// Nothing else was started, for a reason that comes with its own way
+    /// on: its chat may still be running, or one of Sheepy's terminals on it
+    /// couldn't be untied.
+    Held(String),
+}
+
+impl From<NotStarted> for String {
+    fn from(e: NotStarted) -> String {
+        match e {
+            NotStarted::Failed(e) | NotStarted::Held(e) => e,
+        }
+    }
+}
+
+/// Whether a conversation resumed in Sheepy's chat has its terminal named
+/// (the title label) or is named from its log.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Chat {
+    Named,
+    Unnamed,
+}
+
+/// Goes on with conversation `session` in Sheepy's chat, from `cwd` on
+/// `machine` (in `group`), and when the chat can't start there (its helper
+/// or agent stops as it starts), in a terminal of its own, its agent's own
+/// screen, titled `title`: its address. So a conversation that was running
+/// somewhere is never left with nothing, and never runs twice: the terminal
+/// starts only once the chat's is confirmed gone, and nothing runs the
+/// conversation there (herdr-core's list): a start whose reply was lost
+/// may have started (remote.rs:165-170, remote/run.rs:9). `ended`: the
+/// processes of the copy this move just ended (`Copies::left_out`), which
+/// may still be on their way out then, and don't count.
+#[allow(clippy::too_many_arguments)] // what places the conversation, each one
+async fn chat_else_terminal(
+    clock: &mut timing::Clock,
+    machine: Option<&str>,
+    cwd: &str,
+    group: Option<&str>,
+    agent: Agent,
+    session: &str,
+    chat: Chat,
+    title: Option<String>,
+    ended: &[u64],
+) -> Result<String, NotStarted> {
+    if valid_session_id(session) {
+        let label = title.as_deref().filter(|_| chat == Chat::Named);
+        match start_helper(machine, cwd, group, agent, session, label, None).await {
             Ok((address, key)) => {
                 clock.step("start");
-                match ready(clock, machine.as_deref(), &key).await {
+                match ready(clock, machine, &key, &address).await {
                     Ok(()) => return Ok(address),
                     Err(e) => {
-                        log::warn!("{address}: {e}; resuming in a terminal");
-                        let _ = hc::run(&["kill", &address]).await;
-                        let _ = hc::run(&["rm", &address]).await;
+                        log::warn!("{address}: {e}; resuming in a terminal once it's gone");
+                        if let Err(e) = remove_terminal(&address).await {
+                            log::warn!("{address} may still run: {e}");
+                            let place = machine.unwrap_or("this computer");
+                            return Err(NotStarted::Held(format!(
+                                "Its chat may still be running on {place}, as Sheepy couldn't \
+                                 end it ({e}): nothing else was started. Look for it in the \
+                                 sidebar before starting it again."
+                            )));
+                        }
                     }
                 }
             }
             Err(e) => log::warn!("the chat couldn't start ({e}); resuming in a terminal"),
         }
     }
-    let r = resume_in_terminal(machine, project, session, title, agent).await;
+    let place = machine.unwrap_or("this computer");
+    match open_in(machine, session, ended).await {
+        Ok(Found { open: Some(at), .. }) => {
+            return Err(NotStarted::Held(format!(
+                "Its chat may still be starting on {place} ({at}), so nothing else was started: \
+                 look for it in the sidebar."
+            )));
+        }
+        Ok(found) => {
+            if let Some(elsewhere) = found.copies.elsewhere() {
+                return Err(NotStarted::Held(runs_already(
+                    machine,
+                    elsewhere,
+                    &FALLING_BACK,
+                )));
+            }
+            untie(machine, session, &found.leftovers, &FALLING_BACK)
+                .await
+                .map_err(NotStarted::Held)?
+        }
+        Err(
+            NotKnown::Unanswered(e)
+            | NotKnown::Unreadable(e)
+            | NotKnown::Unlisted(e)
+            | NotKnown::NoXargs(e)
+            | NotKnown::FilesUnread(e),
+        ) => {
+            return Err(NotStarted::Held(format!(
+                "Sheepy can't tell whether its chat started on {place} ({e}), so nothing else \
+                 was started: look for it in the sidebar before starting it again."
+            )));
+        }
+    }
+    let r = resume_in_terminal(
+        machine.map(String::from),
+        cwd.into(),
+        session.into(),
+        title,
+        Some(agent.program().into()),
+    )
+    .await;
     clock.step("terminal");
-    r
+    let address = r.map_err(NotStarted::Failed)?;
+    if let Some(g) = group.filter(|g| !g.trim().is_empty()) {
+        let _ = set_group(address.clone(), g.into()).await;
+    }
+    Ok(address)
 }
 
 /// A conversation's id as the agents make them: letters, digits, dashes.
@@ -1292,17 +3505,36 @@ async fn resume_in_terminal(
         "--keep".into(),
     ];
     if !project.is_empty() {
-        args.extend(["--cwd".into(), project]);
+        args.extend(["--cwd".into(), project.clone()]);
     }
     if let Some(m) = &machine {
         args.extend(["--on".into(), m.clone()]);
     }
-    args.extend(["--label".into(), where_label, "--".into()]);
+    args.extend([
+        "--label".into(),
+        where_label,
+        "--label".into(),
+        format!("{SESSION_LABEL}={session}"),
+        "--".into(),
+    ]);
     args.extend(agent_argv(machine.as_deref(), agent).await);
     args.extend(agent.resume_args(&session));
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let out = hc::run(&refs).await?;
-    started(&out, machine.as_deref(), None)
+    let mut folder = (!project.is_empty()).then_some(project.as_str());
+    // It couldn't start: the program, or its folder? The folder says which,
+    // and the program is looked up again next time.
+    if hc::CoreError::parse(&out.stderr).is_some_and(|e| e.kind == "spawn_failed") {
+        forget_program(machine.as_deref(), agent);
+        if let Some(f) = folder
+            && folder_state_on(machine.as_deref(), f)
+                .await
+                .is_ok_and(|(state, _)| state == "dir")
+        {
+            folder = None;
+        }
+    }
+    started(&out, machine.as_deref(), folder)
 }
 
 /// Puts a session in a group of the person's (its `sheepy.group` label), or
@@ -1504,7 +3736,7 @@ async fn start_session(
             .and_then(|out| started(&out, machine.as_deref(), folder.as_deref()));
         clock.step("start");
         match run {
-            Ok(a) => match ready(clock, machine.as_deref(), &key).await {
+            Ok(a) => match ready(clock, machine.as_deref(), &key, &a).await {
                 Ok(()) => {
                     in_chat = true;
                     address = Some(a);
@@ -1595,15 +3827,46 @@ fn helper_labels(key: &str, agent: Agent) -> Vec<String> {
     ]
 }
 
-/// Waits for a helper to take messages (20 s at most), timing it: "ready",
-/// of which "agent" was its agent getting going, as the helper saw it.
-async fn ready(clock: &mut timing::Clock, machine: Option<&str>, key: &str) -> Result<(), String> {
-    let r = agentd::wait_ready(machine, key, 20).await;
+/// How long a chat's helper has to take messages before Sheepy gives up
+/// on it. (Tests set their own: `ready_watch`.)
+#[cfg_attr(test, allow(dead_code))]
+const READY_SECS: u64 = 20;
+
+/// Waits for a helper (in terminal `address`) to take messages
+/// (`READY_SECS` at most), timing it: "ready", of which "agent" was its
+/// agent getting going, as the helper saw it.
+async fn ready(
+    clock: &mut timing::Clock,
+    machine: Option<&str>,
+    key: &str,
+    address: &str,
+) -> Result<(), String> {
+    #[cfg(not(test))]
+    let secs = READY_SECS;
+    #[cfg(test)]
+    let secs = ready_watch::SECS.with(std::cell::Cell::get);
+    let r = agentd::wait_ready(machine, key, address, secs).await;
     clock.step("ready");
     if let Ok(Some(ms)) = r {
         clock.add("agent", ms);
     }
+    #[cfg(test)]
+    if let Err(e) = &r {
+        ready_watch::GAVE_UP.with(|g| g.borrow_mut().push(e.clone()));
+    }
     r.map(|_| ())
+}
+
+/// For tests, on the test's thread: how long `ready` waits, and why it gave
+/// up each time. The wait is long unless a test says, so a test that
+/// expects Sheepy to give up on a chat at once checks why it did (an
+/// event), never how long it took: no load can make that fail.
+#[cfg(test)]
+mod ready_watch {
+    thread_local! {
+        pub static SECS: std::cell::Cell<u64> = const { std::cell::Cell::new(120) };
+        pub static GAVE_UP: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
 }
 
 /// Starts a helper resuming `session` in `cwd` on `machine` (in `group`
@@ -1645,6 +3908,10 @@ async fn start_helper(
         ]);
     }
     args.extend(helper_labels(&key, agent));
+    // A fork is a conversation of its own.
+    if fork.is_none() {
+        args.extend(["--label".into(), format!("{SESSION_LABEL}={session}")]);
+    }
     args.push("--".into());
     args.extend(agentd::helper_argv(
         &key,
@@ -1664,7 +3931,10 @@ async fn start_helper(
     }
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let out = hc::run(&refs).await?;
-    Ok((started(&out, machine, None)?, key))
+    Ok((
+        started(&out, machine, (!cwd.is_empty()).then_some(cwd))?,
+        key,
+    ))
 }
 
 /// The extension a pasted image is saved with: only pictures' own.
@@ -1751,18 +4021,25 @@ async fn agent_restart(
         return Err("not a session".into());
     }
     let machine = address.split_once('/').map(|(m, _)| m.to_string());
+    let _moving = Moving::start(machine.as_deref(), &session)?;
+    let ended = before_ending(machine.as_deref(), &session, &address).await?;
     agentd::stop(machine.as_deref(), &key).await?;
-    let _ = hc::run(&["rm", &address]).await;
-    let (new, _) = start_helper(
+    remove_terminal(&address)
+        .await
+        .map_err(|e| not_closed(&address, &e))?;
+    let new = chat_else_terminal(
+        &mut timing::Clock::new(),
         machine.as_deref(),
         &cwd,
         group.as_deref(),
         kind,
         &session,
-        title.as_deref(),
-        None,
+        Chat::Named,
+        title,
+        &ended,
     )
-    .await?;
+    .await
+    .map_err(after_it_ended)?;
     log::info!("restarted {address}'s helper on this Sheepy's: {new}");
     Ok(new)
 }
@@ -1787,9 +4064,16 @@ async fn agent_to_terminal(
     group: Option<String>,
 ) -> Result<String, String> {
     let kind = Agent::parse(Some(&agent))?;
+    if !valid_session_id(&session) {
+        return Err("not a session".into());
+    }
     let machine = address.split_once('/').map(|(m, _)| m.to_string());
+    let _moving = Moving::start(machine.as_deref(), &session)?;
+    before_ending(machine.as_deref(), &session, &address).await?;
     agentd::stop(machine.as_deref(), &key).await?;
-    let _ = hc::run(&["rm", &address]).await;
+    remove_terminal(&address)
+        .await
+        .map_err(|e| not_closed(&address, &e))?;
     let new = resume_in_terminal(machine.clone(), cwd, session, title, Some(agent)).await?;
     if let Some(g) = group.filter(|g| !g.trim().is_empty()) {
         let _ = set_group(new.clone(), g).await;
@@ -1799,8 +4083,11 @@ async fn agent_to_terminal(
 }
 
 /// Back to Sheepy's chat: the agent in a terminal stops (only if it's still
-/// that agent), then its conversation goes on through a helper, in its
-/// folder and group. Its address.
+/// that agent, process `pid` in front there, and the terminal's own
+/// program: else what started it, a shell, would end with it), its
+/// terminal is closed, then its conversation goes on through a helper, in
+/// its folder and group. Its address. Nothing starts unless the terminal is
+/// confirmed closed and nothing else runs the conversation there.
 #[tauri::command]
 async fn agent_from_terminal(
     address: String,
@@ -1812,33 +4099,61 @@ async fn agent_from_terminal(
     group: Option<String>,
 ) -> Result<String, String> {
     let kind = Agent::parse(Some(&agent))?;
-    if pid < 2
-        || session.is_empty()
-        || !session
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-')
-    {
+    if pid < 2 || !valid_session_id(&session) {
         return Err("not a session".into());
     }
     let machine = address.split_once('/').map(|(m, _)| m.to_string());
+    let _moving = Moving::start(machine.as_deref(), &session)?;
+    // The window's pid is from when it last looked: the person may have
+    // quit that agent there and started another since.
+    let got = hc::run(&["get", &address, "--json"]).await?;
+    if !got.ok() && !is_not_found(&got) {
+        return Err(format!("couldn't check {address}: {}", core_error(&got)));
+    }
+    let t = serde_json::from_str::<Value>(got.stdout.trim()).unwrap_or(Value::Null);
+    if !(t["state"] == "live" && t["foreground"]["pid"].as_u64() == Some(pid)) {
+        return Err(format!(
+            "{address} doesn't run process {pid} any more, so nothing was moved: try again"
+        ));
+    }
+    // Its terminal is closed once the agent stops: only when that's the
+    // terminal's own program, so nothing else ends with it.
+    if t["pid"].as_u64() != Some(pid) || !runs_as_its_program(&t, kind) {
+        return Err(runs_under(&t, kind, &address));
+    }
+    // Before anything ends: a refusal then leaves it running as it was.
+    let ended = nothing_else_runs(
+        machine.as_deref(),
+        &session,
+        &own_processes(&t),
+        &LEFT_IN_ITS_TERMINAL,
+        IfServed::Refuse,
+    )
+    .await?;
     stop_agent(
         machine.as_deref(),
         pid,
         kind,
+        None,
         "quit it in the terminal, then try again",
     )
     .await?;
-    let _ = hc::run(&["rm", &address]).await;
-    let (new, _) = start_helper(
+    remove_terminal(&address)
+        .await
+        .map_err(|e| not_closed(&address, &e))?;
+    let new = chat_else_terminal(
+        &mut timing::Clock::new(),
         machine.as_deref(),
         &cwd,
         group.as_deref(),
         kind,
         &session,
-        title.as_deref(),
-        None,
+        Chat::Named,
+        title,
+        &ended,
     )
-    .await?;
+    .await
+    .map_err(after_it_ended)?;
     log::info!(
         "moved {address} ({}) to Sheepy's chat: {new}",
         kind.program()
@@ -2343,12 +4658,26 @@ pub(crate) mod answers {
     /// A terminal as `get --json` (and `run --json`, `kill`, `keep`,
     /// `label`) answers it: the schema's Terminal, with its required fields.
     pub fn terminal(address: &str, state: &str, cwd: &str, labels: Value, status: Value) -> Value {
+        terminal_running("claude", address, state, cwd, labels, status)
+    }
+
+    /// `terminal`, whose own program is `program`.
+    pub fn terminal_running(
+        program: &str,
+        address: &str,
+        state: &str,
+        cwd: &str,
+        labels: Value,
+        status: Value,
+    ) -> Value {
         json!({
-            "address": address, "labels": labels, "argv": ["claude"], "cwd": cwd,
+            "address": address, "labels": labels, "argv": [program], "cwd": cwd,
             "state": state, "created_ms": 1765000000000u64, "screen": "", "cols": 120,
             "rows": 40, "status": status, "keep": true, "title": "",
+            // Its own program's: the agent's, in front.
+            "pid": if state == "live" { json!(4242) } else { Value::Null },
             "foreground": if state == "live" {
-                json!({ "pid": 4242, "name": "claude", "argv": ["claude"], "cwd": cwd })
+                json!({ "pid": 4242, "name": program, "argv": [program], "cwd": cwd })
             } else {
                 Value::Null
             },
@@ -2366,8 +4695,8 @@ pub(crate) mod answers {
 #[cfg(test)]
 mod tests {
     use crate::answers::{self, calls};
-    use crate::hc::fake::Herdr;
     use crate::hc::fake::answer::{Answer, Exec, Kind};
+    use crate::hc::fake::{self, Herdr};
     use serde_json::json;
 
     #[test]
@@ -3148,21 +5477,166 @@ mod tests {
         clock.steps().iter().map(|(n, _)| n.as_str()).collect()
     }
 
-    /// The close of `address`: keep off, kill, its state, rm.
+    /// The close of `address`, as `closes` answers it: keep off, kill
+    /// (which answers it finished, so it isn't looked at again), rm.
     fn closing(address: &str) -> Vec<Vec<String>> {
         vec![
             argv(&["keep", address, "--off"]),
             argv(&["kill", address]),
-            argv(&["get", address, "--json"]),
             argv(&["rm", address]),
         ]
+    }
+
+    /// RUNNING_WITH's own words: it reads which helpers run a conversation.
+    const FINDS_ITS_HELPER: &str = r#"*"continue ;; esac"*"#;
+
+    /// RESUMERS' own words: it lists which processes run a conversation.
+    /// Before `FINDS_ITS_HELPER`, whose words it has too.
+    const FINDS_PROCESSES: &str = r#"*"|| exit 3"*"#;
+
+    /// No process on a machine runs a conversation: RESUMERS lists none.
+    fn no_process_runs_it() -> (&'static str, String) {
+        (FINDS_PROCESSES, Exec::exited(0, "", "").answer().script())
+    }
+
+    /// `nothing_open`, but for the process taken over: `pid`, `agent`
+    /// resuming `session` (`only_it_runs`).
+    fn nothing_open_but(pid: u64, agent: Agent, session: &str) -> Vec<(&'static str, String)> {
+        let mut cases = vec![only_it_runs(pid, agent, session)];
+        cases.extend(nothing_open());
+        cases
+    }
+
+    /// The look on a machine where process `pid` (of account 7, started
+    /// at 500) is `agent` resuming `session` (Codex with it loaded), and
+    /// nothing else runs it: what a take-over checks before it ends it.
+    fn only_it_runs(pid: u64, agent: Agent, session: &str) -> (&'static str, String) {
+        let (program, resume, log) = match agent {
+            Agent::Claude => ("claude", "--resume", String::new()),
+            Agent::Codex => (
+                "codex",
+                "resume",
+                format!("F {pid} /h/.codex/thread-writer-locks/{session}.lock\n"),
+            ),
+        };
+        let listing = format!(
+            "U 7\n{}A {pid} 7 {program}\x1f{resume}\x1f{session}\n{log}",
+            stat_line(pid, 1, program, 500)
+        );
+        (
+            FINDS_PROCESSES,
+            Exec::exited(0, &listing, "").answer().script(),
+        )
+    }
+
+    /// Nothing has a conversation open on a machine: `ls --json` lists no
+    /// terminals there (cli/output.rs:147-160), no helper runs it, and no
+    /// process.
+    fn nothing_open() -> Vec<(&'static str, String)> {
+        vec![
+            (
+                r#""ls "*"#,
+                Answer::ok(&json!({ "hidden_finished": 0, "terminals": [] })).script(),
+            ),
+            no_process_runs_it(),
+            (FINDS_ITS_HELPER, Exec::exited(0, "", "").answer().script()),
+        ]
+    }
+
+    /// The look on `machine` for a process that runs `session` (RESUMERS),
+    /// with every process's parent and those named when some are
+    /// `left_out`.
+    fn looking_for_processes(machine: &str, session: &str, left_out: &[u64]) -> Vec<String> {
+        let named: Vec<String> = left_out.iter().map(u64::to_string).collect();
+        argv(&[
+            "exec",
+            "--json",
+            "--on",
+            machine,
+            "--timeout",
+            "20",
+            "--",
+            "sh",
+            "-c",
+            RESUMERS,
+            "sh",
+            session,
+            if left_out.is_empty() { "" } else { "tree" },
+            &named.join(" "),
+        ])
+    }
+
+    /// The look whether `session` is open on `machine` (open_in): the
+    /// machine's terminals, its helpers' states and its processes, some
+    /// `left_out` (a take-over's).
+    fn looking_open(machine: &str, session: &str, left_out: &[u64]) -> Vec<Vec<String>> {
+        vec![
+            argv(&["ls", "--json", "--on", machine]),
+            argv(&[
+                "exec",
+                "--json",
+                "--on",
+                machine,
+                "--timeout",
+                "20",
+                "--",
+                "sh",
+                "-c",
+                agentd::RUNNING_WITH,
+                "sh",
+                session,
+            ]),
+            looking_for_processes(machine, session, left_out),
+        ]
+    }
+
+    /// `calls` in one order: calls made at once come in none.
+    fn at_once(calls: &[Vec<String>]) -> Vec<Vec<String>> {
+        let mut calls = calls.to_vec();
+        calls.sort();
+        calls
+    }
+
+    /// A take-over's checks before it ends anything (can_take_over), made
+    /// at once: whether it's open in Sheepy, its folder, its program.
+    fn take_over_checks(
+        machine: &str,
+        session: &str,
+        cwd: &str,
+        program: &str,
+        pid: u64,
+    ) -> Vec<Vec<String>> {
+        let mut checks = looking_open(machine, session, &[pid]);
+        checks.push(checking(machine, cwd));
+        checks.push(look_for(machine, program));
+        at_once(&checks)
+    }
+
+    /// The `--label` that ties a terminal to conversation `session`.
+    fn session_label(session: &str) -> Vec<String> {
+        argv(&["--label", &format!("{SESSION_LABEL}={session}")])
     }
 
     /// keep, kill and rm as herdr-core answers them, and get: live until
     /// it's killed, then finished.
     fn closes(address: &str, cwd: &str, labels_: Value) -> Vec<(&'static str, String)> {
-        let live = answers::terminal(address, "live", cwd, labels_.clone(), working());
-        let finished = answers::terminal(address, "finished", cwd, labels_, Value::Null);
+        closes_running("claude", address, cwd, labels_)
+    }
+
+    /// `closes`, for a terminal whose own program is `program`.
+    fn closes_running(
+        program: &str,
+        address: &str,
+        cwd: &str,
+        labels_: Value,
+    ) -> Vec<(&'static str, String)> {
+        let terminal = |state, status| {
+            answers::terminal_running(program, address, state, cwd, labels_.clone(), status)
+        };
+        let (live, finished) = (
+            terminal("live", working()),
+            terminal("finished", Value::Null),
+        );
         vec![
             (r#""keep "*"#, Answer::ok(&live).script()),
             (
@@ -3227,17 +5701,10 @@ mod tests {
 
     #[tokio::test]
     async fn closing_a_session_thats_gone_already_is_done() {
+        // keep's "no terminal" says it's gone: nothing to kill or remove.
         let herdr = Herdr::answering(&answers::not_found("t1"));
         assert_eq!(close_session("t1".into()).await, Ok(()));
-        assert_eq!(
-            herdr.calls(),
-            calls(&[
-                &["keep", "t1", "--off"],
-                &["kill", "t1"],
-                &["get", "t1", "--json"],
-                &["rm", "t1"]
-            ])
-        );
+        assert_eq!(herdr.calls(), calls(&[&["keep", "t1", "--off"]]));
     }
 
     #[tokio::test]
@@ -3266,6 +5733,7 @@ mod tests {
             ("sheepy.helper", "abc12345"),
         ]);
         let mut cases = closes("rs/t1", "/srv/shop", placed);
+        cases.push(no_process_runs_it());
         cases.push((LOOKS_FOR_PROGRAM, program_found("claude")));
         cases.push((r#""run "*"#, started_as("rs/t5")));
         let herdr = core_answering(&cases);
@@ -3295,8 +5763,9 @@ mod tests {
             "sheepy.group=Shop",
             "--label",
             "where=Resumed / Brie",
-            "--",
         ]);
+        run.extend(session_label(CLAUDE_SESSION));
+        run.push("--".into());
         run.extend(claude_in_a_terminal());
         run.extend(argv(&[
             "--resume",
@@ -3307,6 +5776,8 @@ mod tests {
             "high",
         ]));
         let mut expected = vec![argv(&["get", "rs/t1", "--json"])];
+        // Before anything ends.
+        expected.push(looking_for_processes("rs", CLAUDE_SESSION, &[4242]));
         expected.extend(closing("rs/t1"));
         expected.push(look_for("rs", "claude"));
         expected.push(run);
@@ -3316,7 +5787,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_codex_restart_takes_codexs_flags_and_its_resume() {
-        let mut cases = closes("rx/t1", "/srv/api", labels(&[]));
+        let mut cases = closes_running("codex", "rx/t1", "/srv/api", labels(&[]));
+        cases.push(no_process_runs_it());
         cases.push((LOOKS_FOR_PROGRAM, program_found("codex")));
         cases.push((r#""run "*"#, started_as("rx/t2")));
         let herdr = core_answering(&cases);
@@ -3340,6 +5812,8 @@ mod tests {
             "/srv/api",
             "--on",
             "rx",
+            "--label",
+            "sheepy.session=01a23391-ddb5-7183-a25d-c6052d8c7d86",
             "--",
             "/home/me/.local/bin/codex",
             "resume",
@@ -3348,6 +5822,173 @@ mod tests {
             "model_reasoning_effort=xhigh",
         ]);
         assert_eq!(herdr.calls().last(), Some(&run));
+    }
+
+    /// Terminal `address`, whose own program `argv` (process 4200) runs
+    /// Claude Code (process 4242) in front.
+    fn agent_under(address: &str, argv: &[&str]) -> Value {
+        let mut t = answers::terminal(address, "live", "/srv/shop", labels(&[]), working());
+        t["argv"] = json!(argv);
+        t["pid"] = json!(4200);
+        t
+    }
+
+    /// A restart or a move back to Sheepy's chat ends a terminal only where
+    /// the agent is its own program: under a shell or another program, the
+    /// person reads how to quit it there, and nothing is ended or started.
+    #[tokio::test]
+    async fn an_agent_under_another_program_is_left_as_it_is() {
+        for (argv, under) in [
+            (&["/bin/zsh", "-l"][..], "in a shell"),
+            (&["tmux", "new"][..], "under tmux"),
+            (&[][..], "under another program"),
+        ] {
+            let herdr = core_answering(&[(
+                r#""get "*"#,
+                Answer::ok(&agent_under("sh/t1", argv)).script(),
+            )]);
+            let refused = Err(format!(
+                "Claude Code runs {under} in sh/t1: quit it there (/exit), then resume it from Archived (⌘⇧F)."
+            ));
+            let restarted = restart_timed(
+                &mut timing::Clock::new(),
+                "sh/t1".into(),
+                CLAUDE_LOG.into(),
+                None,
+                None,
+            )
+            .await;
+            assert_eq!(restarted, refused, "restart {argv:?}");
+            let back = agent_from_terminal(
+                "sh/t1".into(),
+                4242,
+                "claude".into(),
+                CLAUDE_SESSION.into(),
+                "/srv/shop".into(),
+                None,
+                None,
+            )
+            .await;
+            assert_eq!(back, refused, "back to the chat {argv:?}");
+            assert_eq!(
+                herdr.calls(),
+                calls(&[&["get", "sh/t1", "--json"], &["get", "sh/t1", "--json"]]),
+                "only looked: {argv:?}"
+            );
+        }
+        // Its own program is an agent too, but not the one in front: both
+        // quit; or one that hasn't started yet (no pid).
+        for (outer, said) in [
+            (
+                "claude",
+                "Claude Code runs inside another Claude Code in sh/t1: quit both there (/exit), then resume it from Archived (⌘⇧F).",
+            ),
+            (
+                "codex",
+                "Claude Code runs inside another Codex in sh/t1: quit both there (/exit, then /quit), then resume it from Archived (⌘⇧F).",
+            ),
+        ] {
+            let _herdr = core_answering(&[(
+                r#""get "*"#,
+                Answer::ok(&agent_under("sh/t1", &[outer])).script(),
+            )]);
+            let back = agent_from_terminal(
+                "sh/t1".into(),
+                4242,
+                "claude".into(),
+                CLAUDE_SESSION.into(),
+                "/srv/shop".into(),
+                None,
+                None,
+            )
+            .await;
+            assert_eq!(back, Err(said.into()), "{outer}");
+        }
+        let mut starting = agent_under("sh/t1", &["claude"]);
+        starting["pid"] = Value::Null;
+        assert_eq!(
+            runs_under(&starting, Agent::Claude, "sh/t1"),
+            "sh/t1 is still starting: try again in a moment."
+        );
+    }
+
+    /// Take-over and Open in terminal check the conversation's id before
+    /// anything else, as the other moves do (pr-79-round6.md, defect 7): a
+    /// bad one reaches nothing.
+    #[tokio::test]
+    async fn a_move_of_an_id_that_isnt_one_asks_nothing() {
+        let herdr = core_answering(&[]);
+        for id in ["", "a;b", "x y", ".*"] {
+            let taken = take_over_timed(
+                &mut timing::Clock::new(),
+                None,
+                4242,
+                "claude".into(),
+                id.into(),
+                "/w".into(),
+                None,
+            )
+            .await;
+            assert_eq!(taken, Err("not a session".into()), "{id:?}");
+            let moved = agent_to_terminal(
+                "t3".into(),
+                "abc12345".into(),
+                "claude".into(),
+                id.into(),
+                "/w".into(),
+                None,
+                None,
+            )
+            .await;
+            assert_eq!(moved, Err("not a session".into()), "{id:?}");
+        }
+        assert_eq!(herdr.calls(), Vec::<Vec<String>>::new());
+    }
+
+    /// Back to Sheepy's chat where the person typed `exec claude --resume`
+    /// in a leftover's shell: the agent is the terminal's own process (its
+    /// pid), but herdr-core started a shell there, whose jobs are still in
+    /// its session, and would end with the terminal (pr-79-round6.md,
+    /// mutant M3). Refused; only looked.
+    #[tokio::test]
+    async fn an_agent_a_shell_became_is_left_as_it_is() {
+        let mut exec_d = agent_under("sh/t1", &["/bin/zsh", "-l"]);
+        exec_d["pid"] = exec_d["foreground"]["pid"].clone();
+        let herdr = core_answering(&[(r#""get "*"#, Answer::ok(&exec_d).script())]);
+        let back = agent_from_terminal(
+            "sh/t1".into(),
+            exec_d["pid"].as_u64().unwrap(),
+            "claude".into(),
+            CLAUDE_SESSION.into(),
+            "/srv/shop".into(),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(
+            back,
+            Err("Claude Code runs in a shell in sh/t1: quit it there (/exit), then resume it from Archived (⌘⇧F).".into())
+        );
+        assert_eq!(herdr.calls(), calls(&[&["get", "sh/t1", "--json"]]));
+    }
+
+    /// Claude Code's own program may go by its package's name.
+    #[test]
+    fn an_agent_is_its_terminals_program_by_its_name() {
+        let t = |argv: &[&str]| agent_under("t1", argv);
+        assert!(runs_as_its_program(
+            &t(&["/usr/local/bin/claude"]),
+            Agent::Claude
+        ));
+        assert!(runs_as_its_program(&t(&["Claude-Code"]), Agent::Claude));
+        assert!(runs_as_its_program(&t(&["codex", "resume"]), Agent::Codex));
+        assert!(!runs_as_its_program(&t(&["claude-code"]), Agent::Codex));
+        assert!(!runs_as_its_program(&t(&["claude"]), Agent::Codex));
+        assert!(!runs_as_its_program(&t(&["zsh"]), Agent::Claude));
+        assert_eq!(
+            runs_under(&t(&["C:\\bin\\pwsh.exe"]), Agent::Codex, "t1"),
+            "Codex runs in a shell in t1: quit it there (/quit), then resume it from Archived (⌘⇧F)."
+        );
     }
 
     #[tokio::test]
@@ -3593,11 +6234,13 @@ mod tests {
 
     #[tokio::test]
     async fn a_resume_goes_on_in_sheepys_chat_when_its_helper_starts() {
-        let herdr = core_answering(&[
+        let mut cases = nothing_open();
+        cases.extend([
             (LOOKS_FOR_PROGRAM, program_found("claude")),
             (r#""run "*"#, started_as("ru/t4")),
             (READS_A_HELPERS_STATE, helper_said("idle", "")),
         ]);
+        let herdr = core_answering(&cases);
         let mut clock = timing::Clock::new();
         let r = resume_timed(
             &mut clock,
@@ -3624,8 +6267,9 @@ mod tests {
             &format!("sheepy.helper={key}"),
             "--label",
             "sheepy.agent=claude",
-            "--",
         ]);
+        run.extend(session_label(CLAUDE_SESSION));
+        run.push("--".into());
         run.extend(agentd::helper_argv(
             &key,
             "claude",
@@ -3636,8 +6280,12 @@ mod tests {
             None,
         ));
         assert_eq!(
-            got,
-            vec![look_for("ru", "claude"), run, read_state("ru", &key)]
+            at_once(&got[..3]),
+            at_once(&looking_open("ru", CLAUDE_SESSION, &[]))
+        );
+        assert_eq!(
+            got[3..],
+            [look_for("ru", "claude"), run, read_state("ru", &key)]
         );
         assert_eq!(names(&clock), ["start", "ready"]);
     }
@@ -3645,11 +6293,23 @@ mod tests {
     #[tokio::test]
     async fn a_resume_whose_helper_stops_goes_on_in_a_terminal() {
         // The helper's run answers t4; the terminal's, t5.
-        let herdr = core_answering(&[
+        let mut cases = nothing_open();
+        cases.extend([
             (LOOKS_FOR_PROGRAM, program_found("claude")),
             (r#""run "*" python3 "*"#, started_as("rt/t4")),
             (r#""run "*"#, started_as("rt/t5")),
             (READS_A_HELPERS_STATE, helper_said("exited", "")),
+            (
+                r#""keep "*"#,
+                Answer::ok(&answers::terminal(
+                    "rt/t4",
+                    "live",
+                    "/srv/shop",
+                    labels(&[]),
+                    Value::Null,
+                ))
+                .script(),
+            ),
             (
                 r#""kill "*"#,
                 Answer::ok(&answers::terminal(
@@ -3666,6 +6326,7 @@ mod tests {
                 Answer::ok(&json!({"removed":"rt/t4"})).script(),
             ),
         ]);
+        let herdr = core_answering(&cases);
         let mut clock = timing::Clock::new();
         let r = resume_timed(
             &mut clock,
@@ -3689,13 +6350,29 @@ mod tests {
             "rt",
             "--label",
             "where=Resumed / Brie Otter",
-            "--",
         ]);
+        terminal.extend(session_label(CLAUDE_SESSION));
+        terminal.push("--".into());
         terminal.extend(claude_in_a_terminal());
         terminal.extend(argv(&["--resume", CLAUDE_SESSION]));
         let got = herdr.calls();
-        let tail = [argv(&["kill", "rt/t4"]), argv(&["rm", "rt/t4"]), terminal];
-        assert_eq!(got[got.len() - tail.len()..], tail[..]);
+        let key = helper_key(&got);
+        let looks = at_once(&looking_open("rt", CLAUDE_SESSION, &[]));
+        assert_eq!(at_once(&got[..3]), looks, "not open before");
+        assert_eq!(got[3], look_for("rt", "claude"));
+        assert_eq!(got[4][..2], ["run", "--bg"]);
+        assert!(got[4].contains(&format!("sheepy.helper={key}")));
+        assert_eq!(
+            got[5..9],
+            [
+                read_state("rt", &key),
+                argv(&["keep", "rt/t4", "--off"]),
+                argv(&["kill", "rt/t4"]),
+                argv(&["rm", "rt/t4"]),
+            ]
+        );
+        assert_eq!(at_once(&got[9..12]), looks, "its chat isn't open after");
+        assert_eq!(got[12..], [terminal]);
         assert_eq!(names(&clock), ["start", "ready", "terminal"]);
     }
 
@@ -3707,11 +6384,13 @@ mod tests {
             "check the program name and cwd",
         )
         .script();
-        let herdr = core_answering(&[
+        let mut cases = nothing_open();
+        cases.extend([
             (LOOKS_FOR_PROGRAM, program_found("codex")),
             (r#""run "*" python3 "*"#, spawn_failed),
             (r#""run "*"#, started_as("rc/t5")),
         ]);
+        let herdr = core_answering(&cases);
         let codex_id = "01a23391-ddb5-7183-a25d-c6052d8c7d86";
         let r = resume_timed(
             &mut timing::Clock::new(),
@@ -3733,12 +6412,24 @@ mod tests {
             "rc",
             "--label",
             "where=Resumed / 01a23391",
+            "--label",
+            &format!("sheepy.session={codex_id}"),
             "--",
             "/home/me/.local/bin/codex",
             "resume",
             codex_id,
         ]);
-        assert_eq!(herdr.calls().last(), Some(&terminal));
+        let got = herdr.calls();
+        let looks = at_once(&looking_open("rc", codex_id, &[]));
+        assert_eq!(at_once(&got[..3]), looks, "not open before");
+        assert_eq!(got[3], look_for("rc", "codex"));
+        assert_eq!(
+            got[4][..2],
+            ["run", "--bg"],
+            "the helper's, which can't start"
+        );
+        assert_eq!(at_once(&got[5..8]), looks, "its chat isn't open after");
+        assert_eq!(got[8..], [terminal]);
     }
 
     #[tokio::test]
@@ -3775,6 +6466,12 @@ mod tests {
     }
 
     fn stopping(machine: &str, pid: &str, program: &str) -> Vec<String> {
+        stopping_started(machine, pid, program, "")
+    }
+
+    /// STOP of a process the look saw started at `started` (`only_it_runs`:
+    /// 500), as a take-over or an end of an outside copy asks it.
+    fn stopping_started(machine: &str, pid: &str, program: &str, started: &str) -> Vec<String> {
         argv(&[
             "exec",
             "--json",
@@ -3789,18 +6486,43 @@ mod tests {
             "sh",
             pid,
             program,
+            started,
         ])
     }
 
     #[tokio::test]
     async fn a_session_outside_sheepy_is_ended_only_while_its_still_that_agent() {
+        let seen = |pid| {
+            format!(
+                "U 7\n{}A {pid} 7 claude\x1f--resume\x1f{CLAUDE_SESSION}\n",
+                stat_line(pid, 1, "claude", 500)
+            )
+        };
+        let codex = format!(
+            "A 106 7 codex\x1f\nF 106 /h/.codex/thread-writer-locks/{CLAUDE_SESSION}.lock\n"
+        );
+        let listing = [101, 102, 103, 104].map(seen).concat() + &codex;
         let herdr = core_answering(&[
-            (r#"*" sh 101 claude""#, stop_said(0, "stopped\n", "")),
-            (r#"*" sh 102 claude""#, stop_said(3, "not claude\n", "")),
-            (r#"*" sh 103 claude""#, stop_said(4, "running\n", "")),
-            (r#"*" sh 104 claude""#, stop_said(1, "", "ps: not found\n")),
+            (
+                FINDS_PROCESSES,
+                Exec::exited(0, &listing, "").answer().script(),
+            ),
+            (r#"*" sh 101 claude 500""#, stop_said(0, "stopped\n", "")),
+            (r#"*" sh 102 claude 500""#, stop_said(3, "not claude\n", "")),
+            (r#"*" sh 103 claude 500""#, stop_said(4, "running\n", "")),
+            (
+                r#"*" sh 104 claude 500""#,
+                stop_said(1, "", "ps: not found\n"),
+            ),
         ]);
-        let end = |pid| end_outside(Some("eo".into()), pid, "claude".into());
+        let end = |pid| {
+            end_outside(
+                Some("eo".into()),
+                pid,
+                "claude".into(),
+                CLAUDE_SESSION.into(),
+            )
+        };
         assert_eq!(end(101).await, Ok("ended".to_string()));
         assert_eq!(
             end(102).await,
@@ -3814,40 +6536,110 @@ mod tests {
             end(104).await,
             Err("couldn't stop it: ps: not found".to_string())
         );
+        // 105 isn't seen running it: the window's pid may be another
+        // program's now (pr-79-round7.md, defect 2). Nothing is stopped.
         assert_eq!(
-            herdr.calls(),
-            vec![
-                stopping("eo", "101", "claude"),
-                stopping("eo", "102", "claude"),
-                stopping("eo", "103", "claude"),
-                stopping("eo", "104", "claude"),
-            ]
+            end(105).await,
+            Err(
+                "Sheepy can't confirm that process 105 on eo still runs it, so it was left \
+                 running: quit it where it runs."
+                    .to_string()
+            )
         );
+        let ended = |pid: u64| {
+            [
+                looking_for_processes("eo", CLAUDE_SESSION, &[pid]),
+                stopping_started("eo", &pid.to_string(), "claude", "500"),
+            ]
+        };
+        // Another agent than the window says, either way (pr-79-round8.md,
+        // defect 7, mutant E).
+        let end_as = |pid, agent: &str| {
+            end_outside(Some("eo".into()), pid, agent.into(), CLAUDE_SESSION.into())
+        };
+        let unconfirmed = |pid| {
+            Err(format!(
+                "Sheepy can't confirm that process {pid} on eo still runs it, so it was left \
+                 running: quit it where it runs."
+            ))
+        };
+        assert_eq!(end_as(106, "claude").await, unconfirmed(106));
+        assert_eq!(end_as(101, "codex").await, unconfirmed(101));
+        let mut expected: Vec<Vec<String>> = [101, 102, 103, 104].map(ended).concat();
+        for pid in [105, 106, 101] {
+            expected.push(looking_for_processes("eo", CLAUDE_SESSION, &[pid]));
+        }
+        assert_eq!(herdr.calls(), expected);
         assert_eq!(
-            end_outside(Some("eo".into()), 1, "claude".into()).await,
+            end_outside(Some("eo".into()), 1, "claude".into(), CLAUDE_SESSION.into()).await,
             Err("not a process".to_string())
         );
         assert_eq!(
-            end_outside(Some("eo".into()), 200, "kiro".into()).await,
+            end_outside(Some("eo".into()), 200, "kiro".into(), CLAUDE_SESSION.into()).await,
             Err("Sheepy doesn't start kiro sessions".to_string())
         );
         assert_eq!(
-            herdr.calls(),
-            vec![
-                stopping("eo", "101", "claude"),
-                stopping("eo", "102", "claude"),
-                stopping("eo", "103", "claude"),
-                stopping("eo", "104", "claude"),
-            ],
-            "nothing more run"
+            end_outside(Some("eo".into()), 200, "claude".into(), "a b".into()).await,
+            Err("not a session".to_string())
         );
+        assert_eq!(herdr.calls(), expected, "nothing more run");
+    }
+
+    /// Ending a copy outside Sheepy whose look fails ends nothing, and says
+    /// it can't tell whether that process runs it, and how to go on
+    /// (pr-79-round8.md, defects 3 and 9).
+    #[tokio::test]
+    async fn ending_a_copy_whose_look_fails_ends_nothing() {
+        for (code, stderr, way) in [
+            (
+                3,
+                "/proc can't be read",
+                "let this account read the processes on eo (/proc on Linux, ps on a Mac), then \
+                 end it again",
+            ),
+            (
+                4,
+                "xargs isn't installed (findutils has it)",
+                "install findutils on eo, then end it again",
+            ),
+            (1, "sh: 1: id: not found", "end it again once eo answers"),
+        ] {
+            let looked = Exec::exited(code, "", &format!("{stderr}\n"))
+                .answer()
+                .script();
+            let herdr = core_answering(&[(FINDS_PROCESSES, looked)]);
+            let r = end_outside(
+                Some("eo".into()),
+                101,
+                "claude".into(),
+                CLAUDE_SESSION.into(),
+            );
+            assert_eq!(
+                r.await,
+                Err(format!(
+                    "Sheepy can't tell whether process 101 on eo still runs it (its processes \
+                     couldn't be listed: {stderr}), so it was left running: {way}."
+                ))
+            );
+            assert_eq!(
+                herdr.calls(),
+                [looking_for_processes("eo", CLAUDE_SESSION, &[101])],
+                "only looked"
+            );
+        }
     }
 
     /// An agent that doesn't stop where it runs is left there, with
     /// take_over's own advice; nothing is resumed.
     #[tokio::test]
     async fn taking_over_an_agent_that_wont_stop_says_to_quit_it_there() {
-        let herdr = core_answering(&[(STOPS_A_PROCESS, stop_said(4, "running\n", ""))]);
+        let mut cases = nothing_open_but(300, Agent::Codex, CLAUDE_SESSION);
+        cases.extend([
+            (CHECKS_A_FOLDER, folder_is("dir", "/w")),
+            (LOOKS_FOR_PROGRAM, program_found("codex")),
+            (STOPS_A_PROCESS, stop_said(4, "running\n", "")),
+        ]);
+        let herdr = core_answering(&cases);
         let (app, _) = mock_app_hearing("none");
         assert_eq!(
             take_over(
@@ -3862,8 +6654,20 @@ mod tests {
             .await,
             Err("it didn't stop: quit it where it runs, then try again".to_string())
         );
-        assert_eq!(herdr.calls(), vec![stopping("tk", "300", "codex")]);
-        assert_eq!(timings_kept(&app), [], "nothing was resumed");
+        let got = herdr.calls();
+        assert_eq!(
+            at_once(&got[..5]),
+            take_over_checks("tk", CLAUDE_SESSION, "/w", "codex", 300)
+        );
+        assert_eq!(
+            got[5..],
+            [stopping_started("tk", "300", "codex", "500")],
+            "nothing resumed"
+        );
+        assert_eq!(
+            timings_kept(&app),
+            [timing("resume", Some("tk"), false, &["look"])]
+        );
     }
 
     /// Taken over where the chat can't start, it goes on in a terminal
@@ -3876,14 +6680,17 @@ mod tests {
             "check the program name and cwd",
         )
         .script();
-        let herdr = core_answering(&[
+        let codex_id = "01a23391-ddb5-7183-a25d-c6052d8c7d86";
+        let mut cases = nothing_open_but(5150, Agent::Codex, codex_id);
+        cases.extend([
+            (CHECKS_A_FOLDER, folder_is("dir", "/srv/api")),
             (STOPS_A_PROCESS, stop_said(0, "stopped\n", "")),
             (LOOKS_FOR_PROGRAM, program_found("codex")),
             (r#""run "*" python3 "*"#, spawn_failed),
             (r#""run "*"#, started_as("tt/t5")),
         ]);
+        let herdr = core_answering(&cases);
         let (app, _) = mock_app_hearing("none");
-        let codex_id = "01a23391-ddb5-7183-a25d-c6052d8c7d86";
         let new = take_over(
             app.handle().clone(),
             Some("tt".into()),
@@ -3907,27 +6714,45 @@ mod tests {
             "tt",
             "--label",
             "where=Resumed / Gouda",
+            "--label",
+            &format!("sheepy.session={codex_id}"),
             "--",
             "/home/me/.local/bin/codex",
             "resume",
             codex_id,
         ]);
         let got = herdr.calls();
-        assert_eq!(got[0], stopping("tt", "5150", "codex"));
-        assert_eq!(got.last(), Some(&terminal));
+        assert_eq!(
+            at_once(&got[..5]),
+            take_over_checks("tt", codex_id, "/srv/api", "codex", 5150)
+        );
+        assert_eq!(got[5], stopping_started("tt", "5150", "codex", "500"));
+        assert_eq!(
+            got[6][..2],
+            ["run", "--bg"],
+            "the helper's, which can't start"
+        );
+        assert_eq!(
+            at_once(&got[7..10]),
+            at_once(&looking_open("tt", codex_id, &[5150])),
+            "its chat isn't open"
+        );
+        assert_eq!(got[10..], [terminal]);
     }
 
     #[tokio::test]
     async fn back_to_the_chat_stops_the_terminals_agent_then_starts_a_helper() {
-        let herdr = core_answering(&[
+        // Its terminal runs process 4242 in front (answers::terminal) until
+        // it's killed.
+        let mut cases = closes("af/t3", "/srv/shop", labels(&[]));
+        cases.extend([
+            no_process_runs_it(),
             (STOPS_A_PROCESS, stop_said(0, "stopped\n", "")),
-            (
-                r#""rm "*"#,
-                Answer::ok(&json!({"removed":"af/t3"})).script(),
-            ),
             (LOOKS_FOR_PROGRAM, program_found("claude")),
             (r#""run "*"#, started_as("af/t9")),
+            (READS_A_HELPERS_STATE, helper_said("idle", "")),
         ]);
+        let herdr = core_answering(&cases);
         let new = agent_from_terminal(
             "af/t3".into(),
             4242,
@@ -3958,8 +6783,9 @@ mod tests {
             &format!("sheepy.helper={key}"),
             "--label",
             "sheepy.agent=claude",
-            "--",
         ]);
+        run.extend(session_label(CLAUDE_SESSION));
+        run.push("--".into());
         run.extend(agentd::helper_argv(
             &key,
             "claude",
@@ -3969,20 +6795,33 @@ mod tests {
             None,
             None,
         ));
-        assert_eq!(
-            got,
-            vec![
-                stopping("af", "4242", "claude"),
-                argv(&["rm", "af/t3"]),
-                look_for("af", "claude"),
-                run
-            ]
-        );
+        let mut expected = vec![
+            argv(&["get", "af/t3", "--json"]),
+            looking_for_processes("af", CLAUDE_SESSION, &[4242]),
+            stopping("af", "4242", "claude"),
+        ];
+        expected.extend(closing("af/t3"));
+        expected.extend([look_for("af", "claude"), run, read_state("af", &key)]);
+        assert_eq!(got, expected);
     }
 
     #[tokio::test]
     async fn back_to_the_chat_leaves_a_terminal_whose_agent_wont_stop() {
-        let herdr = core_answering(&[(STOPS_A_PROCESS, stop_said(4, "running\n", ""))]);
+        let herdr = core_answering(&[
+            (
+                r#""get "*"#,
+                Answer::ok(&answers::terminal(
+                    "ag/t3",
+                    "live",
+                    "/w",
+                    labels(&[]),
+                    working(),
+                ))
+                .script(),
+            ),
+            (STOPS_A_PROCESS, stop_said(4, "running\n", "")),
+            no_process_runs_it(),
+        ]);
         let r = agent_from_terminal(
             "ag/t3".into(),
             4242,
@@ -3999,7 +6838,11 @@ mod tests {
         );
         assert_eq!(
             herdr.calls(),
-            vec![stopping("ag", "4242", "claude")],
+            vec![
+                argv(&["get", "ag/t3", "--json"]),
+                looking_for_processes("ag", CLAUDE_SESSION, &[4242]),
+                stopping("ag", "4242", "claude")
+            ],
             "not removed"
         );
         for (pid, session) in [(1, CLAUDE_SESSION), (4242, ""), (4242, "a;b")] {
@@ -4065,13 +6908,12 @@ mod tests {
     #[tokio::test]
     async fn a_helper_restarted_on_this_sheepys_goes_on_with_the_same_conversation() {
         let mut cases = helper_stops("abc12345");
+        cases.extend(closes("ar/t3", "/srv/shop", labels(&[])));
         cases.extend([
-            (
-                r#""rm "*"#,
-                Answer::ok(&json!({"removed":"ar/t3"})).script(),
-            ),
+            no_process_runs_it(),
             (LOOKS_FOR_PROGRAM, program_found("claude")),
             (r#""run "*"#, started_as("ar/t6")),
+            (READS_A_HELPERS_STATE, helper_said("idle", "")),
         ]);
         let herdr = core_answering(&cases);
         let new = agent_restart(
@@ -4086,8 +6928,17 @@ mod tests {
         .await;
         assert_eq!(new, Ok("ar/t6".to_string()));
         let got = herdr.calls();
+        // Before anything ends: its terminal's processes, then the look.
+        assert_eq!(
+            got[..2],
+            [
+                argv(&["get", "ar/t3", "--json"]),
+                looking_for_processes("ar", CLAUDE_SESSION, &[4242])
+            ]
+        );
+        let got = got[2..].to_vec();
         assert_eq!(got[0][..2], ["exec", "-i"]);
-        assert_eq!(herdr.stdin(0).unwrap(), br#"{"c":"stop"}"#);
+        assert_eq!(herdr.stdin(2).unwrap(), br#"{"c":"stop"}"#);
         let key = helper_key(&got);
         assert_ne!(key, "abc12345", "a new helper, with a key of its own");
         let mut run = argv(&[
@@ -4107,8 +6958,9 @@ mod tests {
             &format!("sheepy.helper={key}"),
             "--label",
             "sheepy.agent=claude",
-            "--",
         ]);
+        run.extend(session_label(CLAUDE_SESSION));
+        run.push("--".into());
         run.extend(agentd::helper_argv(
             &key,
             "claude",
@@ -4119,10 +6971,9 @@ mod tests {
             None,
         ));
         assert_stopped_first(&got, "ar");
-        assert_eq!(
-            got[3..],
-            [argv(&["rm", "ar/t3"]), look_for("ar", "claude"), run]
-        );
+        let mut then = closing("ar/t3");
+        then.extend([look_for("ar", "claude"), run, read_state("ar", &key)]);
+        assert_eq!(got[3..], then[..]);
         assert_eq!(
             agent_restart(
                 "ar/t3".into(),
@@ -4138,14 +6989,1655 @@ mod tests {
         );
     }
 
+    /// herdr-core's test that a shell is at its prompt, case by case
+    /// (foreground.rs:168-183): a shell's name, by the system's name for
+    /// the process or else its argv[0], any folder or `.exe` off, any case;
+    /// and no command, script or `-c` among its arguments.
+    #[test]
+    fn a_shell_at_its_prompt_is_told_as_herdr_core_tells_it() {
+        let front = |name: &str, argv: &[&str]| json!({"name": name, "argv": argv, "pid": 1});
+        for (name, argv) in [
+            ("sh", &["sh"][..]),
+            ("bash", &["-bash"]),
+            ("zsh", &["zsh", "-l", "-i"]),
+            ("", &["/usr/local/bin/fish"]),
+            ("", &["C:\\Windows\\System32\\cmd.exe"]),
+            ("PowerShell.exe", &["pwsh", "-NoLogo"]),
+            ("bash", &["bash", "+x"]),
+            ("nu", &["nu", "--login"]),
+        ] {
+            assert!(shell_root(&front(name, argv)), "{name} {argv:?}");
+        }
+        for (name, argv) in [
+            ("sh", &["sh", "-c", "npm run dev"][..]),
+            ("bash", &["bash", "-ec"]),
+            ("bash", &["bash", "--command"]),
+            ("nu", &["nu", "--commands=ls"]),
+            ("zsh", &["zsh", "./serve.zsh"]),
+            ("node", &["node", "/w/vite"]),
+            ("", &["claude"]),
+            ("", &[]),
+            ("python3", &["python3"]),
+        ] {
+            assert!(!shell_root(&front(name, argv)), "{name} {argv:?}");
+        }
+        // At its own prompt: the shell herdr-core started is what's in front.
+        let t = |front: Value| json!({"pid": 7, "foreground": front});
+        assert!(at_its_shell(&t(
+            json!({"pid": 7, "name": "sh", "argv": ["sh"]})
+        )));
+        assert!(!at_its_shell(&t(
+            json!({"pid": 8, "name": "sh", "argv": ["sh"]})
+        )));
+        assert!(!at_its_shell(&t(Value::Null)));
+        assert!(!at_its_shell(
+            &json!({"foreground": {"name": "sh", "argv": ["sh"]}})
+        ));
+    }
+
+    /// A leftover that herdr-core refuses to untie, can't reach, or whose
+    /// herdr-core needs an update: nothing was started, and the person
+    /// reads a way on that works for each, the command by the herdr-core
+    /// Sheepy runs (`hc` needn't be on their PATH). One gone already is
+    /// untied. Untying marks it as left (`LEFT_LABEL`).
+    #[tokio::test]
+    async fn a_leftover_that_cant_be_untied_says_how_to_go_on() {
+        let refused = Answer::error(Kind::Denied, "stream access lost", "").script();
+        let away =
+            Answer::error(Kind::Unavailable, "herdr-core isn't running", "start it").script();
+        let old = Answer::error(
+            Kind::NeedsUpdate,
+            "un's hc speaks another protocol generation",
+            "update it",
+        )
+        .script();
+        let gone = answers::not_found("t1").script();
+        let leftovers = ["un/t1".to_string()];
+        let untied = "un/t1 is a terminal of Sheepy's on this conversation that only a shell runs \
+                      now, and Sheepy couldn't untie it from the conversation";
+        for (machine, answer, then, want) in [
+            (
+                Some("un"),
+                &refused,
+                &RESUMING,
+                Err(
+                    "(stream access lost), so nothing was started: untie it with `BIN label un/t1 sheepy.session=` in a terminal, then resume it again.",
+                ),
+            ),
+            (
+                None,
+                &away,
+                &TAKING_OVER,
+                Err(
+                    "(herdr-core isn't running), so it was left running there: take it over again once herdr-core answers.",
+                ),
+            ),
+            (
+                Some("un"),
+                &old,
+                &RESUMING,
+                Err(
+                    "(un's hc speaks another protocol generation), so nothing was started: check that herdr-core on un is up to date for this Sheepy, then resume it again.",
+                ),
+            ),
+            (Some("un"), &gone, &FALLING_BACK, Ok(())),
+        ] {
+            let herdr = core_answering(&[("label*", answer.clone())]);
+            let bin = hc::bin().to_string_lossy().into_owned();
+            let want = want.map_err(|e| format!("{untied} {}", e.replace("BIN", &bin)));
+            assert_eq!(untie(machine, "abc", &leftovers, then).await, want);
+            assert_eq!(
+                herdr.calls(),
+                [argv(&[
+                    "label",
+                    "un/t1",
+                    "sheepy.session=",
+                    "sheepy.left=abc"
+                ])]
+            );
+        }
+        // herdr-core can't be run at all (no stand-in here): set it up.
+        assert_eq!(
+            untie(Some("un"), "abc", &leftovers, &RESUMING).await,
+            Err(format!(
+                "{untied} (can't run herdr-core: Not a directory (os error 20)), so nothing was \
+                 started: set herdr-core up again with Check setup… (⌘K), then resume it again."
+            ))
+        );
+    }
+
+    /// A path as the person types it in a shell: as it is when it's one
+    /// word already, else quoted.
+    #[test]
+    fn a_path_is_one_word_for_a_shell() {
+        assert_eq!(
+            shell_word("/Users/me/.local/bin/herdr-core"),
+            "/Users/me/.local/bin/herdr-core"
+        );
+        assert_eq!(shell_word("herdr-core"), "herdr-core");
+        assert_eq!(
+            shell_word("/Users/Me Too/bin/herdr-core"),
+            "'/Users/Me Too/bin/herdr-core'"
+        );
+        assert_eq!(shell_word("/it's/hc"), r"'/it'\''s/hc'");
+    }
+
+    /// The pid of the copy `copies_in` finds in `listing`, `except` left
+    /// out.
+    fn copy_in(listing: &str, session: &str, except: &[u64]) -> Option<u64> {
+        copies_in(listing, session, except)
+            .found
+            .map(|found| match found {
+                Elsewhere::Process(pid) | Elsewhere::OtherProgram(pid) => pid,
+                Elsewhere::CodexServer => unreachable!("the server is no copy"),
+            })
+    }
+
+    /// A Linux process's `S` line, as RESUMERS gives /proc/<pid>/stat:
+    /// `comm` its name, started at tick `start`.
+    fn stat_line(pid: u64, ppid: u64, comm: &str, start: u64) -> String {
+        format!(
+            "S {pid} ({comm}) S {ppid} {pid} {pid} 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 {start} 0 0\n"
+        )
+    }
+
+    /// Which processes run a conversation, from `RESUMERS`' lines: this
+    /// account's agent whose command line resumes it, or that a record of
+    /// it names while the same process runs; not a wrapper or another
+    /// program with the id, nor a fork of it, nor the process left out and
+    /// those above and below it; the lowest pid.
+    #[test]
+    fn the_processes_that_run_a_conversation_are_told_from_their_lines() {
+        let listing = "U 7\nP 1 0\nP 10 1\nP 11 10\nP 12 11\nP 20 1\nP 30 1\nP 40 1\n\
+                       A 11 7 sh -c claude --resume SID\nA 12 7 node /bin/claude --resume SID\n\
+                       A 20 7 claude --resume SID --fork-session\nA 30 7 codex resume OTHER\n\
+                       A 40 7 claude -p --resume SIDE\n";
+        assert_eq!(
+            copy_in(listing, "SID", &[]),
+            Some(12),
+            "the agent, not the shell that started it"
+        );
+        assert_eq!(copy_in(listing, "SID", &[12]), None, "it");
+        assert_eq!(copy_in(listing, "SID", &[11]), None, "its wrapper");
+        assert_eq!(copy_in(listing, "SID", &[10]), None, "its own above it");
+        assert_eq!(copy_in(listing, "SID", &[30]), Some(12));
+        assert_eq!(copy_in(listing, "SID", &[30, 11]), None, "any left out");
+        assert_eq!(copy_in(listing, "OTHER", &[]), Some(30), "Codex's resume");
+        assert_eq!(copy_in(listing, "SIDE", &[5]), Some(40));
+        assert_eq!(copy_in(listing, "SI", &[]), None, "a part of an id");
+        // Another account's, or with no account known, doesn't count.
+        assert_eq!(
+            copy_in("U 7\nA 5 8 claude --resume SID\n", "SID", &[]),
+            None
+        );
+        assert_eq!(copy_in("A 5 7 claude --resume SID\n", "SID", &[]), None);
+        // Linux's argv, whole: a program whose path has a space.
+        assert_eq!(
+            copy_in(
+                "U 7\nA 5 7 /opt/My Apps/claude\x1f--resume\x1fSID\x1f\n",
+                "SID",
+                &[]
+            ),
+            Some(5)
+        );
+        for args in [
+            "claude -r SID",
+            "claude --resume=SID",
+            "/opt/bin/codex resume SID",
+            "codex-x86_64-unknown-linux-musl resume SID",
+            "node /usr/lib/node_modules/@openai/codex/bin/codex.js resume SID",
+            "node /usr/local/bin/claude --resume SID",
+        ] {
+            let one = format!("U 7\nA 5 7 {args}\n");
+            assert_eq!(copy_in(&one, "SID", &[]), Some(5), "{args}");
+        }
+        for args in [
+            // Wrappers that keep their command line once the agent quit.
+            "tmux new claude --resume SID",
+            "tmux -L x new-session -d sh -c 'sleep 2' x --resume SID ; new-window -d sleep 40",
+            "bash -c claude --resume SID; bash",
+            "SCREEN -S x claude --resume SID",
+            "python3 /x/claude --resume SID",
+            "grep -r SID",
+            "vim --resume SID",
+            "tail -f /home/me/.claude/projects/x/SID.jsonl",
+            "claude --resume=SIDE",
+            "claude --resume SID --fork-session",
+            "node --resume SID",
+            "claudette --resume SID",
+        ] {
+            let one = format!("U 7\nA 5 7 {args}\n");
+            assert_eq!(copy_in(&one, "SID", &[]), None, "{args}");
+        }
+        // A record counts while an agent of this account runs as its pid:
+        // not when nothing does (it crashed), nor another program or
+        // account that came by the pid, nor a record of another id.
+        let record = r#"R 7 {"pid": 7, "sessionId": "X"}"#;
+        let with = |rest: &str| format!("U 7\n{record}\n{rest}");
+        assert_eq!(copy_in(&with("A 7 7 claude\n"), "X", &[]), Some(7));
+        assert_eq!(copy_in(&with(""), "X", &[]), None);
+        assert_eq!(copy_in(&with("P 7 1\n"), "X", &[]), None);
+        assert_eq!(copy_in(&with("A 7 7 sleep 60\n"), "X", &[]), None);
+        assert_eq!(copy_in(&with("A 7 8 claude\n"), "X", &[]), None);
+        let other = "U 7\nR 7 {\"sessionId\": \"Y\", \"name\": \"X\"}\nA 7 7 claude\n";
+        assert_eq!(copy_in(other, "X", &[]), None);
+        // Where its start is known (Linux), it must be the one noted.
+        let started = |noted: &str| {
+            format!(
+                "U 7\nR 7 {{\"sessionId\": \"X\", \"procStart\": {noted}}}\n{}A 7 7 claude\n",
+                stat_line(7, 1, "claude", 5000)
+            )
+        };
+        assert_eq!(copy_in(&started("\"5000\""), "X", &[]), Some(7));
+        assert_eq!(copy_in(&started("5000"), "X", &[]), Some(7));
+        assert_eq!(
+            copy_in(&started("\"4000\""), "X", &[]),
+            None,
+            "a pid used again"
+        );
+        assert_eq!(copy_in(&started("\"Thu 9:00\""), "X", &[]), Some(7));
+        assert_eq!(
+            copy_in(
+                "U 7\nR 7 {\"sessionId\": \"X\"}\nR 3 {\"sessionId\": \"X\"}\n\
+                 A 7 7 claude\nA 3 7 claude\n",
+                "X",
+                &[9]
+            ),
+            Some(3)
+        );
+        assert_eq!(
+            copy_in("garbage\nA x y\nR\nR 7 {\nU\nS 9 (x\n", "X", &[]),
+            None
+        );
+    }
+
+    /// The processes a look leaves out: those named and all under them,
+    /// from either listing's tree (Linux's stat lines, macOS's `P` lines),
+    /// for a later look once they're ending.
+    #[test]
+    fn a_look_leaves_out_the_processes_under_those_named() {
+        let mac = "U 7\nP 1 0\nP 10 1\nP 11 10\nP 12 11\nP 20 1\n";
+        assert_eq!(copies_in(mac, "X", &[10]).left_out, [10, 11, 12]);
+        assert_eq!(copies_in(mac, "X", &[11, 20]).left_out, [11, 12, 20]);
+        assert_eq!(copies_in(mac, "X", &[]).left_out, Vec::<u64>::new());
+        let linux = format!(
+            "U 7\n{}{}{}",
+            stat_line(10, 1, "zsh", 1),
+            stat_line(11, 10, "a) (b", 2),
+            stat_line(12, 1, "x", 3)
+        );
+        assert_eq!(copies_in(&linux, "X", &[10]).left_out, [10, 11]);
+        assert_eq!(
+            stat_of("11 (a) (b) S 10 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 77 0"),
+            Some((11, 10, "77".into()))
+        );
+        assert_eq!(stat_of("11 (x) S 10"), None, "cut short");
+        // The copy taken over (11) was started by a launcher that resumes it
+        // too (10), and starts a helper of its own (12): none is another.
+        let launched = "U 7\nP 10 1\nP 11 10\nP 12 11\nP 30 1\n\
+            A 10 7 claude --resume X\nA 11 7 claude --resume X\nA 12 7 claude --resume X\n";
+        let copies = copies_in(launched, "X", &[11]);
+        assert_eq!(
+            copies,
+            Copies {
+                found: None,
+                served: false,
+                // The launcher above it too, for the look after it ended
+                // (pr-79-round7.md, defect 7).
+                left_out: vec![10, 11, 12],
+                held: vec![Held {
+                    pid: 11,
+                    agent: Agent::Claude,
+                    started: None
+                }],
+                busy: vec![],
+                unsent: vec![],
+                untied: vec![],
+            }
+        );
+        let another = format!("{launched}A 30 7 claude --resume X\n");
+        assert_eq!(
+            copies_in(&another, "X", &[11]).found,
+            Some(Elsewhere::Process(30))
+        );
+    }
+
+    /// Whose command lines are an agent's: Claude Code's or Codex's own
+    /// program, by any path, or node running its entry point; nothing
+    /// else, though it names one.
+    #[test]
+    fn an_agents_command_line_is_told_by_its_program() {
+        for args in [
+            "claude",
+            "/home/me/.local/bin/claude --resume X",
+            "Claude",
+            "claude-code",
+            "codex resume X",
+            "codex-aarch64-apple-darwin",
+            "node /usr/lib/node_modules/@openai/codex/bin/codex.js",
+            "nodejs --max-old-space-size=4096 /x/claude.mjs",
+            "node /x/claude.cjs",
+            // pr-79-round7.md, defect 6.
+            "bun /x/claude.cjs",
+            "bun run /x/claude.cjs",
+            "node --max-old-space-size 4096 /x/claude.js",
+            "node --require /x/hook.js /x/claude.js",
+            "node -r /x/hook.js --inspect /x/codex.js",
+            // pr-79-round8.md, defect 6.
+            "bun -c bunfig.toml /x/claude.js",
+            "bun --define x=1 claude.js",
+            "node --env-file-if-exists .env /x/claude.js",
+            "node --input-type module /x/claude.js",
+            "node --watch-path /x --disable-warning DEP0040 --redirect-warnings /tmp/w /x/codex.js",
+        ] {
+            let words: Vec<&str> = args.split(' ').collect();
+            assert!(agent_of(&words).is_some(), "{args}");
+        }
+        assert_eq!(agent_of(&["codex", "resume", "X"]), Some(Agent::Codex));
+        assert_eq!(agent_of(&["bun", "/x/claude.js"]), Some(Agent::Claude));
+        for args in [
+            "",
+            "sh -c claude --resume X",
+            "tmux new claude",
+            "grep claude",
+            "node",
+            "node /x/server.js claude",
+            "node --require /x/claude.js /x/server.js",
+            "bun run /x/server.js claude",
+            "python3 /x/codex",
+            "vim /x/claude",
+            "claudex",
+            "claude.exe",
+            // A package's script of that name, not Claude Code's program.
+            "bun run claude",
+            "bun claude",
+        ] {
+            let words: Vec<&str> = args.split_whitespace().collect();
+            assert_eq!(agent_of(&words), None, "{args}");
+        }
+    }
+
+    /// An interactive Codex is its own program, named `codex` (or its
+    /// release binary's name, or npm's `codex.js` under node or bun), with
+    /// no subcommand that isn't its
+    /// interactive terminal past its options; a prompt, `resume` and `fork`
+    /// are (pr-79-round8.md, defect 1).
+    #[test]
+    fn an_interactive_codex_is_told_by_its_program_and_first_word() {
+        for args in [
+            "codex",
+            "/opt/homebrew/bin/codex resume SID",
+            "codex resume --last",
+            "codex fork SID",
+            "codex please resume the refactor",
+            "codex -m gpt-5 -c model_reasoning_effort=high --cd /w fix it",
+            "node /usr/lib/node_modules/@openai/codex/bin/codex.js",
+            "bun /x/codex.js -p work",
+            "codex-aarch64-apple-darwin",
+        ] {
+            let words: Vec<&str> = args.split(' ').collect();
+            assert!(interactive_codex(&words), "{args}");
+        }
+        for args in [
+            "codex exec fix it",
+            "codex e fix it",
+            "codex --yolo exec",
+            "codex -c a=b app-server",
+            "/usr/local/bin/codex app-server",
+            "codex mcp-server",
+            "codex -m exec agents",
+            "codex-linux-sandbox --sandbox-policy x -- bash -lc cargo test",
+            "claude --resume SID",
+            "node /x/server.js codex",
+            "",
+        ] {
+            let words: Vec<&str> = args.split_whitespace().collect();
+            assert!(!interactive_codex(&words), "{args}");
+        }
+    }
+
+    /// macOS's ps joins a command line with spaces: RESUMERS splits it again
+    /// with its program first, the shortest start of the line that is a
+    /// file, so a path with spaces of its own, one space or more, is one
+    /// word again (pr-79-round7.md, defect 5), and nothing past the
+    /// program is (pr-79-round8.md, defect 4: `vim notes/claude` is vim).
+    /// A program path with spaces that isn't there (gone since) is its
+    /// first word, no agent: nothing is ended for it.
+    #[test]
+    fn a_macos_command_line_has_its_program_first() {
+        let home = fake::Home::new();
+        let me = fake::my_uid();
+        let app = home.join("Library/Application Support/Claude/claude-code/2.1/claude");
+        let idea = home.join("Applications/IntelliJ IDEA  CE.app/bin/claude");
+        let vim = home.join("bin/vim");
+        for program in [&app, &idea, &vim] {
+            home.write(
+                program.strip_prefix(home.path()).unwrap().to_str().unwrap(),
+                "",
+            );
+        }
+        let (app, idea, vim) = (app.display(), idea.display(), vim.display());
+        let gone = format!("{}/Old Claude/claude", home.display());
+        let lines = [
+            format!("{app} --resume SID"),
+            format!("{idea} --resume SID"),
+            format!("{vim} notes/claude --resume SID"),
+            format!("{gone} --resume SID"),
+        ];
+        let listed: Vec<fake::Process> = lines
+            .iter()
+            .enumerate()
+            .map(|(i, line)| fake::Process::new(me, 71 + i as u64, 1, line))
+            .collect();
+        fake::processes(home.path(), &listed);
+        fake::runs_on(home.path(), "Darwin");
+        let (out, code) = look("");
+        let old = gone.split(' ').next().unwrap();
+        assert_eq!(
+            (out.as_str(), code),
+            (
+                format!(
+                    "U {me}\nA 71 {me} {app}\x1f\x1f--resume\x1fSID\n\
+                     A 72 {me} {idea}\x1f\x1f--resume\x1fSID\n\
+                     A 73 {me} {vim}\x1f\x1fnotes/claude\x1f--resume\x1fSID\n\
+                     A 74 {me} {old}\x1f\x1fClaude/claude\x1f--resume\x1fSID\n"
+                )
+                .as_str(),
+                Some(0)
+            )
+        );
+        assert_eq!(copy_in(&out, "SID", &[]), Some(71));
+        assert_eq!(copy_in(&out, "SID", &[71]), Some(72), "two spaces");
+        assert_eq!(copy_in(&out, "SID", &[71, 72]), None, "vim, and one gone");
+    }
+
+    /// RESUMERS itself, run with `tree` (`$2`) on a machine whose processes
+    /// the test states (`fake::processes`): its lines and exit code.
+    fn look(tree: &str) -> (String, Option<i32>) {
+        let out = fake::command("sh")
+            .args(["-c", RESUMERS, "sh", "SID", tree])
+            .output()
+            .unwrap();
+        (
+            String::from_utf8_lossy(&out.stdout).into(),
+            out.status.code(),
+        )
+    }
+
+    /// RESUMERS itself, on Linux (its /proc) and macOS (ps): it reads only
+    /// the processes whose command line has the id, and those its records
+    /// name, each with its account; every process's parent only when one
+    /// is left out; not a zombie, whose command line is gone. Its lines are
+    /// what `copies_in` reads. A /proc that can't be read is exit 3.
+    #[test]
+    fn the_look_for_copies_reads_the_processes_with_the_id() {
+        let home = fake::Home::new();
+        let me = fake::my_uid();
+        let other = me + 1;
+        let mut zombie = fake::Process::new(me, 70, 1, "claude --resume SID");
+        zombie.zombie = true;
+        fake::processes(
+            home.path(),
+            &[
+                fake::Process::new(me, 20, 1, "claude --resume SID"),
+                fake::Process::new(other, 30, 1, "claude --resume SID"),
+                fake::Process::new(me, 40, 1, "claude"),
+                fake::Process::new(me, 50, 1, "zsh"),
+                fake::Process::new(me, 60, 1, r"sh -c echo\ SID\n"),
+                zombie,
+            ],
+        );
+        let r40 = r#"{"pid": 40, "sessionId": "SID"}"#;
+        home.write(".claude/sessions/40.json", r40);
+        home.write(
+            ".claude/sessions/50.json",
+            r#"{"pid": 50, "sessionId": "OTHER"}"#,
+        );
+        home.write(".claude/sessions/x.json", r#"{"sessionId": "SID"}"#);
+        // Its records' processes first, then those with the id, each its
+        // stat, then its account and argv; a backslash is no escape.
+        let read = |pid: u64, comm: &str, uid: u32, argv: &str| {
+            format!(
+                "{}A {pid} {uid} {argv}\n",
+                stat_line(pid, 1, comm, 1000 + pid)
+            )
+        };
+        let found = [
+            read(40, "claude", me, "claude\x1f"),
+            read(20, "claude", me, "claude\x1f--resume\x1fSID\x1f"),
+            read(30, "claude", other, "claude\x1f--resume\x1fSID\x1f"),
+            read(60, "sh", me, "sh\x1f-c\x1fecho\\\x1fSID\\n\x1f"),
+        ]
+        .concat();
+        let (out, code) = look("");
+        assert_eq!(out, format!("U {me}\nR 40 {r40}\n{found}"));
+        assert_eq!(code, Some(0));
+        assert_eq!(copy_in(&out, "SID", &[]), Some(20));
+        assert_eq!(copy_in(&out, "SID", &[20]), Some(40), "its record");
+        // With one to leave out, every process's parent comes first, the
+        // zombie's too.
+        let (out, _) = look("tree");
+        let every = "P 1 0\nP 20 1\nP 30 1\nP 40 1\nP 50 1\nP 60 1\nP 70 1\n";
+        assert_eq!(out, format!("U {me}\nR 40 {r40}\n{every}{found}"));
+        assert_eq!(
+            copies_in(&out, "SID", &[1]).left_out.len(),
+            7,
+            "all under init"
+        );
+        // macOS: from one ps listing, filtered, each split again.
+        fake::runs_on(home.path(), "Darwin");
+        let (out, code) = look("");
+        assert_eq!(
+            out,
+            format!(
+                "U {me}\nR 40 {r40}\nA 20 {me} claude\x1f\x1f--resume\x1fSID\n\
+                 A 30 {other} claude\x1f\x1f--resume\x1fSID\nA 60 {me} sh\x1f\x1f-c\x1fecho\\\x1fSID\\n\n\
+                 A 40 {me} claude\x1f\n"
+            )
+        );
+        assert_eq!(code, Some(0));
+        assert_eq!(copy_in(&out, "SID", &[20]), Some(40));
+        let (out, _) = look("tree");
+        assert!(
+            out.starts_with(&format!("U {me}\nR 40 {r40}\nP 1 0\nP 20 1\nP 30 1\n")),
+            "{out}"
+        );
+        assert!(RESUMERS.contains(&format!("ps {}", fake::PROCESS_LIST)));
+        // A Linux machine whose /proc can't be read.
+        fake::runs_on(home.path(), "Linux");
+        std::fs::remove_dir_all(home.join(".harness/proc")).unwrap();
+        assert_eq!(look(""), (format!("U {me}\nR 40 {r40}\n"), Some(3)));
+    }
+
+    /// What a process runs now is its record's, where the record is proven
+    /// that process's (pr-79-round7.md, defect 1): a Claude Code started
+    /// `--resume SID` that went on with another conversation (/clear,
+    /// /resume) isn't a copy. Named processes are read whatever their
+    /// command line says (to confirm one before ending it), with the
+    /// conversation's Codex writer lock where they have it open
+    /// (pr-79-round8.md, defect 1; pr-79-round9.md, defect 3), on Linux and
+    /// macOS (defect 7, mutant P), and no other file; the files are
+    /// read in batches, and a batch read that fails is "can't read"
+    /// (round 7, defect 4), never "nothing"; with no xargs, it says so
+    /// (round 8, defect 3). On macOS lsof that fails or doesn't answer in
+    /// time is no answer either (pr-79-round11.md, defect 6), and a
+    /// process named that has ended isn't asked of it.
+    #[test]
+    fn a_look_reads_what_each_process_runs_now() {
+        let home = fake::Home::new();
+        let me = fake::my_uid();
+        let log = "/h/.codex/thread-writer-locks/SID.lock";
+        let deleted = format!("{log} (deleted)");
+        let mut codex = fake::Process::new(me, 90, 1, "codex");
+        let open = [
+            "/h/notes.md",
+            deleted.as_str(),
+            "/h/rollout-x-SID.jsonl",
+            "/h/SID.lock",
+        ];
+        codex.open = &open;
+        fake::processes(
+            home.path(),
+            &[
+                fake::Process::new(me, 20, 1, "claude --resume SID"),
+                fake::Process::new(me, 21, 1, "claude --resume SID"),
+                codex,
+            ],
+        );
+        let left = r#"{"pid": 20, "sessionId": "Y", "procStart": "1020"}"#;
+        let stale = r#"{"pid": 21, "sessionId": "Y", "procStart": "999"}"#;
+        home.write(".claude/sessions/20.json", left);
+        home.write(".claude/sessions/21.json", stale);
+        let look_named = |named: &str| {
+            let out = fake::command("sh")
+                .args(["-c", RESUMERS, "sh", "SID", "", named])
+                .output()
+                .unwrap();
+            (
+                String::from_utf8_lossy(&out.stdout).to_string(),
+                out.status.code(),
+            )
+        };
+        let read = |pid: u64, comm: &str, argv: &str| {
+            format!(
+                "{}A {pid} {me} {argv}\n",
+                stat_line(pid, 1, comm, 1000 + pid)
+            )
+        };
+        let expected = format!(
+            "U {me}\n{}R 20 {left}\n{}R 21 {stale}\n{}F 90 {log}\n",
+            read(20, "claude", "claude\x1f--resume\x1fSID\x1f"),
+            read(21, "claude", "claude\x1f--resume\x1fSID\x1f"),
+            read(90, "codex", "codex\x1f"),
+        );
+        let (out, code) = look_named("90");
+        assert_eq!((out.as_str(), code), (expected.as_str(), Some(0)));
+        // 20 runs Y now; 21's record isn't its own (another start): its
+        // command line counts.
+        assert_eq!(copy_in(&out, "SID", &[]), Some(21));
+        assert_eq!(copies_in(&out, "SID", &[21, 90]).found, None);
+        assert_eq!(
+            copies_in(&out, "SID", &[21]).found,
+            Some(Elsewhere::Process(90)),
+            "a Codex with it loaded runs it"
+        );
+        let codex_with_its_log = Held {
+            pid: 90,
+            agent: Agent::Codex,
+            started: Some("1090".into()),
+        };
+        assert_eq!(copies_in(&out, "SID", &[90]).held, [codex_with_its_log]);
+        assert_eq!(copies_in(&out, "SID", &[20]).held, [], "it runs Y");
+        assert_eq!(
+            look_named("").0,
+            expected
+                .replace(&read(90, "codex", "codex\x1f"), "")
+                .replace(&format!("F 90 {log}\n"), ""),
+            "only those named"
+        );
+
+        // The same, a file at a time.
+        let xargs = home.join(".harness/bin/xargs");
+        let real = std::fs::read_link(&xargs).unwrap();
+        fake::write_program(
+            &xargs,
+            &format!("#!/bin/sh\nexec {} -n 1 \"$@\"\n", real.display()),
+        );
+        assert_eq!(look_named("90").0, expected);
+        fake::write_program(&xargs, "#!/bin/sh\nexit 126\n");
+        assert_eq!(look_named("90"), (format!("U {me}\n"), Some(3)));
+        std::fs::remove_file(&xargs).unwrap();
+        assert_eq!(look_named("90"), (format!("U {me}\n"), Some(4)), "no xargs");
+
+        // macOS: the processes named, though their line lacks the id, and
+        // their open files as lsof names them.
+        fake::runs_on(home.path(), "Darwin");
+        let (out, code) = look_named("90");
+        assert_eq!(
+            (out.as_str(), code),
+            (
+                format!(
+                    "U {me}\nA 20 {me} claude\x1f\x1f--resume\x1fSID\nR 20 {left}\n\
+                     A 21 {me} claude\x1f\x1f--resume\x1fSID\nR 21 {stale}\nA 90 {me} codex\x1f\n\
+                     F 90 {log}\n"
+                )
+                .as_str(),
+                Some(0)
+            )
+        );
+        assert_eq!(copies_in(&out, "SID", &[90]).held.len(), 1);
+        let calls = fake::lsof_calls(home.path()).len();
+        assert_eq!(look_named("4444 90"), (out, code), "4444 has ended");
+        assert_eq!(
+            fake::lsof_calls(home.path())[calls..],
+            ["-w -n -P -p 90 -Fn"]
+        );
+        // lsof's last word, and the look's code.
+        let failing = || {
+            let out = fake::command("sh")
+                .args(["-c", RESUMERS, "sh", "SID", "", "90"])
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+            assert!(!stdout.contains("\nF "), "{stdout}");
+            let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+            let said = stderr.lines().last().unwrap_or("").to_string();
+            (out.status.code(), said)
+        };
+        let lsof = home.join(".harness/bin/lsof");
+        fake::write_program(&lsof, "#!/bin/sh\necho 'lsof: no' >&2\nexit 1\n");
+        assert_eq!(failing(), (Some(5), "lsof failed (exit 1)".into()));
+        fake::write_program(&lsof, "#!/bin/sh\nexec sleep 30\n");
+        let asked = std::time::Instant::now();
+        let hangs = failing();
+        let waited = asked.elapsed();
+        assert!(
+            waited < std::time::Duration::from_secs(20),
+            "lsof given 5 s: {waited:?}"
+        );
+        assert_eq!(hangs, (Some(5), "lsof didn't answer in 5 s".into()));
+    }
+
+    /// On macOS a Claude Code's record counts over its command line when
+    /// it was written since the process started (pr-79-round8.md, defect
+    /// 2): a pid used again leaves only an older one. Its age is ps's.
+    #[test]
+    fn a_macos_record_written_since_its_process_started_is_its_own() {
+        let home = fake::Home::new();
+        let me = fake::my_uid();
+        fake::runs_on(home.path(), "Darwin");
+        let mut process = fake::command("sleep").arg("30").spawn().unwrap();
+        let pid = u64::from(process.id());
+        let listed = fake::Process::new(me, pid, 1, "claude --resume SID");
+        fake::processes(home.path(), &[listed]);
+        let record = format!(r#"{{"pid": {pid}, "sessionId": "Y"}}"#);
+        let path = home.write(&format!(".claude/sessions/{pid}.json"), &record);
+        let written = |at: std::time::SystemTime| {
+            let file = std::fs::File::options().write(true).open(&path).unwrap();
+            file.set_modified(at).unwrap();
+        };
+        let now = std::time::SystemTime::now();
+        written(now + std::time::Duration::from_secs(60));
+        let (out, _) = look("");
+        assert_eq!(
+            out,
+            format!(
+                "U {me}\nA {pid} {me} claude\x1f\x1f--resume\x1fSID\nR {pid} {record}\nO {pid}\n"
+            )
+        );
+        assert_eq!(copy_in(&out, "SID", &[]), None, "it runs Y now");
+        written(now - std::time::Duration::from_secs(3600));
+        let (out, _) = look("");
+        assert!(!out.contains("\nO "), "{out}");
+        assert_eq!(copy_in(&out, "SID", &[]), Some(pid), "another's record");
+        let _ = process.kill();
+        let _ = process.wait();
+    }
+
+    /// The processes a move would end are confirmed by what they run now
+    /// (pr-79-round8.md, defects 1 and 7): a Claude Code by its record or
+    /// command line; an interactive Codex only by the conversation's log
+    /// it has open (whatever its command line: `resume --last` too, defect
+    /// 5), never by its command line or a record at its pid; any other
+    /// Codex program, another account's, or a Claude Code that names
+    /// neither, never.
+    #[test]
+    fn a_process_to_end_is_confirmed_by_what_it_runs_now() {
+        let log = "F {pid} /h/.codex/thread-writer-locks/SID.lock\n";
+        let with_log = |pid: u64, argv: &str| {
+            format!(
+                "A {pid} 7 {argv}\n{}",
+                log.replace("{pid}", &pid.to_string())
+            )
+        };
+        let listing = [
+            "U 7\n".to_string(),
+            with_log(90, "codex\x1f"),
+            "A 91 7 codex\x1fresume\x1fOTHER\n".into(),
+            "A 92 7 codex\x1fresume\x1fSID\n".into(),
+            with_log(93, "codex\x1fapp-server"),
+            with_log(94, "codex-linux-sandbox\x1f--\x1fbash"),
+            "A 95 7 claude\x1f\n".into(),
+            format!(
+                "{}R 96 {{\"sessionId\": \"OTHER\"}}\n",
+                with_log(96, "codex\x1fresume\x1fOTHER")
+            ),
+            with_log(97, "codex\x1f").replace("A 97 7", "A 97 8"),
+            "A 98 7 claude\x1f-r\x1fSID\n".into(),
+            with_log(99, "codex\x1fresume\x1f--last"),
+            "A 80 7 claude\x1f--resume\x1fSID\nR 80 {\"sessionId\": \"Y\"}\nO 80\n".into(),
+            "A 81 7 claude\x1f--resume\x1fSID\nR 81 {\"sessionId\": \"Y\"}\n".into(),
+            "A 82 7 claude\x1f\nR 82 {\"sessionId\": \"SID\"}\nO 82\n".into(),
+        ]
+        .concat();
+        let held = |pid: u64| -> Vec<(u64, Agent)> {
+            copies_in(&listing, "SID", &[pid])
+                .held
+                .iter()
+                .map(|h| (h.pid, h.agent))
+                .collect()
+        };
+        for (pid, agent) in [
+            (90, Agent::Codex),
+            (96, Agent::Codex),
+            (98, Agent::Claude),
+            (99, Agent::Codex),
+            (81, Agent::Claude),
+            (82, Agent::Claude),
+        ] {
+            assert_eq!(held(pid), [(pid, agent)], "{pid}");
+        }
+        for pid in [91, 92, 93, 94, 95, 97, 80] {
+            assert_eq!(held(pid), [], "{pid}");
+        }
+        let unloaded: String = listing
+            .lines()
+            .filter(|l| !l.starts_with("F "))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        assert_eq!(
+            copy_in(&unloaded, "SID", &[81, 82, 92, 98]),
+            None,
+            "80 runs Y"
+        );
+        assert_eq!(
+            copy_in(&listing, "SID", &[81, 82, 92, 98]),
+            Some(90),
+            "a Codex with it loaded runs it, whatever it is"
+        );
+    }
+
+    /// RESUMERS on a machine whose processes the test states, asked about
+    /// the processes `named` (`$3`): its lines and exit code.
+    fn look_named(named: &str) -> (String, Option<i32>) {
+        let out = fake::command("sh")
+            .args(["-c", RESUMERS, "sh", "SID", "", named])
+            .output()
+            .unwrap();
+        (
+            String::from_utf8_lossy(&out.stdout).into(),
+            out.status.code(),
+        )
+    }
+
+    /// The pids `copies_in` confirms of `except` in `listing`.
+    fn held_of(listing: &str, except: &[u64]) -> Vec<u64> {
+        let copies = copies_in(listing, "SID", except);
+        copies.held.iter().map(|h| h.pid).collect()
+    }
+
+    /// A Codex is confirmed by what it has loaded (pr-79-round9.md): this
+    /// conversation, by its writer lock, which keeps its id when an edited
+    /// prompt gives it a new log (defect 3); and no other conversation but
+    /// its sub-agents' (defect 2): not after /new (the new one's lock, no
+    /// log yet) or /resume Y (Y's lock and log) in it, but with sub-agents,
+    /// and theirs (by their logs, whatever their names), it is. On Linux
+    /// and macOS.
+    #[test]
+    fn a_codex_is_confirmed_by_the_conversations_it_has_loaded() {
+        let home = fake::Home::new();
+        let me = fake::my_uid();
+        let dir = home.join(".codex/sessions/2026/12/18");
+        let lock = |id: &str| format!("{}/.codex/thread-writer-locks/{id}.lock", home.display());
+        let log = |name: &str, parent: Option<&str>| {
+            let parent = parent.map_or(String::new(), |p| format!(r#","parent_thread_id":"{p}""#));
+            let first = format!(
+                r#"{{"type":"session_meta","payload":{{"id":"x","base_instructions":"say \"parent_thread_id\":\"SID\""{parent}}}}}"#
+            );
+            let path = dir.join(format!("rollout-2026-12-18T10-00-00-{name}.jsonl"));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(&path, format!("{first}\n{{}}\n")).unwrap();
+            path.display().to_string()
+        };
+        let own = log("SID", None);
+        let edited = log("SID_0199aaaa-0000-7000-8000-000000000000", None);
+        let other = log("Y", None);
+        let sub = log("Z", Some("SID"));
+        // Its sub-agent's, whose prompt was edited.
+        let subs_sub = log("W_0199bbbb-0000-7000-8000-000000000000", Some("Z"));
+        // A sub-agent with its log from before an edited prompt open too.
+        let (before, after) = (
+            log("V", Some("SID")),
+            log("V_0199cccc-0000-7000-8000-000000000000", Some("SID")),
+        );
+        // A conversation of its own whose later lines name this one.
+        let mentions = log("Q", None);
+        let meta = std::fs::read_to_string(&mentions).unwrap();
+        let first = meta.lines().next().unwrap();
+        let later = r#"{"type":"event_msg","payload":{"parent_thread_id":"SID"}}"#;
+        std::fs::write(&mentions, format!("{first}\n{later}\n")).unwrap();
+        let opened = [
+            // Codex's coordination file and another that isn't a lock of a
+            // conversation's (pr-79-round10.md, defect 5).
+            (
+                87,
+                vec![lock("SID"), own.clone(), lock(".coordination"), lock("x y")],
+            ),
+            (88, vec![lock("SID"), own.clone(), lock("V"), before, after]),
+            (89, vec![lock("SID"), own.clone(), lock("Q"), mentions]),
+            (90, vec![lock("SID"), edited]),
+            (91, vec![lock("SID"), own.clone(), lock("NEW")]),
+            (92, vec![lock("SID"), own.clone(), lock("Y"), other]),
+            (
+                93,
+                vec![lock("SID"), own, lock("Z"), sub, lock("W"), subs_sub],
+            ),
+        ];
+        let paths: Vec<Vec<&str>> = opened
+            .iter()
+            .map(|(_, files)| files.iter().map(String::as_str).collect())
+            .collect();
+        let listed: Vec<fake::Process> = opened
+            .iter()
+            .zip(&paths)
+            .map(|((pid, _), files)| {
+                let mut p = fake::Process::new(me, *pid, 1, "codex resume SID");
+                p.open = files;
+                p
+            })
+            .collect();
+        fake::processes(home.path(), &listed);
+        for os in ["Linux", "Darwin"] {
+            fake::runs_on(home.path(), os);
+            let (out, code) = look_named("87 88 89 90 91 92 93");
+            assert_eq!(code, Some(0), "{os}");
+            let lines: Vec<&str> = out
+                .lines()
+                .filter(|l| l.starts_with("F ") || l.starts_with("L "))
+                .collect();
+            assert_eq!(
+                lines,
+                [
+                    format!("F 87 {}", lock("SID")),
+                    format!("F 88 {}", lock("SID")),
+                    "L 88 V SID".into(),
+                    format!("F 89 {}", lock("SID")),
+                    "L 89 Q -".into(),
+                    format!("F 90 {}", lock("SID")),
+                    format!("F 91 {}", lock("SID")),
+                    "L 91 NEW ?".into(),
+                    format!("F 92 {}", lock("SID")),
+                    "L 92 Y -".into(),
+                    format!("F 93 {}", lock("SID")),
+                    "L 93 Z SID".into(),
+                    "L 93 W Z".into(),
+                ],
+                "{os}"
+            );
+            assert_eq!(held_of(&out, &[87]), [87], "{os}: no other conversation's");
+            assert_eq!(held_of(&out, &[88]), [88], "{os}: a sub-agent's two logs");
+            assert_eq!(
+                held_of(&out, &[89]),
+                [0; 0],
+                "{os}: only the first line tells"
+            );
+            assert_eq!(held_of(&out, &[90]), [90], "{os}: an edited prompt's log");
+            assert_eq!(held_of(&out, &[91]), [0; 0], "{os}: after /new");
+            assert_eq!(held_of(&out, &[92]), [0; 0], "{os}: after /resume Y");
+            assert_eq!(held_of(&out, &[93]), [93], "{os}: with its sub-agents");
+            let copies = copies_in(&out, "SID", &[89, 91, 92]);
+            assert_eq!(
+                (copies.busy, copies.unsent, copies.untied),
+                (vec![89, 92], vec![91], vec![]),
+                "{os}"
+            );
+        }
+    }
+
+    /// What a Codex has loaded besides a conversation is all its own when
+    /// each descends from it through sub-agents also loaded; another
+    /// conversation's when one descends from none (`-`); else one not
+    /// written to yet when one descends from one whose log isn't open
+    /// (`?`: after /new, or a sub-agent starting; pr-79-round11.md, defect
+    /// 5); else, when one can't be tied (its parent not loaded, a loop of
+    /// parents), Sheepy can't tell (pr-79-round10.md, defect 7). An `L`
+    /// line cut short says nothing.
+    #[test]
+    fn a_codexs_other_conversations_are_its_own_only_through_sub_agents() {
+        use Besides::*;
+        assert_eq!(besides(&[], "X"), SubAgents);
+        assert_eq!(besides(&[("W", "Z"), ("Z", "X")], "X"), SubAgents);
+        assert_eq!(besides(&[("W", "Z")], "X"), Untied, "its parent not loaded");
+        assert_eq!(besides(&[("A", "B"), ("B", "A")], "X"), Untied, "a loop");
+        assert_eq!(besides(&[("Y", "?")], "X"), Unsent, "its log not open");
+        assert_eq!(besides(&[("W", "Y"), ("Y", "?")], "X"), Unsent, "of one");
+        assert_eq!(
+            besides(&[("W", "Z"), ("Y", "?")], "X"),
+            Unsent,
+            "whatever can't be tied"
+        );
+        assert_eq!(besides(&[("Y", "")], "X"), Untied, "cut short");
+        assert_eq!(besides(&[("Y", "-")], "X"), Others, "of its own");
+        assert_eq!(
+            besides(&[("W", "Y"), ("Y", "-")], "X"),
+            Others,
+            "a sub-agent of it"
+        );
+        assert_eq!(
+            besides(&[("N", "?"), ("Y", "-")], "X"),
+            Others,
+            "another, whatever else"
+        );
+        assert_eq!(besides(&[("N", "?"), ("Z", "X")], "X"), Unsent);
+        let cut = "U 7\nA 90 7 codex\x1f\nF 90 /h/SID.lock\nL 90\nL x Y -\n";
+        assert_eq!(held_of(cut, &[90]), [90]);
+    }
+
+    /// RESUMERS lists each process with `app-server` in its command line,
+    /// and reads which of them has this conversation loaded (its writer
+    /// lock), on Linux and macOS: Codex's shared background server, which
+    /// runs it for a terminal `codex` that holds nothing itself
+    /// (pr-79-round9.md, defect 1). Of the others it has loaded, nothing.
+    #[test]
+    fn a_look_reads_whether_codexs_shared_server_has_it() {
+        let home = fake::Home::new();
+        let me = fake::my_uid();
+        let locks = "/h/.codex/thread-writer-locks";
+        let open = [format!("{locks}/SID.lock"), format!("{locks}/Q.lock")];
+        let open: Vec<&str> = open.iter().map(String::as_str).collect();
+        let mut server = fake::Process::new(me, 95, 1, "codex app-server --listen unix://");
+        server.open = &open;
+        fake::processes(
+            home.path(),
+            &[fake::Process::new(me, 94, 1, "codex resume SID"), server],
+        );
+        for (os, argv) in [
+            ("Linux", "codex\x1fapp-server\x1f--listen\x1funix://\x1f"),
+            ("Darwin", "codex\x1f\x1fapp-server\x1f--listen\x1funix://"),
+        ] {
+            fake::runs_on(home.path(), os);
+            let (out, code) = look_named("94");
+            assert_eq!(code, Some(0), "{os}");
+            assert!(out.contains(&format!("A 95 {me} {argv}\n")), "{os}: {out}");
+            let files: Vec<&str> = out
+                .lines()
+                .filter(|l| l.starts_with("F ") || l.starts_with("L "))
+                .collect();
+            assert_eq!(files, [format!("F 95 {locks}/SID.lock")], "{os}");
+            let copies = copies_in(&out, "SID", &[94]);
+            assert_eq!((copies.served, copies.held), (true, vec![]), "{os}");
+        }
+    }
+
+    /// Ending a Codex whose conversation Codex's shared background server
+    /// runs (pr-79-round9.md, defect 1), or that runs other conversations
+    /// too (defect 2), or one with no message yet, still so a moment later
+    /// (pr-79-round11.md, defect 5), or work Sheepy can't tie to one (round
+    /// 10, defect 7), ends nothing, and says why and what works.
+    #[tokio::test]
+    async fn ending_a_codex_it_cant_end_alone_says_why() {
+        let lock = format!("/h/.codex/thread-writer-locks/{CLAUDE_SESSION}.lock");
+        let listing = format!(
+            "U 7\nA 106 7 codex\x1fresume\x1f{CLAUDE_SESSION}\n\
+             A 50 7 codex\x1fapp-server\x1f--listen\x1funix://\x1f--analytics-default-enabled\n\
+             F 50 {lock}\nA 107 7 codex\x1f\nF 107 {lock}\nL 107 Y -\n\
+             A 108 7 codex\x1f\nF 108 {lock}\nL 108 NEW ?\n\
+             A 109 7 codex\x1f\nF 109 {lock}\nL 109 SUB UNLOADED\n"
+        );
+        let herdr = core_answering(&[(
+            FINDS_PROCESSES,
+            Exec::exited(0, &listing, "").answer().script(),
+        )]);
+        let end = |pid| {
+            end_outside(
+                Some("eo".into()),
+                pid,
+                "codex".into(),
+                CLAUDE_SESSION.into(),
+            )
+        };
+        assert_eq!(
+            end(106).await,
+            Err(
+                "It runs in Codex's shared background server on eo, which runs all of Codex's \
+                 conversations there, so Sheepy can't end just this one, and it was left \
+                 running: quit it in its terminal (/quit)."
+                    .to_string()
+            )
+        );
+        assert_eq!(
+            end(107).await,
+            Err(
+                "Process 107 on eo runs other Codex conversations besides this one (after /new \
+                 or /resume in it), so Sheepy can't end just this one, and it was left running: \
+                 quit it where it runs."
+                    .to_string()
+            )
+        );
+        assert_eq!(
+            end(108).await,
+            Err(
+                "Process 108 on eo has a conversation besides this one that hasn't had a message \
+                 yet (one /new started there), so Sheepy can't end just this one, and it was \
+                 left running: quit it where it runs."
+                    .to_string()
+            )
+        );
+        assert_eq!(
+            end(109).await,
+            Err(
+                "Process 109 on eo has Codex work besides this conversation that Sheepy can't tie \
+                 to it (a sub-agent of a conversation it hasn't loaded), so Sheepy can't end just \
+                 this one, and it was left running: quit it where it runs."
+                    .to_string()
+            )
+        );
+        // A Claude Code the window names isn't Codex's to run.
+        let as_claude = end_outside(
+            Some("eo".into()),
+            106,
+            "claude".into(),
+            CLAUDE_SESSION.into(),
+        );
+        assert_eq!(
+            as_claude.await,
+            Err(
+                "Sheepy can't confirm that process 106 on eo still runs it, so it was left \
+                 running: quit it where it runs."
+                    .to_string()
+            )
+        );
+        assert_eq!(
+            herdr.calls(),
+            [106, 107, 108, 108, 109, 106].map(|pid| looking_for_processes(
+                "eo",
+                CLAUDE_SESSION,
+                &[pid]
+            )),
+            "only looked, at 108 twice"
+        );
+    }
+
+    /// The look's answer `first` the first time it's asked, and `then`
+    /// after.
+    fn looks_then(first: &str, then: &str) -> (&'static str, String) {
+        let [first, then] = [first, then].map(|l| Exec::exited(0, l, "").answer().script());
+        (
+            FINDS_PROCESSES,
+            format!(
+                r#"if [ -e "$HERDR_STAND_IN/looked" ]; then {then}; else touch "$HERDR_STAND_IN/looked"; {first}; fi"#
+            ),
+        )
+    }
+
+    /// A Codex to end with a conversation beside it that isn't written to
+    /// yet, a sub-agent starting, is looked at again a moment later: once
+    /// the sub-agent's log says whose it is, it's ended
+    /// (pr-79-round11.md, defect 5).
+    #[tokio::test]
+    async fn a_codex_whose_sub_agent_was_starting_is_ended_a_moment_later() {
+        let lock = format!("/h/.codex/thread-writer-locks/{CLAUDE_SESSION}.lock");
+        let starting = format!("U 7\nA 110 7 codex\x1f\nF 110 {lock}\nL 110 SUB ?\n");
+        let started = starting.replace("SUB ?", &format!("SUB {CLAUDE_SESSION}"));
+        let herdr = core_answering(&[
+            looks_then(&starting, &started),
+            (STOPS_A_PROCESS, stop_said(0, "stopped\n", "")),
+        ]);
+        let ended = end_outside(
+            Some("eo".into()),
+            110,
+            "codex".into(),
+            CLAUDE_SESSION.into(),
+        );
+        assert_eq!(ended.await, Ok("ended".to_string()));
+        let calls = herdr.calls();
+        let look = looking_for_processes("eo", CLAUDE_SESSION, &[110]);
+        assert_eq!(calls[..2], [look.clone(), look], "looked twice");
+        assert_eq!(calls.len(), 3, "then ended it: {calls:?}");
+    }
+
+    /// Another program's Codex app-server (an editor's) with the
+    /// conversation's writer lock open is another copy only when it still
+    /// has it a moment later: a Codex starting opens each conversation's
+    /// lock for a moment (pr-79-round11.md, defect 2). Its refusal says to
+    /// close it there (defect 3).
+    #[tokio::test]
+    async fn another_programs_codex_is_a_copy_only_while_it_holds_the_conversation() {
+        let editors = "U 7\nA 96 7 /x/Editor/codex\x1fapp-server\n";
+        let holding =
+            format!("{editors}F 96 /h/.codex/thread-writer-locks/{CLAUDE_SESSION}.lock\n");
+        let resume =
+            || nothing_else_runs(Some("sx"), CLAUDE_SESSION, &[], &RESUMING, IfServed::Refuse);
+        let look = looking_for_processes("sx", CLAUDE_SESSION, &[]);
+        {
+            let herdr = core_answering(&[looks_then(&holding, editors)]);
+            assert_eq!(resume().await, Ok(vec![]), "a moment's sweep");
+            assert_eq!(herdr.calls(), [look.clone(), look.clone()]);
+        }
+        let herdr = core_answering(&[looks_then(&holding, &holding)]);
+        assert_eq!(
+            resume().await,
+            Err(
+                "It's open in another program's Codex on sx (process 96: an editor's, or the \
+                 Codex app's), so nothing was started: close it there, wait until about a minute \
+                 after its answer finishes, and a minute at least after it's closed, then resume \
+                 it again."
+                    .to_string()
+            )
+        );
+        assert_eq!(herdr.calls(), [look.clone(), look]);
+    }
+
+    /// A conversation that Codex's shared background server still runs
+    /// (its terminal quit less than a minute ago) stops a resume before
+    /// anything starts, saying so (pr-79-round9.md, defect 1). A Codex
+    /// app-server of one program alone (an editor's, Sheepy's chats') isn't
+    /// that server.
+    #[tokio::test]
+    async fn a_resume_of_what_codexs_shared_server_runs_starts_nothing() {
+        let lock = format!("F 50 /h/.codex/thread-writer-locks/{CLAUDE_SESSION}.lock\n");
+        let server = format!("U 7\nA 50 7 /x/codex\x1fapp-server\x1f--listen\x1funix://\n{lock}");
+        let mut cases = vec![(
+            FINDS_PROCESSES,
+            Exec::exited(0, &server, "").answer().script(),
+        )];
+        cases.extend(nothing_open());
+        let _herdr = core_answering(&cases);
+        let r = resume_timed(
+            &mut timing::Clock::new(),
+            Some("rp".into()),
+            "/srv/shop".into(),
+            CLAUDE_SESSION.into(),
+            None,
+            Some("codex".into()),
+        )
+        .await;
+        assert_eq!(
+            r,
+            Err(
+                "It runs in Codex's shared background server on rp, which runs all of Codex's \
+                 conversations there, so Sheepy can't end just this one, and nothing was \
+                 started: quit it in its terminal (/quit), wait until about a minute after its answer finishes, and a minute at least after it's quit, then resume \
+                 it again."
+                    .to_string()
+            )
+        );
+    }
+
+    /// Codex's shared background server is a Codex `app-server` of this
+    /// account listening on a socket, or managed as Codex's daemon; the
+    /// conversation is the server's when it has its writer lock. A Codex
+    /// app-server of one program alone (an editor's, the desktop app's)
+    /// with its lock is another copy of it, in another program
+    /// (pr-79-round10.md, defect 4); another account's is neither.
+    #[test]
+    fn only_codexs_shared_server_runs_the_conversations_of_terminals() {
+        let lock = format!("F 50 /h/.codex/thread-writer-locks/{CLAUDE_SESSION}.lock\n");
+        for (line, elsewhere) in [
+            (
+                "A 50 7 codex\x1fapp-server\n",
+                Some(Elsewhere::OtherProgram(50)),
+            ),
+            (
+                "A 50 7 codex\x1fapp-server\x1f--listen\x1fws://127.0.0.1:4000\n",
+                Some(Elsewhere::OtherProgram(50)),
+            ),
+            ("A 50 8 codex\x1fapp-server\x1f--listen\x1funix://\n", None),
+        ] {
+            let listing = format!("U 7\n{line}{lock}");
+            assert_eq!(
+                copies_in(&listing, CLAUDE_SESSION, &[]).elsewhere(),
+                elsewhere,
+                "{line}"
+            );
+        }
+        for line in [
+            "A 50 7 codex\x1fapp-server\x1f--managed-daemon\n",
+            "A 50 7 codex\x1f-c\x1fx=1\x1fapp-server\x1f--listen\x1funix:///s.sock\n",
+            // One of its helpers is of the server too (pr-79-round11.md,
+            // defect 1).
+            "A 50 7 codex\x1fapp-server\x1fdaemon\x1fpid-update-loop\n",
+        ] {
+            let listing = format!("U 7\n{line}{lock}");
+            assert_eq!(
+                copies_in(&listing, CLAUDE_SESSION, &[]).elsewhere(),
+                Some(Elsewhere::CodexServer),
+                "{line}"
+            );
+            let unloaded = format!("U 7\n{line}");
+            assert_eq!(copies_in(&unloaded, CLAUDE_SESSION, &[]).elsewhere(), None);
+        }
+    }
+
+    /// The shell's test of which processes are Codex app-servers, and which
+    /// of them its shared background server or one of its helpers
+    /// (`app_servers`, which STOP and RESUMERS use), is `codex_app_server`'s,
+    /// for every option with a value, runtime, extension and architecture,
+    /// and each form of a command line (pr-79-round10.md, defects 1 and 3).
+    #[test]
+    fn the_shells_codex_server_test_is_sheepys() {
+        let mut lines: Vec<String> = [
+            "codex\x1fapp-server",
+            "codex\x1fapp-server\x1f--listen\x1fws://127.0.0.1:4000",
+            // After one with more words: none of its words counts.
+            "codex\x1fapp-server\x1f--listen\x1funix://",
+            "codex\x1fapp-server\x1f--listen",
+            "codex\x1f--listen\x1funix://\x1fapp-server",
+            "codex\x1f--\x1fapp-server\x1f--managed-daemon",
+            "codex\x1f\x1fapp-server\x1f\x1f--listen\x1funix://\x1f",
+            "codex app-server --listen unix://",
+            "CODEX\x1fapp-server\x1f--managed-daemon",
+            "codex\x1fexec\x1fapp-server",
+            "codex\x1fapp-server\x1fdaemon\x1fpid-update-loop",
+            "codex\x1fapp-server\x1fdaemon",
+            "codex\x1f-c\x1fapp-server\x1fapp-server\x1fdaemon\x1fstart",
+            "codex\x1fapp-server\x1f--analytics-default-enabled\x1fdaemon",
+            "codex\x1fapp-server\x1fdaemon\x1f--managed-daemon",
+            "codex\x1fdaemon\x1fapp-server",
+            "node\x1f/x/codex.js\x1fapp-server\x1fdaemon\x1fpid-update-loop",
+            "codex\x1f-c\x1fapp-server",
+            "codex-linux-sandbox\x1fapp-server\x1f--managed-daemon",
+            "claude\x1fapp-server\x1f--managed-daemon",
+            "sh\x1f-c\x1fcodex app-server --listen unix://",
+            "node\x1f--require\x1f/x/hook.js\x1f/x/codex.js\x1fapp-server\x1f--listen\x1funix://",
+            "node",
+            "/opt/My Apps/codex\x1fapp-server\x1f--managed-daemon",
+        ]
+        .map(String::from)
+        .to_vec();
+        for o in CODEX_OPTIONS_WITH_VALUE.split(' ') {
+            lines.push(format!(
+                "codex\x1f{o}\x1fv\x1fapp-server\x1f--listen\x1funix://"
+            ));
+            lines.push(format!("codex\x1f{o}\x1fapp-server\x1f--managed-daemon"));
+        }
+        for rt in INTERPRETERS {
+            for o in OPTIONS_WITH_VALUE.split(' ') {
+                lines.push(format!(
+                    "{rt}\x1f{o}\x1fv\x1f/x/codex.js\x1fapp-server\x1f--managed-daemon"
+                ));
+            }
+            for x in JS_EXTENSIONS {
+                lines.push(format!("/usr/bin/{rt}\x1frun\x1f/x/Codex{x}\x1fapp-server"));
+                lines.push(format!(
+                    "{rt}\x1fcodex{x}\x1fapp-server\x1f--managed-daemon"
+                ));
+            }
+            lines.push(format!("{rt}\x1fcodex\x1fapp-server\x1f--managed-daemon"));
+        }
+        for a in CODEX_ARCHITECTURES {
+            lines.push(format!(
+                "/x/codex-{a}unknown-linux-musl\x1fapp-server\x1f--listen\x1funix:///s"
+            ));
+            lines.push(format!("codex-{}\x1fapp-server", a.trim_end_matches('-')));
+        }
+        let mut listing: String = lines
+            .iter()
+            .enumerate()
+            .map(|(i, l)| format!("A {i} 7 {l}\n"))
+            .collect();
+        // A process listed twice is told once.
+        listing.push_str(&format!("A 0 7 {}\n", lines[0]));
+        let expected: Vec<String> = lines
+            .iter()
+            .enumerate()
+            .filter_map(|(i, l)| {
+                // As `copies_in` splits them.
+                let args: Vec<&str> = if l.contains('\x1f') {
+                    l.split('\x1f').filter(|a| !a.is_empty()).collect()
+                } else {
+                    l.split_whitespace().collect()
+                };
+                let kind = match codex_app_server(&args)? {
+                    AppServer::Shared => "shared",
+                    AppServer::Daemon => "daemon",
+                    AppServer::Other => "other",
+                };
+                Some(format!("{i} 7 {kind}"))
+            })
+            .collect();
+        let kinds = |k: &str| expected.iter().filter(|e| e.ends_with(k)).count();
+        assert!(kinds(" shared") > 60 && kinds(" daemon") == 4 && kinds(" other") > 3);
+        assert!(expected.len() + 6 < lines.len());
+        let home = fake::Home::new();
+        home.write("listing", &listing);
+        let out = fake::command("sh")
+            .args([
+                "-c",
+                concat!(process_tools!(), r#"app_servers < "$1""#),
+                "sh",
+            ])
+            .arg(home.join("listing"))
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(said.lines().collect::<Vec<_>>(), expected);
+    }
+
+    /// On macOS the look reads open files with one lsof for all it asks
+    /// about: the processes named and this account's Codex app-servers,
+    /// told by their command lines first; never another account's, nor a
+    /// program that only names app-server (pr-79-round10.md, defect 3). An
+    /// editor's app-server with the conversation loaded is another copy of
+    /// it (defect 4), told before the shared server (mutant B). Linux
+    /// reads /proc, with no lsof.
+    #[test]
+    fn a_look_asks_lsof_once_and_only_of_codexs_app_servers() {
+        let home = fake::Home::new();
+        let me = fake::my_uid();
+        let lock = format!("{}/.codex/thread-writer-locks/SID.lock", home.display());
+        let open = [lock.as_str()];
+        let with_it = |uid: u32, pid: u64, args: &'static str| {
+            let mut p = fake::Process::new(uid, pid, 1, args);
+            p.open = &open;
+            p
+        };
+        fake::processes(
+            home.path(),
+            &[
+                with_it(me, 94, "codex resume SID"),
+                with_it(me, 95, "codex app-server --listen unix://"),
+                with_it(
+                    me,
+                    96,
+                    "/Applications/Editor.app/codex app-server --analytics-default-enabled",
+                ),
+                with_it(me + 1, 97, "codex app-server --listen unix://"),
+                with_it(me, 98, "grep app-server"),
+                with_it(me, 99, "codex exec app-server"),
+            ],
+        );
+        for os in ["Linux", "Darwin"] {
+            fake::runs_on(home.path(), os);
+            let before = fake::lsof_calls(home.path()).len();
+            let (out, code) = look_named("94");
+            assert_eq!(code, Some(0), "{os}");
+            let asked: &[&str] = if os == "Darwin" {
+                &["-w -n -P -p 94,95,96 -Fn"]
+            } else {
+                &[]
+            };
+            assert_eq!(fake::lsof_calls(home.path())[before..], *asked, "{os}");
+            let held: Vec<&str> = out.lines().filter(|l| l.starts_with("F ")).collect();
+            let expected = [94, 95, 96].map(|pid| format!("F {pid} {lock}"));
+            assert_eq!(held, expected, "{os}");
+            let copies = copies_in(&out, "SID", &[94]);
+            let editors = Some(Elsewhere::OtherProgram(96));
+            assert_eq!((copies.found, copies.served), (editors, true), "{os}");
+            assert_eq!(copies.elsewhere(), editors, "{os}");
+        }
+    }
+
+    /// On macOS a record older than its process (no `O` line), which
+    /// another process left, never confirms that process for ending,
+    /// whatever it names (pr-79-round9.md, defect 4): its command line
+    /// does. One written since it started does.
+    #[test]
+    fn a_macos_record_older_than_its_process_confirms_nothing() {
+        let mcp = "U 7\nA 83 7 claude\x1fmcp\x1fserve\nR 83 {\"sessionId\": \"SID\"}\n";
+        assert_eq!(held_of(mcp, &[83]), [0; 0]);
+        assert_eq!(held_of(&format!("{mcp}O 83\n"), &[83]), [83]);
+        let resumed = "U 7\nA 84 7 claude\x1f--resume\x1fSID\nR 84 {\"sessionId\": \"Y\"}\n";
+        assert_eq!(held_of(resumed, &[84]), [84], "its command line");
+        assert_eq!(held_of(&format!("{resumed}O 84\n"), &[84]), [0; 0], "Y");
+    }
+
+    /// RESUMERS on macOS (`own`): a process's record is its own when it
+    /// was written since the process started, by its age as ps tells it,
+    /// days, hours, minutes and seconds (pr-79-round9.md, defect 8); one
+    /// from the second it started or before isn't.
+    #[test]
+    fn a_macos_record_is_its_process_own_by_the_age_ps_tells() {
+        let home = fake::Home::new();
+        let me = fake::my_uid();
+        fake::runs_on(home.path(), "Darwin");
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        // 1-02:03:04 and 00:30 old.
+        let (old, young) = (now - 93_784, now - 30);
+        let cases = [(71, old, old + 10), (72, old, old - 10), (73, young, young)];
+        let listed: Vec<fake::Process> = cases
+            .iter()
+            .map(|&(pid, began, _)| {
+                let mut p = fake::Process::new(me, pid, 1, "claude");
+                p.began = Some(began);
+                p
+            })
+            .collect();
+        fake::processes(home.path(), &listed);
+        for (pid, _, written) in cases {
+            let path = home.write(
+                &format!(".claude/sessions/{pid}.json"),
+                &format!(r#"{{"pid": {pid}, "sessionId": "SID"}}"#),
+            );
+            let at = std::time::UNIX_EPOCH + std::time::Duration::from_secs(written);
+            let file = std::fs::File::options().write(true).open(&path).unwrap();
+            file.set_modified(at).unwrap();
+        }
+        // Each listed for its record.
+        let (out, _) = look_named("");
+        let owned: Vec<&str> = out.lines().filter(|l| l.starts_with("O ")).collect();
+        assert_eq!(owned, ["O 71"], "{out}");
+    }
+
+    /// RESUMERS on macOS reads the time after the process's age (`own`):
+    /// a ps slow to answer doesn't make a record from before the process
+    /// started look its own (pr-79-round9.md, defect 5).
+    #[test]
+    fn a_macos_record_from_before_its_process_isnt_its_own_however_slow_ps_is() {
+        let home = fake::Home::new();
+        fake::runs_on(home.path(), "Darwin");
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let mut p = fake::Process::new(fake::my_uid(), 75, 1, "claude");
+        p.began = Some(now - 100);
+        fake::processes(home.path(), &[p]);
+        let path = home.write(".claude/sessions/75.json", r#"{"sessionId": "SID"}"#);
+        let file = std::fs::File::options().write(true).open(&path).unwrap();
+        let at = std::time::UNIX_EPOCH + std::time::Duration::from_secs(now - 101);
+        file.set_modified(at).unwrap();
+        fake::ps_takes(home.path(), 2);
+        let (out, _) = look_named("75");
+        assert!(!out.contains("\nO "), "{out}");
+    }
+
+    /// The words of Codex's options that take a value aren't its first
+    /// word (pr-79-round9.md, defect 6), and Codex run as its release
+    /// binary's name is Codex, but not its helpers (defect 7).
+    #[test]
+    fn a_codex_is_told_past_every_option_and_by_its_release_name() {
+        for args in [
+            "codex --enable x exec resume SID",
+            "codex --disable y exec",
+            "codex --remote ws://h:1 exec",
+            "codex --remote-auth-token-env T exec",
+            "codex-x86_64-unknown-linux-musl app-server",
+            "codex-voice-host",
+            "codex-responses-api-proxy",
+            "codex-linux-sandbox",
+        ] {
+            let words: Vec<&str> = args.split(' ').collect();
+            assert!(!interactive_codex(&words), "{args}");
+        }
+        for args in [
+            "codex --enable x resume SID",
+            "codex-x86_64-unknown-linux-musl resume SID",
+            "/opt/codex/codex-aarch64-apple-darwin",
+            "codex-aarch64-unknown-linux-gnu --remote unix:// fix it",
+        ] {
+            let words: Vec<&str> = args.split(' ').collect();
+            assert!(interactive_codex(&words), "{args}");
+        }
+    }
+
+    /// A process that runs the conversation though nothing of Sheepy's
+    /// shows it stops a resume before anything starts; a machine whose
+    /// processes can't be listed is "can't tell".
+    #[tokio::test]
+    async fn a_resume_beside_a_process_that_runs_it_starts_nothing() {
+        let listing = format!("U 7\nA 77 7 claude --resume {CLAUDE_SESSION}\n");
+        for (answer, said) in [
+            (
+                Exec::exited(0, &listing, "").answer().script(),
+                "Another copy of it runs on rp already, as process 77, so nothing was started: quit that copy, then resume it again.",
+            ),
+            (
+                Exec::exited(3, "", "sh: 1: ps: not found\n")
+                    .answer()
+                    .script(),
+                "Sheepy can't tell whether it's open on rp already (its processes couldn't be listed: sh: 1: ps: not found), so nothing was started: let this account read the processes on rp (/proc on Linux, ps on a Mac), then resume it again.",
+            ),
+            (
+                Exec::exited(4, "", "xargs isn't installed (findutils has it)\n")
+                    .answer()
+                    .script(),
+                "Sheepy can't tell whether it's open on rp already (its processes couldn't be listed: xargs isn't installed (findutils has it)), so nothing was started: install findutils on rp, then resume it again.",
+            ),
+        ] {
+            let mut cases = vec![(FINDS_PROCESSES, answer)];
+            cases.extend(nothing_open());
+            let herdr = core_answering(&cases);
+            let r = resume_timed(
+                &mut timing::Clock::new(),
+                Some("rp".into()),
+                "/srv/shop".into(),
+                CLAUDE_SESSION.into(),
+                None,
+                None,
+            )
+            .await;
+            assert_eq!(r, Err(said.to_string()));
+            assert_eq!(
+                at_once(&herdr.calls()),
+                at_once(&looking_open("rp", CLAUDE_SESSION, &[])),
+                "only looked"
+            );
+        }
+    }
+
+    /// herdr-core's list of a machine's terminals, or a terminal's record,
+    /// that fails says nothing of what runs there: "can't tell", with the
+    /// way on its error has. A machine that doesn't answer: once it does.
+    /// One whose herdr-core speaks another generation of its protocol
+    /// (remote/route.rs:430-434), which answers the same way until it's
+    /// updated: that update.
+    #[tokio::test]
+    async fn a_list_or_record_that_fails_says_how_to_go_on() {
+        let away = Answer::error(Kind::Unavailable, "rf is unreachable", "it comes back").script();
+        let old = Answer::error(
+            Kind::NeedsUpdate,
+            "rf's hc speaks another protocol generation",
+            "update it",
+        )
+        .script();
+        let one = Answer::ok(&json!({
+            "hidden_finished": 0,
+            "terminals": [{ "address": "rf/t1", "state": "live" }]
+        }))
+        .script();
+        let once = "resume it again once rf answers";
+        let update =
+            "check that herdr-core on rf is up to date for this Sheepy, then resume it again";
+        let (unreachable, generation) = (
+            "rf is unreachable",
+            "rf's hc speaks another protocol generation",
+        );
+        for (ls, get, why, way) in [
+            (&away, None, unreachable, once),
+            (&old, None, generation, update),
+            (&one, Some(&away), unreachable, once),
+            (&one, Some(&old), generation, update),
+        ] {
+            let mut cases = vec![(r#""ls "*"#, ls.clone())];
+            cases.extend(get.map(|get| (r#""get "*"#, get.clone())));
+            cases.extend(nothing_open());
+            let herdr = core_answering(&cases);
+            let r = resume_timed(
+                &mut timing::Clock::new(),
+                Some("rf".into()),
+                "/srv/shop".into(),
+                CLAUDE_SESSION.into(),
+                None,
+                None,
+            )
+            .await;
+            assert_eq!(
+                r,
+                Err(format!(
+                    "Sheepy can't tell whether it's open on rf already ({why}), so nothing was started: {way}."
+                )),
+                "ls {ls}, get {get:?}"
+            );
+            assert!(
+                herdr
+                    .calls()
+                    .iter()
+                    .all(|c| c[0] != "run" && c[0] != "label"),
+                "nothing started or untied"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn open_in_terminal_stops_the_helper_then_resumes_there_in_its_group() {
         let mut cases = helper_stops("abc12345");
+        cases.extend(closes("ot/t3", "/srv/shop", labels(&[])));
         cases.extend([
-            (
-                r#""rm "*"#,
-                Answer::ok(&json!({"removed":"ot/t3"})).script(),
-            ),
+            no_process_runs_it(),
             (LOOKS_FOR_PROGRAM, program_found("claude")),
             (r#""run "*"#, started_as("ot/t7")),
             (
@@ -4184,26 +8676,507 @@ mod tests {
             "ot",
             "--label",
             "where=Resumed / Brie",
-            "--",
         ]);
+        terminal.extend(session_label(CLAUDE_SESSION));
+        terminal.push("--".into());
         terminal.extend(claude_in_a_terminal());
         terminal.extend(argv(&["--resume", CLAUDE_SESSION]));
         let got = herdr.calls();
-        assert_stopped_first(&got, "ot");
         assert_eq!(
-            got[3..],
+            got[..2],
             [
-                argv(&["rm", "ot/t3"]),
-                look_for("ot", "claude"),
-                terminal,
-                argv(&["label", "ot/t7", "sheepy.group=Shop"]),
+                argv(&["get", "ot/t3", "--json"]),
+                looking_for_processes("ot", CLAUDE_SESSION, &[4242])
+            ],
+            "before anything ends"
+        );
+        let got = got[2..].to_vec();
+        assert_stopped_first(&got, "ot");
+        let mut then = closing("ot/t3");
+        then.extend([
+            look_for("ot", "claude"),
+            terminal,
+            argv(&["label", "ot/t7", "sheepy.group=Shop"]),
+        ]);
+        assert_eq!(got[3..], then[..]);
+    }
+
+    /// The moves that end the conversation where it runs, then start it
+    /// again (restart, back to Sheepy's chat, a chat's restart, a chat to a
+    /// terminal), look for another copy before they end anything, leaving
+    /// out the terminal's own processes and those under them: one there
+    /// stops the move with the conversation running as it was, and the
+    /// person reads how to go on; "can't tell" too. Its own agent, below
+    /// its terminal's program, doesn't count.
+    #[tokio::test]
+    async fn a_move_that_would_end_it_ends_nothing_beside_another_copy() {
+        let listing = format!(
+            "U 7\nP 1 0\nP 4242 1\nP 4243 4242\nP 77 1\nA 4243 7 claude --resume {CLAUDE_SESSION}\n\
+             A 77 7 claude --resume {CLAUDE_SESSION}\n"
+        );
+        let other_copy = (
+            FINDS_PROCESSES,
+            Exec::exited(0, &listing, "").answer().script(),
+        );
+        let cant_list = (
+            FINDS_PROCESSES,
+            Exec::exited(3, "", "/proc can't be read\n")
+                .answer()
+                .script(),
+        );
+        let cant_read_files = (
+            FINDS_PROCESSES,
+            Exec::exited(5, "", "lsof: WARNING\nlsof didn't answer in 5 s\n")
+                .answer()
+                .script(),
+        );
+        for (copy, said) in [
+            (
+                cant_read_files,
+                "Sheepy can't tell whether it's open on sx already (lsof didn't answer in 5 s), so it was left running as it was: try again in a moment; if it says so again, a drive on sx that doesn't answer may be holding lsof up: eject it, then try again.",
+            ),
+            (
+                other_copy,
+                "Another copy of it runs on sx already, as process 77, so it was left running as it was: quit that copy, then try again.",
+            ),
+            (
+                cant_list,
+                "Sheepy can't tell whether it's open on sx already (its processes couldn't be listed: /proc can't be read), so it was left running as it was: let this account read the processes on sx (/proc on Linux, ps on a Mac), then try again.",
+            ),
+        ] {
+            for mv in ["restart", "back", "helper restart", "to a terminal"] {
+                let mut cases = vec![copy.clone()];
+                cases.extend(helper_stops("abc12345"));
+                cases.extend(closes("sx/t3", "/srv/shop", labels(&[])));
+                cases.push((STOPS_A_PROCESS, stop_said(0, "stopped\n", "")));
+                let herdr = core_answering(&cases);
+                let at = |s: &str| s.to_string();
+                let r = match mv {
+                    "restart" => {
+                        restart_timed(
+                            &mut timing::Clock::new(),
+                            at("sx/t3"),
+                            CLAUDE_LOG.into(),
+                            None,
+                            None,
+                        )
+                        .await
+                    }
+                    "back" => {
+                        agent_from_terminal(
+                            at("sx/t3"),
+                            4242,
+                            at("claude"),
+                            at(CLAUDE_SESSION),
+                            at("/srv/shop"),
+                            None,
+                            None,
+                        )
+                        .await
+                    }
+                    "helper restart" => {
+                        agent_restart(
+                            at("sx/t3"),
+                            at("abc12345"),
+                            at("claude"),
+                            at(CLAUDE_SESSION),
+                            at("/srv/shop"),
+                            None,
+                            None,
+                        )
+                        .await
+                    }
+                    _ => {
+                        agent_to_terminal(
+                            at("sx/t3"),
+                            at("abc12345"),
+                            at("claude"),
+                            at(CLAUDE_SESSION),
+                            at("/srv/shop"),
+                            None,
+                            None,
+                        )
+                        .await
+                    }
+                };
+                assert_eq!(r, Err(said.to_string()), "{mv}");
+                assert_eq!(
+                    herdr.calls(),
+                    [
+                        argv(&["get", "sx/t3", "--json"]),
+                        looking_for_processes("sx", CLAUDE_SESSION, &[4242])
+                    ],
+                    "{mv}: it looked, and ended and started nothing"
+                );
+            }
+        }
+    }
+
+    /// The look on a machine whose Codex shared background server (50) has
+    /// conversation CLAUDE_SESSION loaded, shown by the terminal `codex`
+    /// 4242 (Codex's default).
+    fn codexs_server_runs_it() -> (&'static str, String) {
+        let listing = format!(
+            "U 7\nP 1 0\nP 4242 1\nP 50 1\nA 4242 7 codex\x1fresume\x1f{CLAUDE_SESSION}\n\
+             A 50 7 codex\x1fapp-server\x1f--listen\x1funix://\n\
+             F 50 /h/.codex/thread-writer-locks/{CLAUDE_SESSION}.lock\n"
+        );
+        (
+            FINDS_PROCESSES,
+            Exec::exited(0, &listing, "").answer().script(),
+        )
+    }
+
+    /// A move of a Codex conversation that Codex's shared background server
+    /// has loaded (pr-79-round10.md, defects 2 and 8). A Restart as it was
+    /// goes ahead: its `codex resume` rejoins what the server runs. Else
+    /// it ends and starts nothing, and the person reads the step that
+    /// works: a Restart with another effort, or Back to Sheepy's chat, once
+    /// quit in its terminal, by resuming it from Archived; a chat's move
+    /// (Open in terminal, a helper's restart) by trying again.
+    #[tokio::test]
+    async fn a_move_of_what_codexs_shared_server_runs_says_what_works() {
+        let log = format!(
+            "/home/me/.codex/sessions/2026/12/01/rollout-2026-12-01T15-45-27-{CLAUDE_SESSION}.jsonl"
+        );
+        let refused = |left: &str, next: &str| {
+            format!(
+                "It runs in Codex's shared background server on sx, which runs all of Codex's \
+                 conversations there, so Sheepy can't end just this one, and {left}: quit it in \
+                 its terminal (/quit), wait until about a minute after its answer finishes, and a minute at least after it's quit, then {next}."
+            )
+        };
+        let in_terminal = refused(
+            "it was left running as it was",
+            "resume it from Archived (⌘⇧F)",
+        );
+        let in_chat = refused("it was left running as it was", "try again");
+        for (mv, said) in [
+            ("restart xhigh", &in_terminal),
+            ("restart with a model", &in_terminal),
+            ("back", &in_terminal),
+            ("helper restart", &in_chat),
+            ("to a terminal", &in_chat),
+        ] {
+            let mut cases = vec![codexs_server_runs_it()];
+            cases.extend(helper_stops("abc12345"));
+            cases.extend(closes_running("codex", "sx/t3", "/srv/shop", labels(&[])));
+            cases.push((STOPS_A_PROCESS, stop_said(0, "stopped\n", "")));
+            let herdr = core_answering(&cases);
+            let at = |s: &str| s.to_string();
+            let r = match mv {
+                "restart xhigh" => {
+                    restart_timed(
+                        &mut timing::Clock::new(),
+                        at("sx/t3"),
+                        log.clone(),
+                        None,
+                        Some(at("xhigh")),
+                    )
+                    .await
+                }
+                "restart with a model" => {
+                    restart_timed(
+                        &mut timing::Clock::new(),
+                        at("sx/t3"),
+                        log.clone(),
+                        Some(at("gpt-5.5")),
+                        None,
+                    )
+                    .await
+                }
+                "back" => {
+                    let codex = at("codex");
+                    let to = at("/srv/shop");
+                    agent_from_terminal(
+                        at("sx/t3"),
+                        4242,
+                        codex,
+                        at(CLAUDE_SESSION),
+                        to,
+                        None,
+                        None,
+                    )
+                    .await
+                }
+                "helper restart" => {
+                    let (key, codex, to) = (at("abc12345"), at("codex"), at("/srv/shop"));
+                    agent_restart(at("sx/t3"), key, codex, at(CLAUDE_SESSION), to, None, None).await
+                }
+                _ => {
+                    let (key, codex, to) = (at("abc12345"), at("codex"), at("/srv/shop"));
+                    agent_to_terminal(at("sx/t3"), key, codex, at(CLAUDE_SESSION), to, None, None)
+                        .await
+                }
+            };
+            assert_eq!(r.as_ref(), Err(said), "{mv}");
+            assert_eq!(
+                herdr.calls(),
+                [
+                    argv(&["get", "sx/t3", "--json"]),
+                    looking_for_processes("sx", CLAUDE_SESSION, &[4242])
+                ],
+                "{mv}: it looked, and ended and started nothing"
+            );
+        }
+        let mut cases = vec![codexs_server_runs_it()];
+        cases.extend(closes_running("codex", "sx/t3", "/srv/shop", labels(&[])));
+        cases.push((LOOKS_FOR_PROGRAM, program_found("codex")));
+        cases.push((r#""run "*"#, started_as("sx/t5")));
+        let herdr = core_answering(&cases);
+        let mut clock = timing::Clock::new();
+        let restarted = restart_timed(&mut clock, "sx/t3".into(), log.clone(), None, None).await;
+        assert_eq!(restarted, Ok("sx/t5".to_string()), "a Restart as it was");
+        let run = herdr.calls().last().cloned().unwrap();
+        assert_eq!(run[run.len() - 2..], ["resume", CLAUDE_SESSION]);
+        // With another copy beside the server, it ends nothing
+        // (pr-79-round11.md, mutant V).
+        let both = format!(
+            "U 7\nP 1 0\nP 4242 1\nP 50 1\nP 77 1\nA 4242 7 codex\x1fresume\x1f{CLAUDE_SESSION}\n\
+             A 50 7 codex\x1fapp-server\x1f--listen\x1funix://\n\
+             F 50 /h/.codex/thread-writer-locks/{CLAUDE_SESSION}.lock\n\
+             A 77 7 claude --resume {CLAUDE_SESSION}\n"
+        );
+        let both = Exec::exited(0, &both, "").answer().script();
+        let mut cases = vec![(FINDS_PROCESSES, both)];
+        cases.extend(closes_running("codex", "sx/t3", "/srv/shop", labels(&[])));
+        let herdr = core_answering(&cases);
+        let restarted = restart_timed(&mut clock, "sx/t3".into(), log, None, None).await;
+        assert_eq!(
+            restarted,
+            Err(
+                "Another copy of it runs on sx already, as process 77, so it was left running as \
+                 it was: quit that copy, then try again."
+                    .to_string()
+            )
+        );
+        assert_eq!(
+            herdr.calls(),
+            [
+                argv(&["get", "sx/t3", "--json"]),
+                looking_for_processes("sx", CLAUDE_SESSION, &[4242])
             ]
         );
     }
 
+    /// A resume whose chat doesn't start, of a conversation Codex's shared
+    /// background server has loaded meanwhile: no terminal starts, and the
+    /// person reads the step that works (pr-79-round10.md, defect 8).
+    #[tokio::test]
+    async fn a_resume_falling_back_beside_codexs_shared_server_starts_no_terminal() {
+        let spawn_failed = Answer::error(
+            Kind::SpawnFailed,
+            "cannot start \"python3\": No such file or directory (os error 2)",
+            "check the program name and cwd",
+        )
+        .script();
+        let listing = format!(
+            "U 7\nA 50 7 codex\x1fapp-server\x1f--listen\x1funix://\n\
+             F 50 /h/.codex/thread-writer-locks/{CLAUDE_SESSION}.lock\n"
+        );
+        let server = Exec::exited(0, &listing, "").answer().script();
+        let mut cases = vec![(
+            FINDS_PROCESSES,
+            format!(
+                r#"if [ -e "$HERDR_STAND_IN/looked" ]; then {server}; else touch "$HERDR_STAND_IN/looked"; {}; fi"#,
+                Exec::exited(0, "", "").answer().script()
+            ),
+        )];
+        cases.extend(nothing_open());
+        cases.extend([
+            (LOOKS_FOR_PROGRAM, program_found("codex")),
+            (r#""run "*"#, spawn_failed),
+        ]);
+        let herdr = core_answering(&cases);
+        let r = resume_timed(
+            &mut timing::Clock::new(),
+            Some("sx".into()),
+            "/srv/shop".into(),
+            CLAUDE_SESSION.into(),
+            None,
+            Some("codex".into()),
+        )
+        .await;
+        assert_eq!(
+            r,
+            Err(
+                "It runs in Codex's shared background server on sx, which runs all of Codex's \
+                 conversations there, so Sheepy can't end just this one, and nothing else was \
+                 started: quit it in its terminal (/quit), wait until about a minute after its answer finishes, and a minute at least after it's quit, then resume \
+                 it from Archived (⌘⇧F)."
+                    .to_string()
+            )
+        );
+        let runs = herdr.calls().into_iter().filter(|c| c[0] == "run").count();
+        assert_eq!(runs, 1, "the chat's only");
+    }
+
+    /// A move that ended the agent and whose chat then can't start looks
+    /// again before its terminal: what it ended (and what ran under it,
+    /// whose parent may be gone by then) doesn't count, so it goes on
+    /// (pr-79-round7.md, mutants R1 and R2).
+    #[tokio::test]
+    async fn a_move_falling_back_leaves_out_what_it_ended() {
+        let listing = format!(
+            "U 7\nP 1 0\nP 4242 1\nP 4243 4242\nA 4243 7 claude --resume {CLAUDE_SESSION}\n"
+        );
+        let spawn_failed = Answer::error(
+            Kind::SpawnFailed,
+            "cannot start \"python3\": No such file or directory (os error 2)",
+            "check the program name and cwd",
+        )
+        .script();
+        for mv in ["back", "helper restart"] {
+            let mut cases = vec![(
+                FINDS_PROCESSES,
+                Exec::exited(0, &listing, "").answer().script(),
+            )];
+            cases.extend(helper_stops("abc12345"));
+            cases.extend(closes("sx/t3", "/srv/shop", labels(&[])));
+            cases.extend([
+                (STOPS_A_PROCESS, stop_said(0, "stopped\n", "")),
+                (LOOKS_FOR_PROGRAM, program_found("claude")),
+                (r#""run "*" python3 "*"#, spawn_failed.clone()),
+                (r#""run "*"#, started_as("sx/t9")),
+            ]);
+            cases.extend(nothing_open());
+            let _herdr = core_answering(&cases);
+            let at = |s: &str| s.to_string();
+            let r = match mv {
+                "back" => {
+                    agent_from_terminal(
+                        at("sx/t3"),
+                        4242,
+                        at("claude"),
+                        at(CLAUDE_SESSION),
+                        at("/srv/shop"),
+                        None,
+                        None,
+                    )
+                    .await
+                }
+                _ => {
+                    agent_restart(
+                        at("sx/t3"),
+                        at("abc12345"),
+                        at("claude"),
+                        at(CLAUDE_SESSION),
+                        at("/srv/shop"),
+                        None,
+                        None,
+                    )
+                    .await
+                }
+            };
+            assert_eq!(r, Ok("sx/t9".to_string()), "{mv}");
+        }
+    }
+
+    /// The terminal a chat's move ends is read first (`processes_of`): gone
+    /// already, nothing of it is left out of the look; a record that
+    /// doesn't come stops the move before it looks or ends anything.
+    #[tokio::test]
+    async fn a_chats_move_reads_its_terminal_before_it_looks() {
+        let listing = format!("U 7\nA 77 7 claude --resume {CLAUDE_SESSION}\n");
+        let to_terminal = || {
+            agent_to_terminal(
+                "pq/t3".into(),
+                "abc12345".into(),
+                "claude".into(),
+                CLAUDE_SESSION.into(),
+                "/w".into(),
+                None,
+                None,
+            )
+        };
+        let herdr = core_answering(&[
+            (r#""get "*"#, answers::not_found("pq/t3").script()),
+            (
+                FINDS_PROCESSES,
+                Exec::exited(0, &listing, "").answer().script(),
+            ),
+        ]);
+        assert_eq!(
+            to_terminal().await,
+            Err("Another copy of it runs on pq already, as process 77, so it was left running as it was: quit that copy, then try again.".to_string())
+        );
+        assert_eq!(
+            herdr.calls(),
+            [
+                argv(&["get", "pq/t3", "--json"]),
+                looking_for_processes("pq", CLAUDE_SESSION, &[])
+            ]
+        );
+        drop(herdr);
+        let herdr = core_answering(&[(
+            r#""get "*"#,
+            answers::unreachable("pq", "ssh: connect to host pq port 22: Connection refused")
+                .script(),
+        )]);
+        let r = to_terminal().await.unwrap_err();
+        assert!(r.starts_with("couldn't check pq/t3: "), "{r}");
+        assert_eq!(herdr.calls(), [argv(&["get", "pq/t3", "--json"])]);
+    }
+
+    /// A resume whose chat doesn't start looks again before it starts a
+    /// terminal: a copy started meanwhile stops it.
+    #[tokio::test]
+    async fn a_resume_falling_back_beside_another_copy_starts_no_terminal() {
+        let listing = format!("U 7\nA 77 7 claude --resume {CLAUDE_SESSION}\n");
+        let spawn_failed = Answer::error(
+            Kind::SpawnFailed,
+            "cannot start \"python3\": No such file or directory (os error 2)",
+            "check the program name and cwd",
+        )
+        .script();
+        let mut cases = vec![(
+            FINDS_PROCESSES,
+            format!(
+                r#"if [ -e "$HERDR_STAND_IN/looked" ]; then {}; else touch "$HERDR_STAND_IN/looked"; {}; fi"#,
+                Exec::exited(0, &listing, "").answer().script(),
+                Exec::exited(0, "", "").answer().script()
+            ),
+        )];
+        cases.extend(nothing_open());
+        cases.extend([
+            (LOOKS_FOR_PROGRAM, program_found("claude")),
+            (r#""run "*"#, spawn_failed),
+        ]);
+        let herdr = core_answering(&cases);
+        let r = resume_timed(
+            &mut timing::Clock::new(),
+            Some("rb".into()),
+            "/srv/shop".into(),
+            CLAUDE_SESSION.into(),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(
+            r,
+            Err("Another copy of it runs on rb already, as process 77, so nothing else was started: quit that copy, then resume it from Archived (⌘⇧F).".to_string())
+        );
+        let runs = herdr.calls().into_iter().filter(|c| c[0] == "run").count();
+        assert_eq!(runs, 1, "the chat's only");
+    }
+
     #[tokio::test]
     async fn a_helper_that_cant_be_stopped_stays_where_it_is() {
-        let herdr = Herdr::answering(&Exec::exited(1, "", "").raw());
+        let herdr = core_answering(&[
+            (
+                r#""get "*"#,
+                Answer::ok(&answers::terminal(
+                    "ou/t3",
+                    "live",
+                    "/w",
+                    labels(&[]),
+                    Value::Null,
+                ))
+                .script(),
+            ),
+            no_process_runs_it(),
+            ("*", Exec::exited(1, "", "").raw().script()),
+        ]);
         assert_eq!(
             agent_to_terminal(
                 "ou/t3".into(),
@@ -4230,8 +9203,15 @@ mod tests {
             .await,
             Err("couldn't reach the session".to_string())
         );
-        // Only the two stop commands were sent: nothing removed or started.
+        // Each looked first; then only the two stop commands were sent:
+        // nothing removed or started.
         let got = herdr.calls();
+        let looked = [
+            argv(&["get", "ou/t3", "--json"]),
+            looking_for_processes("ou", CLAUDE_SESSION, &[4242]),
+        ];
+        assert_eq!([&got[..2], &got[3..5]], [&looked[..], &looked[..]]);
+        let got = vec![got[2].clone(), got[5].clone()];
         let send = |call: &[String]| {
             let name = call.last().unwrap().clone();
             argv(&[
@@ -5536,7 +10516,7 @@ mod tests {
             [
                 timing("restart", Some("tm1"), false, &[]),
                 timing("fork", Some("tm2"), false, &[]),
-                timing("resume", Some("tm3"), false, &["terminal"]),
+                timing("resume", Some("tm3"), false, &[]),
                 timing("new", Some("tm4"), false, &[]),
             ]
         );
@@ -5545,7 +10525,10 @@ mod tests {
 
     #[tokio::test]
     async fn taking_over_ends_the_agent_there_then_resumes_it_in_sheepys_chat() {
-        let herdr = core_answering(&[
+        let codex_id = "01a23391-ddb5-7183-a25d-c6052d8c7d86";
+        let mut cases = nothing_open_but(5150, Agent::Codex, codex_id);
+        cases.extend([
+            (CHECKS_A_FOLDER, folder_is("dir", "/srv/api")),
             (STOPS_A_PROCESS, stop_said(0, "stopped\n", "")),
             (LOOKS_FOR_PROGRAM, program_found("codex")),
             (r#""run "*"#, started_as("tv/t6")),
@@ -5554,8 +10537,8 @@ mod tests {
                 helper_said("idle", r#", "ready_ms": 700"#),
             ),
         ]);
+        let herdr = core_answering(&cases);
         let (app, _) = mock_app_hearing("none");
-        let codex_id = "01a23391-ddb5-7183-a25d-c6052d8c7d86";
         let new = take_over(
             app.handle().clone(),
             Some("tv".into()),
@@ -5582,8 +10565,9 @@ mod tests {
             &format!("sheepy.helper={key}"),
             "--label",
             "sheepy.agent=codex",
-            "--",
         ]);
+        run.extend(session_label(codex_id));
+        run.push("--".into());
         run.extend(agentd::helper_argv(
             &key,
             "codex",
@@ -5593,11 +10577,15 @@ mod tests {
             None,
             None,
         ));
+        // Its program was looked up again before ending it, and is kept.
         assert_eq!(
-            got,
-            vec![
-                stopping("tv", "5150", "codex"),
-                look_for("tv", "codex"),
+            at_once(&got[..5]),
+            take_over_checks("tv", codex_id, "/srv/api", "codex", 5150)
+        );
+        assert_eq!(
+            got[5..],
+            [
+                stopping_started("tv", "5150", "codex", "500"),
                 run,
                 read_state("tv", &key)
             ]
@@ -5608,14 +10596,20 @@ mod tests {
                 "resume",
                 Some("tv"),
                 true,
-                &["start", "ready", "agent"]
+                &["look", "stop", "start", "ready", "agent"]
             )]
         );
     }
 
     #[tokio::test]
     async fn taking_over_what_isnt_that_agent_any_more_is_refused() {
-        let herdr = core_answering(&[(STOPS_A_PROCESS, stop_said(3, "not codex\n", ""))]);
+        let mut cases = nothing_open_but(5150, Agent::Codex, CLAUDE_SESSION);
+        cases.extend([
+            (CHECKS_A_FOLDER, folder_is("dir", "/w")),
+            (LOOKS_FOR_PROGRAM, program_found("codex")),
+            (STOPS_A_PROCESS, stop_said(3, "not codex\n", "")),
+        ]);
+        let herdr = core_answering(&cases);
         let (app, _) = mock_app_hearing("none");
         let take = |pid, agent: &str| {
             take_over(
@@ -5637,8 +10631,24 @@ mod tests {
             take(5150, "kiro").await,
             Err("Sheepy doesn't start kiro sessions".to_string())
         );
-        assert_eq!(herdr.calls(), vec![stopping("tw", "5150", "codex")]);
-        assert_eq!(timings_kept(&app), [], "nothing was resumed");
+        let got = herdr.calls();
+        assert_eq!(
+            at_once(&got[..5]),
+            take_over_checks("tw", CLAUDE_SESSION, "/w", "codex", 5150)
+        );
+        assert_eq!(
+            got[5..],
+            [stopping_started("tw", "5150", "codex", "500")],
+            "nothing resumed"
+        );
+        assert_eq!(
+            timings_kept(&app),
+            [
+                timing("resume", Some("tw"), false, &["look"]),
+                timing("resume", Some("tw"), false, &[]),
+                timing("resume", Some("tw"), false, &[]),
+            ]
+        );
     }
 
     // ---- Commands on this computer, in the fake home ----
@@ -6268,6 +11278,220 @@ esac
         );
     }
 
+    /// On macOS STOP asks ps (here the harness's, over the computer's own):
+    /// it ends the program; a ps that can't run, or can't list every
+    /// process, is "can't read" (exit 5), never "gone", and ends nothing
+    /// (pr-79-round6.md, take note). Nothing here reads Linux's /proc
+    /// (pr-79-round8.md, defect 8).
+    #[tokio::test]
+    async fn stop_on_macos_never_takes_a_ps_that_cant_run_for_gone() {
+        let home = hc::fake::Home::new();
+        hc::fake::runs_on(&home, "Darwin");
+        // Its own group: ended by the drop if the test fails first.
+        let sleeper = hc::spawn_local(hc::local_command("sleep").arg("30")).unwrap();
+        let pid = sleeper.id().unwrap().to_string();
+        let ps = home.join(".harness/bin/ps");
+        let harness_ps = std::fs::read_to_string(&ps).unwrap();
+        // Whether it runs (not ended, not waiting to be reaped), as the
+        // harness's ps sees it.
+        let runs = || {
+            let stat = hc::fake::command(&ps)
+                .args(["-o", "stat=", "-p", &pid])
+                .output();
+            let stat = String::from_utf8_lossy(&stat.unwrap().stdout)
+                .trim()
+                .to_string();
+            !stat.is_empty() && !stat.starts_with('Z')
+        };
+        hc::fake::write_program(
+            &ps,
+            "#!/bin/sh\necho 'sh: 1: ps: not found' >&2\nexit 127\n",
+        );
+        let r = hc::sh(None, STOP, &[&pid, "sleep"], 20).await.unwrap();
+        assert_eq!((r.code, r.stderr.trim()), (5, "ps can't list processes"));
+        hc::fake::write_program(&ps, &harness_ps);
+        assert!(runs(), "a ps that can't run ends nothing");
+        assert_eq!(
+            super::stop_said(&r, 7, Agent::Claude, "quit it"),
+            Err("couldn't stop it: ps can't list processes".to_string())
+        );
+        let harness = home.join(".harness/bin/ps.harness");
+        std::fs::rename(&ps, &harness).unwrap();
+        hc::fake::write_program(
+            &ps,
+            &format!(
+                "#!/bin/sh\n[ \"$*\" = \"-ww -A -o pid= -o ppid= -o args=\" ] && exit 1\nexec {} \"$@\"\n",
+                harness.display()
+            ),
+        );
+        let r = hc::sh(None, STOP, &[&pid, "sleep"], 20).await.unwrap();
+        assert_eq!((r.code, r.stderr.trim()), (5, "ps can't list processes"));
+        std::fs::rename(&harness, &ps).unwrap();
+        assert!(runs(), "a ps that can't list every process ends nothing");
+        let r = hc::sh(None, STOP, &[&pid, "sleep"], 20).await.unwrap();
+        assert_eq!((r.code, r.stdout.trim()), (0, "stopped"), "{}", r.stderr);
+        let _ = sleeper.wait().await;
+        assert!(!runs());
+        let r = hc::sh(None, STOP, &[&pid, "sleep"], 20).await.unwrap();
+        assert_eq!((r.code, r.stdout.trim()), (0, "gone"));
+    }
+
+    /// STOP on Linux ends nothing it can't prove is the process it was
+    /// asked to end (pr-79-round7.md, defects 2, 3, 4, 9 and 10): its stat
+    /// unreadable (hidepid), another start time, /proc unreadable, the
+    /// batch read failing or xargs missing (round 8, defect 3), or a pid
+    /// this test didn't start. Linux's own /proc, so Linux only (round 8,
+    /// defect 8); macOS's: `stop_on_macos_never_takes_a_ps_that_cant_run_for_gone`.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn stop_ends_nothing_it_cant_prove() {
+        let home = hc::fake::Home::new();
+        let sleeper = hc::spawn_local(hc::local_command("sleep").arg("30")).unwrap();
+        let pid = sleeper.id().unwrap().to_string();
+        let runs = || {
+            std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                .is_ok_and(|s| s.rsplit(") ").next().is_some_and(|f| !f.starts_with('Z')))
+        };
+        let stop = |args: Vec<String>| async move {
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            hc::sh(None, STOP, &args, 20).await.unwrap()
+        };
+        // The harness's `tool` (a link to the system's) failing, until
+        // `mended`.
+        let failing = |tool: &str| {
+            let path = home.join(".harness/bin").join(tool);
+            let real = std::fs::read_link(&path).unwrap();
+            hc::fake::write_program(&path, "#!/bin/sh\nexit 126\n");
+            (path, real)
+        };
+        let mended = |(path, real): (std::path::PathBuf, std::path::PathBuf)| {
+            std::fs::remove_file(&path).unwrap();
+            std::os::unix::fs::symlink(real, path).unwrap();
+        };
+        let start = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+        let start = start
+            .rsplit(") ")
+            .next()
+            .unwrap()
+            .split(' ')
+            .nth(19)
+            .unwrap();
+        let said = |r: &hc::Out| {
+            (
+                r.code,
+                r.stdout.trim().to_string(),
+                r.stderr.trim().to_string(),
+            )
+        };
+
+        let cat = failing("cat");
+        let r = stop(vec![pid.clone(), "sleep".into()]).await;
+        assert_eq!(
+            said(&r),
+            (5, "".into(), format!("process {pid} can't be read"))
+        );
+        mended(cat);
+
+        let r = stop(vec![pid.clone(), "sleep".into(), "1".into()]).await;
+        assert_eq!(
+            said(&r),
+            (3, "not sleep".into(), "".into()),
+            "another start"
+        );
+
+        let ln = failing("ln");
+        let r = stop(vec![pid.clone(), "sleep".into()]).await;
+        assert_eq!(said(&r), (5, "".into(), "/proc can't be read".into()));
+        mended(ln);
+
+        let xargs = failing("xargs");
+        let r = stop(vec![pid.clone(), "sleep".into(), start.into()]).await;
+        assert_eq!(said(&r), (5, "".into(), "/proc can't be read".into()));
+        std::fs::remove_file(&xargs.0).unwrap();
+        let r = stop(vec![pid.clone(), "sleep".into(), start.into()]).await;
+        let none = "xargs isn't installed (findutils has it)";
+        assert_eq!(said(&r), (5, "".into(), none.into()), "no xargs");
+        // The read of which are Codex's shared background server failing
+        // (pr-79-round10.md, defect 1): what's below might be one.
+        hc::fake::write_program(
+            &xargs.0,
+            &format!(
+                "#!/bin/sh\n[ \"$1\" = grep ] && exit 125\nexec {} \"$@\"\n",
+                xargs.1.display()
+            ),
+        );
+        let r = stop(vec![pid.clone(), "sleep".into(), start.into()]).await;
+        assert_eq!(said(&r), (5, "".into(), "/proc can't be read".into()));
+        std::fs::remove_file(&xargs.0).unwrap();
+        std::os::unix::fs::symlink(&xargs.1, &xargs.0).unwrap();
+
+        // Not this test's: as if it weren't there, never read. (A program
+        // name no process has: were it read, it would be "not …", and
+        // nothing signalled either way.)
+        let r = stop(vec!["1".into(), "no-such-program".into()]).await;
+        assert_eq!(said(&r), (0, "gone".into(), "".into()));
+        assert!(runs(), "nothing ended");
+        drop(sleeper);
+    }
+
+    /// On Linux a process whose command line can't be read while it still
+    /// runs is "can't read" (exit 5), never "gone", and nothing ends; one
+    /// that ended and wasn't reaped yet (a zombie) is gone. Linux's own
+    /// /proc, so Linux only (pr-79-round8.md, defect 8).
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn stop_tells_a_process_it_cant_read_from_one_gone() {
+        let home = hc::fake::Home::new();
+        let sleeper = hc::spawn_local(hc::local_command("sleep").arg("30")).unwrap();
+        let pid = sleeper.id().unwrap().to_string();
+        let state = |pid: &str| {
+            let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+            stat.rsplit(") ").next().and_then(|f| f.chars().next())
+        };
+        // The read of /proc/<pid>/cmdline fails, as it would were it hidden.
+        let tr = home.join(".harness/bin/tr");
+        let real_tr = std::fs::read_link(&tr).unwrap();
+        hc::fake::write_program(&tr, "#!/bin/sh\nexit 1\n");
+        assert!(
+            std::fs::read(&real_tr).unwrap().len() > 100,
+            "the real tr is left as it was"
+        );
+        let r = hc::sh(None, STOP, &[&pid, "sleep"], 20).await.unwrap();
+        assert_eq!(
+            (r.code, r.stdout.trim(), r.stderr.trim()),
+            (5, "", format!("process {pid} can't be read").as_str())
+        );
+        assert_eq!(state(&pid), Some('S'), "nothing ended");
+        std::fs::remove_file(&tr).unwrap();
+        drop(sleeper);
+
+        // A child that exits under a parent that never reaps it: only once
+        // its parent is sleep, as a shell that hadn't gone on to it yet
+        // could reap it first (pr-79-round10.md, take note 1).
+        let child = r#"until [ "$(cat /proc/$PPID/comm)" = sleep ]; do sleep 0.01; done"#;
+        let mut parent = hc::spawn_local(
+            hc::local_command("sh")
+                .args(["-c", &format!("sh -c '{child}' & echo $!; exec sleep 30")])
+                .stdout(std::process::Stdio::piped()),
+        )
+        .unwrap();
+        let mut out = tokio::io::BufReader::new(parent.stdout().unwrap());
+        let mut zombie = String::new();
+        tokio::io::AsyncBufReadExt::read_line(&mut out, &mut zombie)
+            .await
+            .unwrap();
+        let zombie = zombie.trim().to_string();
+        for _ in 0..200 {
+            if state(&zombie) == Some('Z') {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert_eq!(state(&zombie), Some('Z'));
+        let r = hc::sh(None, STOP, &[&zombie, "sh"], 20).await.unwrap();
+        assert_eq!((r.code, r.stdout.trim()), (0, "gone"), "{}", r.stderr);
+    }
+
     #[test]
     fn every_command_is_declared_and_allowed() {
         // What generate_handler! registers, what build.rs declares, and what
@@ -6308,6 +11532,108 @@ esac
             registered, allowed,
             "capabilities/default.json vs generate_handler!"
         );
+    }
+
+    /// STOP never ends Codex's shared background server or its update
+    /// helper, nor what runs below one, when it's below the process STOP
+    /// ends: the terminal `codex` that started them is their parent
+    /// (pr-79-round10.md, defect 1; pr-79-round11.md, defect 1). The rest
+    /// below that process ends, another program's Codex app-server too
+    /// (pr-79-round11.md, mutant B). Asked to end the server or the helper
+    /// itself, it ends nothing and says why. Through /proc and through ps
+    /// (macOS's way); Linux's own /proc tells what still runs, so Linux
+    /// only.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn stop_never_ends_codexs_shared_server_below_what_it_ends() {
+        let home = hc::fake::Home::new();
+        // Codex's program as its command line shows it: a shell named
+        // codex, whose `-c` is one of Codex's options with a value.
+        let codex = home.join("stand-in/codex");
+        std::fs::create_dir_all(codex.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink("/bin/sh", &codex).unwrap();
+        // Whether process `pid` runs (not ended, not waiting to be reaped),
+        // whoever its parent is now.
+        let runs = |pid: &str| {
+            let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+            stat.rsplit(") ")
+                .next()
+                .is_some_and(|f| !f.is_empty() && !f.starts_with('Z'))
+        };
+        for os in ["Linux", "Darwin"] {
+            hc::fake::runs_on(&home, os);
+            // A terminal's codex that started the server and its update
+            // helper, its children, as Codex does, a tool of its own, and
+            // an app-server of its own that isn't the server. No word of
+            // theirs has a space in it: macOS's ps joins their words with
+            // spaces.
+            let terminal = home.join("stand-in/terminal");
+            let server = "sleep${IFS}30&echo${IFS}below${IFS}$!;wait";
+            let helper = "sleep${IFS}30&echo${IFS}helped${IFS}$!;wait";
+            let script = format!(
+                "c='{}'\n\
+                 \"$c\" -c '{server}' app-server --listen unix:// --analytics-default-enabled &\n\
+                 echo \"server $!\"\n\
+                 \"$c\" -c '{helper}' app-server daemon pid-update-loop &\n\
+                 echo \"helper $!\"\n\
+                 \"$c\" -c 'sleep${{IFS}}30;:' app-server --analytics-default-enabled &\n\
+                 echo \"plain $!\"\n\
+                 sleep 30 & echo \"tool $!\"\nwait\n",
+                codex.display()
+            );
+            std::fs::write(&terminal, script).unwrap();
+            let mut child = hc::spawn_local(
+                hc::local_command(&codex)
+                    .args(["-c", &format!(".${{IFS}}{}", terminal.display())])
+                    .args(["resume", "X"])
+                    .stdout(std::process::Stdio::piped()),
+            )
+            .unwrap();
+            let pid = child.id().unwrap().to_string();
+            let mut out = tokio::io::BufReader::new(child.stdout().unwrap());
+            let mut said = std::collections::HashMap::new();
+            while said.len() < 6 {
+                let mut line = String::new();
+                tokio::io::AsyncBufReadExt::read_line(&mut out, &mut line)
+                    .await
+                    .unwrap();
+                let (what, pid) = line.trim().split_once(' ').unwrap();
+                said.insert(what.to_string(), pid.to_string());
+            }
+            let (server, below, tool) = (&said["server"], &said["below"], &said["tool"]);
+            let (helper, helped, plain) = (&said["helper"], &said["helped"], &said["plain"]);
+            let kept = [server, below, helper, helped].map(String::as_str);
+            // While they're still this test's (below its terminal), which
+            // is all STOP reaches in a test.
+            for asked in [server, helper] {
+                let r = hc::sh(None, STOP, &[asked, "codex"], 20).await.unwrap();
+                let why = format!(
+                    "process {asked} is Codex's shared background server or one of its \
+                     helpers, which serve other conversations too"
+                );
+                assert_eq!((r.code, r.stderr.trim()), (6, why.as_str()), "{os}");
+            }
+            assert!(kept.iter().all(|p| runs(p)), "{os}");
+            let r = hc::sh(None, STOP, &[&pid, "codex"], 20).await.unwrap();
+            assert_eq!(
+                (r.code, r.stdout.trim()),
+                (0, "stopped"),
+                "{os}: {}",
+                r.stderr
+            );
+            let _ = child.wait().await;
+            assert!(
+                !runs(tool) && !runs(plain),
+                "{os}: what the terminal's codex ran ended"
+            );
+            assert!(
+                kept.iter().all(|p| runs(p)),
+                "{os}: the server, its helper and all they run go on"
+            );
+            // This test's own processes, by the pids they gave.
+            let kill = hc::sh(None, r#"kill "$@""#, &kept, 10).await;
+            assert_eq!(kill.unwrap().code, 0, "{os}");
+        }
     }
 
     #[tokio::test]
@@ -6828,6 +12154,75 @@ echo '{"models": [{"slug": "fake-1", "display_name": "Fake", "visibility": "list
             program_path(&found, "claude").as_deref(),
             Some(exe.to_str().unwrap())
         );
+    }
+
+    /// Sheepy started without $SHELL (by launchd, as herdr-core's server
+    /// can be): the account's own login shell is asked, as the helper does
+    /// (sheepy_agent.py login_shell), not /bin/sh, whose PATH lacks what
+    /// the person's startup files add.
+    #[test]
+    fn without_shell_the_accounts_login_shell_finds_the_program() {
+        let dir = hc::fake::Folder::new();
+        let tools = dir.join("tools");
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(&tools).unwrap();
+        std::fs::create_dir_all(&bin).unwrap();
+        let exe = tools.join("codex");
+        hc::fake::write_program(&exe, "#!/bin/sh\n");
+        let shell = dir.join("zsh");
+        hc::fake::write_program(
+            &shell,
+            &format!(
+                "#!/bin/sh\nexec /bin/sh -c \"PATH={}:/usr/bin:/bin; $2\"\n",
+                tools.display()
+            ),
+        );
+        // The account database, as getent (Linux) and dscl (macOS) print it.
+        hc::fake::write_program(
+            &bin.join("getent"),
+            &format!(
+                "#!/bin/sh\n[ \"$1 $2\" = \"passwd $(id -un)\" ] && echo \"me:x:501:20:Me Too:/Users/me:{}\"\n",
+                shell.display()
+            ),
+        );
+        hc::fake::write_program(
+            &bin.join("dscl"),
+            &format!("#!/bin/sh\necho 'UserShell: {}'\n", shell.display()),
+        );
+        let look = |home: &std::path::Path| {
+            // Started as launchd starts it: no SHELL.
+            let out = hc::fake::command("/bin/sh")
+                .arg("-c")
+                .arg(PROGRAM_LOOK)
+                .arg("sh")
+                .arg("codex")
+                .env_remove("SHELL")
+                .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+                .env("HOME", home)
+                .output()
+                .unwrap();
+            program_path(&String::from_utf8_lossy(&out.stdout), "codex")
+        };
+        assert_eq!(look(dir.path()).as_deref(), Some(exe.to_str().unwrap()));
+        // An account whose login shell doesn't have it: none. That shell is
+        // the harness's, which reads the home's .profile only: never the
+        // computer's own /etc/profile, whose PATH may have a real codex.
+        let home = hc::fake::Home::new();
+        let (_, login_shell) = hc::fake::machine_env(&home)
+            .into_iter()
+            .find(|(k, _)| *k == "SHELL")
+            .unwrap();
+        let login_shell = login_shell.to_str().unwrap().to_string();
+        for (program, line) in [
+            (
+                "getent",
+                format!("me:x:501:20:Me Too:/Users/me:{login_shell}"),
+            ),
+            ("dscl", format!("UserShell: {login_shell}")),
+        ] {
+            hc::fake::write_program(&bin.join(program), &format!("#!/bin/sh\necho '{line}'\n"));
+        }
+        assert_eq!(look(home.path()), None);
     }
 
     #[test]

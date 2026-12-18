@@ -30,6 +30,18 @@ export function agentOf(t) {
   return null;
 }
 
+/** The label of a terminal Sheepy untied from a conversation (lib.rs `untie`): its id. */
+export const LEFT_LABEL = "sheepy.left";
+
+/**
+ * A live terminal Sheepy untied from its conversation, with no agent in
+ * front: only its shell runs now, and maybe the person's jobs in it. Listed
+ * as a shell, for the person to close once its work is done.
+ */
+export function isLeftShell(t) {
+  return t?.state === "live" && agentOf(t) === null && Boolean(t?.labels?.[LEFT_LABEL]);
+}
+
 /** The terminal runs one of the agents. */
 export function isClaude(t) {
   return agentOf(t) === "claude";
@@ -80,7 +92,8 @@ const folderName = (cwd) => String(cwd ?? "").split("/").filter(Boolean).pop() ?
 
 /**
  * The sidebar's groups: [{ id, name, folder, machine, own, status, last,
- * sessions: [{ address, title, status, activity, machine, agent, cwd, last, terminal }] }].
+ * sessions: [{ address, title, status, activity, machine, agent, cwd, last, terminal, shell }] }].
+ * `shell`: a shell Sheepy left (`isLeftShell`), its agent null.
  *
  * A session the person put in a group of their own is in it; the rest are
  * grouped by their folder (`byFolder`, the default), or all in one list.
@@ -94,8 +107,9 @@ export function windows(terminals, { byFolder = true } = {}) {
   const groups = new Map();
   for (const t of terminals ?? []) {
     const agent = agentOf(t);
-    // Claude Code and Codex (Kiro comes later).
-    if (agent !== "claude" && agent !== "codex") continue;
+    // Claude Code and Codex (Kiro comes later), and the shells Sheepy left.
+    const shell = isLeftShell(t);
+    if (agent !== "claude" && agent !== "codex" && !shell) continue;
     const machine = t.address.includes("/") ? t.address.split("/")[0] : null;
     const host = machine ?? "local";
     // "Ungrouped" was a group's name for none.
@@ -108,7 +122,7 @@ export function windows(terminals, { byFolder = true } = {}) {
     if (!groups.has(id)) groups.set(id, { id, name, folder, machine, own: Boolean(own), status: "idle", last: 0, sessions: [] });
     const g = groups.get(id);
     const last = Number(t.status_ms ?? t.created_ms ?? 0) || 0;
-    const s = { address: t.address, title: sessionTitle(t), status: statusOf(t), activity: activityOf(t), machine, agent, cwd, last, terminal: t };
+    const s = { address: t.address, title: sessionTitle(t), status: statusOf(t), activity: activityOf(t), machine, agent, cwd, last, terminal: t, shell };
     g.sessions.push(s);
     g.last = Math.max(g.last, last);
     if (RANK[s.status] > RANK[g.status]) g.status = s.status;

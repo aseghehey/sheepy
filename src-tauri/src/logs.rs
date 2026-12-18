@@ -929,11 +929,195 @@ con.commit()
 
     #[tokio::test]
     async fn locating_finds_nothing_for_a_process_without_a_session() {
-        // This test's own process has no Claude Code session file (nor has
-        // any other: the home is empty).
+        // A process this test started has no Claude Code session file (nor
+        // has any other: the home is empty).
         let _home = crate::hc::fake::Home::new();
-        let found = locate("local", std::process::id() as u64).await.unwrap();
+        let process = Running::start();
+        let found = locate("local", process.pid().into()).await.unwrap();
         assert_eq!(found, None);
+    }
+
+    /// The pid of a process that has ended: none runs with it now.
+    fn ended_pid() -> u32 {
+        let mut child = crate::hc::fake::command("true").spawn().unwrap();
+        child.wait().unwrap();
+        child.id()
+    }
+
+    /// A process of this test's own, running until dropped, for a session's
+    /// record to name: the harness's `ps` lists only what the test started,
+    /// not the test's own process.
+    struct Running(std::process::Child);
+
+    impl Running {
+        fn start() -> Running {
+            Running(crate::hc::fake::command("sleep").arg("60").spawn().unwrap())
+        }
+
+        fn pid(&self) -> u32 {
+            self.0.id()
+        }
+    }
+
+    impl Drop for Running {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    /// Claude Code's records as they are while sessions start and end: one
+    /// being written, one of a session that ended, one that isn't a record,
+    /// and a running session whose log went between listing and reading it
+    /// (Claude Code deletes old logs; here a link to nothing, which reads
+    /// the same). The running sessions are listed all the same, the one
+    /// whose log went without a log.
+    #[tokio::test]
+    async fn records_half_written_or_gone_leave_the_running_sessions_listed() {
+        let home = crate::hc::fake::Home::new();
+        let session = Running::start();
+        let me = session.pid();
+        let kept = "0412402d-2239-43de-b2a4-2e360538da01";
+        let lost = "0412402d-2239-43de-b2a4-2e360538da02";
+        let record = |sid: &str, pid: u32| {
+            format!(r#"{{"pid":{pid},"sessionId":"{sid}","cwd":"/w","kind":"interactive"}}"#)
+        };
+        home.write(&format!(".claude/sessions/{me}.json"), &record(kept, me));
+        home.write(".claude/sessions/2.json", &record(lost, me));
+        home.write(".claude/sessions/3.json", r#"{"pid": 12"#);
+        home.write(".claude/sessions/4.json", "[1]");
+        let ended = ended_pid();
+        home.write(
+            &format!(".claude/sessions/{ended}.json"),
+            &record("0412402d-2239-43de-b2a4-2e360538da03", ended),
+        );
+        let log = home.write(&format!(".claude/projects/-w/{kept}.jsonl"), "{}\n");
+        std::os::unix::fs::symlink(
+            home.join("deleted.jsonl"),
+            home.join(format!(".claude/projects/-w/{lost}.jsonl")),
+        )
+        .unwrap();
+
+        let found = discover(None).await.unwrap();
+        assert_eq!(found.get("note"), None, "{found}");
+        let mut got: Vec<(&str, &Value)> = found["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|s| s["agent"] == "claude")
+            .map(|s| (s["session"].as_str().unwrap(), &s["log"]))
+            .collect();
+        got.sort_by_key(|(session, _)| *session);
+        assert_eq!(
+            got,
+            [(kept, &json!(log.to_str().unwrap())), (lost, &Value::Null)]
+        );
+    }
+
+    /// On a machine, its sessions come from its own records (the stand-in
+    /// machine runs here, so a process this test started runs there too); a
+    /// machine that can't be reached says why, which the window takes as
+    /// nothing new.
+    #[tokio::test]
+    async fn sessions_on_a_machine_are_its_own_and_one_out_of_reach_says_why() {
+        let _home = crate::hc::fake::Home::new();
+        let herdr = crate::hc::fake::Herdr::machine("");
+        let session = Running::start();
+        let me = session.pid();
+        let sid = "0412402d-2239-43de-b2a4-2e360538da04";
+        let record = herdr.home().join(format!(".claude/sessions/{me}.json"));
+        std::fs::create_dir_all(record.parent().unwrap()).unwrap();
+        std::fs::write(
+            &record,
+            format!(r#"{{"pid":{me},"sessionId":"{sid}","cwd":"/w"}}"#),
+        )
+        .unwrap();
+
+        let found = discover(Some("vps")).await.unwrap();
+        let sessions = found["sessions"].as_array().unwrap();
+        let claude: Vec<_> = sessions.iter().filter(|s| s["agent"] == "claude").collect();
+        assert_eq!(claude.len(), 1, "{found}");
+        assert_eq!(
+            (&claude[0]["session"], &claude[0]["pid"], &claude[0]["log"]),
+            (&json!(sid), &json!(me), &Value::Null)
+        );
+
+        herdr.drop_at(herdr.calls().len());
+        let away = discover(Some("vps")).await.unwrap_err();
+        assert!(
+            away.starts_with(
+                "vps is unreachable: cannot reach vps: ssh: connect to host vps port 22"
+            ),
+            "{away}"
+        );
+    }
+
+    /// A Codex running here as `codex …` with `args` after it (a stand-in:
+    /// python3 named codex, sleeping), ended when dropped. Its script has no
+    /// space: ps joins the words with spaces, and `-c`'s value is one word
+    /// to agents.py, as it is to Codex.
+    struct Codex(std::process::Child);
+
+    impl Codex {
+        fn start(args: &[&str]) -> Codex {
+            use std::os::unix::process::CommandExt;
+            let child = crate::hc::fake::command("python3")
+                .arg0("codex")
+                .args(["-c", "__import__('time').sleep(60)"])
+                .args(args)
+                .spawn()
+                .unwrap();
+            Codex(child)
+        }
+
+        fn pid(&self) -> String {
+            self.0.id().to_string()
+        }
+    }
+
+    impl Drop for Codex {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    /// Codex's logs as they are while it archives some (it moves them out of
+    /// sessions/) or writes a new one: a resumed session's newest log that's
+    /// there is found though an older copy went, and a log whose first line
+    /// isn't a session's record is passed over, not a crash.
+    #[tokio::test]
+    async fn codex_logs_gone_or_odd_are_passed_over() {
+        let home = crate::hc::fake::Home::new();
+        let tid = "01a23391-ddb5-7183-a25d-c6052d8c7d86";
+        let day = ".codex/sessions/2026/12/18";
+        let log = home.write(
+            &format!("{day}/rollout-2026-12-18T10-00-00-{tid}.jsonl"),
+            &format!("{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"{tid}\"}}}}\n"),
+        );
+        std::os::unix::fs::symlink(
+            home.join("archived.jsonl"),
+            home.join(format!("{day}/rollout-2026-12-17T10-00-00-{tid}.jsonl")),
+        )
+        .unwrap();
+        let resumed = Codex::start(&["resume", tid]);
+        let found = locate("local", resumed.0.id() as u64).await.unwrap();
+        assert_eq!(found.as_deref(), log.to_str());
+
+        home.write(
+            &format!(
+                "{day}/rollout-2026-12-18T11-00-00-01a23391-ddb5-7183-a25d-c6052d8c7d87.jsonl"
+            ),
+            "{\"type\":\"session_meta\",\"payload\":\"not a record\"}\n",
+        );
+        let new = Codex::start(&[]);
+        let out = hc::sh(None, PYTHON, &[AGENTS_PY, "locate", &new.pid()], 30)
+            .await
+            .unwrap();
+        assert_eq!(
+            (out.code, out.stdout.as_str(), out.stderr.as_str()),
+            (1, "", "")
+        );
     }
 
     use crate::hc::fake;
