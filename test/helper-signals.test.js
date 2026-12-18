@@ -299,7 +299,8 @@ def play(m, script):
         elif step == "exit":
             os._exit(1)
         else:
-            out(step)
+            # Codex changes the thread before it tells the client, so a
+            # request sent on the news finds the thread as the news says.
             with now:
                 if main_turn(step, "turn/started"):
                     thread["turn"] = main_turn(step, "turn/started")
@@ -307,6 +308,8 @@ def play(m, script):
                     thread["turn"] = None
                     if compaction:
                         thread["compaction"]["over"] = True
+            out(step)
+            with now:
                 if compaction and (main_turn(step, "turn/started") or main_turn(step, "turn/completed")):
                     probed()
     with now:
