@@ -935,10 +935,11 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
     def put_back(rid, error):
         """Codex refused the turn/start `rid` because the turn it runs can't
         be steered (a compaction's). The message goes back at the head of the
-        queue until that turn ends: the oldest start not named yet (a /compact
-        the queue stopped waiting for), or one Codex hasn't named at all. If a
-        turn of its own has ended since the message went, it goes again now.
-        True when it went back. Takes queue_lock."""
+        queue until that turn ends: the latest start before it not named yet
+        (a /compact the queue stopped waiting for; whichever of those Codex
+        runs, the turn it names takes it and those before it), or one Codex
+        hasn't named at all. If a turn of its own has ended since the message
+        went, it goes again now. True when it went back. Takes queue_lock."""
         if NOT_STEERABLE not in json.dumps(error).lower():
             return False
         with queue_lock:
@@ -952,9 +953,9 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
                 del starts[at]
             queue.insert(0, (text, images))
             if turn[0] is None and ends[0] == ended:
-                for s in earlier:
-                    s[2] = False
-                if not earlier:
+                if earlier:
+                    earlier[-1][2] = False
+                else:
                     starts.insert(0, [None, False, False])
         queued()
         return True

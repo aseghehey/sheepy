@@ -345,11 +345,12 @@ const init = sys("init", { session_id: SESSION, model: "claude-test", permission
  * opens and a script's `until(name)` step goes on (a gate taking two
  * arguments is given the events so far too, which a short-lived state can't
  * slip past). `hold`: runs the helper
- * under HOLD, with that spec (and with a hold, waits for its outcome). Returns { states, events, requests (what the
+ * under HOLD, with that spec (and with a hold, waits for its outcome). `done`:
+ * a state to wait for once the commands are sent. Returns { states, events, requests (what the
  * stand-in was sent), stderr (the helper's), statuses and held (HOLD's), dir,
  * program }.
  */
-async function run(agent, scripts, commands, { gap = 300, settle = 600, gates = {}, hold = null } = {}) {
+async function run(agent, scripts, commands, { gap = 300, settle = 600, gates = {}, hold = null, done = null } = {}) {
   const dir = mkdtempSync(join(tmpdir(), `sheepy-signals-${agent}-`));
   const program = join(dir, agent);
   writeFileSync(program, agent === "claude" ? CLAUDE : CODEX);
@@ -391,6 +392,7 @@ async function run(agent, scripts, commands, { gap = 300, settle = 600, gates = 
     await new Promise((r) => setTimeout(r, gap));
   }
   if (hold?.hold) await until(() => existsSync(program + ".held"));
+  if (done) await until(() => states.some(done));
   await new Promise((r) => setTimeout(r, settle));
   clearInterval(poll);
   look();
@@ -1225,6 +1227,25 @@ test("Codex: a message Codex refused while a compaction ran goes again at once w
   for (const [how, { states, events, requests }] of [["named", named], ["unnamed", unnamed]]) {
     assert.deepEqual(starts(requests), [COMPACT_SENT, "hello", "hello"], how);
     assert.deepEqual(trail(events).filter((t) => t.startsWith("error")), [], how);
+    assert.deepEqual(settled(states.at(-1)), idle(2), how);
+  }
+});
+
+// Two /compacts, each waited out (COMPACT_ANSWER_SECS, short here; the three
+// sends are queued at once), then the message, which Codex refuses: the
+// compaction it runs may be either one. Codex then runs one turn, and its end
+// sends the message again. Codex may also answer the first /compact late,
+// after the second has gone; that answer leaves the second's wait as it is.
+test("Codex: a message Codex refuses after two /compacts were waited out goes again once the turn Codex runs ends", async () => {
+  const back = (_, events) => events.filter((e) => e.t === "queue").length >= 5;
+  const twice = (first) => run("codex", [first, ["unanswered", gate("back"), turn("main", "C2"), turn("main", "C2", "completed")], hellosTurn],
+    [send("/compact"), send("/compact"), send("hello")],
+    { gap: 0, done: (s) => s.turns === 2, gates: { back, second: (_, events) => events.filter((e) => e.t === "queue").length >= 3 }, hold: { set: { COMPACT_ANSWER_SECS: 0.5, COMPACT_TURN_SECS: 600 } } });
+  const [unanswered, late] = await Promise.all([twice(["unanswered"]), twice(["unanswered", gate("second"), "reply"])]);
+  for (const [how, { states, events, requests }] of [["never answered", unanswered], ["answered late", late]]) {
+    assert.deepEqual(starts(requests), [COMPACT_SENT, COMPACT_SENT, "hello", "hello"], how);
+    assert.deepEqual(events.filter((e) => e.t === "queue").map((e) => e.texts), [["/compact"], ["/compact", "hello"], ["hello"], [], ["hello"], []], how);
+    assert.deepEqual(trail(events), compactedThenRan, `${how}: no error, and never idle while a compaction may run`);
     assert.deepEqual(settled(states.at(-1)), idle(2), how);
   }
 });
