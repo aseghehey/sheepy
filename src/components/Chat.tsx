@@ -29,10 +29,10 @@ import { plainError } from "../lib/errors.js";
 import { randomName } from "../lib/names.js";
 import { asEarlier, forkBoundary, parentLog } from "../lib/forkjoin.js";
 import { savedImages } from "../lib/images.js";
-import { terminalDraft, clearKeys, draftKey } from "../lib/draft.js";
 import { AskCard } from "./AskCard";
 import { StatusCard, contextText } from "./StatusCard";
 import { TerminalView } from "./TerminalView";
+import { useDraftMirror } from "./draftMirror";
 
 type Entry = any;
 
@@ -693,64 +693,9 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
   // A shell Sheepy left has no conversation of its own: only its screen.
   const leftShell = canTerminal && isLeftShell(terminal);
   const showTerminal = canTerminal && (termView || leftShell);
-  // A Claude Code session's draft is the same in its terminal and in the
-  // chat's message box until it's sent from either: what's typed in the
-  // terminal is the message box's on going back to the chat, and the
-  // message box's is put in the terminal's input on opening it. A send from
-  // the chat empties the terminal's first (herdr-core holds a send while a
-  // person's draft is there, then adds to it). The terminal's input is read
-  // from its screen only after typing there, and not after Enter: a
-  // suggestion Claude Code shows greyed there isn't a draft.
-  const mirrors = agent === "claude" && canTerminal;
-  const touched = useRef(false);    // typed in the terminal view since it opened
-  const drafting = useRef(false);   // ... and its last key wasn't Enter or Ctrl+C
-  const spaced = useRef(false);     // ... and its last typing ended in a space (the screen doesn't show one)
-  const [brought, setBrought] = useState<{ id: number; text: string } | null>(null);
-  useEffect(() => { touched.current = drafting.current = false; setBrought(null); }, [target.address]);
-  const chatDraft = () => localStorage.getItem(`draft:${target.address}`) ?? "";
-  const toTerminalView = () => { touched.current = drafting.current = false; setBrought(null); setTermView(true); };
-  const toChatView = async () => {
-    setTermView(false);
-    if (!mirrors || !touched.current) return;
-    touched.current = false;
-    if (!drafting.current) { setBrought({ id: Date.now(), text: "" }); return; }
-    try {
-      const draft = terminalDraft(await core.screen(target.address, 0));
-      // No box, or a long paste Claude Code shows folded: the message box keeps its own.
-      if (draft === null || /\[Pasted text #\d+/.test(draft)) return;
-      setBrought({ id: Date.now(), text: draft && spaced.current ? `${draft} ` : draft });
-    } catch { /* the message box keeps its own */ }
-  };
-  // The terminal just opened: the message box's draft into its input, in
-  // place of what's there (left as it is when the message box has none).
-  const terminalOpened = async (id: string) => {
-    const text = chatDraft();
-    if (!mirrors || !text.trim()) return;
-    try {
-      const read = async () => terminalDraft(await core.screen(target.address, 0));
-      let there = await read();
-      if (there === null || there === text) return;
-      // Only a space more (the screen doesn't show one at the end): just that.
-      if (there && there === text.trimEnd()) { await core.terminalInput(id, text.slice(there.length)); return; }
-      // Emptied first, and seen to be: else the paste would go on after it.
-      for (let i = 0; there && i < 3; i++) {
-        await core.keys(target.address, clearKeys(there));
-        there = await read();
-      }
-      if (there !== "") return;
-      await core.terminalInput(id, `\x1b[200~${text}\x1b[201~`);
-    } catch { /* the terminal keeps its own */ }
-  };
-  // Before a send from the chat: whatever is in the terminal's input goes
-  // (its copy of the draft, or one typed before Sheepy saw the terminal),
-  // else the agent would hold the send behind it and then add it on.
-  const beforeSend = async () => {
-    if (!mirrors) return;
-    try {
-      const there = terminalDraft(await core.screen(target.address, 0));
-      if (there) await core.keys(target.address, clearKeys(there));
-    } catch { /* sent all the same */ }
-  };
+  // A Claude Code session's draft, the same in its terminal and in the
+  // message box until it's sent from either (draftMirror.ts).
+  const mirror = useDraftMirror({ address: target.address, terminal, running: canTerminal && !ended && !leftShell, asking: status === "blocked", entries });
   // The message box floats over the conversation's bottom: its height (as
   // --dock-h on the chat) is the room left under the last message.
   const chatEl = useRef<HTMLDivElement>(null);
@@ -892,8 +837,8 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
         )}
         {canTerminal && !leftShell && (
           <div className="view-switch" role="group" aria-label="Show">
-            <button className={termView ? "" : "on"} aria-pressed={!termView} onClick={toChatView} title="The conversation, read from its log">Chat</button>
-            <button className={termView ? "on" : ""} aria-pressed={termView} onClick={toTerminalView} title="The agent's own screen, live: type into it here">Terminal</button>
+            <button className={termView ? "" : "on"} aria-pressed={!termView} onClick={() => { setTermView(false); mirror.onChatView(); }} title="The conversation, read from its log">Chat</button>
+            <button className={termView ? "on" : ""} aria-pressed={termView} onClick={() => { mirror.onTerminalView(); setTermView(true); }} title="The agent's own screen, live: type into it here">Terminal</button>
           </div>
         )}
         {moving && !helper && !ended && <span className="chat-sub" role="status">{moving}</span>}
@@ -955,8 +900,7 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
           {truncated && <span className="find-note">Searches what's loaded</span>}
         </div>
       )}
-      {showTerminal ? <TerminalView address={target.address} onStarted={terminalOpened}
-        onTyped={(d) => { const k = draftKey(d); if (k) { touched.current = true; drafting.current = k === "edited"; spaced.current = k === "edited" && / $/.test(d); } }} /> : (<div className={`conversation ${fading ? "fading" : ""}`} ref={conv}>
+      {showTerminal ? <TerminalView address={target.address} onStarted={mirror.onTerminalStarted} onTyped={mirror.onTyped} /> : (<div className={`conversation ${fading ? "fading" : ""}`} ref={conv}>
         {!isSub && !ext && <QuoteLayer root={conv} onAdd={notes.add} />}
         {(locateError || error || renameError) && <div className="banner">{error ?? locateError ?? renameError}</div>}
         {loading && file && <div className="hint center">Loading…</div>}
@@ -1051,7 +995,7 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
             onReconnect={(name) => tell({ c: "mcp_reconnect", name }).catch((e) => setRenameError(plainError(e)))}
             onClose={() => setMcpOpen(false)} />}
           <AnnotationTray {...notes} />
-          <Composer agent={agent} agentName={agentName} address={target.address} narrow={narrow} brought={brought} beforeSend={mirrors ? beforeSend : undefined}
+          <Composer agent={agent} agentName={agentName} address={target.address} narrow={narrow} brought={mirror.brought} beforeSend={mirror.beforeSend}
             sendVia={helper ? (text, images) => tell(images.length ? { c: "send", text, images } : { c: "send", text }) : undefined}
             stopVia={helper ? () => tell({ c: "interrupt" }) : undefined}
             commands={helper ? (helped.commands ? withMcp(helped.commands) : agent === "codex" ? CODEX_IN_CHAT : null) : null}

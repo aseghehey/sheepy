@@ -79,8 +79,7 @@ export function Screen({ name, start, shown = true, again = 0, onEnded, onTyped,
       }
       if (e.exit) endedRef.current?.(true);
     });
-    startRef.current(id, term.cols, term.rows).then(() => {},
-      (err) => { term.write(`\r\n${String(err)}\r\n`); endedRef.current?.(true); });
+    startRef.current(id, term.cols, term.rows).catch((err) => { term.write(`\r\n${String(err)}\r\n`); endedRef.current?.(true); });
     const typed = term.onData((d) => { typedRef.current?.(d); core.terminalInput(id, d).catch(() => {}); });
     const resized = new ResizeObserver(() => {
       // Hidden (the panel closed): left at its size, not squeezed to nothing.

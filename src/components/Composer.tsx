@@ -4,6 +4,7 @@ import { core, machineOf } from "../lib/core";
 import { annotationMessage } from "../lib/anno.js";
 import { parsePrompt, freeTextOption, toFreeText } from "../lib/prompt.js";
 import type { Anno } from "./Annotations";
+import type { Brought } from "./draftMirror";
 import { slashMatches, unfinishedSlash } from "../lib/slash.js";
 import { plainError } from "../lib/errors.js";
 import { continueList, indentList, toggleMark, pasteLink, applyEdit } from "../lib/editing.js";
@@ -38,7 +39,7 @@ export function Composer({ agent = "claude", agentName = "Claude", address, work
   onSentAnnos?: () => void; onSent?: (text: string, working: boolean) => void;
   sendVia?: (text: string, images: PastedImage[]) => Promise<void>; stopVia?: () => Promise<void>; commands?: { name: string; help: string; args?: string }[] | null;
   local?: (text: string) => boolean; narrow?: boolean;
-  brought?: { id: number; text: string } | null; beforeSend?: () => Promise<void>;
+  brought?: Brought | null; beforeSend?: (message: string) => Promise<string | null>;
 }) {
   const key = `draft:${address}`;
   const [text, setText] = useState(() => localStorage.getItem(key) ?? "");
@@ -56,12 +57,11 @@ export function Composer({ agent = "claude", agentName = "Claude", address, work
     }
   };
   useEffect(() => { setImages([]); }, [address]);
-  // The draft in this session's terminal, which this one mirrors (once
-  // each: by its id); "" when it was sent or emptied there.
-  const took = useRef<number | null>(null);
+  // The draft in this session's terminal, which this one mirrors ("" once
+  // it was sent there): only over the text it was read against, so what's
+  // typed here meanwhile stays.
   useEffect(() => {
-    if (!brought || took.current === brought.id) return;
-    took.current = brought.id;
+    if (!brought || text.trim() !== brought.over.trim()) return;
     setText(brought.text);
     box.current?.focus();
   }, [brought?.id]);
@@ -127,7 +127,8 @@ export function Composer({ agent = "claude", agentName = "Claude", address, work
     try {
       if (sendVia) await sendVia(message, pics);
       else {
-        await beforeSend?.();
+        const refused = await beforeSend?.(message);
+        if (refused) { setError(refused); return; }
         const paths = await Promise.all(pics.map((p) => core.saveImage(machineOf(address), p.ext, p.data)));
         const said = withImagePaths(message, paths);
         try {

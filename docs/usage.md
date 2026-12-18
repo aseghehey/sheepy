@@ -23,10 +23,19 @@ Everything Sheepy does, part by part. For a first look, see the [README](../READ
   and reconnects them, on any machine, without switching to its terminal.
 - **Chat and Terminal**: a session Sheepy runs in a terminal shows as a
   chat or as the agent's own screen (the header's *Chat* and *Terminal*).
-  For Claude Code, an unsent message is the same in both until it's sent
-  from either: what you typed in the terminal is in the chat's message box
-  when you go back to *Chat*, and what's in the message box is in the
-  terminal's input when you open *Terminal*.
+  For Claude Code, an unsent message follows you between the two: what you
+  typed in the terminal is in the chat's message box when you go back to
+  *Chat*, and what's in the message box goes in the terminal's input when
+  you open *Terminal*, if that input is empty. A send from the chat first
+  empties the copy Sheepy put in the terminal, and doesn't send if it can't
+  see that it's gone (it says why). Sent from the terminal, the message box
+  empties once the conversation shows the message. Sheepy reads the
+  terminal's screen to do this, so it leaves a draft as it is wherever it
+  can't be sure: a draft in the terminal that isn't the chat's (it isn't
+  emptied, and the chat's isn't put in), a long paste Claude Code shows
+  folded, a draft emptied in the terminal without being sent (the chat
+  keeps its copy), a greyed suggestion, and any terminal that isn't Claude
+  Code's (Codex, Kiro, a shell).
 - **Outline**: hover the conversation, then the ticks at its right edge,
   for a list of your prompts; the one in view is marked, and clicking one
   goes to it.
