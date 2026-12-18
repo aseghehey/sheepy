@@ -163,6 +163,19 @@ describe("a Codex session in the chat", () => {
     const names = [...document.querySelectorAll(".slash-name")].map((e) => e.textContent);
     expect(names).toEqual(["/compact", "/model", "/status", "/config", "/mcp"]);
   });
+
+  it("lists what its helper has queued, a /compact too, until it starts", async () => {
+    serveCodex("working");
+    await openIt();
+    emit("log", { id: "session:devdesk/t7", first: true, from: 0, to: 1, lines: [{ at: 0, line: JSON.stringify(
+      { type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: "Fix checkout" }] } }) }] });
+    expect(await screen.findByText("Fix checkout", { selector: ".bubble *" })).toBeTruthy();
+    events({ t: "queue", texts: ["Add the tests"] }, { t: "queue", texts: ["Add the tests", "/compact"] });
+    const bubbles = () => [...document.querySelectorAll(".bubble.queued")].map((b) => b.textContent);
+    await waitFor(() => expect(bubbles()).toEqual(["Add the tests◷ Queued · sends when Codex is ready", "/compact◷ Queued · runs when Codex is ready"]));
+    events({ t: "queue", texts: [] });
+    await waitFor(() => expect(screen.queryByText(/^◷ Queued/)).toBeNull());
+  });
 });
 
 describe("a conversation's reading errors", () => {
