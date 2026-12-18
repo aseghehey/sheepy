@@ -59,6 +59,18 @@ export const MOST_KEPT = 4000;
  */
 export const MOST_FOLDER_SETS = 100;
 /**
+ * The most paths waiting for a search of one machine's folders. Past it, a
+ * path isn't searched for (it stays a link, unchecked): however many paths
+ * messages name, a machine has at most this many searches' worth queued.
+ */
+export const MOST_SEARCHES_WAITING = 400;
+/**
+ * The most links in one message whose files are checked; the rest stay
+ * links, unchecked. A message naming thousands of paths costs a few calls
+ * to its machine, not one per 200 paths.
+ */
+export const MOST_CHECKED_PER_MESSAGE = 400;
+/**
  * How long a question may go unanswered before it's taken as failed, so
  * those after it go on. The machine ends its look after 10 s (files.rs
  * LOCATE_SECS); twice that leaves time to reach it over ssh.
@@ -91,13 +103,30 @@ export function placeOf(files) {
  * (a Markdown link's full path) names, on `machine`. `full`: where it
  * says, a relative path resolved from `folder`. `written`: a relative
  * path as written, `places` where to look for it (searchOrder: the agent's
- * folders, then the session's). Null when there's nothing to ask.
+ * folders, then the session's). Null when there's nothing to ask, or when
+ * it's not to be `checked` (past MOST_CHECKED_PER_MESSAGE).
  */
-export function questionOf({ machine, folder, places, path, target }) {
+export function questionOf({ machine, folder, places, path, target, checked = true }) {
+  if (!checked) return null;
   const written = path && !/^[/~]/.test(path) ? path : null;
   const full = path ? resolvePath(path, folder) : target;
   if (!full) return null;
   return { machine: machine ?? null, full, written, places: written ? searchOrder(places ?? [], folder) : [] };
+}
+
+/**
+ * Marks the links in a message's Markdown tree (mdast) past the first
+ * MOST_CHECKED_PER_MESSAGE as not to be checked (`data-unchecked`).
+ */
+export function markUnchecked(tree) {
+  let links = 0;
+  const walk = (node) => {
+    if (node.type === "link" && ++links > MOST_CHECKED_PER_MESSAGE) {
+      node.data = { ...node.data, hProperties: { ...node.data?.hProperties, dataUnchecked: true } };
+    }
+    for (const child of node.children ?? []) walk(child);
+  };
+  walk(tree);
 }
 
 /** The file's name (its path's last part), as new lines would name it. */
@@ -121,9 +150,11 @@ export function fileOf(question) {
  *   a link drawn again starts as it was.
  * - `soon(answer)` is `answer` if it comes within CLICK_WAIT_MS, else
  *   { unknown: true }.
- * - `watch(f)` calls `f` on each `changed()` (the conversation changed, so
- *   a missing file may be there now) until the function it returns is
- *   called.
+ * - `watch(question, f)` calls `f` when `changed(text)` names the file of
+ *   `question()` (new lines: the agent may have written it) and it isn't
+ *   found, until the function it returns is called. An answer asked before
+ *   those lines and still current is asked again when it ends, one such
+ *   wait per file, so its backoff spaces the checks without losing one.
  * Questions to one machine within GATHER_MS go in one call, at most
  * MOST_PATHS paths. Each kind of question (here, search) is asked of a
  * machine one call at a time; those that come meanwhile wait and go
@@ -137,6 +168,12 @@ export function locator(lookUp, { now = () => Date.now(), later = (f, ms) => set
   // Which forget() it is: answers to questions asked before it aren't kept.
   let generation = 0;
   const watchers = new Set();
+  // Per machine, how many paths wait for a search (gathered or queued).
+  let searchesWaiting = new Map();
+  // Files new lines named while an answer about them asked before was still
+  // current: when they were last named (`since`), and the one check
+  // waiting (`at`: the time it's due, or the answer being asked).
+  let named = new Map();
 
   // Each set of folders searched (in any order), by a number: a key holds
   // that, not the folders, however long their names. A number is never
@@ -162,10 +199,11 @@ export function locator(lookUp, { now = () => Date.now(), later = (f, ms) => set
     const first = kind === SEARCH ? MISSING_MS : HERE_MISSING_MS;
     return Math.min(first * 2 ** (misses - 1), MOST_MISSING_MS);
   };
-  const keep = (key, kind, place) => {
+  // `asked`: when the machine was asked.
+  const keep = (key, kind, place, asked) => {
     const misses = place.missing ? (kept.get(key)?.misses ?? 0) + 1 : 0;
     kept.delete(key);
-    kept.set(key, { place, misses, until: now() + lifetime(kind, place, misses) });
+    kept.set(key, { place, misses, asked, until: now() + lifetime(kind, place, misses) });
     if (kept.size > MOST_KEPT) kept.delete(kept.keys().next().value);
   };
 
@@ -180,13 +218,15 @@ export function locator(lookUp, { now = () => Date.now(), later = (f, ms) => set
         for (const { done } of batch.paths.values()) done({ unknown: true });
         return;
       }
+      if (batch.kind === SEARCH) searchesWaiting.set(batch.machine, searchesWaiting.get(batch.machine) - batch.paths.size);
+      const asked = now();
       const found = await within(ASK_LIMIT_MS, Promise.resolve().then(() => lookUp(batch.machine, batch.places, [...batch.paths.keys()])));
       const answer = found && typeof found === "object" ? found : {};
       const current = batch.generation === generation;
       for (const [path, { key, done }] of batch.paths) {
         const place = placeOf(answer[path]);
         if (current) {
-          keep(key, batch.kind, place);
+          keep(key, batch.kind, place, asked);
           asking.delete(key);
         }
         done(place);
@@ -207,6 +247,11 @@ export function locator(lookUp, { now = () => Date.now(), later = (f, ms) => set
     if (pending) return pending;
     const had = kept.get(key);
     if (had && !fresh && had.until > now()) return Promise.resolve(had.place);
+    if (kind === SEARCH) {
+      const waiting = searchesWaiting.get(machine) ?? 0;
+      if (waiting >= MOST_SEARCHES_WAITING) return Promise.resolve({ unknown: true });
+      searchesWaiting.set(machine, waiting + 1);
+    }
     const group = groupOf(kind, machine, places);
     const answer = new Promise((done) => {
       let batch = gathering.get(group);
@@ -225,6 +270,11 @@ export function locator(lookUp, { now = () => Date.now(), later = (f, ms) => set
   const last = (kind, machine, places, path) => kept.get(keyOf(kind, machine, places, path))?.place ?? null;
   // A relative path not where it says is looked for in the agent's folders.
   const needsSearch = (q, here) => Boolean(here?.missing && q.written && q.places.length);
+  // The keys of the answers `q`'s answer is made of, as known now.
+  const keysOf = (q) => {
+    const here = keyOf(HERE, q.machine, [], q.full);
+    return needsSearch(q, kept.get(here)?.place) ? [here, keyOf(SEARCH, q.machine, q.places, q.written)] : [here];
+  };
 
   const locate = async (q, { fresh = false, freshHere = fresh } = {}) => {
     const here = await ask(HERE, q.machine, [], q.full, freshHere);
@@ -240,17 +290,59 @@ export function locator(lookUp, { now = () => Date.now(), later = (f, ms) => set
     watchers.add(watcher);
     return () => { watchers.delete(watcher); };
   };
+  // The links watching for `file` that haven't found it, with their questions.
+  const lookingFor = (file) => [...watchers].flatMap(({ question, f }) => {
+    const q = question();
+    const was = q && known(q);
+    return q && fileOf(q) === file && !was?.at && !was?.choices ? [{ q, f }] : [];
+  });
+  // The links looking for a file named at `since` look again: what has
+  // ended is asked anew. An answer asked by then and still current, or one
+  // being asked, is waited for (one at a time), and then they look again.
+  const settle = (file) => {
+    const wait = named.get(file);
+    const looking = lookingFor(file);
+    for (const { f } of looking) f();
+    let ends = Infinity;
+    let landing = null;
+    for (const { q } of looking) {
+      for (const key of keysOf(q)) {
+        const had = kept.get(key);
+        if (asking.has(key)) landing = asking.get(key);
+        else if (had && had.asked <= wait.since && had.until > now()) ends = Math.min(ends, had.until);
+      }
+    }
+    const due = landing ?? (ends < Infinity ? ends : null);
+    if (due === null) {
+      named.delete(file);
+      return;
+    }
+    // The check already waiting covers it: the same answer, or a time no later.
+    const covered = landing ? wait.at === landing : typeof wait.at === "number" && wait.at <= ends;
+    if (covered) return;
+    wait.at = due;
+    const again = () => { if (named.get(file) === wait && wait.at === due) { wait.at = null; settle(file); } };
+    if (landing) landing.then(again);
+    else later(again, ends - now());
+  };
   // New lines could have made a file not found if they name it.
   const changed = (text) => {
-    for (const { question, f } of [...watchers]) {
+    const files = new Set();
+    for (const { question } of watchers) {
       const q = question();
-      const was = q && known(q);
-      if (q && !was?.at && !was?.choices && text.includes(nameOf(q))) f();
+      if (q && text.includes(nameOf(q))) files.add(fileOf(q));
+    }
+    for (const file of files) {
+      const wait = named.get(file);
+      if (wait) wait.since = now();
+      else named.set(file, { since: now(), at: null });
+      settle(file);
     }
   };
   /** Forgets everything, questions being asked included (tests start afresh). */
   const forget = () => {
     kept = new Map(); asking = new Map(); gathering = new Map(); lanes = new Map(); folderSets = new Map();
+    searchesWaiting = new Map(); named = new Map();
     generation += 1;
   };
   return { locate, known, soon, watch, changed, forget };

@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { render, screen, fireEvent, waitFor, within, act } from "@testing-library/react";
 import App from "../src/App";
 import { handlers, emit, callsOf } from "./tauri";
-import { CLICK_WAIT_MS, MISSING_MS } from "../src/lib/located.js";
+import { CLICK_WAIT_MS, HERE_MISSING_MS, MOST_CHECKED_PER_MESSAGE, MOST_MISSING_MS, MOST_PATHS } from "../src/lib/located.js";
 
 const web = vi.hoisted(() => ({ opened: [] as string[] }));
 vi.mock("@tauri-apps/plugin-opener", () => ({ openUrl: async (u: string) => { web.opened.push(u); }, revealItemInDir: async () => {} }));
@@ -44,6 +44,8 @@ async function conversation(messages: [string, string][], address = "t1") {
   await waitFor(() => expect(document.querySelectorAll(".conversation .msg-row").length).toBe(messages.length));
 }
 const viewer = () => within(document.querySelector("aside.viewer") as HTMLElement);
+// The conversation, not the viewer beside it (which may name the same file).
+const talk = () => within(document.querySelector(".conversation") as HTMLElement);
 // A file link opens once Sheepy has looked it up (lib/located.js).
 async function openLink(link: HTMLElement) {
   fireEvent.click(link);
@@ -291,14 +293,16 @@ describe("the viewer", () => {
     const asked = callsOf("locate_files").length;
     there.push("/srv/shop/docs/plan.md");
     // A new line that doesn't name it: not asked again.
-    vi.setSystemTime(Date.now() + MISSING_MS);
     emit("log", { id: "session:t1", from: 100, to: 200, lines: [{ at: 100, line: line("user", "Go on") }] });
     await waitFor(() => expect(document.querySelectorAll(".conversation .msg-row").length).toBe(2));
     expect(callsOf("locate_files").length).toBe(asked);
-    // The agent writes it: the line names it, so it's checked again where
-    // it says.
-    emit("log", { id: "session:t1", from: 200, to: 300, lines: [{ at: 200, line: write("w1", "/srv/shop/docs/plan.md") }] });
-    await waitFor(() => expect(missing()).toEqual([]));
+    // The agent writes it while it's still taken as missing, and nothing
+    // names it after: it's checked again where it says once that ends.
+    emit("log", { id: "session:t1", from: 200, to: 400, lines: [{ at: 200, line: write("w1", "/srv/shop/docs/plan.md") }, { at: 300, line: line("user", "Thanks") }] });
+    await waitFor(() => expect(talk().getAllByText("Thanks").length).toBeGreaterThan(0));
+    expect(callsOf("locate_files").length).toBe(asked);
+    vi.setSystemTime(Date.now() + HERE_MISSING_MS);
+    await waitFor(() => expect(missing()).toEqual([]), { timeout: 3 * HERE_MISSING_MS });
     expect(callsOf("locate_files").slice(asked)).toEqual([{ machine: null, places: [], paths: ["/srv/shop/docs/plan.md"] }]);
     await openLink(screen.getByText("docs/plan.md"));
     expect(await viewer().findByRole("heading", { name: "Docs plan" })).toBeTruthy();
@@ -322,6 +326,56 @@ describe("the viewer", () => {
     emit("log", { id: "session:t1", from: 9000, to: 9100, lines: [{ at: 9000, line: line("assistant", "Wrote /srv/shop/LAST.md") }] });
     await waitFor(() => expect(callsOf("locate_files").length).toBeGreaterThan(asked));
     expect(callsOf("locate_files").slice(asked)).toEqual([{ machine: null, places: [], paths: ["/srv/shop/LAST.md"] }]);
+  });
+
+  it("a log read anew doesn't have its missing files looked for again", async () => {
+    serve();
+    handlers.locate_files = disk([]);
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const said = "Wrote /srv/shop/GONE.md.";
+    await conversation([["assistant", said]]);
+    await waitFor(() => expect(missing()).toEqual(["/srv/shop/GONE.md"]));
+    const asked = callsOf("locate_files").length;
+    vi.setSystemTime(Date.now() + MOST_MISSING_MS);
+    // Read again from the start, naming it: not new lines.
+    emit("log", { id: "session:t1", first: true, from: 0, to: 200, lines: [{ at: 0, line: line("assistant", said) }, { at: 100, line: line("user", "Is GONE.md there?") }] });
+    await waitFor(() => expect(talk().getAllByText("Is GONE.md there?").length).toBeGreaterThan(0));
+    // Then one naming a new file: the only call since is about it.
+    emit("log", { id: "session:t1", from: 200, to: 300, lines: [{ at: 200, line: line("assistant", "Wrote /srv/shop/LAST.md") }] });
+    await waitFor(() => expect(callsOf("locate_files").length).toBeGreaterThan(asked));
+    expect(callsOf("locate_files").slice(asked)).toEqual([{ machine: null, places: [], paths: ["/srv/shop/LAST.md"] }]);
+  });
+
+  it("a message naming thousands of paths has only its first few hundred checked", async () => {
+    serve();
+    handlers.locate_files = disk([]);
+    const paths = Array.from({ length: 20_000 }, (_, i) => `src/m${i}/F${i}.java`);
+    await conversation([["assistant", paths.map((p) => `\`${p}\``).join(" ")]]);
+    await waitFor(() => expect(missing().length).toBe(MOST_CHECKED_PER_MESSAGE), { timeout: 30_000 });
+    expect(document.querySelectorAll(".conversation a.file-link").length).toBe(20_000);
+    // Where each says, then searched for in the session's folder: 400 of
+    // each, 200 a call. The rest stay links, unchecked.
+    const calls = callsOf("locate_files").map((c: any) => [c.places.length ? "search" : "here", c.paths.length]);
+    expect(calls.filter(([k]: any) => k === "search")).toEqual([["search", MOST_PATHS], ["search", MOST_PATHS]]);
+    expect(calls.filter(([k]: any) => k === "here")).toEqual([["here", MOST_PATHS], ["here", MOST_PATHS]]);
+    expect(missing().slice(-1)).toEqual([paths[MOST_CHECKED_PER_MESSAGE - 1]]);
+  }, 60_000);
+
+  it("a file found, then moved, is looked for by the viewer when clicked, as main does", async () => {
+    const files: Record<string, string> = { "/srv/shop/docs/plan.md": "# Docs plan" };
+    serve("t1", files);
+    const there = ["/srv/shop/docs/plan.md"];
+    handlers.locate_files = disk(there);
+    await conversation([["assistant", "See `docs/plan.md`."]]);
+    await waitFor(() => expect(callsOf("locate_files").length).toBe(1));
+    // The agent moves it; the link's answer is still current.
+    delete files["/srv/shop/docs/plan.md"];
+    files["/srv/shop/docs/old/plan.md"] = "# Docs plan";
+    there.length = 0;
+    handlers.find_written = () => ["/srv/shop/docs/old/plan.md"];
+    await openLink(talk().getByText("docs/plan.md"));
+    expect(await viewer().findByRole("heading", { name: "Docs plan" })).toBeTruthy();
+    expect(callsOf("find_written")).toEqual([{ machine: null, places: ["/srv/shop"], written: "docs/plan.md" }]);
   });
 
   it("a click on a file found in another folder checks first whether the agent has written it where it says", async () => {
@@ -373,13 +427,13 @@ describe("the viewer", () => {
     let answer: (v: any) => void = () => {};
     handlers.locate_files = ({ places, paths }: any) => (places.length ? { [paths[0]]: [] } : new Promise((r) => { answer = r; }));
     await conversation([["assistant", "See `docs/gone.md`."]], "devdesk/t1");
-    fireEvent.click(screen.getByText("docs/gone.md"));
+    fireEvent.click(talk().getByText("docs/gone.md"));
     await waitFor(() => expect(callsOf("locate_files").length).toBe(1));
-    await waitFor(() => expect(screen.getByText("docs/gone.md").closest("a")!.className).toContain("looking"));
+    await waitFor(() => expect(talk().getByText("docs/gone.md").closest("a")!.className).toContain("looking"));
     expect(callsOf("locate_files")[0].machine).toBe("devdesk");
     answer({ "/srv/shop/docs/gone.md": [] });
     await waitFor(() => expect(missing()).toEqual(["docs/gone.md"]));
-    expect(screen.getByText("docs/gone.md").closest("a")!.getAttribute("title")).toBe("Sheepy didn't find docs/gone.md on devdesk. Click to look again.");
+    expect(talk().getByText("docs/gone.md").closest("a")!.getAttribute("title")).toBe("Sheepy didn't find docs/gone.md on devdesk. Click to look again.");
     // Opened as written, as a click on main does: the viewer says it isn't
     // there.
     const alert = await waitFor(() => viewer().getByRole("alert"));

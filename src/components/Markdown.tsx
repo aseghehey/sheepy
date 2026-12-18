@@ -5,7 +5,7 @@ import rehypeHighlight from "rehype-highlight";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { linkPaths, linkTarget, resolvePath } from "../lib/artifacts.js";
 import { searchOrder } from "../lib/workplaces.js";
-import { fileOf, locator, questionOf } from "../lib/located.js";
+import { fileOf, locator, markUnchecked, questionOf } from "../lib/located.js";
 import { core } from "../lib/core";
 
 /**
@@ -75,9 +75,10 @@ function asTyped(this: any) {
   (data.micromarkExtensions ??= []).push({ disable: { null: AS_TYPED } });
 }
 
-// Paths of text files in an agent's message as links (lib/artifacts.js).
+// Paths of text files in an agent's message as links (lib/artifacts.js),
+// the files of the first MOST_CHECKED_PER_MESSAGE checked (lib/located.js).
 function remarkFileLinks() {
-  return (tree: any) => { linkPaths(tree); };
+  return (tree: any) => { linkPaths(tree); markUnchecked(tree); };
 }
 
 // Whether the files messages link to are there (lib/located.js).
@@ -109,12 +110,13 @@ function linkFor(typed: boolean) {
     const open = useContext(OpenFile);
     const here = !typed && place && open ? { ...place, open } : null;
     const path = (rest as Record<string, unknown>)["data-path"] as string | undefined;
+    const checked = !(rest as Record<string, unknown>)["data-unchecked"];
     const machine = here?.machine ?? null;
     const folder = here?.folder ?? "";
     const to = path ? null : linkTarget(href, here?.folder ?? null);
     // Asked with the folders the agent worked in as they are now.
     const question = (): Question | null => (here
-      ? questionOf({ machine, folder, places: here.places?.() ?? [], path, target: to?.kind === "file" ? to.path : null })
+      ? questionOf({ machine, folder, places: here.places?.() ?? [], path, target: to?.kind === "file" ? to.path : null, checked })
       : null);
     const now = question();
     const file = now ? fileOf(now) : null;
@@ -136,20 +138,24 @@ function linkFor(typed: boolean) {
       const stop = files.watch(question, look);
       return () => { alive = false; stop(); };
     }, [file]);
+    // A relative path as written, and where the viewer looks for it when
+    // it isn't where it's opened from.
+    const lookFor = () => {
+      const written = path && !/^[/~]/.test(path) ? path : null;
+      return { written, places: written ? searchOrder(here?.places?.() ?? [], folder) : null };
+    };
     // As it always opened: as written, from the session's folder (the viewer
     // looks in the agent's folders and says what it found), or where a
     // Markdown link goes.
     const openAsWritten = () => {
       const from = here?.address ?? null;
-      if (path && here) {
-        const written = /^[/~]/.test(path) ? null : path;
-        const places = written ? searchOrder(here.places?.() ?? [], folder) : null;
-        return here.open({ machine, path: resolvePath(path, folder) ?? path, from, written, places });
-      }
+      if (path && here) return here.open({ machine, path: resolvePath(path, folder) ?? path, from, ...lookFor() });
       if (to?.kind === "web") openUrl(to.url);
       else if (to?.kind === "file" && here) here.open({ machine, path: to.path, anchor: to.anchor, from });
     };
-    const openFound = (at: string) => here?.open({ machine, path: at, anchor: to?.kind === "file" ? to.anchor : null, from: here.address ?? null });
+    // Where it was found, with what the viewer needs to look for it again
+    // if it's gone from there since.
+    const openFound = (at: string) => here?.open({ machine, path: at, anchor: to?.kind === "file" ? to.anchor : null, from: here.address ?? null, ...lookFor() });
     const click = async () => {
       const q = question();
       if (!q || !here || where?.unknown || where?.choices) return openAsWritten();

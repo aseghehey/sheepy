@@ -2,7 +2,8 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   locator, placeOf, questionOf, fileOf, GATHER_MS, FOUND_MS, MISSING_MS, HERE_MISSING_MS, MOST_MISSING_MS, FAILED_MS,
-  SEARCH_FAILED_MS, MOST_PATHS, MOST_KEPT, MOST_FOLDER_SETS, ASK_LIMIT_MS, CLICK_WAIT_MS,
+  SEARCH_FAILED_MS, MOST_PATHS, MOST_KEPT, MOST_FOLDER_SETS, MOST_SEARCHES_WAITING, ASK_LIMIT_MS, CLICK_WAIT_MS,
+  MOST_CHECKED_PER_MESSAGE, markUnchecked,
 } from "../src/lib/located.js";
 
 test("what an answer says of a path: only one checked can be missing", () => {
@@ -44,8 +45,10 @@ function rig(answer) {
   let t = 1000;
   const timers = [];
   const calls = [];
-  const lookUp = (...args) => { calls.push(args); return answer(...args); };
-  const l = locator(lookUp, { now: () => t, later: (f, ms) => { timers.push({ f, ms }); } });
+  // When each call was made, in ms from the start.
+  const asked = [];
+  const lookUp = (...args) => { calls.push(args); asked.push(t - 1000); return answer(...args); };
+  const l = locator(lookUp, { now: () => t, later: (f, ms) => { timers.push({ f, ms, at: t + ms }); } });
   // Runs the timers set for `ms`, and those for `ms` that follow from them.
   const fire = async (ms) => {
     for (;;) {
@@ -55,7 +58,22 @@ function rig(answer) {
       for (const x of due) { timers.splice(timers.indexOf(x), 1); x.f(); }
     }
   };
-  return { l, calls, timers, gather: () => fire(GATHER_MS), fire, tick: (ms) => { t += ms; }, seconds: () => (t - 1000) / 1000 };
+  // Moves the clock on by `ms`, a millisecond at a time where timers are
+  // due, running each when it's due.
+  const pass = async (ms) => {
+    const end = t + ms;
+    for (;;) {
+      await settle();
+      const next = timers.filter((x) => x.at <= end).sort((a, b) => a.at - b.at)[0];
+      if (!next) break;
+      t = Math.max(t, next.at);
+      timers.splice(timers.indexOf(next), 1);
+      next.f();
+    }
+    t = end;
+    await settle();
+  };
+  return { l, calls, asked, timers, gather: () => fire(GATHER_MS), fire, pass, tick: (ms) => { t += ms; }, seconds: () => (t - 1000) / 1000 };
 }
 const here = (full) => ({ machine: null, full, written: null, places: [] });
 const rel = (full, written, places, machine = null) => ({ machine, full, written, places });
@@ -299,6 +317,130 @@ test("over a busy stretch, missing files are looked for only when named, less of
     [363, "here"], [391, "search"], [427, "here"], [511, "search"], [555, "here"],
   ]);
   assert.ok(at.every(([, , paths]) => paths.length === 1 && paths[0].includes("f7.rs")));
+});
+
+test("a file named while it's taken as missing is checked again when that ends, once", async () => {
+  const there = new Set();
+  const r = rig((m, where, paths) => Object.fromEntries(paths.map((p) => [p, there.has(p) ? [p] : []])));
+  const plan = here("/srv/shop/docs/plan.md");
+  const seen = [];
+  const look = () => r.l.locate(plan).then((w) => seen.push(w));
+  look();
+  r.l.watch(() => plan, look);
+  await r.pass(GATHER_MS);
+  assert.deepEqual(seen, [{ missing: true }]);
+  // Written half-way through the second it's taken as missing, and named
+  // by lines then and after: nothing is asked until that second ends.
+  await r.pass(HERE_MISSING_MS / 2);
+  there.add(plan.full);
+  for (let i = 0; i < 5; i++) r.l.changed("File created successfully at: /srv/shop/docs/plan.md");
+  await r.pass(HERE_MISSING_MS / 4);
+  assert.equal(r.calls.length, 1);
+  // One check waits, however many lines named it.
+  assert.equal(r.timers.filter((x) => x.ms !== ASK_LIMIT_MS).length, 1);
+  // Then once, with no line since, and it's found.
+  await r.pass(HERE_MISSING_MS);
+  assert.equal(r.calls.length, 2);
+  assert.deepEqual(seen.at(-1), { at: plan.full });
+  await r.pass(MOST_MISSING_MS);
+  assert.equal(r.calls.length, 2);
+  assert.deepEqual(r.timers.filter((x) => x.ms !== ASK_LIMIT_MS), []);
+});
+
+test("a file named while it's being asked about is checked again after that answer", async () => {
+  const there = new Set();
+  const held = [];
+  const r = rig((m, where, paths) => new Promise((go) => held.push(() => go(Object.fromEntries(paths.map((p) => [p, there.has(p) ? [p] : []]))))));
+  const plan = here("/srv/shop/docs/plan.md");
+  const look = () => r.l.locate(plan);
+  look();
+  r.l.watch(() => plan, look);
+  await r.pass(GATHER_MS);
+  // Asked, and written before the line naming it comes, after the machine
+  // looked: the answer says missing.
+  r.l.changed("Wrote /srv/shop/docs/plan.md");
+  held.shift()();
+  there.add(plan.full);
+  await r.pass(0);
+  assert.deepEqual(r.l.known(plan), { missing: true });
+  await r.pass(HERE_MISSING_MS + GATHER_MS);
+  held.shift()();
+  await r.pass(0);
+  assert.deepEqual(r.l.known(plan), { at: plan.full });
+  assert.equal(r.calls.length, 2);
+});
+
+test("one found by the search only is checked again when the search's answer ends", async () => {
+  const there = new Set();
+  const places = ["/srv/review", "/srv/shop"];
+  const r = rig((m, where, paths) => Object.fromEntries(paths.map((p) => [p, where.length ? [...there].filter((f) => f.endsWith(`/${p}`)) : []])));
+  const q = rel("/srv/shop/docs/plan.md", "docs/plan.md", places);
+  const seen = [];
+  const look = () => r.l.locate(q).then((w) => seen.push(w));
+  look();
+  r.l.watch(() => q, look);
+  await r.pass(GATHER_MS * 2);
+  assert.deepEqual(seen, [{ missing: true }]);
+  // The agent writes it in another of its folders, and says so once.
+  there.add("/srv/review/docs/plan.md");
+  r.l.changed("Wrote /srv/review/docs/plan.md");
+  await r.pass(MISSING_MS + GATHER_MS * 2);
+  assert.deepEqual(seen.at(-1), { at: "/srv/review/docs/plan.md" });
+  // Where it says when that answer ends (asked 40 ms in, kept 1 s); the
+  // search when its own does (asked 80 ms in, kept 15 s), after where it
+  // says again.
+  const kinds = r.calls.map((c) => (c[1].length ? "search" : "here"));
+  assert.deepEqual(kinds.map((k, i) => [r.asked[i], k]), [
+    [GATHER_MS, "here"], [2 * GATHER_MS, "search"],
+    [GATHER_MS + HERE_MISSING_MS + GATHER_MS, "here"],
+    [2 * GATHER_MS + MISSING_MS + GATHER_MS, "here"], [2 * GATHER_MS + MISSING_MS + 2 * GATHER_MS, "search"],
+  ]);
+});
+
+test("a machine has at most so many paths waiting for a search; the rest aren't searched for", async () => {
+  // Where each says answers at once; the searches only when let go.
+  const held = [];
+  const r = rig((m, where, paths) => (where.length
+    ? new Promise((go) => held.push(() => go(Object.fromEntries(paths.map((p) => [p, []])))))
+    : Object.fromEntries(paths.map((p) => [p, []]))));
+  const places = ["/srv/shop"];
+  const answers = Array.from({ length: 2000 }, (_, i) => r.l.locate(rel(`/srv/shop/f${i}.rs`, `f${i}.rs`, places)));
+  const other = r.l.locate(rel("/srv/shop/g.rs", "g.rs", places, "devdesk"));
+  await r.pass(ASK_LIMIT_MS / 2);
+  // Where each says is answered before the first search starts: 400 wait
+  // for it (200 being asked, then 200), the rest are unchecked. Another
+  // machine has its own.
+  const searches = () => r.calls.filter((c) => c[1].length);
+  assert.deepEqual(searches().map((c) => [c[0], c[2].length]), [[null, MOST_PATHS], ["devdesk", 1]]);
+  assert.equal(MOST_SEARCHES_WAITING, 2 * MOST_PATHS);
+  for (;;) {
+    const go = held.shift();
+    if (!go) break;
+    go();
+    await r.pass(GATHER_MS);
+  }
+  assert.deepEqual(searches().map((c) => [c[0], c[2].length]), [[null, MOST_PATHS], ["devdesk", 1], [null, MOST_PATHS]]);
+  const said = await Promise.all(answers);
+  assert.equal(said.filter((w) => w.missing).length, MOST_SEARCHES_WAITING);
+  assert.equal(said.filter((w) => w.unknown).length, 2000 - MOST_SEARCHES_WAITING);
+  assert.deepEqual(await other, { missing: true });
+  // Not kept: asked again later, they're searched for.
+  const again = r.l.locate(rel("/srv/shop/f1999.rs", "f1999.rs", places));
+  await r.pass(3 * GATHER_MS);
+  held.shift()();
+  assert.deepEqual(await again, { missing: true });
+});
+
+test("only a message's first links are checked", () => {
+  const link = (i) => ({ type: "link", url: `f${i}.md`, children: [{ type: "text", value: `f${i}.md` }] });
+  const tree = { type: "root", children: [{ type: "paragraph", children: Array.from({ length: MOST_CHECKED_PER_MESSAGE + 2 }, (_, i) => link(i)) }] };
+  tree.children[0].children[3].data = { hProperties: { dataPath: "f3.md" } };
+  markUnchecked(tree);
+  const marks = tree.children[0].children.map((n) => Boolean(n.data?.hProperties?.dataUnchecked));
+  assert.deepEqual(marks, [...Array(MOST_CHECKED_PER_MESSAGE).fill(false), true, true]);
+  // What a link already had is kept.
+  assert.deepEqual(tree.children[0].children[3].data, { hProperties: { dataPath: "f3.md" } });
+  assert.equal(questionOf({ machine: null, folder: "/srv/shop", places: [], path: "f.md", checked: false }), null);
 });
 
 test("a missing answer is kept longer each time it's asked again, up to a limit", async () => {
