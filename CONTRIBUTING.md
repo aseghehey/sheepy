@@ -6,7 +6,7 @@ and how it's put together. For what Sheepy does, see the
 
 ## Set up
 
-You need an Apple silicon Mac with Node 22, Rust (stable) and Xcode's
+You need an Apple silicon Mac with Node 22.13 or later, Rust (stable) and Xcode's
 command line tools. You also need herdr-core (`~/.local/bin/herdr-core`) and,
 for live logs and search, [encontra](https://github.com/aseghehey/encontra)
 (`~/.local/bin/encontra`). Sheepy installs both itself on first launch.

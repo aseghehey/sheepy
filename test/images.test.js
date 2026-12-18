@@ -3,10 +3,10 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { readFileSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { imageExt, imageFiles, fromDataUrl, fitWithin, withImagePaths, savedImages } from "../src/lib/images.js";
+import { scratch } from "./scratch.js";
 
 test("only the pictures the agents take: png, jpeg, gif, webp", () => {
   assert.equal(imageExt("image/png"), "png");
@@ -51,7 +51,7 @@ test("for an agent in a terminal: the saved images' paths after the message", ()
 
 test("the helper saves Codex's images in the session's folder, with a picture's extension only", () => {
   const helper = new URL("../src-tauri/src/sheepy_agent.py", import.meta.url).pathname;
-  const folder = mkdtempSync(join(tmpdir(), "sheepy-images-"));
+  const folder = scratch("sheepy-images-");
   const code = `
 import importlib.util, json, sys
 spec = importlib.util.spec_from_file_location("helper", sys.argv[1])
