@@ -33,7 +33,7 @@ import glob, json, os, pwd, select, stat, subprocess, sys, tempfile, threading, 
 POLL = 0.15
 # This helper's version, in its state: Sheepy restarts an idle session's
 # helper on its own when it's older (src/lib/helper.js HELPER_VERSION).
-VERSION = 7
+VERSION = 8
 # When this helper started: how long its agent took to take messages is
 # kept in its state (ready_ms), for Sheepy's timings.
 STARTED = time.time()
