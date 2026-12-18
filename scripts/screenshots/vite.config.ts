@@ -11,7 +11,7 @@ export default defineConfig({
   root: here("."),
   plugins: [react()],
   resolve: {
-    alias: ["@tauri-apps/api/core", "@tauri-apps/api/event", "@tauri-apps/plugin-log", "@tauri-apps/plugin-opener", "@tauri-apps/plugin-notification"]
+    alias: ["@tauri-apps/api/core", "@tauri-apps/api/event", "@tauri-apps/api/window", "@tauri-apps/plugin-log", "@tauri-apps/plugin-opener", "@tauri-apps/plugin-notification"]
       .map((find) => ({ find, replacement: mock })),
   },
   server: { port: 1430, strictPort: true, host: "127.0.0.1", fs: { allow: [here("../..")] } },
