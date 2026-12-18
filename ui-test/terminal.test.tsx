@@ -79,16 +79,64 @@ describe("a draft, the same in the terminal and the chat until it's sent", () =>
     expect(at("keys")).toBeLessThan(at("send"));
   });
 
+  it("a draft already in the terminal, never opened here: it goes before a send from the chat", async () => {
+    await open();
+    handlers.screen = () => box("❯\u00a0typed earlier");
+    const input = await screen.findByPlaceholderText("Message Claude") as HTMLTextAreaElement;
+    fireEvent.change(input, { target: { value: "from the chat" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    await waitFor(() => expect(callsOf("send").length).toBe(1));
+    expect(new Set(callsOf("keys")[0].keys)).toEqual(new Set(["ctrl+u"]));
+    expect(callsOf("send")[0]).toMatchObject({ address: "t1", text: "from the chat" });
+    const at = (cmd: string) => calls.findIndex((c) => c.cmd === cmd);
+    expect(at("keys")).toBeLessThan(at("send"));
+  });
+
   it("typed in the chat: put in the terminal's input on opening it, in place of what's there", async () => {
     await open();
-    handlers.screen = () => box("❯\u00a0old");
+    // Emptied by Ctrl+U (pressed by herdr-core, not through the view).
+    handlers.screen = () => box(callsOf("keys").length ? "❯\u00a0" : "❯\u00a0old");
     const input = await screen.findByPlaceholderText("Message Claude") as HTMLTextAreaElement;
     fireEvent.change(input, { target: { value: "from the chat" } });
     const { id } = await toTerminal(1);
+    // Not before it draws.
+    await new Promise((r) => setTimeout(r, 30));
+    expect(callsOf("terminal_input")).toEqual([]);
+    emit("pty", { id, data: btoa("screen") });
     await waitFor(() => expect(callsOf("terminal_input").length).toBe(1));
+    expect(new Set(callsOf("keys")[0].keys)).toEqual(new Set(["ctrl+u"]));
     const { id: to, data } = callsOf("terminal_input")[0];
     expect(to).toBe(id);
-    expect(data).toMatch(/^\x15+\x1b\[200~from the chat\x1b\[201~$/);
+    expect(data).toBe("\x1b[200~from the chat\x1b[201~");
+  });
+
+  it("the terminal's input not emptied: the message box's draft isn't put on after it", async () => {
+    await open();
+    handlers.screen = () => box("❯\u00a0stuck");
+    const input = await screen.findByPlaceholderText("Message Claude") as HTMLTextAreaElement;
+    fireEvent.change(input, { target: { value: "from the chat" } });
+    const { id } = await toTerminal(1);
+    emit("pty", { id, data: btoa("screen") });
+    await waitFor(() => expect(callsOf("keys").length).toBe(3));
+    await new Promise((r) => setTimeout(r, 30));
+    expect(callsOf("terminal_input")).toEqual([]);
+  });
+
+  it("a space at the end goes both ways (the screen doesn't show one)", async () => {
+    await open();
+    handlers.screen = () => box("❯\u00a0Chat");
+    const input = await screen.findByPlaceholderText("Message Claude") as HTMLTextAreaElement;
+    fireEvent.change(input, { target: { value: "Chat " } });
+    const { id, term } = await toTerminal(1);
+    emit("pty", { id, data: btoa("screen") });
+    await waitFor(() => expect(callsOf("terminal_input").length).toBe(1));
+    expect(callsOf("terminal_input")[0].data).toBe(" ");
+    expect(callsOf("keys")).toEqual([]);
+    handlers.screen = () => box("❯\u00a0Chat terminal");
+    term.typed("terminal");
+    term.typed(" ");
+    const back = await toChat();
+    await waitFor(() => expect(back.value).toBe("Chat terminal "));
   });
 
   it("sent in the terminal (Enter): the message box empties, without reading the screen", async () => {

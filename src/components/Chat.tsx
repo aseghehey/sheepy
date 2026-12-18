@@ -702,41 +702,48 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
   const mirrors = agent === "claude" && canTerminal;
   const touched = useRef(false);    // typed in the terminal view since it opened
   const drafting = useRef(false);   // ... and its last key wasn't Enter or Ctrl+C
-  const inTerminal = useRef(false); // the terminal's input may hold a draft
+  const spaced = useRef(false);     // ... and its last typing ended in a space (the screen doesn't show one)
   const [brought, setBrought] = useState<{ id: number; text: string } | null>(null);
-  useEffect(() => { touched.current = drafting.current = inTerminal.current = false; setBrought(null); }, [target.address]);
+  useEffect(() => { touched.current = drafting.current = false; setBrought(null); }, [target.address]);
   const chatDraft = () => localStorage.getItem(`draft:${target.address}`) ?? "";
   const toTerminalView = () => { touched.current = drafting.current = false; setBrought(null); setTermView(true); };
   const toChatView = async () => {
     setTermView(false);
     if (!mirrors || !touched.current) return;
     touched.current = false;
-    if (!drafting.current) { inTerminal.current = false; setBrought({ id: Date.now(), text: "" }); return; }
+    if (!drafting.current) { setBrought({ id: Date.now(), text: "" }); return; }
     try {
       const draft = terminalDraft(await core.screen(target.address, 0));
       // No box, or a long paste Claude Code shows folded: the message box keeps its own.
       if (draft === null || /\[Pasted text #\d+/.test(draft)) return;
-      inTerminal.current = Boolean(draft);
-      setBrought({ id: Date.now(), text: draft });
+      setBrought({ id: Date.now(), text: draft && spaced.current ? `${draft} ` : draft });
     } catch { /* the message box keeps its own */ }
   };
   // The terminal just opened: the message box's draft into its input, in
   // place of what's there (left as it is when the message box has none).
   const terminalOpened = async (id: string) => {
-    const text = chatDraft().trim();
-    if (!mirrors || !text) return;
+    const text = chatDraft();
+    if (!mirrors || !text.trim()) return;
     try {
-      const there = terminalDraft(await core.screen(target.address, 0));
-      if (there === null || there === text) { inTerminal.current = there === text; return; }
-      const clear = "\x15".repeat(clearKeys(there).length);
-      await core.terminalInput(id, `${clear}\x1b[200~${text}\x1b[201~`);
-      inTerminal.current = true;
+      const read = async () => terminalDraft(await core.screen(target.address, 0));
+      let there = await read();
+      if (there === null || there === text) return;
+      // Only a space more (the screen doesn't show one at the end): just that.
+      if (there && there === text.trimEnd()) { await core.terminalInput(id, text.slice(there.length)); return; }
+      // Emptied first, and seen to be: else the paste would go on after it.
+      for (let i = 0; there && i < 3; i++) {
+        await core.keys(target.address, clearKeys(there));
+        there = await read();
+      }
+      if (there !== "") return;
+      await core.terminalInput(id, `\x1b[200~${text}\x1b[201~`);
     } catch { /* the terminal keeps its own */ }
   };
-  // Before a send from the chat: the terminal's copy of the draft goes.
+  // Before a send from the chat: whatever is in the terminal's input goes
+  // (its copy of the draft, or one typed before Sheepy saw the terminal),
+  // else the agent would hold the send behind it and then add it on.
   const beforeSend = async () => {
-    if (!mirrors || !inTerminal.current) return;
-    inTerminal.current = false;
+    if (!mirrors) return;
     try {
       const there = terminalDraft(await core.screen(target.address, 0));
       if (there) await core.keys(target.address, clearKeys(there));
@@ -947,7 +954,7 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
         </div>
       )}
       {showTerminal ? <TerminalView address={target.address} onStarted={terminalOpened}
-        onTyped={(d) => { const k = draftKey(d); if (k) { touched.current = true; drafting.current = k === "edited"; } }} /> : (<div className={`conversation ${fading ? "fading" : ""}`} ref={conv}>
+        onTyped={(d) => { const k = draftKey(d); if (k) { touched.current = true; drafting.current = k === "edited"; spaced.current = k === "edited" && / $/.test(d); } }} /> : (<div className={`conversation ${fading ? "fading" : ""}`} ref={conv}>
         {!isSub && !ext && <QuoteLayer root={conv} onAdd={notes.add} />}
         {(locateError || error || renameError) && <div className="banner">{error ?? locateError ?? renameError}</div>}
         {loading && file && <div className="hint center">Loading…</div>}

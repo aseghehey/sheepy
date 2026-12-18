@@ -67,15 +67,19 @@ export function Screen({ name, start, shown = true, again = 0, onEnded, onTyped,
     try { fit.fit(); } catch { /* not laid out yet */ }
     const id = `${name}:${Date.now()}`;
     let alive = true;
+    // Started once it draws: before that the attach hasn't taken the
+    // terminal raw, and keys sent then (Ctrl+U) the terminal itself eats.
+    let drawn = false;
     const off = core.onPty((e) => {
       if (!alive || e.id !== id) return;
       if (e.data) {
         const bytes = Uint8Array.from(atob(e.data), (c) => c.charCodeAt(0));
         term.write(bytes);
+        if (!drawn) { drawn = true; startedRef.current?.(id); }
       }
       if (e.exit) endedRef.current?.(true);
     });
-    startRef.current(id, term.cols, term.rows).then(() => { if (alive) startedRef.current?.(id); },
+    startRef.current(id, term.cols, term.rows).then(() => {},
       (err) => { term.write(`\r\n${String(err)}\r\n`); endedRef.current?.(true); });
     const typed = term.onData((d) => { typedRef.current?.(d); core.terminalInput(id, d).catch(() => {}); });
     const resized = new ResizeObserver(() => {
