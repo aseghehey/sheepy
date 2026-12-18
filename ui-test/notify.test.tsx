@@ -114,7 +114,7 @@ describe("notifications", READS, () => {
     expect(screen.queryByText("Fix checkout is done")).toBeNull();
   });
 
-  it("a question read in Sheepy isn't sent to the Mac on leaving; one still unread is", async () => {
+  it("a question read in Sheepy isn't sent to the Mac on leaving; one still unread is, even once its notice went by itself", async () => {
     stubFocus();
     focus(true);
     serve([base(1), base(2)]);
@@ -122,13 +122,15 @@ describe("notifications", READS, () => {
     fireEvent.click(await side().findByText("Router work"));
     await reads();
     states = [base(1, { state: "waiting", asks: [{ id: "r1", text: "Deploy now?" }] }), base(2)];
-    const notice = await screen.findByText("Fix checkout needs you", {}, SLOW);
-    // Opened from its notice, and read there.
-    fireEvent.click(within(notice.closest(".banner") as HTMLElement).getByText("Open"));
+    await screen.findByText("Fix checkout needs you", {}, SLOW);
+    // Its session opened from the sidebar, not the notice, and read there.
+    fireEvent.click(side().getByText("Fix checkout"));
     await waitFor(() => expect(document.querySelector(".chat-head")?.textContent).toContain("Fix checkout"));
     // Then a question in the other session, shown as a notice and not read.
     states = [base(1, { state: "waiting", asks: [{ id: "r1", text: "Deploy now?" }] }), base(2, { state: "waiting", asks: [{ id: "q2", text: "Ship it?" }] })];
     await screen.findByText("Router work needs you", {}, SLOW);
+    // Its notice goes by itself (NOTICE_FOR): that isn't the person dismissing it.
+    await waitFor(() => expect(screen.queryByText("Router work needs you")).toBeNull(), { timeout: NOTICE_FOR + SLOW.timeout });
     expect(log().sent).toEqual([]);
     // Leaving Sheepy: only the unread one goes to the Mac (both are looked at in one pass).
     focus(false);
