@@ -181,12 +181,24 @@ describe("a conversation's reading errors", () => {
 describe("keeping helpers current", () => {
   it("clears ended helpers' folders once, and moves an idle session on an older helper to this one", async () => {
     serve("idle");
-    handlers.agent_states = () => [{ key: KEY, state: "idle", session: "s1", log: LOG, version: 1, title: "Fix checkout" }];
+    handlers.agent_states = () => [{ key: KEY, state: "idle", session: "s1", log: LOG, version: 1, title: "Fix checkout", turns: 0 }];
     handlers.agent_clean = () => [];
     handlers.agent_restart = () => "devdesk/t8";
     render(<App />);
     await waitFor(() => expect(callsOf("agent_clean")).toEqual([{ machine: "devdesk", running: [KEY] }]));
     await waitFor(() => expect(callsOf("agent_restart")).toEqual([{ address: "devdesk/t7", key: KEY, agent: "claude", session: "s1", cwd: "/srv/shop", title: "Fix checkout", group: "Shop" }]));
+  });
+
+  it("leaves an older helper that has had a turn where it is: it can't say whether work still runs in the background", async () => {
+    serve("idle");
+    handlers.agent_states = () => [{ key: KEY, state: "idle", session: "s1", log: LOG, version: 1, title: "Fix checkout", turns: 2 }];
+    handlers.agent_clean = () => [];
+    handlers.agent_restart = () => "devdesk/t8";
+    render(<App />);
+    // Its state has been read and the helpers checked (the same render cleans their folders).
+    await waitFor(() => expect(callsOf("agent_clean")).toEqual([{ machine: "devdesk", running: [KEY] }]));
+    expect(await side().findByText("Fix checkout")).toBeTruthy();
+    expect(callsOf("agent_restart")).toEqual([]);
   });
 });
 

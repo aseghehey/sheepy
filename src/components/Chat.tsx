@@ -725,7 +725,7 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
   // A helper started before Sheepy had /mcp doesn't know it: say so, and how
   // to get one that does (Sheepy moves an idle session onto it by itself).
   const mcpError = helped.mcp?.error
-    ?? (/unknown command 'mcp/.test(helped.error ?? "") ? "This session's helper is older than this Sheepy, so it can't list MCP servers. Sheepy moves it to the new one once it's idle; or restart the session." : null);
+    ?? (/unknown command 'mcp/.test(helped.error ?? "") ? "This session's helper is older than this Sheepy, so it can't list MCP servers. Restart the session to move it to the new one." : null);
   const askMcp = () => { setMcpAsking(true); tell({ c: "mcp" }).catch((e) => { setMcpAsking(false); setRenameError(plainError(e)); }); };
   useEffect(() => { setStatusOpen(false); setPicking(null); setMcpOpen(false); }, [target.address]);
   // The model and effort, changed through the helper (both live).

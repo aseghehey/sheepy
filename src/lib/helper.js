@@ -6,7 +6,7 @@
 const KEY = "sheepy.helper";
 
 /** The helper this Sheepy comes with (sheepy_agent.py VERSION): older ones are restarted on it. */
-export const HELPER_VERSION = 7;
+export const HELPER_VERSION = 8;
 const AGENT = "sheepy.agent";
 
 /** A helper's terminal: { key, agent }, or null for any other. */
@@ -46,7 +46,8 @@ export function withHelperStates(terminals, states) {
       // `fork`: the session it was forked from; `forkAt`: where in it, when
       // from a point in the conversation.
       helper: { ...h, session: s?.session ?? null, fork: s?.fork ?? null, forkAt: s?.fork_at ?? null, log: s?.log ?? null, model: s?.model ?? null, effort: s?.effort ?? null, state: s?.state ?? null, version: s ? (s.version ?? 1) : null,
-        // For notifications (helper 5 on; older ones say none of it): when its
+        turns: Number.isFinite(s?.turns) ? s.turns : null,
+        // For notifications (helper 7 on; older ones say none of it): when its
         // state last changed, the questions it's waiting on, work still running,
         // messages queued, when the person last sent or answered, and whether
         // they stopped this work.
@@ -124,11 +125,24 @@ export function answerFor(ask, choice, answers = null) {
   return out;
 }
 
+/** The first helper that says what still runs in the background, and what's queued. */
+const SAYS_BACKGROUND = 7;
+
 /**
- * The helper sessions to restart on this Sheepy's helper: an older one's,
- * idle (never while it works or asks), with a conversation to resume.
+ * The helper sessions to restart on this Sheepy's helper (`current`): an
+ * older one's, with a conversation to resume, and only when a restart ends
+ * nothing. Restarting stops its agent, and with it any command or sub-agent
+ * still running in the background: idle isn't enough, since Claude Code is
+ * idle while a background command runs and Codex while a sub-agent does.
+ * So: idle with nothing in the background and nothing queued. A helper
+ * too old to say (before 7) is idle at every pause like that; it's
+ * restarted only before its first turn, when nothing can be running yet,
+ * and otherwise stays on its helper until its session ends.
  */
-export function outdatedHelpers(terms) {
-  return (terms ?? []).filter((t) => t?.state === "live" && t.helper && t.helper.version != null
-    && t.helper.version < HELPER_VERSION && t.helper.state === "idle" && t.helper.session);
+export function outdatedHelpers(terms, current = HELPER_VERSION) {
+  return (terms ?? []).filter((t) => {
+    const h = t?.state === "live" ? t.helper : null;
+    if (!h || h.version == null || h.version >= current || h.state !== "idle" || !h.session) return false;
+    return h.version >= SAYS_BACKGROUND ? !h.background?.length && !h.queued : h.turns === 0;
+  });
 }

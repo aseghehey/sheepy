@@ -350,15 +350,22 @@ pub async fn notify_request() -> String {
 
 /// Opens System Settings at Sheepy's notifications, to turn them on.
 #[tauri::command]
-pub fn notify_open_settings() -> Result<(), String> {
+pub async fn notify_open_settings() -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
         let url = settings_url(&mac::bundle_id().unwrap_or_default());
-        std::process::Command::new("/usr/bin/open")
-            .arg(url)
-            .spawn()
-            .map(|_| ())
-            .map_err(|e| e.to_string())
+        let out = crate::hc::output_local(
+            crate::hc::local_command("/usr/bin/open")
+                .arg(url)
+                .stdin(std::process::Stdio::null()),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        if out.status.success() {
+            Ok(())
+        } else {
+            Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+        }
     }
     #[cfg(not(target_os = "macos"))]
     Err("only on macOS".into())

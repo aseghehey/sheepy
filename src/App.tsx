@@ -207,7 +207,8 @@ export default function App() {
     }
   }, [helperStates]);
   // Sessions on an older helper (Sheepy was updated) move to this one's
-  // once idle: the same conversation, folder, group and name.
+  // once that ends nothing running (outdatedHelpers): the same
+  // conversation, folder, group and name.
   const updating = useRef(new Set<string>());
   useEffect(() => {
     for (const t of outdatedHelpers(terms)) {

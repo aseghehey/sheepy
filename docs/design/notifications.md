@@ -19,7 +19,7 @@
 - A pause that isn't the end. Claude Code says "idle" when it ends a turn while background work is still running, and then starts a new turn when that work finishes. Measured: a turn that started a 10-second background command reported a result and idle at 6.7 s ("started") and the real end at 17.5 s ("all done"). Only the second one counts. Sub-agents hold Done back until they finish; a background command (a dev server, a watcher) holds it for at most 1 minute, so a process that never ends can't block Done forever.
 - A turn the person stopped themselves, or one with a follow-up already queued (`queued_turn_count`, Codex's queue).
 - Retried errors (Codex `error` with `willRetry: true`, Claude Code `api_retry`).
-- Questions that don't block (`non_blocking` on Claude Code, `isBlocking: false` on Codex).
+- Questions that don't block (`isBlocking: false` on Codex). Claude Code 2.1.351 has no such flag: every `can_use_tool` blocks.
 - Quick exchanges under 30 seconds: a reply that fast is seen anyway. Whether the person is looking does the real filtering: Done never fires for the session that's open while the window has focus.
 - Anything about the session that's open while the window has focus.
 - Anything already shown: no replay when Sheepy starts, and nothing more from a session that is already unread.
@@ -31,12 +31,12 @@ Both agents run under Sheepy's helper, which already speaks their protocols: Cla
 | | Claude Code | Codex |
 |---|---|---|
 | Needs you | `control_request` `can_use_tool` (e.g. AskUserQuestion arrives with `requires_user_interaction: true` and the full question) | `item/commandExecution\|fileChange\|permissions/requestApproval`, `item/tool/requestUserInput`, `mcpServer/elicitation/request` |
-| Withdrawn | `control_cancel_request` | `serverRequest/resolved` (also sent when the turn ends) |
-| Truly idle | `session_state_changed: idle` with an empty `background_tasks_changed` set | `turn/completed` (status `completed`) with `thread/status/changed: idle` and nothing queued |
-| Failed | `result` with `is_error` | `turn/completed` status `failed`, `error` with `willRetry: false` |
+| Withdrawn | `control_cancel_request` | `serverRequest/resolved`, or the end of the turn that asked it (its `turnId`, on any thread). An MCP server's question with no `turnId` stays until it's answered or resolved |
+| Truly idle | `session_state_changed: idle` with an empty `background_tasks_changed` set | the main thread's `turn/completed` with nothing queued and no sub-agent's turn running (other threads' turns are its sub-agents) |
+| Failed | `result` with `is_error`, except the `error_during_execution` that ends a turn the person stopped (a Stop between turns stops none) | `turn/completed` status `failed`, `error` with `willRetry: false` |
 
 Two facts shape the design:
-- **Claude Code only sends `session_state_changed` when `CLAUDE_CODE_SDK_READS_SESSION_STATE=1` is set** (the Agent SDK sets it; Sheepy doesn't yet). Its typings call that event's `idle` the authoritative end of a turn. Without it, `result` is all there is, and it fires at each pause.
+- **Claude Code only sends `session_state_changed` when `CLAUDE_CODE_SDK_READS_SESSION_STATE=1` is set** (the Agent SDK sets it, and so does Sheepy's helper). Its typings call that event's `idle` the authoritative end of a turn. Without it, `result` is all there is, and it fires at each pause.
 - **Claude Code's own `Notification` hook doesn't fire in this mode**: no permission or idle prompt, even after 75 s idle. Sheepy has to decide for itself, which is what this design does.
 
 Codex's own terminal app makes the same call: it notifies on a finished turn only "when the live agent is waiting for the user", keeps at most one pending notification, and lets approvals outrank finished turns.
@@ -77,7 +77,7 @@ Sessions not run by the helper (a plain `claude` in a terminal) get Needs you fr
    - set `CLAUDE_CODE_SDK_READS_SESSION_STATE=1`, and take state from `session_state_changed`;
    - track background tasks;
    - mark each ask as blocking or not;
-   - on Codex, handle `serverRequest/resolved`, ignore retried errors, and take idle from `thread/status`.
+   - on Codex, handle `serverRequest/resolved`, ignore retried errors, and take idle from the main thread's `turn/completed` (other threads' turns are its sub-agents).
 
    Older helpers keep working; their sessions get Needs you only, until they're moved to the new helper.
 2. **Window**:

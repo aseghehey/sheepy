@@ -1,0 +1,15 @@
+disallowed-methods = [
+    { path = "std::process::Command::new", reason = "use hc::local_command (or hc::fake::command in a test): in tests it runs with the fake home's environment, never the developer's" },
+    { path = "tokio::process::Command::new", reason = "use hc::local_command: in tests it runs with the fake home's environment, never the developer's" },
+    { path = "portable_pty::CommandBuilder::new", reason = "use pty::terminal_command: in tests it runs with the fake home's environment, never the developer's" },
+    { path = "portable_pty::CommandBuilder::from_argv", reason = "use pty::terminal_command: in tests it runs with the fake home's environment, never the developer's" },
+    { path = "portable_pty::CommandBuilder::new_default_prog", reason = "runs the developer's own login shell; use pty::terminal_command" },
+    { path = "tauri_plugin_opener::open_url", reason = "starts the computer's opener with the developer's environment; only stay.rs, which needs a running app, may" },
+    { path = "tauri_plugin_opener::open_path", reason = "starts the computer's opener with the developer's environment; only for a running app" },
+    { path = "tauri_plugin_opener::reveal_item_in_dir", reason = "starts the computer's file manager with the developer's environment; only for a running app" },
+    { path = "tauri_plugin_opener::reveal_items_in_dir", reason = "starts the computer's file manager with the developer's environment; only for a running app" },
+    { path = "tauri_plugin_opener::Opener::open_url", reason = "starts the computer's opener with the developer's environment; only stay.rs, which needs a running app, may" },
+    { path = "tauri_plugin_opener::Opener::open_path", reason = "starts the computer's opener with the developer's environment; only for a running app" },
+    { path = "tauri_plugin_opener::Opener::reveal_item_in_dir", reason = "starts the computer's file manager with the developer's environment; only for a running app" },
+    { path = "tauri_plugin_opener::Opener::reveal_items_in_dir", reason = "starts the computer's file manager with the developer's environment; only for a running app" },
+]

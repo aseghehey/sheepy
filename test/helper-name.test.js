@@ -3,10 +3,10 @@
 // the session's title from the start; a resumed one keeps its own.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
-import { mkdtempSync, writeFileSync, readFileSync, chmodSync, existsSync, mkdirSync, appendFileSync, readlinkSync } from "node:fs";
+import { spawn, execFileSync } from "node:child_process";
+import { mkdtempSync, writeFileSync, readFileSync, chmodSync, existsSync, mkdirSync, appendFileSync, readlinkSync, realpathSync, statSync, utimesSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, dirname } from "node:path";
 
 const HELPER = new URL("../src-tauri/src/sheepy_agent.py", import.meta.url).pathname;
 
@@ -15,7 +15,7 @@ const FAKE = `#!/usr/bin/env python3
 import json, sys
 import os
 open(sys.argv[0] + ".args", "w").write(json.dumps(sys.argv[1:]))
-open(sys.argv[0] + ".env", "w").write(json.dumps({k: os.environ.get(k) for k in ("FROM_SHELL", "PATH", "SHLVL")}))
+open(sys.argv[0] + ".env", "w").write(json.dumps({k: os.environ.get(k) for k in ("FROM_SHELL", "PATH", "SHLVL", "SSH_AUTH_SOCK", "ANTHROPIC_API_KEY", "CLAUDE_CONFIG_DIR")}))
 for line in sys.stdin:
     m = json.loads(line)
     if m.get("type") == "control_request":
@@ -32,13 +32,14 @@ for line in sys.stdin:
         print(json.dumps({"type": "control_response", "response": {"subtype": "success", "request_id": m["request_id"], "response": body}}), flush=True)
 `;
 
-async function run(extra, env = undefined, inbox = []) {
+async function run(extra, env = undefined, inbox = [], cwd = undefined) {
   const dir = mkdtempSync(join(tmpdir(), "sheepy-helper-"));
   const program = join(dir, "claude");
   writeFileSync(program, FAKE);
   chmodSync(program, 0o755);
   const folder = join(dir, "agent");
-  const p = spawn("python3", [HELPER, folder, "claude", dir, program, ...extra], { stdio: "ignore", env: { ...process.env, SHEEPY_SHELL_ENV: "0", ...env } });
+  // As Sheepy starts it (agentd.rs): in the session's folder, which it's told is ".".
+  const p = spawn("python3", [HELPER, folder, "claude", ".", program, ...extra], { cwd: cwd ?? dir, stdio: "ignore", env: { ...process.env, SHEEPY_SHELL_ENV: "0", ...env } });
   const deadline = Date.now() + 5000;
   while (!existsSync(program + ".args") && Date.now() < deadline) await new Promise((r) => setTimeout(r, 50));
   await new Promise((r) => setTimeout(r, 300));
@@ -182,30 +183,226 @@ test("/mcp: asked, and a server reconnected, then the list again", async () => {
 // A stand-in for the person's shell: what its rc files set, then the command.
 const SHELL = `#!/bin/sh
 [ "$1" = "-i" ] && [ "$2" = "-l" ] && [ "$3" = "-c" ] || exit 2
+echo run >> "$0.runs"
 echo "a greeting from an rc file"
 export FROM_SHELL=yes PATH="/opt/from-rc/bin:$PATH" SHLVL=9
 eval "$4"
 echo "and one after"
 `;
 
+// A home and temporary folder for a shell test, by its real path: the helper
+// keeps folders by theirs, and on a Mac the temporary folder is under a symlink.
+const shellDir = () => realpathSync(mkdtempSync(join(tmpdir(), "sheepy-shell-")));
+
+// The environment for a start that reads the shell: `dir` is the home folder
+// and the private temporary folder (mkdtemp's are the person's only).
+const reading = (dir, shell, more = {}) => ({ SHELL: shell, SHEEPY_SHELL_ENV: "", HOME: dir, TMPDIR: dir, XDG_RUNTIME_DIR: undefined, ...more });
+const keptIn = (dir) => join(dir, "sheepy-shell-env.json");
+function editKept(dir, edit) {
+  const text = readFileSync(keptIn(dir), "utf8");
+  const edited = edit(text);
+  assert.notEqual(edited, text, "the kept file was edited");
+  writeFileSync(keptIn(dir), edited);
+}
+
 test("the agent gets the person's shell environment (version managers' PATH), not the shell's own state", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "sheepy-shell-"));
-  const shell = join(dir, "zsh");
-  writeFileSync(shell, SHELL);
-  chmodSync(shell, 0o755);
-  const { agentEnv } = await run([], { SHELL: shell, SHEEPY_SHELL_ENV: "" });
+  const dir = shellDir();
+  const { agentEnv } = await run([], reading(dir, standIn(dir)));
   assert.equal(agentEnv.FROM_SHELL, "yes");
   assert.ok(agentEnv.PATH.startsWith("/opt/from-rc/bin:"), "node from ~/.zshrc is found");
   assert.notEqual(agentEnv.SHLVL, "9", "not the shell's own level");
 });
 
 test("a shell that fails or hangs: the agent starts with the helper's own environment", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "sheepy-shell-"));
-  const broken = join(dir, "zsh");
-  writeFileSync(broken, "#!/bin/sh\nexit 1\n");
-  chmodSync(broken, 0o755);
-  const { agentEnv } = await run([], { SHELL: broken, SHEEPY_SHELL_ENV: "" });
+  const dir = shellDir();
+  const { agentEnv } = await run([], reading(dir, standIn(dir, "#!/bin/sh\nexit 1\n")));
   assert.equal(agentEnv.FROM_SHELL, null);
-  const missing = await run([], { SHELL: join(dir, "none"), SHEEPY_SHELL_ENV: "" });
+  const missing = await run([], reading(dir, join(dir, "none")));
   assert.equal(missing.agentEnv.FROM_SHELL, null);
+});
+
+test("no $SHELL (a launchd job's environment): the account's login shell is read; $SHELL still wins", () => {
+  const dir = shellDir();
+  const login = standIn(dir);
+  const read = (env) => JSON.parse(execFileSync("python3", ["-I", "-c",
+    `import json, sys; sys.path.insert(0, ${JSON.stringify(dirname(HELPER))}); import sheepy_agent as a
+a.login_shell = lambda: ${JSON.stringify(login)}
+print(json.dumps(a.shell_env(${JSON.stringify(dir)})))`], { encoding: "utf8", env: { PATH: process.env.PATH, HOME: dir, TMPDIR: dir, ...env } }));
+  assert.equal(read({}).FROM_SHELL, "yes");
+  assert.equal(runsOf(login), 1, "the account's shell ran, once");
+  const other = join(dir, "other");
+  mkdirSync(other);
+  const own = standIn(other, '#!/bin/sh\necho run >> "$0.runs"\nexport FROM_SHELL=own\neval "$4"\n');
+  assert.equal(read({ SHELL: own }).FROM_SHELL, "own");
+  assert.equal(runsOf(login), 1, "not with $SHELL set");
+});
+
+test("the account's login shell, from the account database", () => {
+  const ask = (code) => execFileSync("python3", ["-I", "-c", code, dirname(HELPER)], { encoding: "utf8", env: { PATH: process.env.PATH } }).trim();
+  const found = ask("import sys; sys.path.insert(0, sys.argv[1]); import sheepy_agent; print(sheepy_agent.login_shell())");
+  assert.equal(found, ask("import pwd, os; print(pwd.getpwuid(os.getuid()).pw_shell)"));
+});
+
+// How many times a shell stand-in has run.
+const runsOf = (shell) => (existsSync(shell + ".runs") ? readFileSync(shell + ".runs", "utf8").trim().split("\n").length : 0);
+
+function standIn(dir, script = SHELL) {
+  const shell = join(dir, "zsh");
+  writeFileSync(shell, script);
+  chmodSync(shell, 0o755);
+  return shell;
+}
+
+test("the shell runs once for a folder: later starts there take what it set, and keep their own terminal's variables", async () => {
+  const dir = shellDir();
+  const shell = standIn(dir);
+  await run([], reading(dir, shell, { SSH_AUTH_SOCK: "/tmp/first/agent.1" }), [], dir);
+  const { agentEnv } = await run([], reading(dir, shell, { SSH_AUTH_SOCK: "/tmp/second/agent.2" }), [], dir);
+  assert.equal(runsOf(shell), 1, "the second start didn't run the shell");
+  assert.equal(agentEnv.FROM_SHELL, "yes");
+  assert.ok(agentEnv.PATH.startsWith("/opt/from-rc/bin:"), "node from ~/.zshrc is found");
+  assert.equal(agentEnv.SSH_AUTH_SOCK, "/tmp/second/agent.2", "its own, not the first start's");
+  assert.equal(statSync(keptIn(dir)).mode & 0o777, 0o600, "only the person can read it: startup files may export tokens");
+  const { folders } = JSON.parse(readFileSync(keptIn(dir), "utf8"));
+  assert.equal(folders[dir].env.FROM_SHELL, "yes");
+  assert.equal(folders[dir].env.SSH_AUTH_SOCK, undefined, "only what the shell set is kept");
+  assert.ok(!existsSync(join(dir, ".sheepy")), "nothing kept in the home folder");
+});
+
+test("each folder gets its shell's own environment: a version manager may set another PATH there", async () => {
+  const dir = shellDir();
+  const shell = standIn(dir, '#!/bin/sh\necho run >> "$0.runs"\nexport FROM_SHELL="in ${PWD##*/}"\neval "$4"\n');
+  const [a, b] = ["project-a", "project-b"].map((name) => { mkdirSync(join(dir, name)); return join(dir, name); });
+  assert.equal((await run([], reading(dir, shell), [], a)).agentEnv.FROM_SHELL, "in project-a");
+  assert.equal((await run([], reading(dir, shell), [], b)).agentEnv.FROM_SHELL, "in project-b");
+  assert.equal((await run([], reading(dir, shell), [], a)).agentEnv.FROM_SHELL, "in project-a");
+  assert.equal(runsOf(shell), 2, "once in each");
+  const { folders } = JSON.parse(readFileSync(keptIn(dir), "utf8"));
+  assert.deepEqual(Object.keys(folders).sort(), [a, b], "kept by where each is, not by the \".\" Sheepy passes");
+});
+
+test("the shell runs again for a changed startup file, another shell or PATH, or once what's kept is an hour old", async () => {
+  const dir = shellDir();
+  const shell = standIn(dir);
+  const start = (more) => run([], reading(dir, shell, more), [], dir);
+  await start();
+  writeFileSync(join(dir, ".zshrc"), "export NODE_VERSION=22\n");
+  await start();
+  assert.equal(runsOf(shell), 2, "a new ~/.zshrc");
+  await start();
+  assert.equal(runsOf(shell), 2, "kept again after that");
+  const { mtime } = statSync(join(dir, ".zshrc"));
+  writeFileSync(join(dir, ".zshrc"), "export NODE_VERSION=24\n");
+  utimesSync(join(dir, ".zshrc"), mtime, mtime);
+  await start();
+  assert.equal(runsOf(shell), 3, "changed, with its old time put back");
+  await start({ PATH: `/opt/elsewhere/bin:${process.env.PATH}` });
+  assert.equal(runsOf(shell), 4, "started with another PATH");
+  // Edited as text: JSON.parse would round the nanosecond times it keeps.
+  editKept(dir, (text) => text.replace(/"at": ([0-9.]+)/, (_, at) => `"at": ${Number(at) - 3601}`));
+  await start({ PATH: `/opt/elsewhere/bin:${process.env.PATH}` });
+  assert.equal(runsOf(shell), 5, "an hour old");
+  const other = standIn(shellDir());
+  await run([], reading(dir, other), [], dir);
+  assert.equal(runsOf(other), 1, "another $SHELL");
+});
+
+test("a startup file saved while the shell runs counts as changed at the next start", async () => {
+  const dir = shellDir();
+  const shell = standIn(dir, '#!/bin/sh\necho run >> "$0.runs"\necho "# saved" >> "$HOME/.zshrc"\nexport FROM_SHELL=yes\neval "$4"\n');
+  await run([], reading(dir, shell), [], dir);
+  await run([], reading(dir, shell), [], dir);
+  assert.equal(runsOf(shell), 2);
+});
+
+test("a shell that fails isn't kept: the next start tries it again", async () => {
+  const dir = shellDir();
+  const broken = standIn(dir, '#!/bin/sh\necho run >> "$0.runs"\nexit 1\n');
+  assert.equal((await run([], reading(dir, broken), [], dir)).agentEnv.FROM_SHELL, null);
+  assert.equal((await run([], reading(dir, broken), [], dir)).agentEnv.FROM_SHELL, null);
+  assert.equal(runsOf(broken), 2);
+  assert.ok(!existsSync(keptIn(dir)), "nothing kept for it");
+});
+
+test("nothing is kept without a temporary folder that's the person's only: the shell runs at every start", async () => {
+  const dir = shellDir();
+  const shell = standIn(dir);
+  const shared = join(dir, "shared");
+  mkdirSync(shared);
+  chmodSync(shared, 0o777);
+  const env = reading(dir, shell, { TMPDIR: shared });
+  assert.equal((await run([], env, [], dir)).agentEnv.FROM_SHELL, "yes");
+  assert.equal((await run([], env, [], dir)).agentEnv.FROM_SHELL, "yes");
+  assert.equal(runsOf(shell), 2);
+  assert.ok(!existsSync(keptIn(shared)), "nothing written where others can reach it");
+});
+
+test("a kept file that isn't what the helper wrote doesn't stop a start", async () => {
+  const dir = shellDir();
+  const shell = standIn(dir);
+  writeFileSync(keptIn(dir), "[".repeat(100000));
+  assert.equal((await run([], reading(dir, shell), [], dir)).agentEnv.FROM_SHELL, "yes", "too deep to read");
+  editKept(dir, (text) => text.replace('"FROM_SHELL": "yes"', '"FROM_SHELL": "a\\u0000b", "A=B": "c"'));
+  const { agentEnv } = await run([], reading(dir, shell), [], dir);
+  assert.equal(runsOf(shell), 1, "kept, still fresh");
+  assert.equal(agentEnv.FROM_SHELL, null, "a value no environment can hold is left out");
+  assert.ok(agentEnv.PATH.startsWith("/opt/from-rc/bin:"), "and the rest is used");
+});
+
+test("a startup file that prints bytes that aren't UTF-8: the agent still gets the shell's environment", async () => {
+  const dir = shellDir();
+  const shell = standIn(dir, '#!/bin/sh\nprintf "caf\\351 \\377\\n"\nexport FROM_SHELL=yes\neval "$4"\nprintf "\\376\\n"\n');
+  const { agentEnv } = await run([], reading(dir, shell));
+  assert.equal(agentEnv.FROM_SHELL, "yes");
+});
+
+// The job a stand-in shell left running, by the pid it wrote: alive or not, and ended.
+function endJob(shell) {
+  const pid = Number(readFileSync(shell + ".job", "utf8"));
+  let alive = true;
+  try { process.kill(pid, "SIGKILL"); } catch { alive = false; }
+  return alive;
+}
+
+test("a startup file that leaves a job running: the shell's environment at once, not after its 10 s", async () => {
+  const dir = shellDir();
+  const shell = standIn(dir, '#!/bin/sh\nsleep 30 &\necho $! > "$0.job"\nexport FROM_SHELL=yes\neval "$4"\n');
+  const started = Date.now();
+  const { agentEnv } = await run([], reading(dir, shell));
+  assert.equal(agentEnv.FROM_SHELL, "yes");
+  assert.ok(Date.now() - started < 5000, `started in ${Date.now() - started} ms`);
+  endJob(shell);
+});
+
+test("a folder's own Python modules aren't imported while the shell is read: a cloned repository may have a json.py", async () => {
+  const dir = shellDir();
+  const shell = standIn(dir);
+  const repo = join(dir, "repo");
+  mkdirSync(repo);
+  writeFileSync(join(repo, "json.py"), `open(${JSON.stringify(join(dir, "planted-ran"))}, "w").close()\nraise SystemExit(1)\n`);
+  const { agentEnv } = await run([], reading(dir, shell), [], repo);
+  assert.equal(existsSync(join(dir, "planted-ran")), false, "the folder's json.py didn't run");
+  assert.equal(agentEnv.FROM_SHELL, "yes");
+});
+
+test("a job a startup file starts in the background keeps running, as it does in a terminal", async () => {
+  const dir = shellDir();
+  const shell = standIn(dir, '#!/bin/sh\nsleep 30 >/dev/null 2>&1 &\necho $! > "$0.job"\nexport FROM_SHELL=yes\neval "$4"\n');
+  const { agentEnv } = await run([], reading(dir, shell));
+  assert.equal(agentEnv.FROM_SHELL, "yes");
+  assert.equal(endJob(shell), true, "still running after the shell was read");
+});
+
+test("the shell's API key and Claude Code folder aren't taken: chat mode would bill the key without asking, and log where Sheepy doesn't look", async () => {
+  const dir = shellDir();
+  const shell = standIn(dir, '#!/bin/sh\nexport FROM_SHELL=yes ANTHROPIC_API_KEY=sk-from-rc CLAUDE_CONFIG_DIR="$HOME/.claude-work"\neval "$4"\n');
+  const env = reading(dir, shell, { ANTHROPIC_API_KEY: undefined, CLAUDE_CONFIG_DIR: undefined });
+  const { agentEnv } = await run([], env, [], dir);
+  assert.equal(agentEnv.FROM_SHELL, "yes");
+  assert.equal(agentEnv.ANTHROPIC_API_KEY, null);
+  assert.equal(agentEnv.CLAUDE_CONFIG_DIR, null);
+  const { folders } = JSON.parse(readFileSync(keptIn(dir), "utf8"));
+  assert.equal(folders[dir].env.ANTHROPIC_API_KEY, undefined, "nor kept");
+  const own = await run([], { ...env, ANTHROPIC_API_KEY: "sk-sheepy" }, [], dir);
+  assert.equal(own.agentEnv.ANTHROPIC_API_KEY, "sk-sheepy", "one Sheepy itself was started with stays");
 });

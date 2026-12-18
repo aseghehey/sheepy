@@ -71,20 +71,12 @@ pub fn parse(text: &str) -> Vec<Value> {
 mod tests {
     use super::*;
     use std::io::Write;
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
 
-    fn home(name: &str) -> std::path::PathBuf {
-        let d = std::env::temp_dir().join(format!("sheepy-asks-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).unwrap();
-        d
-    }
-
-    fn hook(home: &std::path::Path, stdin: &str, env_session: Option<&str>) -> (i32, String) {
-        let mut cmd = Command::new("sh");
-        cmd.args(["-c", HOOK])
-            .env("HOME", home)
-            .env_remove("CLAUDE_CODE_SESSION_ID");
+    /// The hook run in the fake home, as Claude Code runs it.
+    fn hook(stdin: &str, env_session: Option<&str>) -> (i32, String) {
+        let mut cmd = crate::hc::fake::command("sh");
+        cmd.args(["-c", HOOK]);
         if let Some(s) = env_session {
             cmd.env("CLAUDE_CODE_SESSION_ID", s);
         }
@@ -110,8 +102,8 @@ mod tests {
 
     #[test]
     fn the_hook_files_the_request_and_decides_nothing() {
-        let h = home("file");
-        let (code, said) = hook(&h, REQ, None);
+        let h = crate::hc::fake::Home::new();
+        let (code, said) = hook(REQ, None);
         assert_eq!((code, said.as_str()), (0, ""));
         let text = std::fs::read_to_string(
             h.join(".sheepy/asks/6a6d8ac6-009a-430d-bd94-aa7632dcbd1f.jsonl"),
@@ -124,15 +116,14 @@ mod tests {
             got[0]["input"]["command"],
             "for spec in a:1; do f=${spec%%:*}; echo \"$f\"; done"
         );
-        let _ = std::fs::remove_dir_all(&h);
     }
 
     #[test]
     fn the_hook_keeps_a_pretty_printed_request_on_one_line_and_only_the_last_20() {
-        let h = home("cap");
+        let h = crate::hc::fake::Home::new();
         let pretty = REQ.replace(",\"", ",\n  \"");
         for _ in 0..25 {
-            hook(&h, &pretty, None);
+            hook(&pretty, None);
         }
         let text = std::fs::read_to_string(
             h.join(".sheepy/asks/6a6d8ac6-009a-430d-bd94-aa7632dcbd1f.jsonl"),
@@ -140,22 +131,20 @@ mod tests {
         .unwrap();
         assert_eq!(text.lines().count(), 20);
         assert_eq!(parse(&text).len(), 20);
-        let _ = std::fs::remove_dir_all(&h);
     }
 
     #[test]
     fn the_hook_falls_back_to_the_environment_and_never_writes_outside_its_folder() {
-        let h = home("env");
+        let h = crate::hc::fake::Home::new();
         let odd = REQ.replace("6a6d8ac6-009a-430d-bd94-aa7632dcbd1f", "../../escape");
-        hook(&h, &odd, None);
+        hook(&odd, None);
         assert!(
             !h.join(".sheepy/asks").exists()
                 || std::fs::read_dir(h.join(".sheepy/asks")).unwrap().count() == 0
         );
         assert!(!h.join("escape.jsonl").exists());
-        hook(&h, &odd, Some("../abc-123/x"));
+        hook(&odd, Some("../abc-123/x"));
         assert!(h.join(".sheepy/asks/abc-123x.jsonl").exists());
-        let _ = std::fs::remove_dir_all(&h);
     }
 
     #[test]
@@ -174,9 +163,65 @@ mod tests {
         assert!(!valid_session("6a6d8ac6 009a"));
     }
 
+    #[tokio::test]
+    async fn requests_are_read_from_the_sessions_machine() {
+        let herdr = crate::hc::fake::Herdr::machine("");
+        let h = herdr.home();
+        let id = "6a6d8ac6-009a-430d-bd94-aa7632dcbd1f";
+        std::fs::create_dir_all(h.join(".sheepy/asks")).unwrap();
+        std::fs::write(
+            h.join(format!(".sheepy/asks/{id}.jsonl")),
+            format!("{REQ}\nnot a request\n"),
+        )
+        .unwrap();
+        assert_eq!(
+            read(Some("vps"), id).await.unwrap(),
+            vec![json!({
+                "tool": "Bash",
+                "input": {
+                    "command": "for spec in a:1; do f=${spec%%:*}; echo \"$f\"; done",
+                    "description": "Loop"
+                }
+            })]
+        );
+        let none = "0b1c2d3e-0000-4000-8000-000000000000";
+        assert_eq!(read(Some("vps"), none).await.unwrap(), Vec::<Value>::new());
+        let call = |id: &str| {
+            [
+                "exec",
+                "--json",
+                "--on",
+                "vps",
+                "--timeout",
+                "15",
+                "--",
+                "sh",
+                "-c",
+                READ,
+                "sh",
+                id,
+            ]
+            .map(String::from)
+        };
+        assert_eq!(herdr.calls(), [call(id), call(none)]);
+        assert_eq!(
+            read(Some("vps"), "../x/y").await.unwrap_err(),
+            "not a session id: ../x/y"
+        );
+        assert_eq!(herdr.calls().len(), 2, "a bad id runs nothing");
+    }
+
     #[test]
     fn parse_skips_what_isnt_a_request() {
-        let got = parse(&format!("garbage\n{REQ}\n{{\"no_tool\":1}}\n"));
-        assert_eq!(got.len(), 1);
+        let got = parse(&format!(
+            "garbage\n{REQ}\n{{\"no_tool\":1}}\n{{\"tool_name\":\"Read\"}}\n"
+        ));
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0]["tool"], "Bash");
+        assert_eq!(
+            got[1],
+            json!({ "tool": "Read", "input": null }),
+            "no input: null"
+        );
     }
 }
