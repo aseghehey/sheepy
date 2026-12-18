@@ -2383,11 +2383,16 @@ Linux)
   }
   # The files the processes $@ have open, as lsof names them (`p<pid>`
   # before each one's), with one lsof for them all, given 5 s (lsof can
-  # hang on a mount that doesn't answer). Those not listed have ended, and
-  # aren't asked: lsof fails for a process it can't find. Lsof failing or
-  # cut short is no answer, never "none" (exit 5).
+  # hang on a mount that doesn't answer). Only those listed as this
+  # account's are asked: lsof fails for a process it can't find (one that
+  # has ended) or read (another account's, its pid given to a root daemon:
+  # pr-79-round12.md, defect 1), and neither runs this conversation for
+  # this account. Lsof failing or cut short is no answer, never "none"
+  # (exit 5).
   opened() {
-    set -- $(for p in "$@"; do printf '%s\n' "$all" | grep -q "^ *$p " && echo "$p"; done)
+    set -- $(for p in "$@"; do
+      printf '%s\n' "$all" | awk -v p="$p" -v me="$me" '$1 == p && $3 == me { f = 1 } END { exit !f }' && echo "$p"
+    done)
     [ $# -gt 0 ] || return 0
     lsof -w -n -P -p "$(echo "$@" | tr ' ' ,)" -Fn & l=$!
     (sleep 5; kill "$l") > /dev/null 2>&1 & w=$!
@@ -8415,6 +8420,49 @@ mod tests {
             let editors = Some(Elsewhere::OtherProgram(96));
             assert_eq!((copies.found, copies.served), (editors, true), "{os}");
             assert_eq!(copies.elsewhere(), editors, "{os}");
+        }
+    }
+
+    /// A named process of another account (its pid given to a root daemon
+    /// since the window saw it, or a `sudo` in a terminal) is no process of
+    /// this conversation's: the move says it can't confirm it. On macOS it
+    /// isn't asked of lsof, which can't read it and would fail the whole
+    /// look as "can't tell" on every try (pr-79-round12.md, defect 1); a
+    /// process of this account named with it is.
+    #[test]
+    fn another_accounts_process_named_is_one_sheepy_cant_confirm() {
+        let home = fake::Home::new();
+        let me = fake::my_uid();
+        let lock = format!("{}/.codex/thread-writer-locks/SID.lock", home.display());
+        let open = [lock.as_str()];
+        let with_it = |uid: u32, pid: u64| {
+            let mut p = fake::Process::new(uid, pid, 1, "codex resume SID");
+            p.open = &open;
+            p
+        };
+        fake::processes(home.path(), &[with_it(me, 94), with_it(me + 1, 97)]);
+        for os in ["Linux", "Darwin"] {
+            fake::runs_on(home.path(), os);
+            let before = fake::lsof_calls(home.path()).len();
+            let (out, code) = look_named("97 94");
+            assert_eq!(code, Some(0), "{os}: {out}");
+            let asked: &[&str] = if os == "Darwin" {
+                &["-w -n -P -p 94 -Fn"]
+            } else {
+                &[]
+            };
+            assert_eq!(fake::lsof_calls(home.path())[before..], *asked, "{os}");
+            let copies = copies_in(&out, "SID", &[97, 94]);
+            assert_eq!(held_of(&out, &[97, 94]), [94], "{os}");
+            assert_eq!(
+                still_runs_it(None, &copies, 97, Agent::Codex, &ENDING_IT).map(|h| h.pid),
+                Err(
+                    "Sheepy can't confirm that process 97 on this computer still runs it, so \
+                     it was left running: quit it where it runs."
+                        .to_string()
+                ),
+                "{os}"
+            );
         }
     }
 
