@@ -3,7 +3,9 @@
 // one draft, and a send from the chat waits while it's there. Plain
 // functions, tested in test/draft.test.js.
 
-const RULE = /^─{20,}\s*$/;
+// A rule across the screen; the box's top one may end with the session's
+// name ("──── Brie Otter ─").
+const RULE = /^─{20,}(?:\s.*)?$/;
 const PROMPT = /^❯[ \u00a0]?/;
 
 /**

@@ -6,6 +6,12 @@ import { terminalDraft, clearKeys, typedDraft } from "../src/lib/draft.js";
 const RULE = "─".repeat(80);
 const screen = (...rows) => ["⏺ Done.", "", "", RULE, ...rows, RULE, "  Opus | Context: 3%", "  ⏵⏵ auto mode on (shift+tab to cycle)"].join("\n");
 
+test("a named session's box: its name in the top rule", () => {
+  const named = ["⏺ Done.", "", "─".repeat(60) + " Brie Otter ─", "❯\u00a0fix it", "─".repeat(73), "  ⏵⏵ bypass permissions on · esc to interrupt"].join("\n");
+  assert.equal(terminalDraft(named), "fix it");
+  assert.equal(terminalDraft(named.replace("❯\u00a0fix it", "❯\u00a0")), "");
+});
+
 test("an empty input box is no draft; no input box is null", () => {
   assert.equal(terminalDraft(screen("❯ ")), "");
   assert.equal(terminalDraft(screen("❯ ")), "");
