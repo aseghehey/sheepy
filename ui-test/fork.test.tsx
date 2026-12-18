@@ -4,6 +4,7 @@ import { cleanup, render, screen, fireEvent, waitFor, within } from "@testing-li
 import App from "../src/App";
 import { handlers, callsOf, emit } from "./tauri";
 import { HELPER_VERSION } from "../src/lib/helper.js";
+import { WAIT } from "./patience";
 
 const LOG = "/h/.claude/projects/-srv-api/0412402d-2239-43de-b2a4-2e360538da88.jsonl";
 function serve() {
@@ -40,7 +41,7 @@ describe("forking a session", () => {
     fireEvent.click(await side().findByText("Tune cache"));
     await screen.findByRole("button", { name: "Fork this session" });
     window.dispatchEvent(new Event("sheepy:fork-session"));
-    expect(await screen.findByText(/the fork didn't start/, {}, { timeout: 4000 })).toBeTruthy();
+    expect(await screen.findByText(/the fork didn't start/, {}, WAIT)).toBeTruthy();
     expect(JSON.parse(localStorage.getItem("target") ?? "null")).toMatchObject({ address: "t1" });
   });
 });
@@ -80,7 +81,7 @@ describe("a message's actions", () => {
     expect(wrote).toEqual(["It's the join on orders."]);
     expect(within(actions).getByRole("button", { name: "Copied" }).classList.contains("done")).toBe(true);
     // Back to Copy after a moment.
-    await waitFor(() => expect(within(actions).getByRole("button", { name: "Copy" })).toBeTruthy(), { timeout: 2500 });
+    await waitFor(() => expect(within(actions).getByRole("button", { name: "Copy" })).toBeTruthy(), WAIT);
   });
 });
 

@@ -10,5 +10,7 @@ export default defineConfig({
     environment: "jsdom",
     include: ["ui-test/**/*.test.tsx"],
     setupFiles: ["ui-test/setup.ts"],
+    // Room for several of ui-test/patience.ts's waits in one test.
+    testTimeout: 120_000,
   },
 });

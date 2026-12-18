@@ -111,11 +111,14 @@ async fn fresh_picture() -> Result<Value, String> {
         .spawn()
         .map_err(|e| format!("can't run herdr-core: {e}"))?;
     let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
-    let first = tokio::time::timeout(std::time::Duration::from_secs(10), lines.next_line())
-        .await
-        .map_err(|_| "herdr-core didn't answer within 10 s".to_string())?
-        .map_err(|e| e.to_string())?
-        .ok_or("herdr-core ended without an answer")?;
+    let first = tokio::time::timeout(
+        hc::patience(std::time::Duration::from_secs(10)),
+        lines.next_line(),
+    )
+    .await
+    .map_err(|_| "herdr-core didn't answer within 10 s".to_string())?
+    .map_err(|e| e.to_string())?
+    .ok_or("herdr-core ended without an answer")?;
     serde_json::from_str(&first).map_err(|e| e.to_string())
 }
 
@@ -512,7 +515,7 @@ async fn ssh_hosts() -> Vec<String> {
     for (i, host) in config_hosts().into_iter().enumerate() {
         set.spawn(async move {
             let out = tokio::time::timeout(
-                std::time::Duration::from_secs(5),
+                hc::patience(std::time::Duration::from_secs(5)),
                 hc::output_local(
                     hc::local_command("ssh")
                         .args(["-G", "--", &host])
@@ -684,7 +687,8 @@ async fn close_session(address: String) -> Result<(), String> {
     let _ = hc::run(&["keep", &address, "--off"]).await;
     let kill = hc::run(&["kill", &address]).await?;
     let mut finished = false;
-    for _ in 0..30 {
+    let until = std::time::Instant::now() + hc::patience(std::time::Duration::from_secs(6));
+    while std::time::Instant::now() < until {
         let got = hc::run(&["get", &address, "--json"]).await?;
         let state = serde_json::from_str::<Value>(got.stdout.trim())
             .ok()
@@ -1787,7 +1791,7 @@ async fn machine_login(machine: String) -> Result<String, String> {
             .args(["machine", "login", &machine])
             .stdin(std::process::Stdio::null()),
     );
-    let out = tokio::time::timeout(std::time::Duration::from_secs(45), run)
+    let out = tokio::time::timeout(hc::patience(std::time::Duration::from_secs(45)), run)
         .await
         .map_err(|_| format!("{machine} is still asking for a login: run `herdr-core machine login {machine}` in a terminal"))?
         .map_err(|e| format!("couldn't run herdr-core: {e}"))?;
@@ -1968,7 +1972,8 @@ fn launch_flags(model: Option<&str>, effort: Option<&str>) -> Result<Vec<String>
 /// it. For a session Sheepy started, the person chose the folder: answer Yes.
 /// Watches for the question for 30 s, and acts only on that exact menu.
 async fn trust_folder(address: String) {
-    for _ in 0..60 {
+    let until = std::time::Instant::now() + hc::patience(std::time::Duration::from_secs(30));
+    while std::time::Instant::now() < until {
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         let Ok(got) = hc::run(&["get", &address, "--json"]).await else {
             return;
@@ -4959,7 +4964,7 @@ mod tests {
     }
 
     fn heard(rx: &std::sync::mpsc::Receiver<Value>) -> Value {
-        rx.recv_timeout(std::time::Duration::from_secs(10))
+        rx.recv_timeout(hc::fake::PATIENT)
             .expect("nothing sent to the window")
     }
 
@@ -5967,7 +5972,7 @@ esac
         // fails before STOP ends it.
         let mut child = hc::spawn_local(
             hc::local_command("sh")
-                .args(["-c", "sleep 30 & echo $! ; wait"])
+                .args(["-c", "sleep 3600 & echo $! ; wait"])
                 .stdout(std::process::Stdio::piped()),
         )
         .unwrap();
@@ -6034,7 +6039,7 @@ esac
     #[tokio::test]
     async fn stop_ends_only_the_program_named() {
         let _home = hc::fake::Home::new();
-        let child = hc::spawn_local(hc::local_command("sleep").arg("30")).unwrap();
+        let child = hc::spawn_local(hc::local_command("sleep").arg("3600")).unwrap();
         let pid = child.id().unwrap().to_string();
         let other = hc::sh(None, STOP, &[&pid, "codex"], 20).await.unwrap();
         assert_eq!(other.code, 3, "a sleep isn't codex: left alone");

@@ -9,7 +9,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, chmodSync, existsSync, openSync, closeSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, renameSync, statSync, chmodSync, existsSync, openSync, closeSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -18,8 +18,10 @@ const HELPER = new URL("../src-tauri/src/sheepy_agent.py", import.meta.url).path
 // A script step that holds the stand-in until the test has seen the state
 // its gate names (see run's \`gates\`), so a short-lived state is always
 // seen, however slow the helper is. Gives up after GATE_SECONDS, and the
-// test's assertion then says what was missing.
-const GATE_SECONDS = 5;
+// test's assertion then says what was missing. A guard against a test that
+// would hang, not a measure: on a busy computer (the suites run in parallel)
+// the helper can take many times longer than on an idle one.
+const GATE_SECONDS = 30;
 const GATE = `
 def gate(step):
     deadline = time.time() + ${GATE_SECONDS}
@@ -207,7 +209,7 @@ def at(point):
         with open(path + ".tmp", "w") as fh:
             json.dump(held["write"], fh)
         os.replace(path + ".tmp", path)
-        deadline = time.time() + 5
+        deadline = time.time() + ${GATE_SECONDS}
         while os.path.exists(path) and time.time() < deadline:
             time.sleep(0.005)
     if held.get("open"):
@@ -267,6 +269,8 @@ def sent(h, p, lock, obj):
             or (obj.get("type") == "control_request" and obj["request"].get("subtype") == "interrupt"))
     if spec.get("sent") and work and main_thread():
         with news:
+            # Not a gate: a turn that waits on the next command (a Stop) never
+            # ends while this holds it, and a test passes in either order.
             news.wait_for(lambda: any(t == "status" and st in ("idle", "waiting") for _, t, st in seen[since:]), timeout=1)
 sa.to_agent = sent
 
@@ -332,13 +336,30 @@ async function run(agent, scripts, commands, { gap = 300, settle = 600, gates = 
   const poll = setInterval(look, 10);
   await until(() => states.at(-1)?.state === "idle");
   let n = 0;
+  const inbox = join(home, "inbox");
+  const taken = () => readdirSync(inbox).filter((f) => f.endsWith(".json")).length === 0;
   for (const c of commands) {
     if (c.when) await until(() => states.some(c.when));
-    writeFileSync(join(home, "inbox", `${String(++n).padStart(4, "0")}.json`), JSON.stringify(c));
+    const file = join(inbox, `${String(++n).padStart(4, "0")}.json`);
+    writeFileSync(file + ".part", JSON.stringify(c)); // whole, as Sheepy writes it
+    renameSync(file + ".part", file);
+    // Taken by the helper before the next, then a while for what it does.
+    await until(taken);
     await new Promise((r) => setTimeout(r, gap));
   }
   if (hold?.hold) await until(() => existsSync(program + ".held"));
-  await new Promise((r) => setTimeout(r, settle));
+  // Done when every command is taken and nothing has changed for `settle`
+  // (its state, its events, what the stand-in was sent): measured from the
+  // last change, not the last command, so a slow helper is waited for.
+  await until(taken);
+  const marks = () => ["state", "events.jsonl"].map((f) => join(home, f)).concat(program + ".requests")
+    .map((f) => { try { const st = statSync(f); return `${st.size}:${st.mtimeMs}`; } catch { return ""; } }).join("|");
+  let seen = marks(), since = Date.now();
+  await until(() => {
+    const now = marks();
+    if (now !== seen) { seen = now; since = Date.now(); }
+    return Date.now() - since >= settle;
+  });
   clearInterval(poll);
   look();
   p.kill();

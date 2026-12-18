@@ -13,16 +13,17 @@ import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, renameSync, chmodS
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pythonArgs } from "./python.js";
+import { PATIENCE_ENV, PATIENT, jsonLines, until } from "./patience.js";
 
 const HELPER = new URL("../src-tauri/src/sheepy_agent.py", import.meta.url).pathname;
 
 // Time limits, so a helper that hangs fails its test, saying so, instead of
-// hanging the run: each test, the helper's exit once it's told to stop, and a
-// helper run to its end. Far above what they take (under load, a test at
-// most about 15 s, and an exit well under 3 s).
-const TEST_LIMIT = 90000;
-const EXIT_LIMIT = 20000;
-const RUN_LIMIT = 30000;
+// hanging the run: the helper's exit once it's told to stop, a helper run to
+// its end, and each test, which waits for several things. Long enough that
+// only a helper that won't do it runs one out (test/patience.js).
+const EXIT_LIMIT = PATIENT;
+const RUN_LIMIT = PATIENT;
+const TEST_LIMIT = 5 * PATIENT;
 const test = (name, fn) => nodeTest(name, { timeout: TEST_LIMIT }, fn);
 
 /** `promise`, or a failure saying what didn't happen within `ms`. */
@@ -137,17 +138,6 @@ for line in sys.stdin:
             out(o)
 `;
 
-/** `check()`'s value once it has one, looking every 20 ms for up to 15 s: for what's written and stays written. */
-async function until(what, check) {
-  const end = Date.now() + 15000;
-  for (;;) {
-    const value = check();
-    if (value) return value;
-    if (Date.now() > end) throw new Error(`timed out waiting for ${what}`);
-    await new Promise((r) => setTimeout(r, 20));
-  }
-}
-
 // The helpers these tests started that are still running (a test that
 // failed before stopping its own): ended when the tests are done.
 const running = new Set();
@@ -155,7 +145,7 @@ after(() => {
   for (const p of running) p.kill();
 });
 
-const readLines = (file) => (existsSync(file) ? readFileSync(file, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l)) : []);
+const readLines = (file) => (existsSync(file) ? jsonLines(readFileSync(file, "utf8")) : []);
 
 /**
  * The helper started on a stand-in `agent` that follows `plan`, in a
@@ -176,7 +166,7 @@ function chat(t, agent, plan, { args = [], home, cwd } = {}) {
   const folder = join(root, "agent");
   const p = spawn("python3", pythonArgs(HELPER, [folder, agent, cwd ?? root, program, ...args]), {
     stdio: "ignore",
-    env: { ...process.env, HOME: home, SHEEPY_SHELL_ENV: "0", PYTHONDONTWRITEBYTECODE: "1" },
+    env: { ...process.env, HOME: home, SHEEPY_SHELL_ENV: "0", PYTHONDONTWRITEBYTECODE: "1", ...PATIENCE_ENV },
   });
   running.add(p);
   const exited = new Promise((resolve) => p.on("exit", (code) => {

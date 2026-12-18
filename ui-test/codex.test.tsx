@@ -4,6 +4,7 @@ import { render, screen, fireEvent, waitFor, within } from "@testing-library/rea
 import App from "../src/App";
 import { NewSessionPalette } from "../src/components/NewSessionPalette";
 import { handlers, emit, callsOf } from "./tauri";
+import { WAIT } from "./patience";
 
 const LOG = "/home/me/.codex/sessions/2026/12/01/rollout-2026-12-01T15-45-27-01a23391-ddb5-7183-a25d-c6052d8c7d86.jsonl";
 const codexTerm = { address: "t2", state: "live", title: null, labels: {},
@@ -138,6 +139,6 @@ describe("a Codex conversation locked to another copy", () => {
     fireEvent.click(screen.getByText("End the other copy"));
     await waitFor(() => expect(callsOf("end_outside")).toEqual([{ machine: "devdesk", pid: 10872, agent: "codex" }]));
     await waitFor(() => expect(callsOf("keys").slice(-1)[0]).toEqual({ address: "devdesk/t2d", keys: ["r"] }));
-    await waitFor(() => expect(screen.queryByText(/locked to another copy/)).toBeNull(), { timeout: 4000 });
+    await waitFor(() => expect(screen.queryByText(/locked to another copy/)).toBeNull(), WAIT);
   });
 });

@@ -1,8 +1,12 @@
 // Runs before every window test: Tauri's modules answered by ui-test/tauri.ts,
 // and the browser bits jsdom doesn't have.
 import { afterEach, vi } from "vitest";
-import { cleanup } from "@testing-library/react";
+import { cleanup, configure } from "@testing-library/react";
+import { PATIENT } from "./patience";
 import { reset } from "./tauri";
+
+// waitFor and findBy* wait this long at most (ui-test/patience.ts), not 1 s.
+configure({ asyncUtilTimeout: PATIENT });
 
 vi.mock("@tauri-apps/api/core", async () => {
   const t = await import("./tauri");

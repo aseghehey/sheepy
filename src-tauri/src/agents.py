@@ -21,11 +21,22 @@ from datetime import datetime, timezone
 HOME = os.path.expanduser("~/.codex/sessions")
 
 
+def patience(limit):
+    """`limit` seconds, or more when Sheepy's tests ask for it (SHEEPY_PATIENCE,
+    src-tauri/src/hc/fake.rs): there the computer may be too busy for the
+    programs a test stands in to answer in time, and a limit that runs out
+    would decide the test, not what it tests. Never set in real use."""
+    try:
+        return max(limit, float(os.environ.get("SHEEPY_PATIENCE") or 0))
+    except ValueError:
+        return limit
+
+
 # ps: each column its own -o (Linux's ps reads "-o pid=,ppid=" as one
 # column with the rest as its heading).
 def run(*a):
     try:
-        return subprocess.run(a, capture_output=True, text=True, timeout=10).stdout
+        return subprocess.run(a, capture_output=True, text=True, timeout=patience(10)).stdout
     except Exception:
         return ""
 

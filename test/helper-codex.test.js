@@ -7,6 +7,7 @@ import { spawn } from "node:child_process";
 import { mkdtempSync, writeFileSync, readFileSync, chmodSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { PATIENCE_ENV, jsonLines, until } from "./patience.js";
 
 const HELPER = new URL("../src-tauri/src/sheepy_agent.py", import.meta.url).pathname;
 
@@ -34,15 +35,18 @@ async function run(extra) {
   const program = join(dir, "codex");
   writeFileSync(program, FAKE);
   chmodSync(program, 0o755);
-  const p = spawn("python3", [HELPER, join(dir, "agent"), "codex", dir, program, ...extra], { stdio: "ignore", env: { ...process.env, SHEEPY_SHELL_ENV: "0" } });
+  const p = spawn("python3", [HELPER, join(dir, "agent"), "codex", dir, program, ...extra], { stdio: "ignore", env: { ...process.env, SHEEPY_SHELL_ENV: "0", ...PATIENCE_ENV } });
+  const exited = new Promise((r) => p.on("exit", r));
   const file = program + ".requests";
-  const deadline = Date.now() + 5000;
-  const has = (method) => existsSync(file) && readFileSync(file, "utf8").includes(`"${method}"`);
-  while (!has("thread/name/set") && !has("thread/resume") && !has("thread/start") && Date.now() < deadline) await new Promise((r) => setTimeout(r, 50));
-  await new Promise((r) => setTimeout(r, 300));
-  p.kill();
-  const requests = readFileSync(file, "utf8").trim().split("\n").map((l) => JSON.parse(l));
-  return { requests, state: JSON.parse(readFileSync(join(dir, "agent", "state"), "utf8")) };
+  const requests = () => (existsSync(file) ? jsonLines(readFileSync(file, "utf8")) : []);
+  try {
+    // The last it asks for as it starts, after the thread (and its name).
+    await until("the helper to ask for Codex's MCP servers", () => requests().some((r) => r.method === "mcpServerStatus/list"));
+  } finally {
+    p.kill();
+    await exited;
+  }
+  return { requests: requests(), state: JSON.parse(readFileSync(join(dir, "agent", "state"), "utf8")) };
 }
 const params = (requests, method) => requests.find((r) => r.method === method)?.params ?? null;
 

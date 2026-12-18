@@ -45,6 +45,17 @@ def since_start():
     return int((time.time() - STARTED) * 1000)
 
 
+def patience(limit):
+    """`limit` seconds, or more when Sheepy's tests ask for it (SHEEPY_PATIENCE,
+    src-tauri/src/hc/fake.rs): there the computer may be too busy for the
+    programs a test stands in to answer in time, and a limit that runs out
+    would decide the test, not what it tests. Never set in real use."""
+    try:
+        return max(limit, float(os.environ.get("SHEEPY_PATIENCE") or 0))
+    except ValueError:
+        return limit
+
+
 class Helper:
     def __init__(self, folder, agent):
         self.dir = folder
@@ -654,7 +665,7 @@ def to_agent(h, p, lock, obj):
             p.stdin.flush()
     except (BrokenPipeError, ValueError):  # ValueError: its input closed here
         try:
-            p.wait(timeout=2)
+            p.wait(timeout=patience(2))
         except Exception:
             pass
         if p.poll() is None:
@@ -1155,7 +1166,7 @@ def shell_env(cwd, timeout=10):
     if env is None:
         # Before the shell runs, so a file saved while it runs counts as changed.
         stamp = startup_stamp(startup_paths())
-        made = read_shell_env(shell, folder, timeout)
+        made = read_shell_env(shell, folder, patience(timeout))
         if made is None:  # not kept: the next start tries again
             return None
         env = {k: v for k, v in made.items() if os.environ.get(k) != v}
@@ -1318,7 +1329,7 @@ def end_shell(p, read):
     failed or hung is killed with everything it started."""
     if read:
         try:
-            p.wait(SHELL_EXIT_SECONDS)
+            p.wait(patience(SHELL_EXIT_SECONDS))
             return
         except subprocess.TimeoutExpired:
             pass

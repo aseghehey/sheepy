@@ -13,14 +13,15 @@ import { mkdtempSync, mkdirSync, writeFileSync, chmodSync, utimesSync, realpathS
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { pythonArgs } from "./python.js";
+import { PATIENCE_ENV, PATIENT } from "./patience.js";
 
 const AGENTS = new URL("../src-tauri/src/agents.py", import.meta.url).pathname;
 
 // Time limits, so an agents.py that hangs fails its test, saying so, instead of
-// hanging the run: each run of it, and each test. Far above what they take
-// (under load, a run at most about 2.5 s).
-const RUN_LIMIT = 30000;
-const test = (name, fn) => nodeTest(name, { timeout: 120000 }, fn);
+// hanging the run: each run of it, and each test. Long enough that only one
+// that won't finish runs one out (test/patience.js).
+const RUN_LIMIT = PATIENT;
+const test = (name, fn) => nodeTest(name, { timeout: 5 * PATIENT }, fn);
 
 // ps(1): the processes in procs.json beside it ({ pid, ppid, tty, comm, args,
 // etime, cwd }), in the columns asked for (-o name=), every one (-e) or one
@@ -79,7 +80,9 @@ function machine(t, procs = []) {
     const done = spawnSync("python3", pythonArgs(AGENTS, args), {
       encoding: "utf8",
       timeout: RUN_LIMIT,
-      env: { ...process.env, HOME: home, PATH: `${bin}:${process.env.PATH}`, PYTHONDONTWRITEBYTECODE: "1" },
+      // Patient, as Sheepy's own tests are (src-tauri/src/hc/fake.rs PATIENT):
+      // on a busy computer a stand-in can take longer than agents.py's limits.
+      env: { ...process.env, HOME: home, PATH: `${bin}:${process.env.PATH}`, PYTHONDONTWRITEBYTECODE: "1", ...PATIENCE_ENV },
     });
     assert.equal(done.error?.code, undefined, `agents.py ${args.join(" ")} ended within ${RUN_LIMIT / 1000} s`);
     assert.equal(done.stderr, "", "agents.py said nothing on stderr");
@@ -400,3 +403,18 @@ test("codex-models: a Codex that won't list them, or none, gives no models; a co
   assert.deepEqual(JSON.parse(m.run("codex-models", join(m.bin, "no-codex")).out), { models: [], default: null });
   assert.deepEqual(JSON.parse(m.run("codex-models").out), { models: [], default: null });
 });
+
+// agents.py and the helper (sheepy_agent.py) wait on the programs they run the same way.
+for (const [name, script] of [["agents.py", AGENTS], ["the helper", new URL("../src-tauri/src/sheepy_agent.py", import.meta.url).pathname]]) {
+  test(`patience (${name}): a limit, or more only when Sheepy's tests ask for it`, () => {
+    const say = (patience) => execFileSync("python3", ["-I", "-c", `import importlib.util
+spec = importlib.util.spec_from_file_location("script", ${JSON.stringify(script)})
+m = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(m)
+print(m.patience(10), m.patience(200))`], { encoding: "utf8", timeout: RUN_LIMIT, env: { PATH: process.env.PATH, ...(patience === undefined ? {} : { SHEEPY_PATIENCE: patience }) } }).trim();
+    assert.equal(say(undefined), "10 200", "real use: the limit as it is");
+    assert.equal(say("120"), "120.0 200", "at least what's asked, never less than the limit");
+    assert.equal(say("0"), "10 200", "an impatient test: the limit");
+    assert.equal(say("soon"), "10 200", "not a number: the limit");
+  });
+}

@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { render, screen, fireEvent, waitFor, within, act } from "@testing-library/react";
 import App from "../src/App";
 import { handlers, callsOf, emit } from "./tauri";
+import { WAIT } from "./patience";
 import { HELPER_VERSION } from "../src/lib/helper.js";
 import * as React from "react";
 import { NotifyNotices, NOTICE_FOR } from "../src/components/Notifications";
@@ -33,8 +34,15 @@ let front = false;
 afterEach(() => { vi.restoreAllMocks(); front = false; });
 const focus = (on: boolean) => { front = on; };
 const stubFocus = () => vi.spyOn(document, "hasFocus").mockImplementation(() => front);
-// Helper states are read every 2.5 s.
-const SLOW = { timeout: 4500 };
+// Helper states are read every 2.5 s: as long as that takes (ui-test/patience.ts).
+const SLOW = WAIT;
+// Until Sheepy has read the helpers' states `n` more times: what they say now
+// has been seen (and, for a test that nothing happens, had its chance to).
+// A count, not a time, so a slow computer only makes it take longer.
+async function reads(n = 2) {
+  const from = callsOf("agent_states").length;
+  await waitFor(() => expect(callsOf("agent_states").length).toBeGreaterThanOrEqual(from + n), SLOW);
+}
 
 describe("notifications", () => {
   it("a question, with Sheepy in the background: on the Mac with its words and a sound, the dock bounces, the badge counts it", async () => {
@@ -53,7 +61,7 @@ describe("notifications", () => {
     act(() => { log().click({ actionId: "tap", notification: { extra: { address: "t1" } } }); });
     await waitFor(() => expect(document.querySelector(".chat-head")?.textContent).toContain("Fix checkout"));
     expect(log().window.map(([n]: any[]) => n)).toEqual(expect.arrayContaining(["setFocus", "unminimize", "show"]));
-  }, 15000);
+  });
 
   it("from the app: Sheepy's own notifications, taken back once stale, and a click opens the session", async () => {
     stubFocus();
@@ -61,7 +69,7 @@ describe("notifications", () => {
     handlers.notify_send = () => true;
     render(<App />);
     await side().findByText("Fix checkout");
-    await new Promise((r) => setTimeout(r, 2600));
+    await reads();
     states = [base(1, { state: "waiting", asks: [{ id: "r1", text: "Tea or coffee?" }] }), base(2, { state: "waiting", asks: [{ id: "q2", text: "Ship it?" }] })];
     await waitFor(() => expect(callsOf("notify_send")).toHaveLength(2), SLOW);
     expect(callsOf("notify_send")[0].note).toEqual({ id: "r1", title: "Fix checkout needs you", body: "Tea or coffee?", sound: true, address: "t1" });
@@ -77,12 +85,12 @@ describe("notifications", () => {
     await waitFor(() => expect(callsOf("notify_withdraw")).toContainEqual({ sent: [], session: "t1" }), SLOW);
     // Taken back once: nothing left to take.
     const n = callsOf("notify_withdraw").length;
-    await new Promise((r) => setTimeout(r, 2600));
+    await reads();
     expect(callsOf("notify_withdraw")).toHaveLength(n);
     // Clicks about several sessions, or one that's gone, open nothing.
     act(() => { emit("sheepy:notification-open", null); emit("sheepy:notification-open", "t9"); });
     expect(document.querySelector(".chat-head")?.textContent).toContain("Fix checkout");
-  }, 20000);
+  });
 
   it("done, in front on another session: a notice in Sheepy, not the Mac; Open goes there", async () => {
     stubFocus();
@@ -98,18 +106,18 @@ describe("notifications", () => {
     fireEvent.click(within(notice.closest(".banner") as HTMLElement).getByText("Open"));
     await waitFor(() => expect(document.querySelector(".chat-head")?.textContent).toContain("Fix checkout"));
     expect(screen.queryByText("Fix checkout is done")).toBeNull();
-  }, 15000);
+  });
 
   it("nothing replayed when Sheepy starts, and nothing for quick work", async () => {
     stubFocus();
     serve([base(1, { state: "waiting", asks: [{ id: "r0", text: "An old question" }] }), base(2, { state: "idle", reply: "Old news" })]);
     render(<App />);
     await side().findByText("Fix checkout");
-    await new Promise((r) => setTimeout(r, 3000));
+    await reads();
     states = [base(1, { state: "waiting", asks: [{ id: "r0", text: "An old question" }] }), base(2, { state: "idle", input_at: Date.now() - 5000, state_at: Date.now(), reply: "Quick" })];
-    await new Promise((r) => setTimeout(r, 3000));
+    await reads();
     expect(log().sent).toEqual([]);
-  }, 15000);
+  });
 
   it("the settings: Done off, saved; and a muted session says nothing", async () => {
     stubFocus();
@@ -136,14 +144,14 @@ describe("notifications", () => {
     act(() => { window.dispatchEvent(new CustomEvent("sheepy:toggle-mute")); });
     await waitFor(() => expect(JSON.parse(localStorage.getItem("notify.muted")!)).toEqual(["6b133872abcd"]));
     states = [base(1, { state: "idle", state_at: Date.now(), turns: 1, reply: "Done here" }), base(2, { state: "waiting", asks: [{ id: "q", text: "Muted?" }] })];
-    await new Promise((r) => setTimeout(r, 3200));
+    await reads();
     expect(log().sent).toEqual([]); // Done is off, and Router work is muted
     act(() => { window.dispatchEvent(new CustomEvent("sheepy:notifications")); });
     const again = await screen.findByRole("dialog", { name: "Notifications" });
     expect(within(again).getByText(/Router work/)).toBeTruthy();
     fireEvent.click(within(again).getByRole("button", { name: "Unmute Router work" }));
     expect(JSON.parse(localStorage.getItem("notify.muted")!)).toEqual([]);
-  }, 15000);
+  });
 });
 
 describe("notices in the window", () => {
@@ -198,7 +206,7 @@ describe("turning on Mac notifications", () => {
     act(() => { window.dispatchEvent(new Event("focus")); });
     await waitFor(() => expect(screen.queryByText("Turn on notifications")).toBeNull());
     expect(within(dialog).queryByText(/Mac notifications are off/)).toBeNull();
-  }, 15000);
+  });
 
   it("never asked: Turn on brings macOS's prompt; allowed, the card goes", async () => {
     serve([base(1), base(2)]);
@@ -210,7 +218,7 @@ describe("turning on Mac notifications", () => {
     await waitFor(() => expect(screen.queryByText("Turn on notifications")).toBeNull());
     expect(callsOf("notify_request")).toHaveLength(1);
     expect(callsOf("notify_open_settings")).toHaveLength(0);
-  }, 15000);
+  });
 
   it("Not now: gone, and not asked again", async () => {
     serve([base(1), base(2)]);
@@ -222,9 +230,9 @@ describe("turning on Mac notifications", () => {
     first.unmount();
     render(<App />);
     await side().findByText("Fix checkout");
-    await new Promise((r) => setTimeout(r, 500));
+    await reads();
     expect(screen.queryByText("Turn on notifications")).toBeNull();
-  }, 15000);
+  });
 
   it("nothing asked when allowed, under tauri dev, or with nothing going to the Mac", async () => {
     for (const [status, settings] of [["allowed", null], ["unsupported", null], ["off", { needs: { how: "app" }, done: { how: "app" }, stopped: { how: "off" }, release: { how: "app" } }]] as const) {
@@ -239,5 +247,5 @@ describe("turning on Mac notifications", () => {
       r.unmount();
       localStorage.clear();
     }
-  }, 15000);
+  });
 });

@@ -205,7 +205,8 @@ pub async fn installer_output(
             }
         }
     };
-    let Ok(ended) = tokio::time::timeout(limit, run.wait_for(Option::is_some)).await else {
+    let Ok(ended) = tokio::time::timeout(patience(limit), run.wait_for(Option::is_some)).await
+    else {
         return Ok(None);
     };
     let result = ended.map(|r| (*r).clone().expect("it ended"));
@@ -423,16 +424,28 @@ pub async fn run(args: &[&str]) -> Result<Out, String> {
     })
 }
 
+/// `limit` as Sheepy keeps it: as it is, except in tests, where it is at
+/// least `fake::PATIENT` (unless the test is `fake::impatient`), so how
+/// busy the computer is doesn't decide whether a test passes. For every
+/// limit on a program Sheepy waits for.
+pub fn patience(limit: std::time::Duration) -> std::time::Duration {
+    #[cfg(test)]
+    return fake::patience(limit);
+    #[cfg(not(test))]
+    limit
+}
+
 /// Runs `argv` on `on` (None: this computer, directly), at most `timeout` seconds.
 pub async fn exec(on: Option<&str>, argv: &[String], timeout: u64) -> Result<Out, String> {
     match on {
         None => {
             let (prog, rest) = argv.split_first().ok_or("nothing to run")?;
             let child = output_local(local_command(prog).args(rest).stdin(Stdio::null()));
-            let out = tokio::time::timeout(std::time::Duration::from_secs(timeout), child)
-                .await
-                .map_err(|_| format!("{prog} took longer than {timeout}s"))?
-                .map_err(|e| format!("can't run {prog}: {e}"))?;
+            let out =
+                tokio::time::timeout(patience(std::time::Duration::from_secs(timeout)), child)
+                    .await
+                    .map_err(|_| format!("{prog} took longer than {timeout}s"))?
+                    .map_err(|e| format!("can't run {prog}: {e}"))?;
             Ok(Out {
                 code: out.status.code().unwrap_or(-1),
                 stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
@@ -519,7 +532,7 @@ pub async fn exec_with_input(
         written?;
         out.map_err(|e| e.to_string())
     };
-    let out = tokio::time::timeout(std::time::Duration::from_secs(timeout + 10), talk)
+    let out = tokio::time::timeout(patience(std::time::Duration::from_secs(timeout + 10)), talk)
         .await
         .map_err(|_| format!("took longer than {timeout}s on {machine}"))??;
     let code = out.status.code().unwrap_or(-1);
@@ -698,6 +711,7 @@ mod tests {
     /// closes it doesn't hold Sheepy past the time it gave the call.
     #[tokio::test]
     async fn input_herdr_core_never_reads_is_given_up_on_in_time() {
+        let _real_limits = fake::impatient();
         let herdr = fake::Herdr::new("");
         herdr.stall_before_reading();
         let input = vec![b'x'; 1 << 20];
@@ -778,16 +792,18 @@ mod tests {
 
     #[tokio::test]
     async fn local_exec_times_out() {
+        let _real_limits = fake::impatient();
         let _home = fake::Home::new();
         let err = sh(None, "sleep 3", &[], 1).await.unwrap_err();
         assert_eq!(err, "sh took longer than 1s");
     }
 
     /// Whether process `pid` (one this test started) has ended: gone, or
-    /// only waiting to be reaped, within 5 s. Asks the system's own `ps`,
+    /// only waiting to be reaped, within 30 s (a busy computer can take a
+    /// while to end a process group; it's at once otherwise). Asks the system's own `ps`,
     /// which also sees a process that has left the test's process tree.
     async fn ends(pid: &str) -> bool {
-        for _ in 0..50 {
+        for _ in 0..300 {
             let ps = fake::command("/bin/sh")
                 .args([
                     "-c",
@@ -806,16 +822,49 @@ mod tests {
         false
     }
 
-    /// Reads the pid a script left in `file`, once it's there (within 10 s,
+    /// Reads the pid a script left in `file`, once it's there (within 60 s,
     /// else the test fails rather than waiting forever).
     async fn pid_in(file: &std::path::Path) -> String {
-        for _ in 0..500 {
+        for _ in 0..3000 {
             if let Ok(pid) = std::fs::read_to_string(file) {
                 return pid.trim().to_string();
             }
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
-        panic!("no pid in {} after 10 s", file.display())
+        panic!("no pid in {} after 60 s", file.display())
+    }
+
+    /// Runs `script` with `sh`, given up on after a timeout, until a run
+    /// gets as far as leaving a pid in each of `files`: 1 s, then 2, 4, 8
+    /// and 16. On a busy computer a run can be given up on before it starts,
+    /// and so leave none, and then there's nothing to look for. The pids,
+    /// once each is there; every pid left is ended if the test fails.
+    async fn given_up(
+        home: &fake::Home,
+        started: &fake::EndsOnPanic,
+        script: &str,
+        files: &[&str],
+    ) -> Vec<String> {
+        for secs in [1, 2, 4, 8, 16] {
+            for f in files {
+                let _ = std::fs::remove_file(home.join(f));
+            }
+            let err = sh(None, script, &[], secs).await.unwrap_err();
+            assert_eq!(err, format!("sh took longer than {secs}s"));
+            // Given up on, its group is ended: nothing more is written.
+            let pids: Vec<String> = files
+                .iter()
+                .filter_map(|f| std::fs::read_to_string(home.join(f)).ok())
+                .map(|p| p.trim().to_string())
+                .collect();
+            for pid in &pids {
+                started.add(pid);
+            }
+            if pids.len() == files.len() {
+                return pids;
+            }
+        }
+        panic!("no run of the script got as far as its pids in 16 s")
     }
 
     /// A program made with `local_command` but started some other way is
@@ -827,7 +876,7 @@ mod tests {
         let child = local_command("sh")
             .args([
                 "-c",
-                r#"echo $$ > "$HOME/pid.part"; mv "$HOME/pid.part" "$HOME/pid"; exec sleep 30"#,
+                r#"echo $$ > "$HOME/pid.part"; mv "$HOME/pid.part" "$HOME/pid"; exec sleep 3600"#,
             ])
             .stdin(Stdio::null())
             .spawn()
@@ -842,43 +891,33 @@ mod tests {
     /// herdr-core, rather than leaving it running.
     #[tokio::test]
     async fn a_call_given_up_on_ends_its_process() {
+        let _real_limits = fake::impatient();
         let home = fake::Home::new();
         let started = fake::EndsOnPanic::default();
-        let err = sh(
-            None,
-            r#"echo $$ > "$HOME/pid.part"; mv "$HOME/pid.part" "$HOME/pid"; exec sleep 30"#,
-            &[],
-            1,
+        let pid = given_up(
+            &home,
+            &started,
+            r#"echo $$ > "$HOME/pid.part"; mv "$HOME/pid.part" "$HOME/pid"; exec sleep 3600"#,
+            &["pid"],
         )
         .await
-        .unwrap_err();
-        let pid = pid_in(&home.join("pid")).await;
-        started.add(&pid);
-        assert_eq!(err, "sh took longer than 1s");
+        .remove(0);
         assert!(ends(&pid).await, "the local one");
         // And what it started: a pipeline's programs (as in `curl … | sh`)
         // and one it left running.
-        let err = sh(
-            None,
-            r#"sleep 30 & echo $! > "$HOME/left.part"; mv "$HOME/left.part" "$HOME/left"
-sh -c 'echo $$ > "$HOME/piped.part"; mv "$HOME/piped.part" "$HOME/piped"; exec sleep 30' | cat"#,
-            &[],
-            1,
+        let pids = given_up(
+            &home,
+            &started,
+            r#"sleep 3600 & echo $! > "$HOME/left.part"; mv "$HOME/left.part" "$HOME/left"
+sh -c 'echo $$ > "$HOME/piped.part"; mv "$HOME/piped.part" "$HOME/piped"; exec sleep 3600' | cat"#,
+            &["piped", "left"],
         )
-        .await
-        .unwrap_err();
-        let (piped, left) = (
-            pid_in(&home.join("piped")).await,
-            pid_in(&home.join("left")).await,
-        );
-        started.add(&piped);
-        started.add(&left);
-        assert_eq!(err, "sh took longer than 1s");
-        assert!(ends(&piped).await, "a program in its pipeline");
-        assert!(ends(&left).await, "a program it left running");
+        .await;
+        assert!(ends(&pids[0]).await, "a program in its pipeline");
+        assert!(ends(&pids[1]).await, "a program it left running");
 
         let herdr = fake::Herdr::new(
-            r#"echo $$ > "$HERDR_STAND_IN/pid.part"; mv "$HERDR_STAND_IN/pid.part" "$HERDR_STAND_IN/pid"; exec sleep 30"#,
+            r#"echo $$ > "$HERDR_STAND_IN/pid.part"; mv "$HERDR_STAND_IN/pid.part" "$HERDR_STAND_IN/pid"; exec sleep 3600"#,
         );
         let file = herdr.dir().join("pid");
         let pid = tokio::select! {
@@ -900,21 +939,23 @@ sh -c 'echo $$ > "$HOME/piped.part"; mv "$HOME/piped.part" "$HOME/piped"; exec s
             r#"sleep 2; echo "installing"; echo "still installing" >&2; echo done > "$HOME/finished""#,
         );
         let script = format!("curl -fsSL {} | sh", fake::download("install.sh"));
-        let late = installer_output(
-            "test installer",
-            local_command("sh")
-                .args(["-c", &script])
-                .stdin(Stdio::null()),
-            std::time::Duration::from_secs(1),
-        )
-        .await
-        .unwrap();
+        // Given up on after its real 1 s; the script takes 2 at least.
+        let late = {
+            let _real_limits = fake::impatient();
+            installer_output(
+                "test installer",
+                local_command("sh")
+                    .args(["-c", &script])
+                    .stdin(Stdio::null()),
+                std::time::Duration::from_secs(1),
+            )
+            .await
+            .unwrap()
+        };
         assert!(late.is_none(), "{late:?}");
         let finished = home.join("finished");
-        for _ in 0..150 {
-            if finished.exists() {
-                break;
-            }
+        let until = std::time::Instant::now() + fake::PATIENT;
+        while !finished.exists() && std::time::Instant::now() < until {
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
         assert_eq!(
@@ -965,8 +1006,11 @@ echo "run $n installed""#,
             let mut cmd = install();
             async move { installer_output("test installer", &mut cmd, limit).await }
         };
-        // It waits for "go", so it can't end in time.
-        let given_up = ask(std::time::Duration::from_millis(100)).await.unwrap();
+        // It waits for "go", so it can't end in its real 100 ms.
+        let given_up = {
+            let _real_limits = fake::impatient();
+            ask(std::time::Duration::from_millis(100)).await.unwrap()
+        };
         assert!(given_up.is_none(), "{given_up:?}");
         std::fs::write(home.join("go"), "").unwrap();
         let said = |out: Option<std::process::Output>| {

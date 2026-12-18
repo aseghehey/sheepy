@@ -96,13 +96,13 @@ describe("a menu a slash command opened", () => {
     const { container } = render(<QuestionCard address="t1" transcript={null} watch onGone={gone} />);
     await waitFor(() => expect(container.querySelector("pre.menu-panel")).toBeTruthy());
     shown = "❯ \n";
-    await waitFor(() => expect(gone).toHaveBeenCalled(), { timeout: 4000 });
+    await waitFor(() => expect(gone).toHaveBeenCalled(), WAIT);
 
     const never = vi.fn();
     handlers.screen = () => "just output\n";
     render(<QuestionCard address="t3" transcript={null} watch onGone={never} />);
-    await waitFor(() => expect(never).toHaveBeenCalled(), { timeout: 7000 });
-  }, 12000);
+    await waitFor(() => expect(never).toHaveBeenCalled(), WAIT);
+  });
 });
 
 describe("in a conversation", () => {
@@ -130,6 +130,7 @@ describe("in a conversation", () => {
 });
 
 import claudeConfig from "../test/fixtures/claude-config.txt?raw";
+import { WAIT } from "./patience";
 describe("a settings panel", () => {
   it("/config: settings and their values in rows, a click goes there and presses Enter, the card stays in bounds", async () => {
     handlers.screen = () => claudeConfig;
