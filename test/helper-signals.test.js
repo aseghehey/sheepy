@@ -67,18 +67,36 @@ for line in lines:
                 out(step)
 `;
 
-// Codex's app-server: answers initialize and the thread, then plays a
-// script for each turn/start (or /compact, a turn of its own): lines out, a wait (ms), a gate, "answer"
-// (until Sheepy answers one of its requests), "interrupt" (until Sheepy asks
-// it to stop the turn), "busy" (see below), "exit", "reply" (its answer to
-// the turn/start, there rather than first), "refuse" (an error answer
-// instead; its words are REFUSED) or "unanswered" (no answer at all).
-// While a compaction runs (its script plays, until it says the turn ended),
-// a turn/start is refused as it comes, with Codex 0.178's words
-// (NOT_STEERABLE), as Codex refuses one then: codex-rs/core/src/session/
+// Codex's app-server: answers initialize and the thread, then plays a script
+// for each turn/start (or /compact, a turn of its own): lines out, a wait
+// (ms), a gate, "answer" (until Sheepy answers one of its requests),
+// "interrupt" (until Sheepy has asked it to stop the turn), "busy" and
+// "nosteer" (see below), "exit", "reply" (its answer to the request, there
+// rather than first), "refuse" (an error answer instead; its words are
+// REFUSED) or "unanswered" (no answer at all).
+//
+// As Codex 0.178 does, it handles a thread's requests (turn/start,
+// thread/compact/start, turn/steer, turn/interrupt) one at a time, in the
+// order sent, each once the one before is answered (codex-rs/
+// app-server-protocol/src/protocol/common.rs:1198-1221, app-server/src/
+// request_serialization.rs:58-80): one it never answers holds every later
+// one. Its answer to a turn/start names the turn its script starts.
+//
+// A compaction whose script starts or ends a main-thread turn runs from its
+// request until it says that turn ended: a turn/start then is refused as it
+// comes, with Codex's words (NOT_STEERABLE: core/src/session/
 // turn_input.rs:1147-1158, answered as app-server/src/request_processors/
-// turn_processor.rs:853-860. In a script with "busy", the first one's refusal
-// goes out at that step instead, and the script waits there for one.
+// turn_processor.rs:853-860). In a script with "busy", the first turn/start
+// while the script plays is refused at that step instead, and the script
+// waits there for one. A compaction whose script has no such turn is one
+// Codex dropped.
+//
+// A turn/steer is answered as Codex answers one whose id doesn't match
+// (turn_processor.rs:1362-1385): "expected active turn id … but found
+// `<the turn>`" while a turn runs, else "no active turn to steer". During a
+// compaction it is answered once Codex has set the compaction up or dropped
+// it: as its script says the turn started (or ended, for one that never says
+// it started), or at the script's end. In a script with "nosteer", this Codex doesn't know turn/steer.
 const REFUSED = "refused by the stand-in";
 const NOT_STEERABLE = "failed to submit turn input: ActiveTurnNotSteerable { turn_kind: Compact }";
 const CODEX = `#!/usr/bin/env python3
@@ -90,82 +108,145 @@ writing = threading.Lock()
 def out(o):
     with writing:
         print(json.dumps(o), flush=True)
-def not_steerable(rid):
-    out({"jsonrpc": "2.0", "id": rid, "error": {"code": -32603, "message": "${NOT_STEERABLE}"}})
-inbox = queue.Queue()
-compacting = {"now": False, "hold": False, "held": None}
-change = threading.Condition()
+SERIAL = {"turn/start", "thread/compact/start", "turn/steer", "turn/interrupt"}
+def main_turn(step, method):
+    if isinstance(step, dict) and step.get("method") == method and (step.get("params") or {}).get("threadId") == "main":
+        return step["params"]["turn"]["id"]
+    return None
+def turn_of(script):
+    for method in ("turn/started", "turn/completed"):
+        ids = [main_turn(s, method) for s in script if main_turn(s, method)]
+        if ids:
+            return ids[0]
+    return None
+# The thread, as the requests handled while scripts play see it: the answers
+# out, the compaction whose script plays, the main turn running, a turn/start
+# held for "busy", a turn/steer waiting for the compaction, and Stops seen.
+now = threading.Condition()
+thread = {"answered": set(), "compaction": None, "turn": None, "held": None, "probe": None, "interrupts": 0}
+answers = queue.Queue()
+requests = queue.Queue()
+turns = queue.Queue()
+def answer(o):
+    out(o)
+    with now:
+        thread["answered"].add(o["id"])
+        now.notify_all()
+def refuse(rid, code, message):
+    answer({"jsonrpc": "2.0", "id": rid, "error": {"code": code, "message": message}})
+def steer_answer(m):
+    """Under now."""
+    if thread["turn"]:
+        refuse(m["id"], -32600, "expected active turn id \`%s\` but found \`%s\`" % (m["params"]["expectedTurnId"], thread["turn"]))
+    else:
+        refuse(m["id"], -32600, "no active turn to steer")
+def probed():
+    """The compaction is set up or dropped: a turn/steer waiting for it is answered. Under now."""
+    c = thread["compaction"]
+    if c is not None and not c["known"]:
+        c["known"] = True
+        if thread["probe"] is not None:
+            steer_answer(thread["probe"])
+            thread["probe"] = None
 def reading():
     for l in sys.stdin:
         seen.write(l); seen.flush()
-        got = json.loads(l)
-        with change:
-            if compacting["now"] and got.get("method") == "turn/start":
-                if compacting["hold"] and compacting["held"] is None:
-                    compacting["held"] = got
-                    change.notify_all()
-                else:
-                    not_steerable(got["id"])
-                continue
-        inbox.put(got)
-    inbox.put(None)
-threading.Thread(target=reading, daemon=True).start()
-def lines():
+        m = json.loads(l)
+        if "method" not in m:
+            answers.put(m)
+        elif m["method"] in SERIAL:
+            requests.put(m)
+        elif m["method"] == "thread/start":
+            out({"jsonrpc": "2.0", "id": m["id"], "result": {"thread": {"id": "main", "path": "/tmp/rollout.jsonl"}, "model": "gpt"}})
+        elif "id" in m:
+            out({"jsonrpc": "2.0", "id": m["id"], "result": {}})
+    turns.put(None)
+def dispatching():
     while True:
-        got = inbox.get()
-        if got is None:
-            return
-        yield got
-def until(wanted):
-    for got in lines():
-        if wanted(got):
-            return got
-def compaction_runs(now, hold=False):
-    with change:
-        compacting["now"], compacting["hold"] = now, hold
-for m in lines():
-    if "id" not in m or "method" not in m:
-        continue
-    if m["method"] == "thread/start":
-        out({"jsonrpc": "2.0", "id": m["id"], "result": {"thread": {"id": "main", "path": "/tmp/rollout.jsonl"}, "model": "gpt"}})
-    elif m["method"] in ("turn/start", "thread/compact/start"):
-        compaction = m["method"] == "thread/compact/start"
-        reply = {"jsonrpc": "2.0", "id": m["id"], "result": {} if compaction else {"turn": {"id": "T1"}}}
-        script = scripts.pop(0) if scripts else []
-        compaction_runs(compaction, "busy" in script)
-        if not {"reply", "refuse", "unanswered"} & {s for s in script if isinstance(s, str)}:
-            out(reply)
-        for step in script:
-            if isinstance(step, (int, float)):
-                time.sleep(step / 1000)
-            elif isinstance(step, str) and step.startswith("until:"):
-                gate(step)
-            elif step == "reply":
-                out(reply)
-            elif step == "refuse":
-                out({"jsonrpc": "2.0", "id": m["id"], "error": {"code": -32600, "message": "${REFUSED}"}})
-            elif step == "answer":
-                until(lambda got: "id" in got and "method" not in got)
-            elif step == "interrupt":
-                got = until(lambda got: got.get("method") == "turn/interrupt")
-                if got:
-                    out({"jsonrpc": "2.0", "id": got["id"], "result": {}})
-            elif step == "busy":
-                with change:
-                    change.wait_for(lambda: compacting["held"] is not None)
-                    held, compacting["held"], compacting["hold"] = compacting["held"], None, False
-                not_steerable(held["id"])
-            elif step == "unanswered":
-                pass
-            elif step == "exit":
-                os._exit(1)
+        m = requests.get()
+        rid, method = m["id"], m["method"]
+        with now:
+            c = thread["compaction"]
+            if method == "turn/interrupt":
+                answer({"jsonrpc": "2.0", "id": rid, "result": {}})
+                thread["interrupts"] += 1
+                now.notify_all()
+                continue
+            if method == "turn/steer":
+                if c is not None and c["nosteer"]:
+                    refuse(rid, -32601, "unknown method turn/steer")
+                elif c is not None and not c["known"]:
+                    thread["probe"] = m
+                else:
+                    steer_answer(m)
+            elif method == "turn/start" and c is not None and c["busy"] and thread["held"] is None:
+                thread["held"] = m
+                now.notify_all()
+            elif method == "turn/start" and c is not None and c["real"] and not c["over"]:
+                refuse(rid, -32603, "${NOT_STEERABLE}")
             else:
-                if step.get("method") == "turn/completed" and step["params"].get("threadId") == "main":
-                    compaction_runs(False)
-                out(step)
-        compaction_runs(False)
-    else:
-        out({"jsonrpc": "2.0", "id": m["id"], "result": {}})
+                turns.put(m)
+            now.wait_for(lambda: rid in thread["answered"])
+threading.Thread(target=reading, daemon=True).start()
+threading.Thread(target=dispatching, daemon=True).start()
+def play(m, script):
+    compaction = m["method"] == "thread/compact/start"
+    tid = turn_of(script)
+    reply = {"jsonrpc": "2.0", "id": m["id"], "result": {} if compaction else {"turn": {"id": tid or "T1"}}}
+    words = {s for s in script if isinstance(s, str)}
+    with now:
+        if compaction:
+            thread["compaction"] = {"real": tid is not None, "over": False, "busy": "busy" in words,
+                                    "nosteer": "nosteer" in words, "known": False}
+    if not {"reply", "refuse", "unanswered"} & words:
+        answer(reply)
+    for step in script:
+        if isinstance(step, (int, float)):
+            time.sleep(step / 1000)
+        elif isinstance(step, str) and step.startswith("until:"):
+            gate(step)
+        elif step == "reply":
+            answer(reply)
+        elif step == "refuse":
+            refuse(m["id"], -32600, "${REFUSED}")
+        elif step == "answer":
+            answers.get()
+        elif step == "interrupt":
+            with now:
+                now.wait_for(lambda: thread["interrupts"] > 0)
+                thread["interrupts"] -= 1
+        elif step == "busy":
+            with now:
+                now.wait_for(lambda: thread["held"] is not None)
+                held = thread["held"]
+                thread["compaction"]["busy"] = False
+            refuse(held["id"], -32603, "${NOT_STEERABLE}")
+            with now:
+                thread["held"] = None
+        elif step in ("unanswered", "nosteer"):
+            pass
+        elif step == "exit":
+            os._exit(1)
+        else:
+            out(step)
+            with now:
+                if main_turn(step, "turn/started"):
+                    thread["turn"] = main_turn(step, "turn/started")
+                if main_turn(step, "turn/completed"):
+                    thread["turn"] = None
+                    if compaction:
+                        thread["compaction"]["over"] = True
+                if compaction and (main_turn(step, "turn/started") or main_turn(step, "turn/completed")):
+                    probed()
+    with now:
+        if compaction:
+            probed()
+            thread["compaction"] = None
+while True:
+    m = turns.get()
+    if m is None:
+        break
+    play(m, scripts.pop(0) if scripts else [])
 `;
 
 // The helper under a harness that makes a meeting of its two threads (the
@@ -188,7 +269,7 @@ for m in lines():
 //   "asks:<n>" (the state lists n questions). Writes <program>.held: "met"
 //   when `until` happened while held, else "waited".
 // - sent: true: once the commands thread has written a message, an answer,
-//   a turn, a Stop or /compact to the agent, it goes on only after the
+//   a turn, a Stop or /compact (with its probe) to the agent, it goes on only after the
 //   agent's turn has ended or it asks something (idle, waiting), or a
 //   second: an agent that's done before the helper goes on.
 // - set: { NAME: value }: the helper's constants that differ in this run.
@@ -308,7 +389,8 @@ class Json:
         return m
 sa.json = Json
 
-WORK = ("turn/start", "turn/interrupt", "thread/compact/start")
+# A /compact's start ends with its probe (turn/steer), written right after it.
+WORK = ("turn/start", "turn/interrupt", "turn/steer")
 to_agent = sa.to_agent
 def sent(h, p, lock, obj):
     since = len(seen)
@@ -1081,7 +1163,7 @@ test("Codex: a Stop as Codex names the turn still stops it", async () => {
   const { states, events, requests, stderr, held } = await run("codex", [
     [gate("naming"), "reply", note("error", { error: { message: "named" }, willRetry: false }), turn("main", "T1"), "interrupt", turn("main", "T1", "interrupted")],
   ], [send(), { c: "interrupt", when: (s) => s.state === "working" }],
-  { hold: { hold: { at: "line:stop_asked[0] = running is None and bool(starts)", thread: "main", open: "naming", until: "error" } } });
+  { hold: { hold: { at: "line:for st in starts:", thread: "main", open: "naming", until: "error" } } });
   assert.equal(stderr, "");
   assert.equal(held, "waited", "Codex naming the turn waits for the Stop");
   assert.deepEqual(requests.filter((r) => r.method === "turn/interrupt").map((r) => r.params), [{ threadId: "main", turnId: "T1" }]);
@@ -1122,240 +1204,149 @@ test("Codex: /compact sent while a turn runs waits for it, as a message would", 
 const starts = (requests) => requests.filter((r) => r.method === "thread/compact/start" || r.method === "turn/start")
   .map((r) => r.method === "turn/start" ? r.params.input[0].text : COMPACT_SENT);
 const COMPACT_SENT = "(compact)";
-// Its states while a turn of its own (a /compact's) may run, through the
-// next message's turn: working throughout, idle only at the end.
-const workedThrough = ["status idle", "status working", "status idle"];
 // Its states when the compaction's turn runs, then the next message's: working
 // until the compaction ends, then again for the message.
 const compactedThenRan = ["status idle", "status working", "status idle", "status working", "status idle"];
-// A gate for the queued message having gone to Codex: queued, then not.
-const wentOnce = () => { let queued = false; return (s) => { queued ||= s.queued === 1; return queued && s.queued === 0; }; };
-// A gate for the queued message having gone to Codex and come back: queued, sent, queued again.
-const cameBack = (_, events) => events.filter((e) => e.t === "queue").length >= 3;
 // A message queued behind /compact, and the turn Codex then gives it.
 const behindCompact = [send("/compact"), { ...send("hello"), when: (s) => s.state === "working" }];
 const hellosTurn = [turn("main", "T2"), turn("main", "T2", "completed")];
 
-// No recording has a Codex compaction. If Codex answers /compact ({}) and
-// then names no turn, the queue waits for one only COMPACT_TURN_SECS (made
-// short here); the session works all along, since the turn may yet come. The
-// stand-in answers only once a message is queued behind it.
-// The message's turn says it started, or only that it ended.
-test("Codex: a /compact Codex answers without ever naming a turn doesn't hold the queue for good", async () => {
-  const unnamed = (hellos) => run("codex", [[gate("queued"), "reply"], hellos], behindCompact,
-    { gates: { queued: (s) => s.queued === 1 }, hold: { set: { COMPACT_TURN_SECS: 0.05 } } });
-  const [said, unsaid] = await Promise.all([unnamed(hellosTurn), unnamed([turn("main", "T2", "completed")])]);
-  for (const [how, { states, events, requests }] of [["said", said], ["unsaid", unsaid]]) {
-    assert.deepEqual(settled(states.find((s) => s.queued === 1) ?? {}), { ...idle(0), state: "working", queued: 1 }, how);
-    assert.deepEqual(starts(requests), [COMPACT_SENT, "hello"], how);
-    assert.deepEqual(trail(events), workedThrough, `${how}: never idle while the compaction may run`);
-    assert.deepEqual(settled(states.at(-1)), idle(1), `${how}: the /compact's start goes with the message's`);
-  }
-});
-
-// Codex answers the /compact at once, so the wait for its turn runs from the
-// answer (long here); the request's own short wait is then over and does
-// nothing. HOLD keeps Codex from naming the turn until that wait has ended.
-test("Codex: a /compact Codex answers in time waits for its turn from the answer, not the request", async () => {
-  const { states, requests, stderr, held } = await run("codex", [[gate("queued"), gate("fired"), turn("main", "C1"), turn("main", "C1", "completed")], hellosTurn], behindCompact,
-    { gates: { queued: (s) => s.queued === 1 },
-      hold: { set: { COMPACT_ANSWER_SECS: 1, COMPACT_TURN_SECS: 600 }, hold: { at: "return:waited", thread: "reader", open: "fired", until: "exit" } } });
-  assert.equal(stderr, "");
-  assert.equal(held, "waited");
-  assert.deepEqual(starts(requests), [COMPACT_SENT, "hello"], "the message waits for the compaction's end");
+// No recording has a Codex compaction. Right after /compact the helper asks
+// Codex, with a turn/steer for a turn that can't exist, whether a compaction
+// runs; Codex answers it once the compaction is set up or dropped, naming its
+// turn while it runs (the stand-in, after the script says the turn started).
+test("Codex: right after /compact the helper asks Codex whether a compaction runs, and a message queued behind it waits for the turn Codex names to end", async () => {
+  const { states, events, requests } = await run("codex", [[gate("queued"), turn("main", "C1"), turn("main", "C1", "completed")], hellosTurn], behindCompact,
+    { gates: { queued: (s) => s.queued === 1 } });
+  assert.deepEqual(requests.filter((r) => r.method === "turn/steer").map((r) => r.params), [{ threadId: "main", expectedTurnId: "sheepy-no-such-turn", input: [] }]);
+  assert.deepEqual(requests.map((r) => r.method).filter((m) => ["thread/compact/start", "turn/steer", "turn/start"].includes(m)), ["thread/compact/start", "turn/steer", "turn/start"], "the probe right after /compact");
+  assert.deepEqual(starts(requests), [COMPACT_SENT, "hello"]);
+  assert.deepEqual(trail(events), compactedThenRan);
   assert.deepEqual(settled(states.at(-1)), idle(2));
 });
 
-// Its thread hung, say: the queue waits COMPACT_ANSWER_SECS (made short here)
-// from the request, then goes on.
-test("Codex: a /compact Codex never answers doesn't hold the queue for good", async () => {
-  const { states, events, requests } = await run("codex", [["unanswered"], hellosTurn], behindCompact,
-    { hold: { set: { COMPACT_ANSWER_SECS: 0.05 } } });
-  assert.deepEqual(starts(requests), [COMPACT_SENT, "hello"]);
-  assert.deepEqual(trail(events), workedThrough);
-  assert.deepEqual(settled(states.at(-1)), idle(1));
-});
-
-// Codex names the compaction's turn only after the wait (made short here), so
-// the queued message goes while the compaction runs, and Codex refuses it
-// (the stand-in's NOT_STEERABLE): before naming the turn, or after. It goes
-// back at the head of the queue, unsaid, and goes again once the turn ends.
-test("Codex: a message Codex refuses while a compaction it names late runs goes again once the compaction ends", async () => {
-  const late = (compaction) => run("codex", [[gate("queued"), "reply", ...compaction], hellosTurn], behindCompact,
-    { gates: { queued: (s) => s.queued === 1, sent: wentOnce(), back: cameBack }, hold: { set: { COMPACT_TURN_SECS: 0.05 } } });
-  const [refusedFirst, namedFirst] = await Promise.all([
-    late(["busy", gate("back"), turn("main", "C1"), turn("main", "C1", "completed")]),
-    late([gate("sent"), turn("main", "C1"), "busy", turn("main", "C1", "completed")]),
+// Codex can answer /compact and then drop it without a word (core/src/
+// session/handlers.rs:413-431): the probe's answer then says no turn runs.
+// The queue goes on at once, and a Stop pressed for the /compact goes with
+// it, so the message isn't stopped. With nothing queued the session is idle.
+test("Codex: once Codex says a /compact it dropped runs no turn, the queue goes on, a Stop pressed for it goes too, and alone it's idle", async () => {
+  const stop = { c: "interrupt", when: (s) => s.queued === 1 };
+  const [queued, stopped, alone] = await Promise.all([
+    run("codex", [[gate("queued"), "reply"], hellosTurn], behindCompact, { gates: { queued: (s) => s.queued === 1 } }),
+    run("codex", [[gate("stopped"), "reply"], hellosTurn], [...behindCompact, stop], { gates: { stopped: (s) => s.queued === 1 && s.stopped } }),
+    run("codex", [[gate("asked"), "reply"]], [send("/compact")], { gates: { asked: (s) => s.state === "working" } }),
   ]);
-  for (const [how, { states, events, requests }] of [["refused first", refusedFirst], ["named first", namedFirst]]) {
-    assert.deepEqual(starts(requests), [COMPACT_SENT, "hello", "hello"], how);
-    assert.deepEqual(events.filter((e) => e.t === "queue").map((e) => e.texts), [["hello"], [], ["hello"], []], `${how}: back at the head`);
-    assert.deepEqual(trail(events), compactedThenRan, `${how}: no error, and never idle while the compaction runs`);
-    assert.deepEqual(requests.filter((r) => r.method === "turn/interrupt"), [], how);
-    assert.deepEqual(settled(states.at(-1)), idle(2), how);
+  for (const [how, { states, events, requests }] of [["queued", queued], ["stopped", stopped]]) {
+    assert.deepEqual(starts(requests), [COMPACT_SENT, "hello"], how);
+    assert.deepEqual(requests.filter((r) => r.method === "turn/interrupt"), [], `${how}: nothing to stop`);
+    assert.deepEqual(trail(events), compactedThenRan, how);
+    assert.deepEqual(settled(states.at(-1)), idle(1), how);
   }
+  assert.deepEqual(trail(alone.events), ["status idle", "status working", "status idle"]);
+  assert.deepEqual(settled(alone.states.at(-1)), idle(0));
 });
 
-// The same with two messages queued: the refused one goes back ahead of the
-// one queued after it.
-test("Codex: a message Codex refuses while a compaction runs goes back ahead of those queued after it", async () => {
-  const { states, events, requests } = await run("codex", [
-    [gate("two"), "reply", "busy", turn("main", "C1"), turn("main", "C1", "completed")], hellosTurn, [turn("main", "T3"), turn("main", "T3", "completed")],
-  ], [...behindCompact, { ...send("again"), when: (s) => s.queued === 1 }],
-  { gates: { two: (s) => s.queued === 2 }, hold: { set: { COMPACT_TURN_SECS: 0.05 } } });
-  assert.deepEqual(starts(requests), [COMPACT_SENT, "hello", "hello", "again"]);
-  assert.deepEqual(events.filter((e) => e.t === "queue").map((e) => e.texts), [["hello"], ["hello", "again"], ["again"], ["hello", "again"], ["again"], []]);
+// The person presses Stop before Codex has said whether it compacts, then
+// sends another message. The Stop is the /compact's: the new message neither
+// clears it nor waits for it, and it stops the compaction once Codex names it.
+test("Codex: a Stop pressed for a /compact stops its turn once Codex names it, though the person sends again in between", async () => {
+  const { states, requests } = await run("codex", [
+    [gate("again"), turn("main", "C1"), "interrupt", turn("main", "C1", "interrupted")], hellosTurn, [turn("main", "T3"), turn("main", "T3", "completed")],
+  ], [...behindCompact, { c: "interrupt", when: (s) => s.queued === 1 }, { ...send("again"), when: (s) => s.stopped }],
+  { gates: { again: (s) => s.queued === 2 }, done: (s) => s.turns === 3 });
+  assert.deepEqual(requests.filter((r) => r.method === "turn/interrupt").map((r) => r.params), [{ threadId: "main", turnId: "C1" }]);
+  assert.deepEqual(starts(requests), [COMPACT_SENT, "hello", "again"]);
   assert.deepEqual(settled(states.at(-1)), idle(3));
 });
 
-// Codex's final error ends the wait (a compaction it won't run), but Codex
-// then runs one after all, and refuses the message that went. With no start
-// of its own unnamed, the queue waits for the turn Codex runs.
-test("Codex: a message Codex refuses while it runs a turn the helper doesn't know of waits for that turn's end", async () => {
-  const error = note("error", { threadId: "main", turnId: null, willRetry: false, error: { message: "oops" } });
-  const { states, events, requests } = await run("codex", [
-    [gate("queued"), "reply", error, "busy", gate("back"), turn("main", "C1"), turn("main", "C1", "completed")], hellosTurn,
-  ], behindCompact, { gates: { queued: (s) => s.queued === 1, back: cameBack }, hold: { set: { COMPACT_TURN_SECS: 600 } } });
-  assert.deepEqual(starts(requests), [COMPACT_SENT, "hello", "hello"]);
-  assert.deepEqual(trail(events).filter((t) => t.startsWith("error")), ["error oops"]);
-  assert.deepEqual(settled(states.at(-1)), idle(2));
-});
-
-// Codex's answers and its events go out on separate paths, so its refusal can
-// come after the compaction's end: the message then goes again at once.
-test("Codex: a message Codex refused while a compaction ran goes again at once when the refusal comes after the compaction's end", async () => {
-  const late = (compaction) => run("codex", [[gate("queued"), "reply", gate("sent"), ...compaction, "busy"], hellosTurn], behindCompact,
-    { gates: { queued: (s) => s.queued === 1, sent: wentOnce() }, hold: { set: { COMPACT_TURN_SECS: 0.05 } } });
-  const [named, unnamed] = await Promise.all([late([turn("main", "C1"), turn("main", "C1", "completed")]), late([turn("main", "C1", "completed")])]);
-  for (const [how, { states, events, requests }] of [["named", named], ["unnamed", unnamed]]) {
-    assert.deepEqual(starts(requests), [COMPACT_SENT, "hello", "hello"], how);
-    assert.deepEqual(trail(events).filter((t) => t.startsWith("error")), [], how);
-    assert.deepEqual(settled(states.at(-1)), idle(2), how);
-  }
-});
-
-// Two /compacts, each waited out (COMPACT_ANSWER_SECS, short here; the three
-// sends are queued at once), then the message, which Codex refuses: the
-// compaction it runs may be either one. Codex then runs one turn, and its end
-// sends the message again. Codex may also answer the first /compact late,
-// after the second has gone; that answer leaves the second's wait as it is.
-test("Codex: a message Codex refuses after two /compacts were waited out goes again once the turn Codex runs ends", async () => {
-  const back = (_, events) => events.filter((e) => e.t === "queue").length >= 5;
-  const twice = (first) => run("codex", [first, ["unanswered", gate("back"), turn("main", "C2"), turn("main", "C2", "completed")], hellosTurn],
-    [send("/compact"), send("/compact"), send("hello")],
-    { gap: 0, done: (s) => s.turns === 2, gates: { back, second: (_, events) => events.filter((e) => e.t === "queue").length >= 3 }, hold: { set: { COMPACT_ANSWER_SECS: 0.5, COMPACT_TURN_SECS: 600 } } });
-  const [unanswered, late] = await Promise.all([twice(["unanswered"]), twice(["unanswered", gate("second"), "reply"])]);
-  for (const [how, { states, events, requests }] of [["never answered", unanswered], ["answered late", late]]) {
-    assert.deepEqual(starts(requests), [COMPACT_SENT, COMPACT_SENT, "hello", "hello"], how);
-    assert.deepEqual(events.filter((e) => e.t === "queue").map((e) => e.texts), [["/compact"], ["/compact", "hello"], ["hello"], [], ["hello"], []], how);
-    assert.deepEqual(trail(events), compactedThenRan, `${how}: no error, and never idle while a compaction may run`);
-    assert.deepEqual(settled(states.at(-1)), idle(2), how);
-  }
-});
-
-// Codex checks a compaction before it starts its turn, and when it won't run
-// one, says only a final error. That ends the wait at once: the wait is long
-// here, so only the error can.
-test("Codex: an error Codex says for a compaction it won't run shows, and ends the wait at once", async () => {
-  const wont = note("error", { threadId: "main", turnId: null, willRetry: false, error: { message: "Cannot start /compact" } });
-  const { states, events, requests } = await run("codex", [[gate("queued"), "reply", wont], hellosTurn], behindCompact,
-    { gates: { queued: (s) => s.queued === 1 }, hold: { set: { COMPACT_TURN_SECS: 600 } } });
-  assert.deepEqual(starts(requests), [COMPACT_SENT, "hello"]);
-  assert.deepEqual(trail(events), ["status idle", "status working", "error Cannot start /compact", "status idle", "status working", "status idle"]);
-  assert.deepEqual(settled(states.at(-1)), idle(1));
-});
-
-// Two /compacts Codex doesn't answer, each waited out (COMPACT_ANSWER_SECS,
-// short here; HOLD opens the gate as the second wait ends), so the turn Codex
-// then names is the first's. An error in a turn Codex has named is that
-// turn's, not a sign the second won't run: the session works on through the
-// first's end until the second's turn ends.
-test("Codex: an error in a compaction's named turn leaves the /compact sent after it to run", async () => {
-  const failed = note("error", { threadId: "main", turnId: "C1", willRetry: false, error: { message: "oops" } });
-  const { states, events, requests, stderr } = await run("codex", [
-    ["unanswered", gate("second"), turn("main", "C1"), failed, turn("main", "C1", "completed")],
-    ["unanswered", turn("main", "C2"), turn("main", "C2", "completed")],
-  ], [send("/compact"), { ...send("/compact"), when: (s) => s.state === "working" }],
-  { hold: { set: { COMPACT_ANSWER_SECS: 0.05 }, hold: { at: "return:waited", thread: "reader", nth: 2, open: "second", until: "status:idle" } } });
-  assert.equal(stderr, "");
-  assert.deepEqual(starts(requests), [COMPACT_SENT, COMPACT_SENT]);
-  assert.deepEqual(trail(events), ["status idle", "status working", "error oops", "status idle"], "working until the second's turn ends");
-  assert.deepEqual(settled(states.at(-1)), idle(2));
-});
-
-// The compaction can also end before Codex's answer to /compact comes, after
-// the next message's turn/start has gone. That answer isn't the message's,
-// so a Stop then is kept for the message's turn, and stops it.
-test("Codex: a /compact answered after its turn has ended leaves a Stop to the next message's turn", async () => {
-  const answered = note("thread/name/updated", { threadId: "main", threadName: "Answered" });
-  const { states, requests } = await run("codex", [
-    [gate("queued"), turn("main", "C1", "completed"), gate("sent"), "reply", answered],
-    [gate("stopped"), "reply", turn("main", "T2"), "interrupt", turn("main", "T2", "interrupted")],
-  ], [...behindCompact, { c: "interrupt", when: (s) => s.title === "Answered" }],
-  { gates: { queued: (s) => s.queued === 1, sent: wentOnce(), stopped: (s) => s.stopped } });
-  assert.deepEqual(requests.filter((r) => r.method === "turn/interrupt").map((r) => r.params), [{ threadId: "main", turnId: "T1" }], "hello's turn, as Codex's answer names it");
-  assert.deepEqual(starts(requests), [COMPACT_SENT, "hello"]);
-  assert.deepEqual(settled(states.at(-1)), idle(2, { stopped: true }));
-});
-
-// A Stop kept for a start goes with it: once Codex refuses the start, or the
-// /compact's turn ends without a name, there is nothing left to stop. A turn
-// Codex runs later that wasn't asked for from here (as after its error for a
-// compaction it then runs after all) isn't stopped.
-test("Codex: a Stop kept for a start Codex refused, or for a compaction that ended unnamed, stops no later turn", async () => {
-  const later = [turn("main", "X1"), turn("main", "X1", "completed")];
-  const kept = [{ c: "interrupt", when: (s) => s.state === "working" }];
-  const gates = { stopped: (s) => s.stopped };
-  const [refused, ended] = await Promise.all([
-    run("codex", [[gate("stopped"), "refuse", ...later]], [send("hello"), ...kept], { gates }),
-    run("codex", [[gate("stopped"), turn("main", "C1", "completed"), ...later]], [send("/compact"), ...kept], { gates }),
+// Codex handles nothing else on the thread until it answers /compact, a Stop
+// included (the stand-in, as Codex 0.178). If it hasn't in
+// COMPACT_ANSWER_SECS (made short here), the person is told why; what they
+// send waits, and all of it goes once Codex answers.
+const STUCK = "Codex hasn't answered /compact.";
+test("Codex: a /compact Codex doesn't answer holds its thread: the person is told why, nothing is lost, and all goes on once it answers", async () => {
+  const told = (_, events) => events.some((e) => e.t === "error" && e.text.startsWith(STUCK));
+  const short = { set: { COMPACT_ANSWER_SECS: 0.05 } };
+  const [stuck, late] = await Promise.all([
+    run("codex", [["unanswered"], hellosTurn], [...behindCompact, { c: "interrupt", when: (s) => s.queued === 1 }], { hold: short }),
+    run("codex", [[gate("told"), "reply", turn("main", "C1"), turn("main", "C1", "completed")], hellosTurn], behindCompact, { gates: { told }, hold: short }),
   ]);
-  for (const [how, { states, events, requests }, ends] of [["refused", refused, 1], ["ended unnamed", ended, 2]]) {
-    assert.deepEqual(requests.filter((r) => r.method === "turn/interrupt"), [], how);
-    assert.deepEqual(trail(events).at(-1), "status idle", how);
-    assert.deepEqual(settled(states.at(-1)), idle(ends, { stopped: true }), how);
+  for (const [how, { events }] of [["stuck", stuck], ["late", late]]) {
+    assert.deepEqual(trail(events).filter((t) => t.startsWith("error")).map((t) => t.slice(0, 6 + STUCK.length)), [`error ${STUCK}`], how);
+  }
+  assert.deepEqual(stuck.requests.map((r) => r.method).filter((m) => m.startsWith("turn/") || m === "thread/compact/start"), ["thread/compact/start", "turn/steer"], "nothing more for a thread Codex holds");
+  assert.deepEqual(settled(stuck.states.at(-1)), { ...idle(0), state: "working", queued: 1, stopped: true }, "working on, the message kept");
+  assert.deepEqual(starts(late.requests), [COMPACT_SENT, "hello"]);
+  assert.deepEqual(settled(late.states.at(-1)), idle(2));
+});
+
+// Codex says a compaction's turn has ended before it is done with it, and
+// refuses the next message then ("busy" after the end). The message goes
+// again at once, ahead of the one queued after it. HOLD also stops the reader
+// as it sends the message the first time, so the refusal can't be read before
+// the helper has gone on (the review's probe P6): the outcome is the same.
+test("Codex: a message Codex refuses as a compaction ends goes again at once, before those queued after it", async () => {
+  const late = (hold) => run("codex", [
+    [gate("two"), turn("main", "C1"), turn("main", "C1", "completed"), "busy"], hellosTurn, [turn("main", "T3"), turn("main", "T3", "completed")],
+  ], [...behindCompact, { ...send("again"), when: (s) => s.queued === 1 }], { gates: { two: (s) => s.queued === 2 }, hold, done: (s) => s.turns === 3 });
+  const [plain, held] = await Promise.all([late(null), late({ hold: { at: "return:start", thread: "reader", until: "never" } })]);
+  for (const [how, { states, events, requests }] of [["plain", plain], ["held", held]]) {
+    assert.deepEqual(starts(requests), [COMPACT_SENT, "hello", "hello", "again"], how);
+    assert.deepEqual(trail(events).filter((t) => t.startsWith("error")), [], `${how}: put back, unsaid`);
+    assert.deepEqual(events.filter((e) => e.t === "queue").at(-1).texts, [], how);
+    assert.deepEqual(settled(states.at(-1)), idle(3), how);
+  }
+  assert.equal(held.held, "waited");
+});
+
+// An error from Codex before it has said whether it compacts is only an
+// error: the session works on until it says. One for a compaction it won't
+// run comes before its answer that none runs.
+test("Codex: an error before Codex has said whether it compacts shows, and doesn't make the session idle", async () => {
+  const oops = note("error", { threadId: "main", turnId: null, willRetry: false, error: { message: "oops" } });
+  const wont = note("error", { threadId: "main", turnId: null, willRetry: false, error: { message: "Cannot start /compact" } });
+  const [runs, dropped] = await Promise.all([
+    run("codex", [[gate("queued"), oops, turn("main", "C1"), turn("main", "C1", "completed")], hellosTurn], behindCompact, { gates: { queued: (s) => s.queued === 1 } }),
+    run("codex", [[gate("queued"), wont], hellosTurn], behindCompact, { gates: { queued: (s) => s.queued === 1 } }),
+  ]);
+  assert.deepEqual(trail(runs.events), ["status idle", "status working", "error oops", "status idle", "status working", "status idle"]);
+  assert.deepEqual(trail(dropped.events), ["status idle", "status working", "error Cannot start /compact", "status idle", "status working", "status idle"]);
+  for (const [how, { states, requests }, turns] of [["runs", runs, 2], ["dropped", dropped, 1]]) {
+    assert.deepEqual(starts(requests), [COMPACT_SENT, "hello"], how);
+    assert.deepEqual(settled(states.at(-1)), idle(turns), how);
   }
 });
 
-// HOLD stops the wait's timer as it returns, having found a Stop kept (pressed
-// before Codex answered), and opens the stand-in's gate: Codex then names the
-// compaction's turn. The kept Stop stops it, and the queued message goes
-// once it has ended, not on the timer's word.
-test("Codex: a Stop kept as a /compact's wait ends sends nothing new, and stops the compaction once it's named", async () => {
-  const { states, requests, stderr, held } = await run("codex", [
-    [gate("stopped"), "reply", gate("fired"), turn("main", "C1"), "interrupt", turn("main", "C1", "interrupted")], hellosTurn,
-  ], [...behindCompact, { c: "interrupt", when: (s) => s.queued === 1 }],
-  { gates: { stopped: (s) => s.queued === 1 && s.stopped },
-    hold: { set: { COMPACT_ANSWER_SECS: 600, COMPACT_TURN_SECS: 0.05 }, hold: { at: "return:waited", thread: "reader", open: "fired", until: "exit" } } });
-  assert.equal(stderr, "");
-  assert.equal(held, "waited");
-  const work = requests.filter((r) => ["thread/compact/start", "turn/interrupt", "turn/start"].includes(r.method));
-  assert.deepEqual(work.map((r) => r.method === "turn/interrupt" ? `interrupt ${r.params.turnId}` : starts([r])[0]), [COMPACT_SENT, "interrupt C1", "hello"]);
-  assert.deepEqual(settled(states.at(-1)), idle(2));
-});
-
-// The same Stop, with a compaction Codex never names: HOLD sends the person's
-// next message while the timer waits. It's new work: the queue goes on,
-// oldest first, and the kept Stop doesn't stop it.
-test("Codex: after a Stop kept as a /compact's wait ended, the person's next message starts the queue, and isn't stopped", async () => {
-  const { states, requests, stderr, held } = await run("codex", [[gate("stopped"), "reply"], hellosTurn, [turn("main", "T3"), turn("main", "T3", "completed")]],
-    [...behindCompact, { c: "interrupt", when: (s) => s.queued === 1 }],
-    { gates: { stopped: (s) => s.queued === 1 && s.stopped },
-      hold: { set: { COMPACT_TURN_SECS: 0.05 }, hold: { at: "line:if not kept:", thread: "reader", write: send("again"), until: "queue" } } });
-  assert.equal(stderr, "");
-  assert.equal(held, "met", "the message went into the queue while the timer waited");
-  assert.deepEqual(requests.filter((r) => r.method === "turn/interrupt"), []);
-  assert.deepEqual(starts(requests), [COMPACT_SENT, "hello", "again"]);
-  assert.deepEqual(settled(states.at(-1)), idle(2));
+// A Codex without turn/steer ("nosteer") answers the probe with an error
+// that says nothing, so the queue goes on, and Codex refuses the message
+// while the compaction runs ("busy", before it says the turn started, or
+// with no turn/started at all). The message waits for that turn's end. A
+// Stop pressed for it before the refusal goes to that turn.
+test("Codex: on a Codex without turn/steer, a message it refuses during a compaction waits for that turn's end, and takes its Stop there", async () => {
+  const older = (compaction, more = []) => run("codex", [["nosteer", gate("stopped"), "busy", ...compaction], hellosTurn],
+    [...behindCompact, ...more], { gates: { stopped: (s) => s.queued === 0 && s.state === "working" && (more.length === 0 || s.stopped) }, done: (s) => s.turns === 2 });
+  const stop = [{ c: "interrupt", when: (s) => s.queued === 0 && s.state === "working" }];
+  const [named, unnamed, stopped] = await Promise.all([
+    older([turn("main", "C1"), turn("main", "C1", "completed")]),
+    older([turn("main", "C1", "completed")]),
+    older([turn("main", "C1"), "interrupt", turn("main", "C1", "interrupted")], stop),
+  ]);
+  for (const [how, { states, events, requests }] of [["named", named], ["unnamed", unnamed], ["stopped", stopped]]) {
+    assert.deepEqual(starts(requests), [COMPACT_SENT, "hello", "hello"], how);
+    assert.deepEqual(trail(events).filter((t) => t.startsWith("error")), [], `${how}: put back, unsaid`);
+    assert.deepEqual(settled(states.at(-1)), idle(2), how);
+  }
+  assert.deepEqual(named.requests.filter((r) => r.method === "turn/interrupt"), []);
+  assert.deepEqual(stopped.requests.filter((r) => r.method === "turn/interrupt").map((r) => r.params), [{ threadId: "main", turnId: "C1" }], "the Stop stops the compaction");
 });
 
 // HOLD stops the commands thread as the session ends, just before it stops
 // Codex, and opens the stand-in's gate: Codex answers the /compact then, and
-// its short wait ends while the helper is ending. No turn goes to Codex.
+// says no compaction runs while the helper is ending. No turn goes to Codex.
 test("Codex: no queued message goes to Codex while the session ends", async () => {
   const { requests, stderr, held } = await run("codex", [[gate("closing"), "reply"], hellosTurn],
     [...behindCompact, { c: "stop", when: (s) => s.queued === 1 }],
-    { hold: { set: { COMPACT_TURN_SECS: 0.05 }, hold: { at: "line:stop(p)", thread: "main", open: "closing", until: "exit" } } });
+    { hold: { hold: { at: "line:stop(p)", thread: "main", open: "closing", until: "exit" } } });
   assert.equal(stderr, "");
   assert.equal(held, "waited");
   assert.deepEqual(starts(requests), [COMPACT_SENT]);
@@ -1376,14 +1367,14 @@ test("Codex: a turn that ends before Codex answers its turn/start doesn't hold t
   }
 });
 
-// The same, after Codex has dropped a /compact without a word: the queue's
-// wait ended, the message went, and Codex took it. That turn is the message's,
-// not the /compact's, so its end before its answer still frees the queue.
+// The same, after Codex has dropped a /compact without a word: the message
+// went once Codex said no compaction runs, and its end before its answer
+// still frees the queue.
 test("Codex: a message's turn that ends before its answer, after Codex dropped a /compact, doesn't hold the next message", async () => {
   const answered = note("thread/name/updated", { threadId: "main", threadName: "Answered" });
   const dropped = (events) => run("codex", [[gate("queued"), "reply"], [...events, "reply", answered], [turn("main", "T3"), turn("main", "T3", "completed")]],
     [...behindCompact, { ...send("again"), when: (s) => s.title === "Answered" && s.state === "idle" }],
-    { gates: { queued: (s) => s.queued === 1 }, hold: { set: { COMPACT_TURN_SECS: 0.05 } } });
+    { gates: { queued: (s) => s.queued === 1 } });
   const [named, unnamed] = await Promise.all([dropped([turn("main", "T2"), turn("main", "T2", "completed")]), dropped([turn("main", "T2", "completed")])]);
   for (const [how, { states, requests }] of [["named", named], ["unnamed", unnamed]]) {
     assert.deepEqual(starts(requests), [COMPACT_SENT, "hello", "again"], how);
@@ -1401,25 +1392,6 @@ test("Codex: a /compact sent before the thread is ready waits for it, as a messa
   assert.deepEqual(trail(events).filter((t) => t.startsWith("error")), []);
   assert.deepEqual(starts(requests), [COMPACT_SENT]);
   assert.deepEqual(settled(states.at(-1)), idle(1));
-});
-
-// HOLD stops the reader at a compaction's end, which named no turn, just
-// after it has ended the wait. The person's next message starts then, and
-// the wait's timer fires (HOLD waits its second out): the timer must find the
-// wait over, so a message sent before Codex answers that turn/start is queued.
-test("Codex: a compaction that ends without naming its turn ends the wait, so its timer can't let a second turn through", async () => {
-  const { states, requests, stderr, held } = await run("codex", [
-    [turn("main", "C1", "completed")],
-    [note("thread/name/updated", { threadId: "main", threadName: "First" }), gate("queued"), "reply", turn("main", "T2"), turn("main", "T2", "completed")],
-    [turn("main", "T3"), turn("main", "T3", "completed")],
-  ], [send("/compact"), { ...send("second"), when: (s) => s.title === "First" }],
-  { gates: { queued: (s) => s.queued === 1 },
-    hold: { set: { COMPACT_TURN_SECS: 0.2 }, hold: { at: `line:if t.get("status") == "failed":`, thread: "reader", write: send("first"), until: "exit" } } });
-  assert.equal(stderr, "");
-  assert.equal(held, "waited");
-  assert.deepEqual(settled(states.find((s) => s.queued === 1) ?? {}), { ...idle(1), state: "working", queued: 1 }, "second waits for first's turn");
-  assert.deepEqual(starts(requests), [COMPACT_SENT, "first", "second"]);
-  assert.deepEqual(settled(states.at(-1)), idle(3));
 });
 
 test("Codex: messages queued behind a turn reach Codex in the order sent", async () => {

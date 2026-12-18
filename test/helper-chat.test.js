@@ -636,7 +636,10 @@ test("Codex: /compact runs as a turn of its own, other slash commands are said t
   const compaction = { type: "contextCompaction", id: "item-1" };
   const s = chat(t, "codex", {
     // A turn Codex refuses. The message is illustrative: no recording has one, and the helper says whatever Codex does.
-    answers: { "turn/start": [{ error: { code: -32600, message: "turn/start was refused" } }] },
+    // The helper's probe after /compact, answered with Codex 0.178's words (turn_processor.rs:1362-1385)
+    // for the compaction's turn, here over before the answer comes.
+    answers: { "turn/start": [{ error: { code: -32600, message: "turn/start was refused" } }],
+      "turn/steer": [{ error: { code: -32600, message: "expected active turn id `sheepy-no-such-turn` but found `T1`" } }] },
     reactions: [{ on: { method: "thread/compact/start" }, say: [
       turnStarted("T1"),
       note("item/started", { threadId: "thread-1", turnId: "T1", item: compaction }),
@@ -657,8 +660,9 @@ test("Codex: /compact runs as a turn of its own, other slash commands are said t
   assert.equal(await s.stop(), 0);
   assert.deepEqual(s.requests().slice(4), [
     { jsonrpc: "2.0", id: 4, method: "thread/compact/start", params: { threadId: "thread-1" } },
-    { jsonrpc: "2.0", id: 5, method: "turn/start", params: { threadId: "thread-1", model: "gpt-5.5", input: [{ type: "text", text: "hi" }] } },
-  ]);
+    { jsonrpc: "2.0", id: 5, method: "turn/steer", params: { threadId: "thread-1", expectedTurnId: "sheepy-no-such-turn", input: [] } },
+    { jsonrpc: "2.0", id: 6, method: "turn/start", params: { threadId: "thread-1", model: "gpt-5.5", input: [{ type: "text", text: "hi" }] } },
+  ], "the probe right after /compact, which steers nothing");
   assert.deepEqual(s.events("error"), [
     { t: "error", text: "Codex's /review isn't available in Sheepy's chat: open the session in a terminal to use it." },
     { t: "error", text: "unknown command 'dance'" },
