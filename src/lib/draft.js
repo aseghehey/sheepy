@@ -50,11 +50,13 @@ export function clearKeys(text) {
 }
 
 /**
- * What was typed into a terminal (xterm's data) says whether a draft may be
- * there: true after a printable key, false after Enter or Ctrl+C (sent or
- * cleared), else as it was.
+ * What a key typed into a terminal (xterm's data) does to its draft: "sent"
+ * (Enter, or Ctrl+C, which empties it), "edited" (text, Backspace, a
+ * paste), or null (arrows, the mouse: nothing to the draft).
  */
-export function typedDraft(was, data) {
-  if (data === "\r" || data === "\x03") return false;
-  return /[^\x00-\x1f\x7f]/.test(data.replace(/\x1b\[[0-9;]*[A-Za-z~]/g, "")) ? true : was;
+export function draftKey(data) {
+  if (data === "\r" || data === "\x03") return "sent";
+  if (data === "\x7f" || data === "\b" || data === "\x15" || data === "\x17") return "edited";
+  const text = data.replace(/\x1b\[<?[0-9;]*[A-Za-z~]/g, "").replace(/\x1b./g, "");
+  return /[^\x00-\x1f\x7f]/.test(text) ? "edited" : null;
 }

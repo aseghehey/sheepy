@@ -2,7 +2,7 @@
 import { describe, expect, it } from "vitest";
 import { render, screen, fireEvent, waitFor, within } from "@testing-library/react";
 import App from "../src/App";
-import { handlers, emit, callsOf } from "./tauri";
+import { handlers, emit, callsOf, calls } from "./tauri";
 
 function serve() {
   handlers.terminals = () => ({ terminals: [{ address: "t1", state: "live", agent: "claude", title: "Tune cache", labels: {},
@@ -36,47 +36,84 @@ describe("a session's terminal", () => {
   });
 });
 
-describe("what's typed in the terminal and not sent", () => {
-  const draftScreen = ["", "─".repeat(80), "❯ fix the cache", "  and its tests", "─".repeat(80), "  ⏵⏵ auto mode on"].join("\n");
-
-  it("comes to the message box when going back to the chat, and leaves the terminal", async () => {
+describe("a draft, the same in the terminal and the chat until it's sent", () => {
+  const box = (...rows: string[]) => ["", "─".repeat(60) + " Tune cache ─", ...rows, "─".repeat(73), "  ⏵⏵ auto mode on"].join("\n");
+  async function open() {
     serve();
-    handlers.screen = () => draftScreen;
     render(<App />);
     fireEvent.click(await side().findByText("Tune cache"));
-    fireEvent.click(await screen.findByText("Terminal"));
-    await waitFor(() => expect(callsOf("terminal_open").length).toBe(1));
-    const term = (globalThis as any).__term;
-    term.typed("f");
+  }
+  const toTerminal = async (n: number) => {
+    fireEvent.click(screen.getByText("Terminal"));
+    await waitFor(() => expect(callsOf("terminal_open").length).toBe(n));
+    return { term: (globalThis as any).__term, id: callsOf("terminal_open")[n - 1].id };
+  };
+  const toChat = async () => {
     fireEvent.click(screen.getByText("Chat"));
-    const box = (await screen.findByPlaceholderText("Message Claude")) as HTMLTextAreaElement;
-    await waitFor(() => expect(box.value).toBe("fix the cache\nand its tests"));
-    await waitFor(() => expect(callsOf("keys").length).toBe(1));
-    const { address, keys } = callsOf("keys")[0];
-    expect(address).toBe("t1");
-    expect(keys.length).toBeGreaterThanOrEqual(5);
-    expect(new Set(keys)).toEqual(new Set(["ctrl+u"]));
+    return (await screen.findByPlaceholderText("Message Claude")) as HTMLTextAreaElement;
+  };
+
+  it("typed in the terminal: in the message box too, and still in the terminal", async () => {
+    await open();
+    handlers.screen = () => box("❯\u00a0fix the cache", "  and its tests");
+    const { term } = await toTerminal(1);
+    term.typed("f");
+    const input = await toChat();
+    await waitFor(() => expect(input.value).toBe("fix the cache\nand its tests"));
+    expect(callsOf("keys")).toEqual([]);
   });
 
-  it("isn't looked for without typing there, or after it was sent", async () => {
-    serve();
-    handlers.screen = () => draftScreen;
-    render(<App />);
-    fireEvent.click(await side().findByText("Tune cache"));
-    fireEvent.click(await screen.findByText("Terminal"));
-    await waitFor(() => expect(callsOf("terminal_open").length).toBe(1));
-    fireEvent.click(screen.getByText("Chat"));
-    const box = (await screen.findByPlaceholderText("Message Claude")) as HTMLTextAreaElement;
-    fireEvent.click(screen.getByText("Terminal"));
-    await waitFor(() => expect(callsOf("terminal_open").length).toBe(2));
-    const term = (globalThis as any).__term;
-    term.typed("y");
+  it("sent from the chat: the terminal's copy goes first, so the send isn't held behind it", async () => {
+    await open();
+    handlers.screen = () => box("❯\u00a0fix the cache");
+    const { term } = await toTerminal(1);
+    term.typed("f");
+    const input = await toChat();
+    await waitFor(() => expect(input.value).toBe("fix the cache"));
+    fireEvent.keyDown(input, { key: "Enter" });
+    await waitFor(() => expect(callsOf("send").length).toBe(1));
+    expect(callsOf("keys")[0].address).toBe("t1");
+    expect(new Set(callsOf("keys")[0].keys)).toEqual(new Set(["ctrl+u"]));
+    expect(callsOf("send")[0]).toMatchObject({ address: "t1", text: "fix the cache" });
+    const at = (cmd: string) => calls.findIndex((c) => c.cmd === cmd);
+    expect(at("keys")).toBeLessThan(at("send"));
+  });
+
+  it("typed in the chat: put in the terminal's input on opening it, in place of what's there", async () => {
+    await open();
+    handlers.screen = () => box("❯\u00a0old");
+    const input = await screen.findByPlaceholderText("Message Claude") as HTMLTextAreaElement;
+    fireEvent.change(input, { target: { value: "from the chat" } });
+    const { id } = await toTerminal(1);
+    await waitFor(() => expect(callsOf("terminal_input").length).toBe(1));
+    const { id: to, data } = callsOf("terminal_input")[0];
+    expect(to).toBe(id);
+    expect(data).toMatch(/^\x15+\x1b\[200~from the chat\x1b\[201~$/);
+  });
+
+  it("sent in the terminal (Enter): the message box empties, without reading the screen", async () => {
+    await open();
+    handlers.screen = () => box("❯\u00a0a suggestion greyed");
+    const input = await screen.findByPlaceholderText("Message Claude") as HTMLTextAreaElement;
+    fireEvent.change(input, { target: { value: "send me" } });
+    const { term } = await toTerminal(1);
+    const reads = callsOf("screen").length;
     term.typed("\r");
-    fireEvent.click(screen.getByText("Chat"));
-    await screen.findByPlaceholderText("Message Claude");
+    const back = await toChat();
+    await waitFor(() => expect(back.value).toBe(""));
+    expect(callsOf("screen").length).toBe(reads);
+  });
+
+  it("arrow keys or the mouse in the terminal aren't typing: the message box keeps its draft", async () => {
+    await open();
+    handlers.screen = () => box("❯\u00a0");
+    const input = await screen.findByPlaceholderText("Message Claude") as HTMLTextAreaElement;
+    fireEvent.change(input, { target: { value: "keep me" } });
+    const { term } = await toTerminal(1);
+    term.typed("\x1b[A");
+    term.typed("\x1b[<64;10;5M");
+    const back = await toChat();
     await new Promise((r) => setTimeout(r, 30));
-    expect(callsOf("screen")).toEqual([]);
-    expect(callsOf("keys")).toEqual([]);
-    expect(box.value).toBe("");
+    expect(back.value).toBe("keep me");
   });
 });

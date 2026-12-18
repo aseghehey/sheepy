@@ -33,12 +33,12 @@ export type PastedImage = { ext: string; data: string };
 // interruptions through it; `commands`: that agent's own slash commands.
 // `local`: commands Sheepy answers itself (in its chat, /status and the
 // like): true when it took the text.
-export function Composer({ agent = "claude", agentName = "Claude", address, working, blocked = false, annos = [], onSentAnnos, onSent, sendVia, stopVia, commands = null, local, narrow = false, brought }: {
+export function Composer({ agent = "claude", agentName = "Claude", address, working, blocked = false, annos = [], onSentAnnos, onSent, sendVia, stopVia, commands = null, local, narrow = false, brought, beforeSend }: {
   agent?: "claude" | "codex"; agentName?: string; address: string; working: boolean; blocked?: boolean; annos?: Anno[];
   onSentAnnos?: () => void; onSent?: (text: string, working: boolean) => void;
   sendVia?: (text: string, images: PastedImage[]) => Promise<void>; stopVia?: () => Promise<void>; commands?: { name: string; help: string; args?: string }[] | null;
   local?: (text: string) => boolean; narrow?: boolean;
-  brought?: { id: number; text: string } | null;
+  brought?: { id: number; text: string } | null; beforeSend?: () => Promise<void>;
 }) {
   const key = `draft:${address}`;
   const [text, setText] = useState(() => localStorage.getItem(key) ?? "");
@@ -56,13 +56,13 @@ export function Composer({ agent = "claude", agentName = "Claude", address, work
     }
   };
   useEffect(() => { setImages([]); }, [address]);
-  // What was typed in this session's terminal and not sent, brought here
-  // (once each: by its id), after what's already typed.
+  // The draft in this session's terminal, which this one mirrors (once
+  // each: by its id); "" when it was sent or emptied there.
   const took = useRef<number | null>(null);
   useEffect(() => {
-    if (!brought?.text || took.current === brought.id) return;
+    if (!brought || took.current === brought.id) return;
     took.current = brought.id;
-    setText((t) => (t.trim() ? `${t.trimEnd()}\n${brought.text}` : brought.text));
+    setText(brought.text);
     box.current?.focus();
   }, [brought?.id]);
   useEffect(() => { setPick(0); setHidden(false); }, [text]);
@@ -127,6 +127,7 @@ export function Composer({ agent = "claude", agentName = "Claude", address, work
     try {
       if (sendVia) await sendVia(message, pics);
       else {
+        await beforeSend?.();
         const paths = await Promise.all(pics.map((p) => core.saveImage(machineOf(address), p.ext, p.data)));
         const said = withImagePaths(message, paths);
         try {

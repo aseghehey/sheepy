@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { terminalDraft, clearKeys, typedDraft } from "../src/lib/draft.js";
+import { terminalDraft, clearKeys, draftKey } from "../src/lib/draft.js";
 
 // A Claude Code screen 80 columns wide, its input box holding `rows`.
 const RULE = "─".repeat(80);
@@ -35,11 +35,12 @@ test("the keys that empty it: enough Ctrl+U for every line and the breaks betwee
   assert.ok(clearKeys("a").every((k) => k === "ctrl+u"));
 });
 
-test("typing in the terminal: a key makes a draft, Enter or Ctrl+C ends it", () => {
-  assert.equal(typedDraft(false, "h"), true);
-  assert.equal(typedDraft(false, "\x1b[A"), false, "an arrow key types nothing");
-  assert.equal(typedDraft(true, "\x1b[A"), true);
-  assert.equal(typedDraft(true, "\r"), false);
-  assert.equal(typedDraft(true, "\x03"), false);
-  assert.equal(typedDraft(false, "pasted text"), true);
+test("a key in the terminal: sent, edited, or nothing to the draft", () => {
+  assert.equal(draftKey("h"), "edited");
+  assert.equal(draftKey("pasted text"), "edited");
+  assert.equal(draftKey("\x7f"), "edited", "Backspace");
+  assert.equal(draftKey("\r"), "sent");
+  assert.equal(draftKey("\x03"), "sent", "Ctrl+C empties it");
+  assert.equal(draftKey("\x1b[A"), null, "an arrow key");
+  assert.equal(draftKey("\x1b[<64;10;5M"), null, "the mouse wheel");
 });

@@ -23,9 +23,10 @@ Everything Sheepy does, part by part. For a first look, see the [README](../READ
   and reconnects them, on any machine, without switching to its terminal.
 - **Chat and Terminal**: a session Sheepy runs in a terminal shows as a
   chat or as the agent's own screen (the header's *Chat* and *Terminal*).
-  For Claude Code, what you typed in the terminal and didn't send comes
-  to the chat's message box when you go back to *Chat*, and leaves the
-  terminal, so a message sent from the chat isn't held behind it.
+  For Claude Code, an unsent message is the same in both until it's sent
+  from either: what you typed in the terminal is in the chat's message box
+  when you go back to *Chat*, and what's in the message box is in the
+  terminal's input when you open *Terminal*.
 - **Outline**: hover the conversation, then the ticks at its right edge,
   for a list of your prompts; the one in view is marked, and clicking one
   goes to it.
