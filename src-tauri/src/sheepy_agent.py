@@ -684,6 +684,12 @@ CODEX_ASKS = {
 # The one Codex slash command Sheepy's chat runs: its own request
 # (thread/compact/start), a turn of its own once Codex starts it.
 COMPACT = "/compact"
+# How long a /compact Codex has answered may go without a turn named before
+# the helper stops waiting for one. In every recorded turn, Codex says
+# turn/started within 1 ms of answering turn/start (8 of 8 recordings); no
+# recording has a compaction. 5 s is thousands of times that, and short
+# enough that a stuck queue frees itself before the person wonders.
+COMPACT_TURN_SECS = 5
 
 
 IMAGE_EXTS = {"png", "jpeg", "jpg", "gif", "webp"}
@@ -715,11 +721,13 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
     starting = [False]  # a turn asked for (turn/start, or /compact's) that Codex hasn't named yet
     stop_asked = [False]  # a Stop pressed while a turn starts: sent once Codex names the turn
     queue = []     # messages (and /compact) sent while a turn starts or runs: the next turns'
-    # turn, starting, stop_asked and queue are changed by the reader (a turn's
-    # start and end) and by the person's messages, on two threads: each change
-    # is under queue_lock, so a message sent as a turn ends is either started at
-    # once or queued before the reader looks for the next one. Never held while
-    # writing to Codex, nor with asks_lock.
+    compacts = [0]  # how many /compact requests Codex has answered
+    unnamed = [None]  # the latest answered /compact's number, while Codex hasn't named its turn
+    # turn, starting, stop_asked, queue, compacts and unnamed are changed by the
+    # reader (a turn's start and end), by the person's messages and by a timer,
+    # on three threads: each change is under queue_lock, so a message sent as a
+    # turn ends is either started at once or queued before the reader looks for
+    # the next one. Never held while writing to Codex, nor with asks_lock.
     queue_lock = threading.Lock()
     settings = {"model": model, "effort": effort}
     changes = {}   # a proposed change's item id -> the files it touches
@@ -827,11 +835,38 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
         with queue_lock:
             turn[0] = turn_id or turn[0]
             starting[0] = False
+            unnamed[0] = None
             stopping = turn[0] if stop_asked[0] else None
             if stopping:
                 stop_asked[0] = False
         if stopping:
             interrupt(stopping)
+
+    def compact_answered():
+        """Codex answered /compact. Its turn should follow at once; if Codex
+        names none, the helper stops waiting (no_turn), so the queue and Stop
+        never wait on it for good."""
+        with queue_lock:
+            compacts[0] += 1
+            waiting = starting[0] and turn[0] is None
+            unnamed[0] = compacts[0] if waiting else None
+            answer = compacts[0]
+        if waiting:
+            later(COMPACT_TURN_SECS, lambda: no_turn(answer))
+
+    def no_turn(answer):
+        """The /compact Codex answered (number `answer`) has no turn: none
+        starts, and the next queued message's turn can. Nothing if Codex has
+        named one, or a turn has ended, since. Takes queue_lock."""
+        with queue_lock:
+            if unnamed[0] != answer:
+                return
+            unnamed[0] = None
+            starting[0] = False
+            stop_asked[0] = False
+        with asks_lock:
+            h.set(state=now())
+        next_turn()
 
     def read():
         for line in p.stdout:
@@ -921,6 +956,8 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
                     request("mcpServerStatus/list", mcp_params(), "mcp")
                 elif what == "turn/start":
                     began((res.get("turn") or {}).get("id"))
+                elif what == "thread/compact/start":
+                    compact_answered()
                 continue
             par = m.get("params") or {}
             if method == "item/started" and ((par.get("item") or {}).get("type") == "fileChange"):
@@ -949,6 +986,7 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
                     turn[0] = None
                     starting[0] = False
                     stop_asked[0] = False
+                    unnamed[0] = None
                 if t.get("status") == "failed":
                     h.emit("error", text=((t.get("error") or {}).get("message")) or "the turn failed")
                 if t.get("status") == "interrupted":
@@ -1046,14 +1084,19 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
                 write({"jsonrpc": "2.0", "id": rid, "result": result})
             elif c == "interrupt":
                 # A turn Codex has yet to name is stopped once it does (began).
+                # A /compact it answered with no turn named has nothing to
+                # stop: the wait for its turn ends now (no_turn).
                 with queue_lock:
                     running = turn[0]
-                    stop_asked[0] = running is None and starting[0]
-                    stopping = running is not None or stop_asked[0]
+                    answer = unnamed[0] if running is None else None
+                    stop_asked[0] = running is None and starting[0] and answer is None
+                    stopping = running is not None or stop_asked[0] or answer is not None
                 if stopping:
                     h.set(stopped=True)
                 if running:
                     interrupt(running)
+                elif answer is not None:
+                    no_turn(answer)
             elif c == "model":
                 settings["model"] = cmd.get("model")
                 h.set(model=cmd.get("model"))
