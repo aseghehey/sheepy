@@ -126,6 +126,12 @@ for line in lines:
 // turn/interrupt for a turn that isn't the one running is refused:
 // "expected active turn id … but found …", or "no active turn to interrupt"
 // (app-server/src/request_processors/turn_processor.rs:1032-1042 at 0.130).
+// After a "core" step it takes one while no turn is named, as Codex does
+// once its core runs a turn the app-server hasn't noted yet (:1258-1273 at
+// 0.140). "aborted:<turn>" says the compaction's turn started and ended as
+// interrupted, its end noted first ("aborted:<turn>:<other>": with another
+// turn noted as running), and "forget" notes the turn that runs as ended,
+// unsaid.
 // Older ones stop the turn that runs whatever the id; the stand-in answers
 // every turn/interrupt for them, as for 0.148 and later.
 //
@@ -180,7 +186,7 @@ def turn_of(script):
 # held for "taken", a turn/steer waiting for the compaction, those waiting
 # for "steer" steps, and Stops seen.
 now = threading.Condition()
-thread = {"answered": set(), "compaction": None, "turn": None, "held": None, "taken": None, "probe": None, "steers": [], "interrupts": 0}
+thread = {"answered": set(), "compaction": None, "turn": None, "held": None, "taken": None, "core": False, "probe": None, "steers": [], "interrupts": 0}
 answers = queue.Queue()
 requests = queue.Queue()
 turns = queue.Queue()
@@ -226,7 +232,7 @@ def dispatching():
         rid, method = m["id"], m["method"]
         with now:
             c = thread["compaction"]
-            if method == "turn/interrupt" and idcheck and m["params"]["turnId"] != thread["turn"]:
+            if method == "turn/interrupt" and idcheck and m["params"]["turnId"] != thread["turn"] and not (thread["core"] and thread["turn"] is None):
                 wanted = m["params"]["turnId"]
                 refuse(rid, -32600, "expected active turn id %s but found %s" % (wanted, thread["turn"]) if thread["turn"] else "no active turn to interrupt")
                 continue
@@ -280,6 +286,20 @@ def play(m, script):
             answer(reply)
         elif step == "subreply":
             answer({"jsonrpc": "2.0", "id": m["id"], "result": {"turn": {"id": "sub-%d" % m["id"]}}})
+        elif step == "core":
+            with now:
+                thread["core"] = True
+        elif step == "forget":
+            with now:
+                thread["turn"] = None
+        elif isinstance(step, str) and step.startswith("aborted:"):
+            ended, _, other = step[len("aborted:"):].partition(":")
+            with now:
+                thread["turn"] = other or None
+                thread["core"] = False
+                thread["compaction"]["over"] = True
+            out({"jsonrpc": "2.0", "method": "turn/started", "params": {"threadId": "main", "turn": {"id": ended}}})
+            out({"jsonrpc": "2.0", "method": "turn/completed", "params": {"threadId": "main", "turn": {"id": ended, "status": "interrupted"}}})
         elif step == "dropped":
             out({"jsonrpc": "2.0", "method": "thread/status/changed", "params": {"threadId": "main", "status": {"type": "systemError"}}})
         elif step == "ran":
@@ -1502,6 +1522,30 @@ test("Codex: on a Codex without turn/steer that reads a Stop's turn id, a Stop b
   assert.deepEqual(trail(events).filter((t) => t.startsWith("error")), []);
   assert.deepEqual(starts(requests), [COMPACT_SENT, "hello"]);
   assert.deepEqual(settled(states.at(-1)), idle(2));
+});
+
+// The same Codex takes the Stop for the unnamed turn when its core already
+// runs the compaction ("core"), and stops it; the Stop sent once Codex names
+// the turn then finds it ended, and Codex's refusal isn't shown. Any other
+// refusal of that Stop is, and so is a refusal of a Stop for a turn Codex
+// had named.
+test("Codex: on a Codex that reads a Stop's turn id, a Stop it refuses because the first one already stopped the turn shows nothing; other refusals show", async () => {
+  const titled = note("thread/name/updated", { threadId: "main", threadName: "Compacting" });
+  const unnamed = (end) => run("codex", [["nosteer", "idcheck", "core", "steer", titled, gate("stopped"), "interrupt", end]],
+    [send("/compact"), { c: "interrupt", when: (s) => s.title === "Compacting" }], { gates: { stopped: (s) => s.stopped }, done: (s) => s.turns === 1 });
+  const busy = note("thread/name/updated", { threadId: "main", threadName: "Busy" });
+  const runs = await Promise.all([
+    ["the first Stop stopped it", unnamed("aborted:C1"), ["sheepy-no-such-turn", "C1"], []],
+    ["another turn runs by then", unnamed("aborted:C1:X1"), ["sheepy-no-such-turn", "C1"], ["error expected active turn id C1 but found X1"]],
+    ["a Stop for a named turn that has ended", run("codex", [["idcheck", turn("main", "T1"), "forget", busy, gate("stopped"), turn("main", "T1", "interrupted")]],
+      [send("go"), { c: "interrupt", when: (s) => s.title === "Busy" }], { gates: { stopped: (s) => s.stopped }, done: (s) => s.turns === 1 }),
+    ["T1"], ["error no active turn to interrupt"]],
+  ].map(async ([how, r, interrupts, errors]) => [how, await r, interrupts, errors]));
+  for (const [how, { states, events, requests }, interrupts, errors] of runs) {
+    assert.deepEqual(requests.filter((r) => r.method === "turn/interrupt").map((r) => r.params.turnId), interrupts, how);
+    assert.deepEqual(trail(events).filter((t) => t.startsWith("error")), errors, how);
+    assert.deepEqual(settled(states.at(-1)), idle(1, { stopped: true }), how);
+  }
 });
 
 // Codex 0.133 to 0.147 ("direct", with "idcheck") can answer the probe

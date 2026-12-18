@@ -733,6 +733,15 @@ SYSTEM_ERROR = "systemError"
 
 # The pending kind of interrupt_unnamed's request, whose error isn't shown.
 UNNAMED_INTERRUPT = "interrupt the unnamed turn"
+# The pending kind of a Stop sent once Codex names a turn that an
+# UNNAMED_INTERRUPT was sent for. Codex 0.130 on take that first ask if their
+# core already runs the turn, and stop it; this one then finds it ended and
+# is refused with NO_TURN_TO_INTERRUPT, which isn't shown. Its other errors are.
+FOLLOW_UP_INTERRUPT = "interrupt the turn once named"
+# Codex's words refusing a Stop for a turn that has ended, or when none runs
+# (turn_interrupt_inner, app-server/src/request_processors/
+# turn_processor.rs:1268-1273 at 0.140; the same at 0.130 to 0.178).
+NO_TURN_TO_INTERRUPT = "no active turn to interrupt"
 
 
 IMAGE_EXTS = {"png", "jpeg", "jpg", "gif", "webp"}
@@ -992,8 +1001,8 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
         queued()
         start(rid, text, images)
 
-    def interrupt(turn_id):
-        request("turn/interrupt", {"threadId": thread[0], "turnId": turn_id})
+    def interrupt(turn_id, what=None):
+        request("turn/interrupt", {"threadId": thread[0], "turnId": turn_id}, what)
 
     def interrupt_unnamed():
         """A Stop for a turn Codex runs and hasn't named (a /compact's on a
@@ -1125,6 +1134,7 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
                     asked.pop(rid, None)
                     st["rid"] = None
                     placeholder, stop_unnamed = True, st["stop"]
+                    st["unnamed"] = stop_unnamed
         if stop_unnamed:
             interrupt_unnamed()
         if rid is not None and not placeholder:
@@ -1164,6 +1174,8 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
                     probed(m["id"], m)
                     continue
                 if what == UNNAMED_INTERRUPT:
+                    continue
+                if what == FOLLOW_UP_INTERRUPT and NO_TURN_TO_INTERRUPT in str((m.get("error") or {}).get("message")):
                     continue
                 if "error" in m:
                     text = (m["error"] or {}).get("message") or "Codex refused %s" % what
@@ -1286,8 +1298,10 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
                     stopping = turn_id if stops and turn_id not in interrupted else None
                     if stopping:
                         interrupted.add(stopping)
+                    # The Stop asked Codex to stop it before it was named, which may have.
+                    follow_up = unknown is not None and unknown.get("unnamed")
                 if stopping:
-                    interrupt(stopping)
+                    interrupt(stopping, FOLLOW_UP_INTERRUPT if follow_up else None)
                 busy()
             elif method == "turn/completed":
                 t = par.get("turn") or {}
@@ -1425,6 +1439,9 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
                         setup[0]["stop"] = True
                     stopped = bool(stopping or starts or unstarted or setup[0])
                     unnamed = not running and any(st["rid"] is None for st in starts)
+                    for st in starts:
+                        if unnamed and st["rid"] is None:
+                            st["unnamed"] = True
                 if stopped:
                     h.set(stopped=True)
                 for turn_id in stopping:
