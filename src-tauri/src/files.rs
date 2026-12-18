@@ -555,6 +555,143 @@ mod tests {
     }
 
     #[test]
+    fn sizes_too_big_to_show_are_said_as_a_person_reads_them() {
+        let big = |size: u64| {
+            from_read(&format!("/srv/a.log\n{size} 1\nbig\n"), None, false).unwrap_err()
+        };
+        let limit = "too big to show here (the limit is 4 MB)";
+        assert_eq!(big(500), format!("a.log is 500 bytes: {limit}"));
+        assert_eq!(big(5_300), format!("a.log is 5.3 KB: {limit}"));
+        assert_eq!(big(52_400), format!("a.log is 52 KB: {limit}"));
+        assert_eq!(big(5_300_000), format!("a.log is 5.3 MB: {limit}"));
+        assert_eq!(
+            from_read("/srv/a.log\n7 1\nsomething else\n", Some("devdesk"), false).unwrap_err(),
+            "couldn't read /srv/a.log on devdesk: an unexpected answer"
+        );
+    }
+
+    #[test]
+    fn a_machines_file_bigger_than_it_said_isnt_shown() {
+        use base64::Engine as _;
+        let bytes = vec![b'a'; MAX as usize + 1];
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+        assert_eq!(
+            from_read(
+                &format!("/srv/a.log\n9 1\nbytes\n{b64}\n"),
+                Some("vps"),
+                false
+            )
+            .unwrap_err(),
+            "a.log is 4.0 MB: too big to show here (the limit is 4 MB)",
+            "what was read counts, not the size it gave"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_file_on_another_machine_is_read_there() {
+        let herdr = crate::hc::fake::Herdr::machine("");
+        let home = herdr.home();
+        std::fs::create_dir_all(home.join("shop")).unwrap();
+        std::fs::write(home.join("shop/PLAN.md"), "# Plan\n").unwrap();
+        let r = read(Some("vps"), "~/shop/PLAN.md", None, false)
+            .await
+            .unwrap();
+        let path = format!("{}/shop/PLAN.md", home.display());
+        let mtime = std::fs::metadata(&path)
+            .unwrap()
+            .modified()
+            .unwrap()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64
+            * 1000;
+        assert_eq!(
+            r,
+            FileRead {
+                path: path.clone(),
+                size: 7,
+                mtime,
+                text: Some("# Plan\n".into()),
+                data: None
+            }
+        );
+        assert_eq!(
+            read(Some("vps"), "~/shop/GONE.md", None, false)
+                .await
+                .unwrap_err(),
+            format!("There's no file at {}/shop/GONE.md on vps", home.display())
+        );
+        // Each call's arguments, its script's lines and all.
+        let call = |path: &str| {
+            [
+                "exec",
+                "--json",
+                "--on",
+                "vps",
+                "--timeout",
+                "30",
+                "--",
+                "sh",
+                "-c",
+                READ,
+                "sh",
+                path,
+                "",
+                "4000000",
+            ]
+            .map(String::from)
+        };
+        assert_eq!(
+            herdr.calls(),
+            [call("~/shop/PLAN.md"), call("~/shop/GONE.md")]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_machine_that_cant_be_reached_or_read_is_said() {
+        {
+            // The shell there failing (its own exit code and words).
+            let _herdr = crate::hc::fake::Herdr::answering(
+                &crate::hc::fake::answer::Exec::exited(2, "", "sh: 1: cannot fork\n").answer(),
+            );
+            assert_eq!(
+                read(Some("vps"), "/srv/PLAN.md", None, false)
+                    .await
+                    .unwrap_err(),
+                "couldn't read /srv/PLAN.md on vps: sh: 1: cannot fork"
+            );
+        }
+        {
+            let _herdr =
+                crate::hc::fake::Herdr::answering(&crate::hc::fake::answer::Answer::error(
+                    crate::hc::fake::answer::Kind::MachineUnknown,
+                    "unknown machine \"vps\"",
+                    "no machines yet: hc machine add <ssh-target>",
+                ));
+            assert_eq!(
+                read(Some("vps"), "/srv/PLAN.md", None, false)
+                    .await
+                    .unwrap_err(),
+                "Couldn't reach vps: unknown machine \"vps\"; no machines yet: hc machine add \
+                 <ssh-target>"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_path_through_a_file_here_cant_be_read() {
+        let dir = crate::hc::fake::Folder::new();
+        let inside = format!("{}/x.md", dir.write("PLAN.md", "x").display());
+        assert_eq!(
+            read(None, &inside, None, false).await.unwrap_err(),
+            format!(
+                "Sheepy can't read {inside}: {}",
+                std::io::Error::from_raw_os_error(libc::ENOTDIR)
+            )
+        );
+    }
+
+    #[test]
     fn only_a_relative_path_without_wildcards_is_looked_for() {
         assert!(written_ok("configuration/mod.rs"));
         assert!(written_ok("crates/api/src/configuration/mod.rs"));

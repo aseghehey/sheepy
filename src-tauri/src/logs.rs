@@ -97,17 +97,10 @@ pub async fn locate(address: &str, pid: u64) -> Result<Option<String>, String> {
 /// status, app }] } (agents.py discover). Nothing without python3.
 pub async fn discover(on: Option<&str>) -> Result<Value, String> {
     let out = hc::sh(on, PYTHON, &[AGENTS_PY, "discover"], 30).await?;
-    if out.code == 1 && out.stdout.trim().is_empty() {
+    if out.code == PYTHON_MISSING {
         return Ok(serde_json::json!({ "sessions": [], "note": "python3 isn't installed there" }));
     }
-    serde_json::from_str(out.stdout.trim()).map_err(|_| {
-        out.stderr
-            .trim()
-            .lines()
-            .last()
-            .unwrap_or("couldn't look for sessions")
-            .to_string()
-    })
+    agents_answer("discover", on, &out, "couldn't look for sessions")
 }
 
 /// Codex's own list of its tasks on `on` (src/agents.py codex_tasks), as
@@ -115,39 +108,70 @@ pub async fn discover(on: Option<&str>) -> Result<Value, String> {
 /// file, live, agent: "codex" }] }. No Codex there: none.
 pub async fn codex_tasks(on: Option<&str>) -> Result<Value, String> {
     let out = hc::sh(on, PYTHON, &[AGENTS_PY, "codex-tasks"], 30).await?;
-    if out.code == 1 && out.stdout.trim().is_empty() {
+    if out.code == PYTHON_MISSING {
         return Ok(serde_json::json!({ "sessions": [] }));
     }
-    serde_json::from_str(out.stdout.trim()).map_err(|_| {
-        out.stderr
-            .trim()
-            .lines()
-            .last()
-            .unwrap_or("couldn't read Codex's tasks")
-            .to_string()
-    })
+    agents_answer("codex-tasks", on, &out, "couldn't read Codex's tasks")
 }
 
 /// The models Codex offers on `on` (its program at `codex`), with their
 /// reasoning efforts: { models: [{ slug, name, efforts, effort }] }.
 pub async fn codex_models(on: Option<&str>, codex: &str) -> Result<Value, String> {
     let out = hc::sh(on, PYTHON, &[AGENTS_PY, "codex-models", codex], 60).await?;
-    serde_json::from_str(out.stdout.trim()).map_err(|_| {
-        out.stderr
-            .trim()
-            .lines()
-            .last()
-            .unwrap_or("couldn't ask Codex for its models")
-            .to_string()
-    })
+    agents_answer(
+        "codex-models",
+        on,
+        &out,
+        "couldn't ask Codex for its models",
+    )
+}
+
+/// What was last logged of each agents.py call that failed ("agents.py
+/// discover on vps"), until it answers again. Sessions are looked for every
+/// few seconds, and the log is kept to 2 MB.
+static LAST_FAILURES: Mutex<std::collections::BTreeMap<String, String>> =
+    Mutex::new(std::collections::BTreeMap::new());
+
+/// agents.py `what`'s JSON answer on `on`, or why it gave none: the last
+/// line of what it said (a traceback's error), or `otherwise`. All it said
+/// is logged, so a crash's traceback is kept, once: again only when it
+/// changes, or after an answer.
+fn agents_answer(
+    what: &str,
+    on: Option<&str>,
+    out: &hc::Out,
+    otherwise: &str,
+) -> Result<Value, String> {
+    let call = format!("agents.py {what} on {}", on.unwrap_or("this computer"));
+    let mut failures = LAST_FAILURES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Ok(answer) = serde_json::from_str(out.stdout.trim()) else {
+        let said = out.stderr.trim();
+        let words = if said.is_empty() { otherwise } else { said };
+        if failures.get(&call).map(String::as_str) == Some(words) {
+            log::debug!("{call}: as before");
+        } else {
+            log::warn!("{call}: {words}");
+            failures.insert(call, words.to_string());
+        }
+        return Err(said.lines().last().unwrap_or(otherwise).to_string());
+    };
+    failures.remove(&call);
+    Ok(answer)
 }
 
 /// src/agents.py: finding a running Codex's log and its model, and
 /// discovering sessions Sheepy didn't start. Run with python3 on the
 /// agent's machine (isolated, `-I`: nothing imported from the folder it's
-/// run in); nothing without it.
+/// run in); without one that runs Python, exit 127 as a shell's for a
+/// program it can't find, told from agents.py failing (1). A python3 that
+/// can't run a line of Python (macOS's stand-in without the Command Line
+/// Tools, which asks for them and fails) counts as none.
 const AGENTS_PY: &str = include_str!("agents.py");
-const PYTHON: &str = r#"command -v python3 >/dev/null 2>&1 || exit 1
+const PYTHON_MISSING: i32 = 127;
+const PYTHON: &str = r#"command -v python3 >/dev/null 2>&1 || exit 127
+python3 -I -c pass >/dev/null 2>&1 || exit 127
 py=$1; shift; exec python3 -I -c "$py" "$@""#;
 
 /// For each Claude Code process under the pids given (as LOCATE finds them):
@@ -325,8 +349,8 @@ pub struct Follows(pub Mutex<HashMap<String, JoinHandle<()>>>);
 /// { id, lines: [{ at, line }], from, to, first, reset, truncated, error }.
 /// `plain`: read the file itself, not through encontra, whose pages leave
 /// out side-chain lines — every line of a sub-agent's own log is one.
-pub fn follow(
-    app: AppHandle,
+pub fn follow<R: tauri::Runtime>(
+    app: AppHandle<R>,
     follows: &Follows,
     id: String,
     on: Option<String>,
@@ -335,13 +359,10 @@ pub fn follow(
 ) {
     let task_id = id.clone();
     let handle = tauri::async_runtime::spawn(async move {
-        // After an error, the first good read says so ("ok"), so the window
-        // takes the error away even when there's nothing new to show.
-        let failed = std::sync::atomic::AtomicBool::new(false);
         // How long a conversation's first page took to read (not a helper's
         // events or a sub-agent's log, read as they are).
         let opened = std::sync::Mutex::new((!plain).then(crate::timing::Clock::new));
-        let emit = |v: Value| {
+        let send = |v: Value| {
             if v.get("first").and_then(Value::as_bool) == Some(true)
                 && let Some(mut clock) = opened.lock().ok().and_then(|mut c| c.take())
             {
@@ -353,92 +374,15 @@ pub fn follow(
                 log::info!("{task_id}: first page, {} KB", bytes / 1024);
                 crate::timing::timed(&app, "open", on.as_deref(), &Ok::<(), String>(()), &clock);
             }
-            if let Some(e) = v.get("error") {
-                // Log the start of a failure, not each retry of it: a machine
-                // that stays unreachable would otherwise log every few seconds.
-                if !failed.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                    log::warn!("reading {}: {}", task_id, e);
-                }
-            } else {
-                failed.store(false, std::sync::atomic::Ordering::Relaxed);
-            }
             let _ = app.emit("log", v);
         };
-        let ok = || {
-            if failed.load(std::sync::atomic::Ordering::Relaxed) {
-                emit(json!({ "id": task_id, "ok": true }));
-            }
-        };
-        let on = on.as_deref();
-        if plain {
-            return plain_tail(&emit, &task_id, on, &file).await;
-        }
-        let tail = TAIL_BYTES.to_string();
-        let mut backoff = Backoff::new(3);
-        loop {
-            // The end of the log first.
-            let first = match search(on, &["page", "--file", &file, "--tail", &tail], 120).await {
-                Ok(Some(p)) if p.get("lines").is_some() => p,
-                Ok(Some(p)) => {
-                    emit(
-                        json!({ "id": task_id, "error": p.get("error").cloned().unwrap_or(json!("can't read the log")) }),
-                    );
-                    tokio::time::sleep(backoff.next_wait()).await;
-                    continue;
-                }
-                Ok(None) => return plain_tail(&emit, &task_id, on, &file).await,
-                Err(e) => {
-                    emit(json!({ "id": task_id, "error": e }));
-                    tokio::time::sleep(backoff.next_wait()).await;
-                    continue;
-                }
-            };
-            backoff.reset();
-            let mut offset = first["to"].as_u64().unwrap_or(0);
-            emit(json!({
-                "id": task_id, "first": true, "lines": first["lines"], "from": first["from"], "to": offset,
-                "truncated": first["from"].as_u64().unwrap_or(0) > 0,
-            }));
-            // Then whatever is written next, as soon as it is.
-            loop {
-                let from = offset.to_string();
-                match search(
-                    on,
-                    &["follow", "--file", &file, "--from", &from, "--wait", "20"],
-                    45,
-                )
-                .await
-                {
-                    Ok(Some(f)) if f.get("reset").and_then(Value::as_bool) == Some(true) => {
-                        emit(json!({ "id": task_id, "reset": true }));
-                        break;
-                    }
-                    Ok(Some(f)) if f.get("lines").is_some() => {
-                        ok();
-                        backoff.reset();
-                        let to = f["to"].as_u64().unwrap_or(offset);
-                        if f["lines"].as_array().is_some_and(|l| !l.is_empty()) {
-                            emit(
-                                json!({ "id": task_id, "lines": f["lines"], "from": offset, "to": to }),
-                            );
-                        }
-                        offset = to;
-                    }
-                    Ok(other) => {
-                        let e = other
-                            .and_then(|f| f.get("error").cloned())
-                            .unwrap_or(json!("can't follow the log"));
-                        emit(json!({ "id": task_id, "error": e }));
-                        tokio::time::sleep(backoff.next_wait()).await;
-                    }
-                    Err(e) => {
-                        emit(json!({ "id": task_id, "error": e }));
-                        tokio::time::sleep(backoff.next_wait()).await;
-                    }
-                }
-            }
-        }
+        read_log(&send, &task_id, on.as_deref(), &file, plain, Pace::LIVE).await
     });
+    keep_following(follows, id, handle);
+}
+
+/// Keeps `handle` as the follow `id`, ending the one it replaces.
+fn keep_following(follows: &Follows, id: String, handle: JoinHandle<()>) {
     if let Some(old) = follows.0.lock().unwrap().insert(id, handle) {
         old.abort();
     }
@@ -447,6 +391,121 @@ pub fn follow(
 pub fn unfollow(follows: &Follows, id: &str) {
     if let Some(h) = follows.0.lock().unwrap().remove(id) {
         h.abort();
+    }
+}
+
+/// How soon a follow reads again: a plain tail's wait between reads (and
+/// for a file that isn't there yet), and the first wait before retrying a
+/// read that failed, in seconds (it then backs off), waited by `rest`.
+#[derive(Clone, Copy)]
+struct Pace {
+    poll: std::time::Duration,
+    retry: u64,
+    rest: fn(std::time::Duration) -> tokio::time::Sleep,
+}
+
+impl Pace {
+    const LIVE: Pace = Pace {
+        poll: std::time::Duration::from_secs(2),
+        retry: 3,
+        rest: tokio::time::sleep,
+    };
+}
+
+/// `follow`'s reading: each event given to `send`.
+async fn read_log(
+    send: &impl Fn(Value),
+    id: &str,
+    on: Option<&str>,
+    file: &str,
+    plain: bool,
+    pace: Pace,
+) {
+    // After an error, the first good read says so ("ok"), so the window
+    // takes the error away even when there's nothing new to show.
+    let failed = std::sync::atomic::AtomicBool::new(false);
+    let emit = |v: Value| {
+        if let Some(e) = v.get("error") {
+            // Log the start of a failure, not each retry of it: a machine
+            // that stays unreachable would otherwise log every few seconds.
+            if !failed.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                log::warn!("reading {}: {}", id, e);
+            }
+        } else {
+            failed.store(false, std::sync::atomic::Ordering::Relaxed);
+        }
+        send(v);
+    };
+    let ok = || {
+        if failed.load(std::sync::atomic::Ordering::Relaxed) {
+            emit(json!({ "id": id, "ok": true }));
+        }
+    };
+    if plain {
+        return plain_tail(&emit, id, on, file, pace).await;
+    }
+    let tail = TAIL_BYTES.to_string();
+    let mut backoff = Backoff::new(pace.retry);
+    loop {
+        // The end of the log first.
+        let first = match search(on, &["page", "--file", file, "--tail", &tail], 120).await {
+            Ok(Some(p)) if p.get("lines").is_some() => p,
+            Ok(Some(p)) => {
+                emit(
+                    json!({ "id": id, "error": p.get("error").cloned().unwrap_or(json!("can't read the log")) }),
+                );
+                (pace.rest)(backoff.next_wait()).await;
+                continue;
+            }
+            Ok(None) => return plain_tail(&emit, id, on, file, pace).await,
+            Err(e) => {
+                emit(json!({ "id": id, "error": e }));
+                (pace.rest)(backoff.next_wait()).await;
+                continue;
+            }
+        };
+        backoff.reset();
+        let mut offset = first["to"].as_u64().unwrap_or(0);
+        emit(json!({
+            "id": id, "first": true, "lines": first["lines"], "from": first["from"], "to": offset,
+            "truncated": first["from"].as_u64().unwrap_or(0) > 0,
+        }));
+        // Then whatever is written next, as soon as it is.
+        loop {
+            let from = offset.to_string();
+            match search(
+                on,
+                &["follow", "--file", file, "--from", &from, "--wait", "20"],
+                45,
+            )
+            .await
+            {
+                Ok(Some(f)) if f.get("reset").and_then(Value::as_bool) == Some(true) => {
+                    emit(json!({ "id": id, "reset": true }));
+                    break;
+                }
+                Ok(Some(f)) if f.get("lines").is_some() => {
+                    ok();
+                    backoff.reset();
+                    let to = f["to"].as_u64().unwrap_or(offset);
+                    if f["lines"].as_array().is_some_and(|l| !l.is_empty()) {
+                        emit(json!({ "id": id, "lines": f["lines"], "from": offset, "to": to }));
+                    }
+                    offset = to;
+                }
+                Ok(other) => {
+                    let e = other
+                        .and_then(|f| f.get("error").cloned())
+                        .unwrap_or(json!("can't follow the log"));
+                    emit(json!({ "id": id, "error": e }));
+                    (pace.rest)(backoff.next_wait()).await;
+                }
+                Err(e) => {
+                    emit(json!({ "id": id, "error": e }));
+                    (pace.rest)(backoff.next_wait()).await;
+                }
+            }
+        }
     }
 }
 
@@ -478,14 +537,14 @@ impl Backoff {
 }
 
 /// Without encontra: the last few megabytes, then new bytes every two seconds.
-async fn plain_tail(emit: &impl Fn(Value), id: &str, on: Option<&str>, file: &str) {
+async fn plain_tail(emit: &impl Fn(Value), id: &str, on: Option<&str>, file: &str, pace: Pace) {
     const START: u64 = 4 * 1024 * 1024;
     let size = |out: &hc::Out| out.stdout.trim().parse::<u64>().unwrap_or(0);
     // A file that isn't there yet (a session's helper starting) is waited for.
     let out = loop {
         match hc::sh(on, r#"wc -c < "$1""#, &[file], 30).await {
             Ok(out) if out.ok() => break out,
-            Ok(_) | Err(_) => tokio::time::sleep(std::time::Duration::from_secs(2)).await,
+            Ok(_) | Err(_) => tokio::time::sleep(pace.poll).await,
         }
     };
     let mut offset = size(&out).saturating_sub(START);
@@ -517,7 +576,7 @@ async fn plain_tail(emit: &impl Fn(Value), id: &str, on: Option<&str>, file: &st
                 emit(json!({ "id": id, "error": e }))
             }
         }
-        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        tokio::time::sleep(pace.poll).await;
     }
 }
 
@@ -875,5 +934,921 @@ con.commit()
         let _home = crate::hc::fake::Home::new();
         let found = locate("local", std::process::id() as u64).await.unwrap();
         assert_eq!(found, None);
+    }
+
+    use crate::hc::fake;
+    use crate::hc::fake::answer::{Answer, Exec, Kind};
+    use std::cell::RefCell;
+    use std::path::Path;
+
+    /// The call herdr-core gets to run `script` on vps, `args` as its $1…
+    fn on_vps(timeout: u64, script: &str, args: &[&str]) -> Vec<String> {
+        let t = timeout.to_string();
+        let mut argv = vec!["exec", "--json", "--on", "vps", "--timeout", &t, "--"];
+        argv.extend(["sh", "-c", script, "sh"]);
+        argv.extend(args);
+        argv.into_iter().map(String::from).collect()
+    }
+
+    /// A stand-in that gives its calls `answers` in turn, the last one to
+    /// every call after.
+    fn answering_in_turn(answers: &[Answer]) -> fake::Herdr {
+        let mut script = String::from(
+            "n=$(( $(cat \"$HERDR_STAND_IN/n\" 2>/dev/null || echo 0) + 1 )); echo \"$n\" > \"$HERDR_STAND_IN/n\"\ncase $n in\n",
+        );
+        for (i, a) in answers.iter().enumerate() {
+            let pattern = if i + 1 == answers.len() {
+                "*".to_string()
+            } else {
+                (i + 1).to_string()
+            };
+            script.push_str(&format!("  {pattern}) {} ;;\n", a.script()));
+        }
+        script.push_str("esac");
+        fake::Herdr::new(&script)
+    }
+
+    /// encontra on the stand-in machine whose home is `home`: it notes each
+    /// call's arguments in ~/encontra.calls and gives `answers` in turn,
+    /// each (stdout, stderr, exit code); then a follow with nothing new.
+    fn encontra_at(home: &Path, place: &str, answers: &[(&str, &str, i32)]) {
+        let dir = home.join("answers");
+        std::fs::create_dir_all(&dir).unwrap();
+        for (n, (out, err, code)) in answers.iter().enumerate() {
+            std::fs::write(dir.join(format!("{}", n + 1)), out).unwrap();
+            std::fs::write(dir.join(format!("{}.err", n + 1)), err).unwrap();
+            std::fs::write(dir.join(format!("{}.code", n + 1)), code.to_string()).unwrap();
+        }
+        let program = home.join(place);
+        std::fs::create_dir_all(program.parent().unwrap()).unwrap();
+        fake::write_program(
+            &program,
+            &format!(
+                r#"#!/bin/sh
+printf '%s\n' "$*" >> "$HOME/encontra.calls"
+n=$(( $(cat "$HOME/answered" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$HOME/answered"
+f="$HOME/answers/$n"
+[ -f "$f" ] || {{ echo '{NOTHING_NEW}'; exit 0; }}
+cat "$f"; cat "$f.err" >&2; exit "$(cat "$f.code")""#
+            ),
+        );
+    }
+
+    fn encontra(home: &Path, answers: &[(&str, &str, i32)]) {
+        encontra_at(home, ".local/bin/encontra", answers)
+    }
+
+    /// encontra follow's answer when nothing was written while it waited.
+    const NOTHING_NEW: &str = r#"{"from":0,"to":0,"size":0,"lines":[],"reset":false}"#;
+
+    fn encontra_calls(home: &Path) -> Vec<String> {
+        std::fs::read_to_string(home.join("encontra.calls"))
+            .unwrap_or_default()
+            .lines()
+            .map(String::from)
+            .collect()
+    }
+
+    /// A follow's pace in tests: no waits between reads or retries.
+    const NOW: Pace = Pace {
+        poll: std::time::Duration::ZERO,
+        retry: 0,
+        rest: tokio::time::sleep,
+    };
+
+    thread_local! {
+        /// The retry waits a follow asked for on this thread, in seconds.
+        static WAITS: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// A retry's wait, noted and not waited.
+    fn noted(wait: std::time::Duration) -> tokio::time::Sleep {
+        WAITS.with(|w| w.borrow_mut().push(wait.as_secs()));
+        tokio::time::sleep(std::time::Duration::ZERO)
+    }
+
+    /// The app's own pace really waits: the tests' doesn't.
+    #[tokio::test]
+    async fn the_live_pace_waits_as_long_as_its_told() {
+        let three = std::time::Duration::from_secs(3);
+        let before = tokio::time::Instant::now();
+        let waited = (Pace::LIVE.rest)(three).deadline() - before;
+        assert!(
+            (three..three + std::time::Duration::from_secs(1)).contains(&waited),
+            "{waited:?}"
+        );
+        assert_eq!(Pace::LIVE.poll, std::time::Duration::from_secs(2));
+        assert_eq!(Pace::LIVE.retry, 3);
+    }
+
+    #[tokio::test]
+    async fn retries_wait_less_again_after_a_read_that_works() {
+        let herdr = fake::Herdr::machine("");
+        let busy = ("", "encontra: busy\n", 2);
+        // encontra's own error, as JSON: a wait after it too.
+        let gone = (r#"{"error":"no such file"}"#, "", 1);
+        encontra(
+            &herdr.home(),
+            &[
+                gone,
+                busy,
+                (
+                    r#"{"from":0,"to":10,"size":10,"lines":[{"at":0,"line":"L1"}]}"#,
+                    "",
+                    0,
+                ),
+                gone,
+                busy,
+                (
+                    r#"{"from":10,"to":10,"size":10,"lines":[],"reset":false}"#,
+                    "",
+                    0,
+                ),
+                busy,
+            ],
+        );
+        let pace = Pace {
+            retry: 3,
+            rest: noted,
+            ..NOW
+        };
+        let send = |_: Value| {};
+        let reading = std::pin::pin!(read_log(
+            &send,
+            "t4",
+            Some("vps"),
+            "/srv/s.jsonl",
+            false,
+            pace
+        ));
+        let waits = || WAITS.with(|w| w.borrow().clone());
+        // Until encontra is asked past its 7 answers (then nothing new,
+        // without a wait): each answer's wait has been noted by then.
+        let answered = || {
+            std::fs::read_to_string(herdr.home().join("answered"))
+                .ok()
+                .and_then(|n| n.trim().parse::<u32>().ok())
+                .unwrap_or(0)
+        };
+        until(reading, || answered() > 7).await;
+        // Doubling from 3 s, and from 3 s again after the first page and
+        // after a follow that worked.
+        assert_eq!(waits(), [3, 6, 3, 6, 3]);
+    }
+
+    /// Runs `reading` (which never ends by itself) until `done` holds,
+    /// checked after each step it takes; a minute at most.
+    async fn until(
+        mut reading: std::pin::Pin<&mut impl std::future::Future<Output = ()>>,
+        done: impl Fn() -> bool,
+    ) {
+        let run = std::future::poll_fn(|cx| {
+            if reading.as_mut().poll(cx).is_ready() {
+                panic!("a follow ended");
+            }
+            if done() {
+                std::task::Poll::Ready(())
+            } else {
+                std::task::Poll::Pending
+            }
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(60), run)
+            .await
+            .expect("the follow didn't get there");
+    }
+
+    #[tokio::test]
+    async fn a_followed_log_is_read_from_its_end_then_as_it_grows_through_encontra() {
+        let herdr = fake::Herdr::machine("");
+        let home = herdr.home();
+        let file = "/srv/p/s1.jsonl";
+        let gone =
+            format!(r#"{{"error":"can't open {file}: No such file or directory (os error 2)"}}"#);
+        // encontra's own answers (its page, follow and error shapes).
+        encontra(
+            &home,
+            &[
+                (
+                    r#"{"from":55,"to":115,"size":115,"lines":[{"at":55,"line":"L2"}]}"#,
+                    "",
+                    0,
+                ),
+                (
+                    r#"{"from":115,"to":170,"size":170,"lines":[{"at":115,"line":"L3"}],"reset":false}"#,
+                    "",
+                    0,
+                ),
+                (
+                    r#"{"from":170,"to":170,"size":170,"lines":[],"reset":false}"#,
+                    "",
+                    0,
+                ),
+                (&gone, "", 1),
+                ("", "encontra: lost the file\n", 2),
+                (
+                    r#"{"from":170,"to":170,"size":170,"lines":[],"reset":false}"#,
+                    "",
+                    0,
+                ),
+                (
+                    r#"{"from":170,"to":170,"size":60,"lines":[],"reset":true}"#,
+                    "",
+                    0,
+                ),
+                ("", "encontra: busy\n", 2),
+                (&gone, "", 1),
+                (
+                    r#"{"from":0,"to":60,"size":60,"lines":[{"at":0,"line":"L1"}]}"#,
+                    "",
+                    0,
+                ),
+            ],
+        );
+        let got = RefCell::new(Vec::<Value>::new());
+        let send = |v: Value| got.borrow_mut().push(v);
+        let reading = std::pin::pin!(read_log(&send, "t1", Some("vps"), file, false, NOW));
+        until(reading, || got.borrow().len() >= 9).await;
+        let error = json!(format!(
+            "can't open {file}: No such file or directory (os error 2)"
+        ));
+        assert_eq!(
+            got.take(),
+            vec![
+                json!({"id": "t1", "first": true, "lines": [{"at": 55, "line": "L2"}], "from": 55, "to": 115, "truncated": true}),
+                json!({"id": "t1", "lines": [{"at": 115, "line": "L3"}], "from": 115, "to": 170}),
+                json!({"id": "t1", "error": error}),
+                json!({"id": "t1", "error": "encontra: lost the file"}),
+                json!({"id": "t1", "ok": true}),
+                json!({"id": "t1", "reset": true}),
+                json!({"id": "t1", "error": "encontra: busy"}),
+                json!({"id": "t1", "error": error}),
+                json!({"id": "t1", "first": true, "lines": [{"at": 0, "line": "L1"}], "from": 0, "to": 60, "truncated": false}),
+            ]
+        );
+        let page = format!("page --file {file} --tail 25165824");
+        let follow = |from: u64| format!("follow --file {file} --from {from} --wait 20");
+        assert_eq!(
+            encontra_calls(&home)[..10],
+            [
+                page.clone(),
+                follow(115),
+                follow(170),
+                follow(170),
+                follow(170),
+                follow(170),
+                follow(170),
+                page.clone(),
+                page.clone(),
+                page
+            ]
+        );
+        // Each through herdr-core on the machine, encontra found by SEARCH.
+        assert_eq!(
+            herdr.calls()[..2],
+            [
+                on_vps(120, SEARCH, &["page", "--file", file, "--tail", "25165824"]),
+                on_vps(
+                    45,
+                    SEARCH,
+                    &["follow", "--file", file, "--from", "115", "--wait", "20"]
+                ),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn without_encontra_a_log_is_followed_with_a_plain_tail() {
+        let herdr = fake::Herdr::machine("");
+        let log = herdr.home().join("s1.jsonl");
+        let file = log.to_str().unwrap().to_string();
+        let got = RefCell::new(Vec::<Value>::new());
+        let send = |v: Value| got.borrow_mut().push(v);
+        let mut reading = std::pin::pin!(read_log(&send, "t2", Some("vps"), &file, false, NOW));
+        // Not there yet (a session's helper starting): waited for.
+        let size = on_vps(30, r#"wc -c < "$1""#, &[&file]);
+        let size_asked = |n: usize| herdr.calls().iter().filter(|c| **c == size).count() >= n;
+        until(reading.as_mut(), || size_asked(2)).await;
+        assert_eq!(got.borrow().len(), 0);
+        std::fs::write(&log, "one\ntwo\npart").unwrap();
+        until(reading.as_mut(), || got.borrow().len() == 1).await;
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&log)
+            .and_then(|mut f| std::io::Write::write_all(&mut f, b"ial\nthree\n"))
+            .unwrap();
+        until(reading.as_mut(), || got.borrow().len() == 2).await;
+        std::fs::remove_file(&log).unwrap();
+        // What the machine's tail says of a file that isn't there: its own
+        // words, which Sheepy passes on (they differ between systems).
+        let _home = fake::Home::new();
+        let tail = fake::command("tail")
+            .args(["-c", "+23", &file])
+            .output()
+            .unwrap();
+        assert!(!tail.status.success());
+        let gone = String::from_utf8_lossy(&tail.stderr).trim().to_string();
+        until(reading.as_mut(), || got.borrow().len() == 3).await;
+        // Back, no longer than where the reading was: nothing new, but "ok".
+        std::fs::write(&log, "one\ntwo\npartial\nthree\n").unwrap();
+        let ok = json!({"id": "t2", "ok": true});
+        until(reading.as_mut(), || got.borrow().last() == Some(&ok)).await;
+        // A read already under way when the file came back failed too: each
+        // failed read says so, the same words each time.
+        let mut events = got.take();
+        events.dedup();
+        assert_eq!(
+            events,
+            vec![
+                json!({"id": "t2", "first": true, "lines": [{"at": 0, "line": "one"}, {"at": 4, "line": "two"}], "from": 0, "to": 8, "truncated": false}),
+                json!({"id": "t2", "first": false, "lines": [{"at": 8, "line": "partial"}, {"at": 16, "line": "three"}], "from": 8, "to": 22, "truncated": false}),
+                json!({"id": "t2", "error": gone}),
+                json!({"id": "t2", "ok": true}),
+            ]
+        );
+        // encontra was looked for once, then the file read itself.
+        let calls = herdr.calls();
+        assert_eq!(
+            calls[..2],
+            [
+                on_vps(
+                    120,
+                    SEARCH,
+                    &["page", "--file", &file, "--tail", "25165824"]
+                ),
+                size,
+            ]
+        );
+        assert!(
+            calls.contains(&on_vps(30, r#"tail -c "+$2" "$1""#, &[&file, "9"])),
+            "{calls:?}"
+        );
+    }
+
+    #[test]
+    fn a_new_follow_of_an_id_ends_the_one_before_and_unfollowing_ends_it() {
+        /// Says its name when the follow it's in ends.
+        struct Ended(&'static str, std::sync::mpsc::Sender<&'static str>);
+        impl Drop for Ended {
+            fn drop(&mut self) {
+                let _ = self.1.send(self.0);
+            }
+        }
+        let (tx, ended) = std::sync::mpsc::channel();
+        let follow = |name: &'static str| {
+            let guard = Ended(name, tx.clone());
+            tauri::async_runtime::spawn(async move {
+                let _guard = guard;
+                std::future::pending::<()>().await
+            })
+        };
+        let wait = std::time::Duration::from_secs(30);
+        let follows = Follows::default();
+        keep_following(&follows, "t1".into(), follow("first"));
+        keep_following(&follows, "t1".into(), follow("second"));
+        assert_eq!(ended.recv_timeout(wait), Ok("first"));
+        keep_following(&follows, "t2".into(), follow("other"));
+        unfollow(&follows, "t1");
+        assert_eq!(ended.recv_timeout(wait), Ok("second"));
+        unfollow(&follows, "never followed");
+        let left: Vec<String> = follows.0.lock().unwrap().keys().cloned().collect();
+        assert_eq!(left, ["t2"]);
+        assert_eq!(
+            ended.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty),
+            "the other follow goes on"
+        );
+    }
+
+    #[tokio::test]
+    async fn pages_and_searches_go_to_encontra_on_the_machine() {
+        let herdr = fake::Herdr::machine("");
+        let home = herdr.home();
+        let file = "/srv/p/s1.jsonl";
+        assert_eq!(
+            page(Some("vps"), file, 0, 115).await.unwrap_err(),
+            "Reading earlier history needs encontra on that machine (github.com/aseghehey/encontra)"
+        );
+        assert_eq!(
+            search_json(Some("vps"), vec!["sessions".into()])
+                .await
+                .unwrap_err(),
+            "encontra isn't installed on that machine (github.com/aseghehey/encontra)"
+        );
+        let a_page = r#"{"from":0,"to":55,"size":115,"lines":[{"at":0,"line":"L1"}]}"#;
+        let found = r#"{"hits":[{"session":"s1","snippet":"hi"}]}"#;
+        // Its earlier name's place: still found.
+        encontra_at(
+            &home,
+            ".local/share/herdr-search/bin/herdr-search",
+            &[
+                (a_page, "", 0),
+                (found, "", 0),
+                ("", "encontra: no index yet\n", 2),
+                ("", "", 2),
+            ],
+        );
+        assert_eq!(
+            page(Some("vps"), file, 0, 55).await.unwrap(),
+            serde_json::from_str::<Value>(a_page).unwrap()
+        );
+        let query = vec!["query".to_string(), "--json".into(), "it's \"hi\"".into()];
+        assert_eq!(
+            search_json(Some("vps"), query.clone()).await.unwrap(),
+            serde_json::from_str::<Value>(found).unwrap()
+        );
+        assert_eq!(
+            search_json(Some("vps"), query.clone()).await.unwrap_err(),
+            "encontra: no index yet"
+        );
+        assert_eq!(
+            search_json(Some("vps"), query).await.unwrap_err(),
+            "encontra failed"
+        );
+        assert_eq!(
+            encontra_calls(&home),
+            [
+                format!("page --file {file} --from 0 --to 55"),
+                "query --json it's \"hi\"".to_string(),
+                "query --json it's \"hi\"".to_string(),
+                "query --json it's \"hi\"".to_string(),
+            ]
+        );
+    }
+
+    /// Claude Code's files for a session run by process `pid` in `home`:
+    /// ~/.claude/sessions/<pid>.json naming it, and its log, whose last
+    /// reply is `reply` (a line of it).
+    fn claude_session(home: &Path, pid: u32, session: &str, reply: &str) -> String {
+        let sessions = home.join(".claude/sessions");
+        std::fs::create_dir_all(&sessions).unwrap();
+        std::fs::write(
+            sessions.join(format!("{pid}.json")),
+            format!(
+                r#"{{"pid":{pid},"sessionId":"{session}","cwd":"/srv/shop","startedAt":1797544911481,"kind":"interactive"}}"#
+            ),
+        )
+        .unwrap();
+        let project = home.join(".claude/projects/-srv-shop");
+        std::fs::create_dir_all(&project).unwrap();
+        let log = project.join(format!("{session}.jsonl"));
+        std::fs::write(
+            &log,
+            format!(
+                "{{\"type\":\"user\",\"uuid\":\"u1\",\"timestamp\":\"2026-12-17T21:25:50.000Z\"}}\n{reply}\n"
+            ),
+        )
+        .unwrap();
+        log.display().to_string()
+    }
+
+    /// Above any pid a system gives (Linux's most is 4194304).
+    const NO_PROCESS: u64 = 99_999_999;
+
+    #[tokio::test]
+    async fn a_claude_session_is_found_from_its_process_with_its_model() {
+        let herdr = fake::Herdr::machine("");
+        let home = herdr.home();
+        let me = std::process::id();
+        let reply = r#"{"parentUuid":"u1","type":"assistant","requestedModel":"claude-opus-5-5","effort":"max","timestamp":"2026-12-17T21:25:53.967Z","uuid":"u2"}"#;
+        let log = claude_session(&home, me, "02c4742b-72c1-450c-82d6-35cc5c51c559", reply);
+        assert_eq!(locate("vps/t1", me as u64).await.unwrap(), Some(log));
+        assert_eq!(
+            models(Some("vps"), &[me as u64, NO_PROCESS]).await.unwrap(),
+            vec![ModelOf {
+                pid: me as u64,
+                model: Some("claude-opus-5-5".into()),
+                effort: Some("max".into()),
+                at: Some("2026-12-17T21:25:53.967Z".into()),
+            }],
+            "a process that isn't there has nothing"
+        );
+        let (me, none) = (me.to_string(), NO_PROCESS.to_string());
+        let calls = herdr.calls();
+        assert_eq!(
+            calls,
+            [
+                on_vps(30, LOCATE, &[&me]),
+                on_vps(30, MODELS, &[&me, &none]),
+                // What MODELS didn't find is asked of agents.py (Codex, maybe).
+                on_vps(30, PYTHON, &[AGENTS_PY, "models", &none]),
+            ]
+        );
+        assert_eq!(models(Some("vps"), &[]).await.unwrap(), vec![]);
+        assert_eq!(herdr.calls(), calls, "no pids: nothing asked");
+    }
+
+    #[tokio::test]
+    async fn before_its_first_reply_a_session_has_no_model_and_others_arent_located() {
+        let herdr = fake::Herdr::machine("");
+        let me = std::process::id();
+        claude_session(
+            &herdr.home(),
+            me,
+            "11111111-2222-4333-8444-555555555555",
+            "",
+        );
+        assert_eq!(
+            models(Some("vps"), &[me as u64]).await.unwrap(),
+            vec![ModelOf {
+                pid: me as u64,
+                model: None,
+                effort: None,
+                at: None
+            }]
+        );
+        assert_eq!(locate("vps/t2", NO_PROCESS).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn a_sessions_sub_agents_are_listed_oldest_first_with_their_meta() {
+        let herdr = fake::Herdr::machine("");
+        let home = herdr.home();
+        let dir = home.join("p/s1/subagents");
+        std::fs::create_dir_all(&dir).unwrap();
+        let at = |secs: u64| std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs);
+        let put = |name: &str, text: &str, secs: u64| {
+            let f = dir.join(name);
+            std::fs::write(&f, text).unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(&f)
+                .unwrap()
+                .set_modified(at(secs))
+                .unwrap();
+            f.display().to_string()
+        };
+        let a1 = put("agent-a1.jsonl", "{\"type\":\"user\"}\n", 1_700_000_002);
+        let b2 = put("agent-b2.jsonl", "{}\n", 1_700_000_001);
+        // Claude Code's .meta.json, written across lines.
+        std::fs::write(
+            dir.join("agent-a1.meta.json"),
+            "{\n\t\"agentType\": \"Explore\",\n\t\"description\": \"Inventory\"\n}\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("notes.txt"), "not an agent").unwrap();
+        let file = format!("{}/p/s1.jsonl", home.display());
+        let got = subagents(Some("vps"), &file).await.unwrap();
+        let rows: Vec<(String, String, u64, u64, Value)> = got
+            .into_iter()
+            .map(|s| (s.id, s.file, s.size, s.mtime, s.meta))
+            .collect();
+        assert_eq!(
+            rows,
+            vec![
+                ("b2".into(), b2, 3, 1_700_000_001, json!({})),
+                (
+                    "a1".into(),
+                    a1,
+                    16,
+                    1_700_000_002,
+                    json!({"agentType": "Explore", "description": "Inventory"})
+                ),
+            ]
+        );
+        assert_eq!(herdr.calls(), [on_vps(30, SUBAGENTS, &[&file])]);
+        let none = format!("{}/p/s2.jsonl", home.display());
+        assert_eq!(subagents(Some("vps"), &none).await.unwrap().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_process_that_isnt_claude_gets_its_model_from_agents_py() {
+        // Two calls through herdr-core: MODELS finds a process without a
+        // Claude session's model (its line has none), then agents.py
+        // finds it's Codex, with its model.
+        let herdr = answering_in_turn(&[
+            Exec::exited(0, "4242\t\t\t\n", "").answer(),
+            Exec::exited(0, "4242\tgpt-5.6\thigh\t2026-12-17T21:00:00.000Z\n", "").answer(),
+        ]);
+        assert_eq!(
+            models(Some("vps"), &[4242]).await.unwrap(),
+            vec![ModelOf {
+                pid: 4242,
+                model: Some("gpt-5.6".into()),
+                effort: Some("high".into()),
+                at: Some("2026-12-17T21:00:00.000Z".into()),
+            }]
+        );
+        assert_eq!(
+            herdr.calls(),
+            [
+                on_vps(30, MODELS, &["4242"]),
+                agents_call(&["models", "4242"], 30),
+            ]
+        );
+    }
+
+    /// herdr-core's error for a machine over ssh it can't reach: `cannot
+    /// reach <target>: <ssh's last words>`, with its hint (herdr-core's
+    /// crates/herdr-core/src/machines.rs:285-292, from :415-416).
+    const UNREACHABLE: &str =
+        "cannot reach vps: ssh: connect to host vps port 22: Connection refused";
+    const SSH_HINT: &str =
+        "check that `ssh vps` logs in without a password prompt (keys or an agent)";
+
+    fn unreachable() -> Answer {
+        Answer::error(Kind::Unreachable, UNREACHABLE, SSH_HINT)
+    }
+
+    #[tokio::test]
+    async fn a_model_agents_py_cant_be_asked_for_is_none() {
+        // MODELS finds no model for 4242 and nothing for 77; agents.py then
+        // can't be reached: what MODELS found stands.
+        let herdr =
+            answering_in_turn(&[Exec::exited(0, "4242\t\t\t\n", "").answer(), unreachable()]);
+        assert_eq!(
+            models(Some("vps"), &[4242, 77]).await.unwrap(),
+            vec![ModelOf {
+                pid: 4242,
+                model: None,
+                effort: None,
+                at: None,
+            }]
+        );
+        assert_eq!(
+            herdr.calls(),
+            [
+                on_vps(30, MODELS, &["4242", "77"]),
+                agents_call(&["models", "4242", "77"], 30),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_codex_log_is_followed_with_a_plain_tail_through_what_fails() {
+        let file = "/srv/rollout.jsonl";
+        let herdr = answering_in_turn(&[
+            Exec::exited(0, "4\n", "").answer(),
+            unreachable(),
+            Exec::exited(0, "one\n", "").answer(),
+            Exec::exited(0, "", "").answer(),
+        ]);
+        let got = RefCell::new(Vec::<Value>::new());
+        let send = |v: Value| got.borrow_mut().push(v);
+        // Plain (a Codex log): encontra isn't asked.
+        let reading = std::pin::pin!(read_log(&send, "t3", Some("vps"), file, true, NOW));
+        until(reading, || herdr.calls().len() >= 6).await;
+        // Nothing new after: nothing more said.
+        assert_eq!(
+            got.take(),
+            [
+                json!({"id": "t3", "error": format!("{UNREACHABLE}; {SSH_HINT}")}),
+                json!({"id": "t3", "first": true, "lines": [{"at": 0, "line": "one"}], "from": 0, "to": 4, "truncated": false}),
+            ]
+        );
+        let tail = |from: &str| on_vps(30, r#"tail -c "+$2" "$1""#, &[file, from]);
+        assert_eq!(
+            herdr.calls()[..5],
+            [
+                on_vps(30, r#"wc -c < "$1""#, &[file]),
+                tail("1"),
+                tail("1"),
+                tail("5"),
+                tail("5"),
+            ]
+        );
+    }
+
+    /// PYTHON on a machine without python3 ends with 127, a code of its
+    /// own: a Python error exits 1.
+    #[test]
+    fn without_python3_the_helper_says_so_with_its_own_code() {
+        let _home = crate::hc::fake::Home::new();
+        let empty = crate::hc::fake::Folder::new();
+        let out = crate::hc::fake::command("/bin/sh")
+            .args(["-c", PYTHON, "sh", "print('ran')"])
+            .env("PATH", empty.path())
+            .output()
+            .unwrap();
+        assert_eq!(
+            (
+                out.status.code(),
+                out.stdout.as_slice(),
+                out.stderr.as_slice()
+            ),
+            (Some(127), &b""[..], &b""[..])
+        );
+        let crash = crate::hc::fake::command("sh")
+            .args(["-c", PYTHON, "sh", "raise SystemExit('broken')"])
+            .output()
+            .unwrap();
+        assert_eq!(crash.status.code(), Some(1));
+        assert_eq!(String::from_utf8_lossy(&crash.stderr), "broken\n");
+    }
+
+    /// macOS's /usr/bin/python3 without the Command Line Tools: a stand-in
+    /// for the real Python that asks for them and fails (its words and code
+    /// inferred: there's no such Mac here). It can't run Python, so it's
+    /// python3 missing, as on main (where its exit 1 with nothing printed
+    /// read so).
+    #[test]
+    fn a_python3_that_cant_run_python_is_none() {
+        let _home = crate::hc::fake::Home::new();
+        let bin = crate::hc::fake::Folder::new();
+        crate::hc::fake::write_program(
+            &bin.join("python3"),
+            "#!/bin/sh\necho 'xcode-select: note: No developer tools were found, requesting install.' >&2\nexit 1\n",
+        );
+        let out = crate::hc::fake::command("/bin/sh")
+            .args(["-c", PYTHON, "sh", "print('ran')"])
+            .env("PATH", bin.path())
+            .output()
+            .unwrap();
+        assert_eq!(
+            (
+                out.status.code(),
+                out.stdout.as_slice(),
+                out.stderr.as_slice()
+            ),
+            (Some(127), &b""[..], &b""[..])
+        );
+    }
+
+    /// What's logged at warn or above, by every test in this binary (the
+    /// logger is the process's own): a test looks for the lines naming its
+    /// own machine.
+    struct Warnings(std::sync::Mutex<Vec<String>>);
+
+    impl log::Log for Warnings {
+        fn enabled(&self, metadata: &log::Metadata) -> bool {
+            metadata.level() <= log::Level::Warn
+        }
+        fn log(&self, record: &log::Record) {
+            if self.enabled(record.metadata()) {
+                let mut kept = self.0.lock().unwrap_or_else(|p| p.into_inner());
+                kept.push(record.args().to_string());
+            }
+        }
+        fn flush(&self) {}
+    }
+
+    static WARNINGS: Warnings = Warnings(std::sync::Mutex::new(Vec::new()));
+
+    /// The warnings logged so far that mention `text`, the logger set first.
+    fn warnings_about(text: &str) -> Vec<String> {
+        if log::set_logger(&WARNINGS).is_ok() {
+            log::set_max_level(log::LevelFilter::Warn);
+        }
+        let kept = WARNINGS.0.lock().unwrap_or_else(|p| p.into_inner());
+        kept.iter().filter(|w| w.contains(text)).cloned().collect()
+    }
+
+    #[tokio::test]
+    async fn agents_pys_own_error_is_logged_whole() {
+        assert_eq!(warnings_about("crashbox"), Vec::<String>::new());
+        let _herdr = fake::Herdr::answering(&Exec::exited(1, "", TRACEBACK).answer());
+        let last = "PermissionError: [Errno 13] Permission denied: '/proc/1/environ'";
+        assert_eq!(discover(Some("crashbox-1")).await.unwrap_err(), last);
+        assert_eq!(codex_tasks(Some("crashbox-2")).await.unwrap_err(), last);
+        assert_eq!(
+            codex_models(Some("crashbox-3"), "codex").await.unwrap_err(),
+            last
+        );
+        let traceback = TRACEBACK.trim();
+        assert_eq!(
+            warnings_about("crashbox"),
+            [
+                format!("agents.py discover on crashbox-1: {traceback}"),
+                format!("agents.py codex-tasks on crashbox-2: {traceback}"),
+                format!("agents.py codex-models on crashbox-3: {traceback}"),
+            ]
+        );
+    }
+
+    /// Sessions are looked for every few seconds: a machine that keeps
+    /// failing the same way is logged once, not until the log is full.
+    #[tokio::test]
+    async fn agents_pys_error_is_logged_again_only_when_it_changes() {
+        assert_eq!(warnings_about("flakybox"), Vec::<String>::new());
+        let other = "Traceback (most recent call last):\nOSError: [Errno 5] Input/output error";
+        let crash = Exec::exited(1, "", TRACEBACK).answer();
+        let _herdr = answering_in_turn(&[
+            crash.clone(),
+            crash.clone(),
+            Exec::exited(0, r#"{"sessions": []}"#, "").answer(),
+            crash.clone(),
+            Exec::exited(1, "", other).answer(),
+            Exec::exited(1, "", other).answer(),
+            crash,
+            Exec::exited(1, "", "").answer(),
+        ]);
+        let mut answered = Vec::new();
+        for _ in 0..6 {
+            answered.push(discover(Some("flakybox-1")).await.is_ok());
+        }
+        assert_eq!(answered, [false, false, true, false, false, false]);
+        // The same words from another call there are its own.
+        assert!(codex_tasks(Some("flakybox-1")).await.is_err());
+        // Nothing said: the fallback's words are logged and given.
+        assert_eq!(
+            codex_models(Some("flakybox-2"), "codex").await.unwrap_err(),
+            "couldn't ask Codex for its models"
+        );
+        let traceback = TRACEBACK.trim();
+        assert_eq!(
+            warnings_about("flakybox"),
+            [
+                format!("agents.py discover on flakybox-1: {traceback}"),
+                format!("agents.py discover on flakybox-1: {traceback}"),
+                format!("agents.py discover on flakybox-1: {other}"),
+                format!("agents.py codex-tasks on flakybox-1: {traceback}"),
+                "agents.py codex-models on flakybox-2: couldn't ask Codex for its models"
+                    .to_string(),
+            ]
+        );
+    }
+
+    /// agents.py's call for `what` (and its arguments) on vps.
+    fn agents_call(what: &[&str], timeout: u64) -> Vec<String> {
+        let mut args = vec![AGENTS_PY];
+        args.extend(what);
+        on_vps(timeout, PYTHON, &args)
+    }
+
+    // The answers below are herdr-core's (see fake::answer::Exec) for what
+    // agents.py prints: its JSON, PYTHON's exit 1 without python3, and a
+    // Python error's traceback on stderr.
+    const TRACEBACK: &str = "Traceback (most recent call last):\n  File \"<string>\", line 9, in <module>\nPermissionError: [Errno 13] Permission denied: '/proc/1/environ'\n";
+
+    #[tokio::test]
+    async fn sessions_running_outside_sheepy_are_discovered_by_agents_py() {
+        let found = r#"{"sessions": [{"agent": "codex", "pid": 4242, "ancestors": [4200], "cwd": "/srv/shop", "session": "01a2", "log": "/r/a.jsonl", "title": null, "status": "idle", "app": null}]}"#;
+        let herdr = fake::Herdr::answering(&Exec::exited(0, found, "").answer());
+        assert_eq!(
+            discover(Some("vps")).await.unwrap(),
+            serde_json::from_str::<Value>(found).unwrap()
+        );
+        assert_eq!(herdr.calls(), [agents_call(&["discover"], 30)]);
+        drop(herdr);
+        let _herdr = fake::Herdr::answering(&Exec::exited(127, "", "").answer());
+        assert_eq!(
+            discover(Some("vps")).await.unwrap(),
+            json!({ "sessions": [], "note": "python3 isn't installed there" })
+        );
+        // A Python error (exit 1), with or without part of an answer, isn't
+        // python3 missing: its last words are said.
+        for printed in ["{\"sess", ""] {
+            let _herdr = fake::Herdr::answering(&Exec::exited(1, printed, TRACEBACK).answer());
+            assert_eq!(
+                discover(Some("vps")).await.unwrap_err(),
+                "PermissionError: [Errno 13] Permission denied: '/proc/1/environ'"
+            );
+        }
+        let _herdr = fake::Herdr::answering(&Exec::exited(0, "not json", "").answer());
+        assert_eq!(
+            discover(Some("vps")).await.unwrap_err(),
+            "couldn't look for sessions"
+        );
+    }
+
+    #[tokio::test]
+    async fn codexs_tasks_and_models_come_from_agents_py() {
+        let tasks = r#"{"sessions": [{"session": "t-new", "name": "Run Rust tests", "project": "/srv/b", "last_ts": 300500, "file": "/r/new.jsonl", "live": null, "agent": "codex"}]}"#;
+        let herdr = fake::Herdr::answering(&Exec::exited(0, tasks, "").answer());
+        assert_eq!(
+            codex_tasks(Some("vps")).await.unwrap(),
+            serde_json::from_str::<Value>(tasks).unwrap()
+        );
+        assert_eq!(herdr.calls(), [agents_call(&["codex-tasks"], 30)]);
+        drop(herdr);
+        let _herdr = fake::Herdr::answering(&Exec::exited(127, "", "").answer());
+        assert_eq!(
+            codex_tasks(Some("vps")).await.unwrap(),
+            json!({ "sessions": [] })
+        );
+        for printed in ["[", ""] {
+            let _herdr = fake::Herdr::answering(&Exec::exited(1, printed, TRACEBACK).answer());
+            assert_eq!(
+                codex_tasks(Some("vps")).await.unwrap_err(),
+                "PermissionError: [Errno 13] Permission denied: '/proc/1/environ'"
+            );
+        }
+        let _herdr = fake::Herdr::answering(&Exec::exited(0, "", "").answer());
+        assert_eq!(
+            codex_tasks(Some("vps")).await.unwrap_err(),
+            "couldn't read Codex's tasks"
+        );
+
+        let offered = r#"{"models": [{"slug": "gpt-5.6", "name": "GPT-5.6", "efforts": ["low", "high"], "effort": "high"}]}"#;
+        let herdr = fake::Herdr::answering(&Exec::exited(0, offered, "").answer());
+        assert_eq!(
+            codex_models(Some("vps"), "/opt/bin/codex").await.unwrap(),
+            serde_json::from_str::<Value>(offered).unwrap()
+        );
+        assert_eq!(
+            herdr.calls(),
+            [agents_call(&["codex-models", "/opt/bin/codex"], 60)]
+        );
+        drop(herdr);
+        let _herdr =
+            fake::Herdr::answering(&Exec::exited(1, "", "codex: not signed in\n").answer());
+        assert_eq!(
+            codex_models(Some("vps"), "codex").await.unwrap_err(),
+            "codex: not signed in"
+        );
+        let _herdr = fake::Herdr::answering(&Exec::exited(1, "", "").answer());
+        assert_eq!(
+            codex_models(Some("vps"), "codex").await.unwrap_err(),
+            "couldn't ask Codex for its models"
+        );
     }
 }

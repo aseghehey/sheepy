@@ -32,6 +32,10 @@ portable-pty = "0.8"
 libc = "0.2"
 rusqlite = { version = "0.44.0", features = ["bundled"] }
 
+[dev-dependencies]
+# Tauri's mock app, for testing the commands that take the app or its state.
+tauri = { version = "2", features = ["test"] }
+
 
 # Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration
 [profile.release]

@@ -124,12 +124,18 @@ impl Store {
     /// The store at its usual place; none (and Sheepy remembers nothing) if
     /// it can't be opened.
     pub fn open_default() -> Store {
+        Store::open_in(crate::hc::home().as_deref())
+    }
+
+    /// The store in `home`'s .sheepy folder; none without a home folder or
+    /// when it can't be opened.
+    pub fn open_in(home: Option<&std::path::Path>) -> Store {
         let name = if cfg!(debug_assertions) {
             "sheepy-dev.db"
         } else {
             "sheepy.db"
         };
-        let conn = crate::hc::home().and_then(|home| {
+        let conn = home.and_then(|home| {
             let dir = home.join(".sheepy");
             std::fs::create_dir_all(&dir).ok()?;
             match open(&dir.join(name)) {
@@ -142,7 +148,48 @@ impl Store {
         });
         Store(Mutex::new(conn))
     }
+
+    /// The sessions remembered, once what's old at `now` is forgotten: two
+    /// weeks unseen and not running; events are kept a month.
+    pub fn sessions(&self, now: i64) -> Result<Vec<Record>, String> {
+        with(self, |c| {
+            let _ = prune(c, now - 14 * DAY_MS, now - 30 * DAY_MS);
+            load(c).map_err(|e| e.to_string())
+        })
+    }
+
+    pub fn apply(&self, changes: &[Change], now: i64) -> Result<(), String> {
+        with(self, |c| apply(c, changes, now))
+    }
+
+    /// A session's events (every session's without one), newest first: 200
+    /// unless `limit` says.
+    pub fn events(&self, session: Option<&str>, limit: Option<i64>) -> Result<Vec<Event>, String> {
+        with(self, |c| {
+            events(c, session, limit.unwrap_or(200)).map_err(|e| e.to_string())
+        })
+    }
+
+    pub fn forks(&self) -> Result<Vec<Fork>, String> {
+        with(self, |c| forks(c).map_err(|e| e.to_string()))
+    }
+
+    pub fn add_fork(&self, fork: &Fork, now: i64) -> Result<(), String> {
+        with(self, |c| add_fork(c, fork, now))
+    }
+
+    /// How long things took over the month before `now`, summed up.
+    pub fn timings(&self, now: i64) -> Result<Vec<Summary>, String> {
+        with(self, |c| {
+            timings(c, now - 30 * DAY_MS)
+                .map(|t| summarize(&t))
+                .map_err(|e| e.to_string())
+        })
+    }
 }
+
+/// A day, in milliseconds.
+const DAY_MS: i64 = 24 * 3600 * 1000;
 
 pub fn open(path: &std::path::Path) -> rusqlite::Result<Connection> {
     let conn = Connection::open(path)?;
@@ -388,17 +435,12 @@ fn with<T>(
 
 #[tauri::command]
 pub fn store_sessions(store: tauri::State<'_, Store>) -> Result<Vec<Record>, String> {
-    with(&store, |c| {
-        // Two weeks unseen and not running: forgotten; events kept a month.
-        let now = now_ms();
-        let _ = prune(c, now - 14 * 24 * 3600 * 1000, now - 30 * 24 * 3600 * 1000);
-        load(c).map_err(|e| e.to_string())
-    })
+    store.sessions(now_ms())
 }
 
 #[tauri::command]
 pub fn store_apply(store: tauri::State<'_, Store>, changes: Vec<Change>) -> Result<(), String> {
-    with(&store, |c| apply(c, &changes, now_ms()))
+    store.apply(&changes, now_ms())
 }
 
 #[tauri::command]
@@ -407,19 +449,17 @@ pub fn store_events(
     session: Option<String>,
     limit: Option<i64>,
 ) -> Result<Vec<Event>, String> {
-    with(&store, |c| {
-        events(c, session.as_deref(), limit.unwrap_or(200)).map_err(|e| e.to_string())
-    })
+    store.events(session.as_deref(), limit)
 }
 
 #[tauri::command]
 pub fn store_forks(store: tauri::State<'_, Store>) -> Result<Vec<Fork>, String> {
-    with(&store, |c| forks(c).map_err(|e| e.to_string()))
+    store.forks()
 }
 
 #[tauri::command]
 pub fn store_fork(store: tauri::State<'_, Store>, fork: Fork) -> Result<(), String> {
-    with(&store, |c| add_fork(c, &fork, now_ms()))
+    store.add_fork(&fork, now_ms())
 }
 
 /// Keeps a timing, if the store is there (nothing is lost but the timing
@@ -437,12 +477,7 @@ pub fn now() -> i64 {
 /// How long things took over the last month, summed up.
 #[tauri::command]
 pub fn store_timings(store: tauri::State<'_, Store>) -> Result<Vec<Summary>, String> {
-    with(&store, |c| {
-        let since = now_ms() - 30 * 24 * 3600 * 1000;
-        timings(c, since)
-            .map(|t| summarize(&t))
-            .map_err(|e| e.to_string())
-    })
+    store.timings(now_ms())
 }
 
 #[cfg(test)]
@@ -675,6 +710,169 @@ mod tests {
         }
         let c = open(&path).unwrap();
         assert_eq!(load(&c).unwrap()[0].state, "lost");
+    }
+
+    fn in_memory() -> Store {
+        Store(Mutex::new(Some(mem())))
+    }
+
+    /// The database's name in a development build (the tests' kind).
+    const DEV_DB: &str = "sheepy-dev.db";
+
+    #[test]
+    fn the_store_is_kept_in_the_homes_sheepy_folder_and_found_again() {
+        let home = crate::hc::fake::Home::new();
+        let store = Store::open_default();
+        store
+            .apply(
+                &[Change {
+                    record: rec("s1", "open"),
+                    from: None,
+                }],
+                100,
+            )
+            .unwrap();
+        let names: Vec<String> = std::fs::read_dir(home.join(".sheepy"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.ends_with(".db"))
+            .collect();
+        assert_eq!(names, [DEV_DB]);
+        drop(store);
+        let again = Store::open_default();
+        let mut want = rec("s1", "open");
+        want.changed = 100;
+        assert_eq!(again.sessions(200).unwrap(), vec![want]);
+    }
+
+    #[test]
+    fn without_a_store_nothing_is_remembered_and_each_call_says_so() {
+        let home = crate::hc::fake::Folder::new();
+        // A home that's a file, and a database that's a folder: no store.
+        std::fs::write(home.join("file"), "").unwrap();
+        std::fs::create_dir_all(home.join("db/.sheepy").join(DEV_DB)).unwrap();
+        for store in [
+            Store::open_in(None),
+            Store::open_in(Some(&home.join("file"))),
+            Store::open_in(Some(&home.join("db"))),
+        ] {
+            assert!(store.0.lock().unwrap().is_none());
+            let no = "the session store couldn't be opened".to_string();
+            assert_eq!(store.sessions(1), Err(no.clone()));
+            assert_eq!(store.apply(&[], 1), Err(no.clone()));
+            assert_eq!(store.events(None, None), Err(no.clone()));
+            assert_eq!(store.forks(), Err(no.clone()));
+            assert_eq!(store.add_fork(&fork("f1", "p1"), 1), Err(no.clone()));
+            assert_eq!(store.timings(1), Err(no));
+            // A timing is only lost.
+            keep_timing(&store, &timing("new", None, 1, 5, true));
+        }
+    }
+
+    #[test]
+    fn a_store_whose_lock_was_poisoned_is_unavailable() {
+        let store = in_memory();
+        std::thread::scope(|s| {
+            let _ = s
+                .spawn(|| {
+                    let _held = store.0.lock().unwrap();
+                    panic!("a panic while holding the store");
+                })
+                .join();
+        });
+        assert_eq!(
+            store.forks(),
+            Err("the session store is unavailable".to_string())
+        );
+    }
+
+    #[test]
+    fn listing_sessions_forgets_the_old_ended_ones_first() {
+        let store = in_memory();
+        let now = 100 * DAY_MS;
+        let mut old = rec("old-quit", "quit");
+        old.seen = now - 15 * DAY_MS;
+        old.changed = now - 15 * DAY_MS;
+        let mut recent = rec("recent-quit", "quit");
+        recent.seen = now - 13 * DAY_MS;
+        recent.changed = now - 13 * DAY_MS;
+        let mut running = rec("old-open", "open");
+        running.seen = now - 20 * DAY_MS;
+        running.changed = now - 20 * DAY_MS;
+        let changes: Vec<Change> = [old, recent.clone(), running.clone()]
+            .into_iter()
+            .map(|record| Change { record, from: None })
+            .collect();
+        store.apply(&changes, now - 40 * DAY_MS).unwrap();
+        // Ordered by when their state last changed.
+        assert_eq!(store.sessions(now).unwrap(), vec![running, recent]);
+        assert_eq!(
+            store.events(None, None).unwrap(),
+            Vec::<Event>::new(),
+            "events older than a month go"
+        );
+    }
+
+    #[test]
+    fn events_forks_and_timings_through_the_store() {
+        let store = in_memory();
+        for (n, state) in ["open", "quit", "lost"].into_iter().enumerate() {
+            store
+                .apply(
+                    &[Change {
+                        record: rec("s1", state),
+                        from: None,
+                    }],
+                    10 + n as i64,
+                )
+                .unwrap();
+        }
+        let event = |at: i64, from: Option<&str>, to: &str| Event {
+            at,
+            session: "s1".into(),
+            machine: Some("devdesk".into()),
+            from: from.map(String::from),
+            to: to.into(),
+            why: None,
+        };
+        assert_eq!(
+            store.events(Some("s1"), None).unwrap(),
+            vec![
+                event(12, Some("quit"), "lost"),
+                event(11, Some("open"), "quit"),
+                event(10, None, "open")
+            ]
+        );
+        assert_eq!(
+            store.events(None, Some(1)).unwrap(),
+            vec![event(12, Some("quit"), "lost")]
+        );
+        assert_eq!(store.events(Some("s2"), None).unwrap(), vec![]);
+
+        store.add_fork(&fork("f1", "s1"), 77).unwrap();
+        let mut made = fork("f1", "s1");
+        made.made = 77;
+        assert_eq!(store.forks().unwrap(), vec![made]);
+
+        let now = 100 * DAY_MS;
+        keep_timing(&store, &timing("new", None, now - 31 * DAY_MS, 9000, true));
+        keep_timing(&store, &timing("new", None, now - 1000, 3000, true));
+        keep_timing(&store, &timing("new", None, now - 500, 20000, false));
+        assert_eq!(
+            store.timings(now).unwrap(),
+            vec![Summary {
+                kind: "new".into(),
+                machine: None,
+                count: 2,
+                failed: 1,
+                p50: 3000,
+                p90: 3000,
+                max: 3000,
+                last: now - 500,
+                steps: vec![("start".into(), 100), ("ready".into(), 2900)],
+            }],
+            "the last month's, the older one left out"
+        );
     }
 
     fn timing(kind: &str, machine: Option<&str>, at: i64, ms: u64, ok: bool) -> Timing {
