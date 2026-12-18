@@ -70,35 +70,60 @@ for line in lines:
 // Codex's app-server: answers initialize and the thread, then plays a
 // script for each turn/start (or /compact, a turn of its own): lines out, a wait (ms), a gate, "answer"
 // (until Sheepy answers one of its requests), "interrupt" (until Sheepy asks
-// it to stop the turn), "busy" (until Sheepy sends a turn/start, which it
-// refuses), "exit", "reply" (its answer to the turn/start, there rather than
-// first), "refuse" (an error answer instead; its words are REFUSED) or
-// "unanswered" (no answer at all).
-// While a compaction's script plays, a turn/start it reads is refused at once
-// with Codex 0.178's words (NOT_STEERABLE), as Codex refuses one while a
-// compaction runs: codex-rs/core/src/session/turn_input.rs:1147-1158, answered
-// as app-server/src/request_processors/turn_processor.rs:853-860.
+// it to stop the turn), "busy" (see below), "exit", "reply" (its answer to
+// the turn/start, there rather than first), "refuse" (an error answer
+// instead; its words are REFUSED) or "unanswered" (no answer at all).
+// While a compaction runs (its script plays, until it says the turn ended),
+// a turn/start is refused as it comes, with Codex 0.178's words
+// (NOT_STEERABLE), as Codex refuses one then: codex-rs/core/src/session/
+// turn_input.rs:1147-1158, answered as app-server/src/request_processors/
+// turn_processor.rs:853-860. In a script with "busy", the first one's refusal
+// goes out at that step instead, and the script waits there for one.
 const REFUSED = "refused by the stand-in";
 const NOT_STEERABLE = "failed to submit turn input: ActiveTurnNotSteerable { turn_kind: Compact }";
 const CODEX = `#!/usr/bin/env python3
-import json, os, sys, time
+import json, os, queue, sys, threading, time
 base = sys.argv[0]${GATE}
 scripts = json.load(open(base + ".script"))
 seen = open(base + ".requests", "a")
-def out(o): print(json.dumps(o), flush=True)
-lines = iter(sys.stdin)
-def until(wanted, compaction):
-    for l in lines:
+writing = threading.Lock()
+def out(o):
+    with writing:
+        print(json.dumps(o), flush=True)
+def not_steerable(rid):
+    out({"jsonrpc": "2.0", "id": rid, "error": {"code": -32603, "message": "${NOT_STEERABLE}"}})
+inbox = queue.Queue()
+compacting = {"now": False, "hold": False, "held": None}
+change = threading.Condition()
+def reading():
+    for l in sys.stdin:
         seen.write(l); seen.flush()
         got = json.loads(l)
-        refused = compaction and got.get("method") == "turn/start"
-        if refused:
-            out({"jsonrpc": "2.0", "id": got["id"], "error": {"code": -32603, "message": "${NOT_STEERABLE}"}})
-        if wanted(got, refused):
+        with change:
+            if compacting["now"] and got.get("method") == "turn/start":
+                if compacting["hold"] and compacting["held"] is None:
+                    compacting["held"] = got
+                    change.notify_all()
+                else:
+                    not_steerable(got["id"])
+                continue
+        inbox.put(got)
+    inbox.put(None)
+threading.Thread(target=reading, daemon=True).start()
+def lines():
+    while True:
+        got = inbox.get()
+        if got is None:
+            return
+        yield got
+def until(wanted):
+    for got in lines():
+        if wanted(got):
             return got
-for line in lines:
-    seen.write(line); seen.flush()
-    m = json.loads(line)
+def compaction_runs(now, hold=False):
+    with change:
+        compacting["now"], compacting["hold"] = now, hold
+for m in lines():
     if "id" not in m or "method" not in m:
         continue
     if m["method"] == "thread/start":
@@ -107,6 +132,7 @@ for line in lines:
         compaction = m["method"] == "thread/compact/start"
         reply = {"jsonrpc": "2.0", "id": m["id"], "result": {} if compaction else {"turn": {"id": "T1"}}}
         script = scripts.pop(0) if scripts else []
+        compaction_runs(compaction, "busy" in script)
         if not {"reply", "refuse", "unanswered"} & {s for s in script if isinstance(s, str)}:
             out(reply)
         for step in script:
@@ -119,19 +145,25 @@ for line in lines:
             elif step == "refuse":
                 out({"jsonrpc": "2.0", "id": m["id"], "error": {"code": -32600, "message": "${REFUSED}"}})
             elif step == "answer":
-                until(lambda got, refused: "id" in got and "method" not in got, compaction)
+                until(lambda got: "id" in got and "method" not in got)
             elif step == "interrupt":
-                got = until(lambda got, refused: got.get("method") == "turn/interrupt", compaction)
+                got = until(lambda got: got.get("method") == "turn/interrupt")
                 if got:
                     out({"jsonrpc": "2.0", "id": got["id"], "result": {}})
             elif step == "busy":
-                until(lambda got, refused: refused, compaction)
+                with change:
+                    change.wait_for(lambda: compacting["held"] is not None)
+                    held, compacting["held"], compacting["hold"] = compacting["held"], None, False
+                not_steerable(held["id"])
             elif step == "unanswered":
                 pass
             elif step == "exit":
                 os._exit(1)
             else:
+                if step.get("method") == "turn/completed" and step["params"].get("threadId") == "main":
+                    compaction_runs(False)
                 out(step)
+        compaction_runs(False)
     else:
         out({"jsonrpc": "2.0", "id": m["id"], "result": {}})
 `;
@@ -1134,6 +1166,18 @@ test("Codex: a message Codex refuses while a compaction it names late runs goes 
     assert.deepEqual(requests.filter((r) => r.method === "turn/interrupt"), [], how);
     assert.deepEqual(settled(states.at(-1)), idle(2), how);
   }
+});
+
+// The same with two messages queued: the refused one goes back ahead of the
+// one queued after it.
+test("Codex: a message Codex refuses while a compaction runs goes back ahead of those queued after it", async () => {
+  const { states, events, requests } = await run("codex", [
+    [gate("two"), "reply", "busy", turn("main", "C1"), turn("main", "C1", "completed")], hellosTurn, [turn("main", "T3"), turn("main", "T3", "completed")],
+  ], [...behindCompact, { ...send("again"), when: (s) => s.queued === 1 }],
+  { gates: { two: (s) => s.queued === 2 }, hold: { set: { COMPACT_TURN_SECS: 0.05 } } });
+  assert.deepEqual(starts(requests), [COMPACT_SENT, "hello", "hello", "again"]);
+  assert.deepEqual(events.filter((e) => e.t === "queue").map((e) => e.texts), [["hello"], ["hello", "again"], ["again"], ["hello", "again"], ["again"], []]);
+  assert.deepEqual(settled(states.at(-1)), idle(3));
 });
 
 // Codex's answers and its events go out on separate paths, so its refusal can
