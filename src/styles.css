@@ -1162,9 +1162,9 @@ html, body, .app { background: var(--sidebar); }
 .banner.notify.offer { border-left-color: var(--waiting, #ff9f0a); }
 .notify-allow { display: flex; align-items: center; gap: 10px; margin: 4px 16px 0; padding: 8px 10px; border-radius: 8px; background: var(--hover); font-size: 12.5px; }
 .notify-allow span { flex: 1; min-width: 0; }
-.notify-allow button { flex: none; padding: 4px 12px; border-radius: 7px; background: var(--mine); color: #fff; font-size: 12px; font-weight: 500; }
+.notify-allow button { flex: none; padding: 4px 12px; border-radius: 7px; background: var(--mine); color: var(--mine-fg); font-size: 12px; font-weight: 500; }
 .banner.notify strong { font-weight: 600; }
-.banner.notify button:not(.link) { flex: none; padding: 4px 12px; border-radius: 7px; background: var(--mine); color: #fff; font-size: 12px; font-weight: 500; }
+.banner.notify button:not(.link) { flex: none; padding: 4px 12px; border-radius: 7px; background: var(--mine); color: var(--mine-fg); font-size: 12px; font-weight: 500; }
 .banner.notify button.link { flex: none; color: var(--muted); font-size: 12px; }
 .notify-text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
 .notify-body { color: var(--muted); overflow: hidden; text-overflow: ellipsis; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
