@@ -70,8 +70,8 @@ for line in lines:
 // Codex's app-server: answers initialize and the thread, then plays a script
 // for each turn/start (or /compact, a turn of its own): lines out, a wait
 // (ms), a gate, "answer" (until Sheepy answers one of its requests),
-// "interrupt" (until Sheepy has asked it to stop the turn), "busy" and
-// "nosteer" (see below), "exit", "reply" (its answer to the request, there
+// "interrupt" (until Sheepy has asked it to stop the turn), "busy",
+// "nosteer", "steer", "found", "inject" and "unsteerable" (see below), "exit", "reply" (its answer to the request, there
 // rather than first), "refuse" (an error answer instead; its words are
 // REFUSED) or "unanswered" (no answer at all).
 //
@@ -101,7 +101,20 @@ for line in lines:
 // With "nosteer" in any of its scripts, this Codex doesn't know turn/steer:
 // it answers every one with an error. With "steer" steps, each turn/steer
 // waits for the next "steer" step to be answered, so a test can place the
-// answer before or after a turn's events.
+// answer before or after a turn's events. A "found" step answers the
+// turn/steer waiting for the compaction there, naming its turn before the
+// script says it started: Codex sets the turn up before it looks at the
+// steer, and says it started from the turn's own task, on another path
+// (core/src/tasks/compact.rs:42).
+//
+// With "inject" in any of its scripts, it plays Codex 0.96 to 0.119: a
+// turn/start during a compaction is answered with its request's id, which
+// no event ever names, and taken into the compaction, which drops it
+// (core/src/tasks/mod.rs:185-205 at 0.96); nothing is played for it.
+//
+// "unsteerable": its answer to the turn/start is the refusal Codex gives
+// while a turn it can't steer runs (NOT_STEERABLE), and the script then
+// plays that turn: one the helper hasn't been told of yet.
 const REFUSED = "refused by the stand-in";
 const NOT_STEERABLE = "failed to submit turn input: ActiveTurnNotSteerable { turn_kind: Compact }";
 const CODEX = `#!/usr/bin/env python3
@@ -110,6 +123,7 @@ base = sys.argv[0]${GATE}
 scripts = json.load(open(base + ".script"))
 nosteer = any("nosteer" in s for s in scripts)
 steps_steer = any("steer" in s for s in scripts)
+inject = any("inject" in s for s in scripts)
 seen = open(base + ".requests", "a")
 writing = threading.Lock()
 def out(o):
@@ -190,11 +204,14 @@ def dispatching():
                     steer_answer(m)
                 elif c is not None and not c["known"]:
                     thread["probe"] = m
+                    now.notify_all()
                 else:
                     steer_answer(m)
             elif method == "turn/start" and c is not None and c["busy"] and thread["held"] is None:
                 thread["held"] = m
                 now.notify_all()
+            elif method == "turn/start" and c is not None and c["real"] and not c["over"] and inject:
+                answer({"jsonrpc": "2.0", "id": rid, "result": {"turn": {"id": "sub-%d" % rid}}})
             elif method == "turn/start" and c is not None and c["real"] and not c["over"]:
                 refuse(rid, -32603, "${NOT_STEERABLE}")
             else:
@@ -210,7 +227,7 @@ def play(m, script):
     with now:
         if compaction:
             thread["compaction"] = {"real": tid is not None, "over": False, "busy": "busy" in words, "known": False}
-    if not {"reply", "refuse", "unanswered"} & words:
+    if not {"reply", "refuse", "unanswered", "unsteerable"} & words:
         answer(reply)
     for step in script:
         if isinstance(step, (int, float)):
@@ -221,6 +238,13 @@ def play(m, script):
             answer(reply)
         elif step == "refuse":
             refuse(m["id"], -32600, "${REFUSED}")
+        elif step == "unsteerable":
+            refuse(m["id"], -32603, "${NOT_STEERABLE}")
+        elif step == "found":
+            with now:
+                now.wait_for(lambda: thread["probe"] is not None)
+                thread["turn"] = tid
+                probed()
         elif step == "answer":
             answers.get()
         elif step == "interrupt":
@@ -239,7 +263,7 @@ def play(m, script):
             with now:
                 now.wait_for(lambda: thread["steers"])
                 steer_answer(thread["steers"].pop(0))
-        elif step in ("unanswered", "nosteer"):
+        elif step in ("unanswered", "nosteer", "inject"):
             pass
         elif step == "exit":
             os._exit(1)
@@ -1229,6 +1253,9 @@ const compactedThenRan = ["status idle", "status working", "status idle", "statu
 // A message queued behind /compact, and the turn Codex then gives it.
 const behindCompact = [send("/compact"), { ...send("hello"), when: (s) => s.state === "working" }];
 const hellosTurn = [turn("main", "T2"), turn("main", "T2", "completed")];
+// HOLD: the stand-in's gate "probed" opens once the helper has read a
+// probe's answer, and done all it does for it.
+const probeRead = { hold: { at: "return:probed", thread: "reader", open: "probed" } };
 
 // No recording has a Codex compaction. Right after /compact the helper asks
 // Codex, with a turn/steer for a turn that can't exist, whether a compaction
@@ -1278,13 +1305,59 @@ test("Codex: a Stop pressed for a /compact stops its turn once Codex names it, t
   assert.deepEqual(settled(states.at(-1)), idle(3));
 });
 
+// Codex 0.178 can answer the probe, naming the compaction's turn, before it
+// says that turn started ("found"): the answer and turn/started come on
+// separate paths. The turn it names holds the queue from then, and a Stop
+// pressed before the answer stops it. HOLD holds the stand-in until the
+// helper has read the answer, so a message the helper sends then reaches
+// Codex while the compaction still runs.
+test("Codex: a compaction's turn the probe names before Codex says it started holds the queue, and takes a Stop pressed before then", async () => {
+  const [plain, stopped] = await Promise.all([
+    run("codex", [[gate("queued"), "found", gate("probed"), turn("main", "C1"), turn("main", "C1", "completed")], hellosTurn], behindCompact,
+      { gates: { queued: (s) => s.queued === 1 }, hold: probeRead, done: (s) => s.turns === 2 }),
+    run("codex", [[gate("stopped"), "found", gate("probed"), turn("main", "C1"), "interrupt", turn("main", "C1", "interrupted")], hellosTurn],
+      [...behindCompact, { c: "interrupt", when: (s) => s.queued === 1 }],
+      { gates: { stopped: (s) => s.queued === 1 && s.stopped }, hold: probeRead, done: (s) => s.turns === 2 }),
+  ]);
+  for (const [how, { states, events, requests }] of [["plain", plain], ["stopped", stopped]]) {
+    assert.deepEqual(starts(requests), [COMPACT_SENT, "hello"], how);
+    assert.deepEqual(trail(events).filter((t) => t.startsWith("error")), [], how);
+    assert.deepEqual(requests.filter((r) => r.method === "turn/interrupt").map((r) => r.params),
+      how === "stopped" ? [{ threadId: "main", turnId: "C1" }] : [], how);
+    assert.deepEqual(settled(states.at(-1)), idle(2), how);
+  }
+});
+
+// A Stop pressed once Codex has said a turn started, before Codex has settled
+// the start that turn belongs to (a /compact's probe, or a refused message's
+// answer), stops that turn once. HOLD holds the reader as it reads that the
+// turn started, and presses Stop there (the review's probe P1).
+test("Codex: a Stop pressed between a turn's start and Codex settling it asks Codex to stop that turn once", async () => {
+  const stopAsItStarts = { hold: { at: "line:busy()", thread: "reader", write: { c: "interrupt" }, until: "never" } };
+  const [compaction, refused] = await Promise.all([
+    run("codex", [[turn("main", "C1"), "interrupt", turn("main", "C1", "interrupted")]], [send("/compact")],
+      { hold: stopAsItStarts, done: (s) => s.turns === 1 }),
+    run("codex", [[turn("main", "C1"), "unsteerable", "interrupt", turn("main", "C1", "interrupted")], hellosTurn], [send("hello")],
+      { hold: stopAsItStarts, done: (s) => s.turns === 2 }),
+  ]);
+  for (const [how, { requests }] of [["compaction", compaction], ["refused", refused]]) {
+    assert.deepEqual(requests.filter((r) => r.method === "turn/interrupt").map((r) => r.params), [{ threadId: "main", turnId: "C1" }], how);
+  }
+  assert.deepEqual(settled(compaction.states.at(-1)), idle(1, { stopped: true }));
+  assert.deepEqual(starts(refused.requests), ["hello", "hello"]);
+  assert.deepEqual(settled(refused.states.at(-1)), idle(2));
+});
+
 // Codex handles nothing else on the thread until it answers /compact, a Stop
 // included (the stand-in, as Codex 0.178). If it hasn't in
 // COMPACT_ANSWER_SECS (made short here), the person is told why; what they
-// send waits, and all of it goes once Codex answers. One Codex has settled
-// by then says nothing: HOLD stops the timer before it looks, until the
-// compaction it lets go has ended.
+// send waits, and all of it goes once Codex answers. A restart ends it, but
+// the helper's queue goes with it, so the notice says to copy what waits.
+// One Codex has settled by then says nothing: HOLD stops the timer before it
+// looks, until the compaction it lets go has ended.
 const STUCK = "Codex hasn't answered /compact.";
+const STUCK_NOTICE = `${STUCK} Until it does, it can't take a message or a Stop in this session; what you send waits. `
+  + "If it stays stuck, restarting the session (at the top of the chat) ends it, but messages still waiting then aren't sent: copy them first.";
 test("Codex: a /compact Codex doesn't answer holds its thread: the person is told why, nothing is lost, and all goes on once it answers", async () => {
   const told = (_, events) => events.some((e) => e.t === "error" && e.text.startsWith(STUCK));
   const short = { set: { COMPACT_ANSWER_SECS: 0.05 } };
@@ -1299,7 +1372,7 @@ test("Codex: a /compact Codex doesn't answer holds its thread: the person is tol
   assert.deepEqual(trail(answered.events).filter((t) => t.startsWith("error")), [], "no notice once Codex has answered");
   assert.deepEqual(settled(answered.states.at(-1)), idle(1));
   for (const [how, { events }] of [["stuck", stuck], ["late", late]]) {
-    assert.deepEqual(trail(events).filter((t) => t.startsWith("error")).map((t) => t.slice(0, 6 + STUCK.length)), [`error ${STUCK}`], how);
+    assert.deepEqual(trail(events).filter((t) => t.startsWith("error")), [`error ${STUCK_NOTICE}`], how);
   }
   assert.deepEqual(stuck.requests.map((r) => r.method).filter((m) => m.startsWith("turn/") || m === "thread/compact/start"), ["thread/compact/start", "turn/steer"], "nothing more for a thread Codex holds");
   assert.deepEqual(settled(stuck.states.at(-1)), { ...idle(0), state: "working", queued: 1, stopped: true }, "working on, the message kept");
@@ -1344,36 +1417,70 @@ test("Codex: an error before Codex has said whether it compacts shows, and doesn
   }
 });
 
-// A Codex without turn/steer ("nosteer") answers each probe with an error
-// that says nothing. The /compact's probe then says nothing, so the queue
-// goes on, and Codex refuses the message while the compaction runs ("busy").
-// The helper asks again which turn refused it; the "steer" steps place that
-// answer before the compaction's turn starts, while it runs, or after it has
-// ended (also for one that never says it started). The message waits for
-// that turn's end, and goes again then, or at once if the turn has ended. A
-// Stop pressed while Codex holds the message goes to that turn, whenever the
-// turn starts and the refusal comes.
-test("Codex: on a Codex without turn/steer, a message it refuses during a compaction waits for that turn's end, and takes its Stop there", async () => {
+// Codex 0.96 to 0.119 ("nosteer" and "inject") has no turn/steer, and takes
+// a turn/start during a compaction into it, where the message is lost. So a
+// /compact whose probe gets an answer the helper doesn't know holds the
+// queue until Codex names a turn or ends one, as a refused message's probe
+// does. The "steer" steps place that answer before the compaction's turn
+// starts, while it runs, or after it has ended (also for one that never
+// says it started). The message queued behind it goes once the compaction
+// is over, and a Stop pressed before the answer stops the compaction. HOLD
+// holds the stand-in until the helper has read the answer, so a message the
+// helper sends then reaches Codex while the compaction still runs.
+test("Codex: on a Codex without turn/steer that takes a message into a compaction, a message queued behind /compact waits for the compaction's end", async () => {
   const C1 = turn("main", "C1");
-  const older = (compaction, stop = false) => run("codex", [["nosteer", gate("queued"), "reply", "steer", ...(stop ? [gate("stopped")] : []), ...compaction], hellosTurn],
-    [...behindCompact, ...(stop ? [{ c: "interrupt", when: (s, i, all) => s.queued === 0 && all.slice(0, i).some((x) => x.queued === 1) }] : [])],
-    { gates: { queued: (s) => s.queued === 1, stopped: (s) => s.stopped }, done: (s) => s.turns === 2 });
+  const answered = ["steer", gate("probed")];
+  const oldest = (compaction, stop = false) => run("codex", [["nosteer", "inject", gate("queued"), ...(stop ? [gate("stopped")] : []), ...compaction], hellosTurn],
+    [...behindCompact, ...(stop ? [{ c: "interrupt", when: (s) => s.queued === 1 }] : [])],
+    { gates: { queued: (s) => s.queued === 1, stopped: (s) => s.queued === 1 && s.stopped }, hold: probeRead, done: (s) => s.turns === 2 });
   const stopped = ["interrupt", turn("main", "C1", "interrupted")];
   const runs = await Promise.all([
-    ["named, answered before it starts", older(["busy", "steer", C1, turn("main", "C1", "completed")])],
-    ["named, answered as it runs", older(["busy", C1, "steer", turn("main", "C1", "completed")])],
-    ["named, answered once it's over", older(["busy", C1, turn("main", "C1", "completed"), "steer"])],
-    ["unnamed, answered before it ends", older(["busy", "steer", turn("main", "C1", "completed")])],
-    ["unnamed, answered once it's over", older(["busy", turn("main", "C1", "completed"), "steer"])],
-    ["stopped, answered before it starts", older(["busy", "steer", C1, ...stopped], true)],
-    ["stopped, answered as it runs", older(["busy", C1, "steer", ...stopped], true)],
-    ["stopped, refused as it runs", older([C1, "busy", ...stopped], true)],
+    ["named, answered before it starts", oldest([...answered, C1, turn("main", "C1", "completed")])],
+    ["named, answered as it runs", oldest([C1, ...answered, turn("main", "C1", "completed")])],
+    ["named, answered once it's over", oldest([C1, turn("main", "C1", "completed"), ...answered])],
+    ["unnamed, answered before it ends", oldest([...answered, turn("main", "C1", "completed")])],
+    ["stopped, answered before it starts", oldest([...answered, C1, ...stopped], true)],
+    ["stopped, answered as it runs", oldest([C1, ...answered, ...stopped], true)],
   ].map(async ([how, r]) => [how, await r]));
   for (const [how, { states, events, requests }] of runs) {
-    assert.deepEqual(starts(requests), [COMPACT_SENT, "hello", "hello"], how);
-    assert.deepEqual(trail(events).filter((t) => t.startsWith("error")), [], `${how}: put back, unsaid`);
+    assert.deepEqual(starts(requests), [COMPACT_SENT, "hello"], how);
+    assert.deepEqual(trail(events).filter((t) => t.startsWith("error")), [], how);
     assert.deepEqual(requests.filter((r) => r.method === "turn/interrupt").map((r) => r.params),
       how.startsWith("stopped") ? [{ threadId: "main", turnId: "C1" }] : [], `${how}: only a Stop stops the compaction`);
+    assert.deepEqual(settled(states.at(-1)), idle(2), how);
+  }
+});
+
+// A Codex without turn/steer ("nosteer") answers each probe with an error
+// that says nothing. It refuses a message while a turn it can't steer runs
+// that the helper hasn't been told of ("unsteerable"), so the helper asks
+// which turn refused it; the "steer" steps place that answer before the
+// turn starts, while it runs, or after it has ended (also for one that
+// never says it started). The message waits for that turn's end, and goes
+// again then, or at once if the turn has ended. A Stop pressed while Codex
+// holds the message goes to that turn, whenever the turn starts and the
+// refusal comes.
+test("Codex: on a Codex without turn/steer, a message it refuses while a turn it hasn't named runs waits for that turn's end, and takes its Stop there", async () => {
+  const C1 = turn("main", "C1");
+  const older = (refusal, stop = false) => run("codex", [["nosteer", ...(stop ? [gate("stopped")] : []), ...refusal], hellosTurn],
+    [send("hello"), ...(stop ? [{ c: "interrupt", when: (s) => s.state === "working" }] : [])],
+    { gates: { stopped: (s) => s.stopped }, done: (s) => s.turns === 2 });
+  const stopped = ["interrupt", turn("main", "C1", "interrupted")];
+  const runs = await Promise.all([
+    ["named, answered before it starts", older(["unsteerable", "steer", C1, turn("main", "C1", "completed")])],
+    ["named, answered as it runs", older(["unsteerable", C1, "steer", turn("main", "C1", "completed")])],
+    ["named, answered once it's over", older(["unsteerable", C1, turn("main", "C1", "completed"), "steer"])],
+    ["unnamed, answered before it ends", older(["unsteerable", "steer", turn("main", "C1", "completed")])],
+    ["unnamed, answered once it's over", older(["unsteerable", turn("main", "C1", "completed"), "steer"])],
+    ["stopped, answered before it starts", older(["unsteerable", "steer", C1, ...stopped], true)],
+    ["stopped, answered as it runs", older(["unsteerable", C1, "steer", ...stopped], true)],
+    ["stopped, refused as it runs", older([C1, "unsteerable", ...stopped], true)],
+  ].map(async ([how, r]) => [how, await r]));
+  for (const [how, { states, events, requests }] of runs) {
+    assert.deepEqual(starts(requests), ["hello", "hello"], how);
+    assert.deepEqual(trail(events).filter((t) => t.startsWith("error")), [], `${how}: put back, unsaid`);
+    assert.deepEqual(requests.filter((r) => r.method === "turn/interrupt").map((r) => r.params),
+      how.startsWith("stopped") ? [{ threadId: "main", turnId: "C1" }] : [], `${how}: only a Stop stops that turn`);
     assert.deepEqual(settled(states.at(-1)), idle(2), how);
   }
 });
