@@ -19,7 +19,7 @@
 #   python3 agents.py discover          -> {"sessions": [...]} as JSON
 #   python3 agents.py codex-models <codex path>
 #                                       -> {"models": [{slug, name, efforts, effort}], "default": slug}
-import functools, glob, json, os, re, subprocess, sys, time
+import functools, glob, json, math, os, re, subprocess, sys, time
 from datetime import datetime, timezone
 
 HOME = os.path.expanduser("~/.codex/sessions")
@@ -88,11 +88,28 @@ TRANSCRIPT_TAIL = 3_000_000
 JS_RUNTIMES = ("node", "nodejs", "bun")
 
 
+def patience(limit):
+    """`limit` seconds, or more when one of Sheepy's tests asks for it: there
+    the computer may be too busy for the programs a test stands in to answer
+    in time, and a limit that runs out would decide the test, not what it
+    tests. A test says so with SHEEPY_PATIENCE (seconds) beside
+    SHEEPY_TEST_PROCESS, which only the tests set (test/patience.js,
+    src-tauri/src/hc/fake.rs). In real use, a stray SHEEPY_PATIENCE, or one
+    that isn't a finite number, leaves the limit as it is."""
+    if not os.environ.get("SHEEPY_TEST_PROCESS"):
+        return limit
+    try:
+        asked = float(os.environ.get("SHEEPY_PATIENCE") or 0)
+    except ValueError:
+        return limit
+    return max(limit, asked) if math.isfinite(asked) else limit
+
+
 # ps: each column its own -o (Linux's ps reads "-o pid=,ppid=" as one
 # column with the rest as its heading).
 def run(*a, limit=10, env=None):
     try:
-        return subprocess.run(a, capture_output=True, text=True, timeout=limit, env=env).stdout
+        return subprocess.run(a, capture_output=True, text=True, timeout=patience(limit), env=env).stdout
     except Exception:
         return ""
 

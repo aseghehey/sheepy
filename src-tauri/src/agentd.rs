@@ -187,7 +187,8 @@ pub async fn events_file(machine: Option<&str>, key: &str) -> Result<String, Str
 /// it to say so. The conversation stays in the agent's log.
 pub async fn stop(machine: Option<&str>, key: &str) -> Result<(), String> {
     command(machine, key, &serde_json::json!({ "c": "stop" })).await?;
-    for _ in 0..40 {
+    let until = std::time::Instant::now() + hc::patience(std::time::Duration::from_secs(20));
+    while std::time::Instant::now() < until {
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         let all = states(machine).await.unwrap_or_default();
         let gone = all
@@ -248,7 +249,7 @@ pub async fn wait_ready(
     if !valid_key(key) {
         return Err("not a helper's key".into());
     }
-    let until = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+    let until = std::time::Instant::now() + hc::patience(std::time::Duration::from_secs(secs));
     let mut failed = None;
     while std::time::Instant::now() < until {
         tokio::time::sleep(std::time::Duration::from_millis(150)).await;
@@ -1193,6 +1194,7 @@ esac"#,
 
     #[tokio::test]
     async fn waiting_for_a_helper_ends_at_its_time_and_needs_a_key() {
+        let _real_limits = crate::hc::fake::impatient();
         let herdr = Herdr::new("");
         assert_eq!(
             wait_ready(Some("vps"), "abc12345", "vps/t1", 0).await,

@@ -10,6 +10,13 @@ Everything Sheepy does, part by part. For a first look, see the [README](../READ
 - **Unread**: a session whose agent replied since you last opened it is
   bold with a blue dot until you open it; the envelope on a row marks it
   read or unread.
+- **Notifications**: Sheepy tells you when a session needs you (a question
+  or an OK it waits on), is done (work of 30 seconds or more, and you
+  weren't looking), or a turn failed. On the Mac when Sheepy is in the
+  background, as a notice in Sheepy when it's in front; clicking one opens
+  the session. The dock's badge counts the sessions waiting on you. ⌘K →
+  Notifications… sets how each reaches you, its sound, and a wait after
+  done; ⌘K mutes the open session.
 - **New session** (**+** or ⌘K): a palette. Type a folder's path and pick
   from the folders on that host; Tab or Enter goes in, ⌥⌫ goes up, and a
   folder that isn't there can be created. Choose the host, group, agent
