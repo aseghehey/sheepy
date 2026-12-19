@@ -1457,8 +1457,9 @@ test("Codex: a /compact Codex doesn't answer holds its thread: the person is tol
 // goes again once the compaction is over ("back": the queue shows it again).
 // Codex said the compaction's turn started before refusing it ("runs"), or
 // didn't (an early probe's "none", "steer"): then the helper asks Codex
-// which turn runs, and the compaction's turn/started answers it first. With
-// a rejection, the message goes once.
+// which turn runs, and the compaction's turn/started answers it first. A
+// Stop pressed for the message before Codex refuses it goes to the
+// compaction's turn. With a rejection, the message goes once.
 test("Codex: an error while no turn runs before Codex has said whether it compacts shows, and a message Codex then refuses for the compaction waits for it, unsaid", async () => {
   const oops = note("error", { threadId: "main", turnId: null, willRetry: false, error: { message: "oops" } });
   const wont = note("error", { threadId: "main", turnId: null, willRetry: false, error: { message: "Cannot start /compact" } });
@@ -1466,17 +1467,21 @@ test("Codex: an error while no turn runs before Codex has said whether it compac
   const C1done = turn("main", "C1", "completed");
   const back = (s, events) => events.filter((e) => e.t === "queue").length >= 3;
   const gates = { queued: (s) => s.queued === 1, back };
-  const [runs, unnamed, rejected] = await Promise.all([
+  // Its start is asked for: the queue shows it gone.
+  const sent = (s, events) => events.filter((e) => e.t === "queue").length >= 2;
+  const [runs, stopped, unnamed, rejected] = await Promise.all([
     run("codex", [[gate("queued"), oops, C1, gate("back"), C1done], hellosTurn], behindCompact, { gates, done: (s) => s.turns === 2 }),
+    run("codex", [[gate("queued"), oops, gate("stopped"), C1, "interrupt", turn("main", "C1", "interrupted")], hellosTurn],
+      [...behindCompact, { c: "interrupt", when: sent }], { gates: { ...gates, stopped: (s) => s.stopped }, done: (s) => s.turns === 2 }),
     run("codex", [[gate("queued"), "steer", oops, gate("back"), C1, "steer", C1done], hellosTurn], behindCompact, { gates, done: (s) => s.turns === 2 }),
     run("codex", [[gate("queued"), wont], hellosTurn], behindCompact, { gates: { queued: (s) => s.queued === 1 } }),
   ]);
   const again = ["status idle", "status working", "error oops", "status idle", "status working", "status idle", "status working", "status idle"];
-  for (const [how, { states, events, requests }] of [["runs", runs], ["unnamed", unnamed]]) {
+  for (const [how, { states, events, requests }, interrupts] of [["runs", runs, []], ["stopped", stopped, ["C1"]], ["unnamed", unnamed, []]]) {
     assert.deepEqual(trail(events), again, how);
     assert.deepEqual(starts(requests), [COMPACT_SENT, "hello", "hello"], how);
     assert.deepEqual(events.filter((e) => e.t === "queue").map((e) => e.texts), [["hello"], [], ["hello"], []], `${how}: the queue shows it back`);
-    assert.deepEqual(requests.filter((r) => r.method === "turn/interrupt"), [], how);
+    assert.deepEqual(requests.filter((r) => r.method === "turn/interrupt").map((r) => r.params.turnId), interrupts, how);
     assert.deepEqual(settled(states.at(-1)), idle(2), how);
   }
   assert.deepEqual(unnamed.requests.filter((r) => r.method === "turn/steer").length, 2, "unnamed: asked which turn runs");
