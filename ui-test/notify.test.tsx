@@ -123,6 +123,70 @@ describe("notifications", READS, () => {
     expect(takenBack()).toHaveLength(1);
   });
 
+  it("a fold is taken back once the sessions it names are opened or closed", async () => {
+    stubFocus();
+    serve([base(1), base(2)]);
+    handlers.notify_send = () => true;
+    render(<App />);
+    await side().findByText("Fix checkout");
+    await reads();
+    states = [1, 2].map((n) => base(n, { state: "idle", state_at: Date.now(), turns: 1, reply: "Finished." }));
+    await waitFor(() => expect(callsOf("notify_send")).toHaveLength(1), SLOW);
+    const folded = callsOf("notify_send")[0].note;
+    const takenBack = () => callsOf("notify_withdraw").filter((c: any) => c.sent.some((x: any) => x.id === folded.id));
+    focus(true);
+    fireEvent.click(side().getByText("Fix checkout"));
+    await reads();
+    expect(takenBack()).toEqual([]);
+    // Router work closed for good: nothing left in the fold that's news.
+    act(() => { emit("terminals", { terminals: [term(1, "Fix checkout")] }); });
+    await waitFor(() => expect(takenBack()).toEqual([{ sent: [{ address: null, id: folded.id }], session: null }]), SLOW);
+  });
+
+  it("a fold naming the session open in Sheepy's window, while Sheepy is in the background: kept until the person is back", async () => {
+    stubFocus();
+    focus(true);
+    serve([base(1), base(2)]);
+    handlers.notify_send = () => true;
+    render(<App />);
+    fireEvent.click(await side().findByText("Fix checkout"));
+    await reads();
+    focus(false);
+    act(() => { window.dispatchEvent(new Event("blur")); });
+    states = [1, 2].map((n) => base(n, { state: "idle", state_at: Date.now(), turns: 1, reply: "Finished." }));
+    await waitFor(() => expect(callsOf("notify_send")).toHaveLength(1), SLOW);
+    const folded = callsOf("notify_send")[0].note;
+    expect(folded.title).toBe("2 sessions done");
+    const takenBack = () => callsOf("notify_withdraw").filter((c: any) => c.sent.some((x: any) => x.id === folded.id));
+    // Router work closed while the person is away: Fix checkout, open behind, still hasn't been seen.
+    act(() => { emit("terminals", { terminals: [term(1, "Fix checkout")] }); });
+    await reads();
+    expect(takenBack()).toEqual([]);
+    // Back in Sheepy, at Fix checkout: it goes.
+    focus(true);
+    act(() => { window.dispatchEvent(new Event("focus")); });
+    await waitFor(() => expect(takenBack()).toEqual([{ sent: [{ address: null, id: folded.id }], session: null }]), SLOW);
+  });
+
+  it("after a restart: what macOS still shows is taken back once stale; what's still news, once it is", async () => {
+    stubFocus();
+    serve([base(1), base(2, { state: "waiting", asks: [{ id: "q2", text: "Ship it?" }] })]);
+    handlers.notify_send = () => true;
+    // From before the restart: Fix checkout's question (answered since), Router work's (still asked), a closed session's Done.
+    handlers.notify_delivered = () => [{ address: "t1", id: "t1:ask:r1" }, { address: "t2", id: "t2:ask:q2" }, { address: "t9", id: "t9:done:5" }];
+    render(<App />);
+    await side().findByText("Fix checkout");
+    // Each taken back once its session is known: the closed one at once, the answered one once its state is read.
+    const back = () => callsOf("notify_withdraw").flatMap((c: any) => c.sent.map((x: any) => x.id));
+    await waitFor(() => expect(back().sort()).toEqual(["t1:ask:r1", "t9:done:5"]), SLOW);
+    await reads();
+    expect(back().sort()).toEqual(["t1:ask:r1", "t9:done:5"]); // Router work's, still asked, stays
+    expect(callsOf("notify_send")).toEqual([]); // Router work's question was there before: not sent again
+    // Router work's question answered: its notification from before goes too.
+    states = [base(1), base(2)];
+    await waitFor(() => expect(back().sort()).toEqual(["t1:ask:r1", "t2:ask:q2", "t9:done:5"]), SLOW);
+  });
+
   it("done, in front on another session: a notice in Sheepy, not the Mac; Open goes there", async () => {
     stubFocus();
     focus(true);

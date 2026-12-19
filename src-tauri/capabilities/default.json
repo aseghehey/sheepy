@@ -51,6 +51,7 @@
     "allow-store-fork",
     "allow-store-timings",
     "allow-notify-send",
+    "allow-notify-delivered",
     "allow-notify-withdraw",
     "allow-notify-status",
     "allow-notify-request",

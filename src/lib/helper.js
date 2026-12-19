@@ -60,6 +60,8 @@ export function withHelperStates(terminals, states) {
         // null for none. This Sheepy's helper always writes both. Undefined
         // when it doesn't say: a helper from before them (version 7 too)
         // may have failed.
+        // Whether its title is a name the person gave (--name, /rename): only then the Mac shows it.
+        named: s?.named === true,
         reply: says(s, "reply", (r) => (typeof r === "string" ? r : null)),
         failed: says(s, "failed", (f) => (f && Number.isFinite(f.at) ? { at: f.at, text: String(f.text ?? "") } : null)) },
     };

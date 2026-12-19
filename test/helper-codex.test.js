@@ -85,6 +85,7 @@ test("a Codex fork from a turn: thread/fork through it, the new thread named as 
   assert.equal(fork.lastTurnId, "T1", "through that turn");
   assert.equal(params(requests, "thread/resume"), null, "not a resume");
   assert.deepEqual(params(requests, "thread/name/set"), { threadId: "new-thread", name: "Brie Otter (fork)" });
+  assert.deepEqual([state.title, state.named], ["Brie Otter (fork)", true], "the name Sheepy was given, the person's");
   assert.equal(state.fork, "old-thread");
   assert.equal(state.fork_at, "T1");
   assert.equal(state.state, "idle");

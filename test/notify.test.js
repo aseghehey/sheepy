@@ -1,14 +1,15 @@
 // Notifications' rules (src/lib/notify.js): signals, not noise.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { decide, prime, dismissed, parseSettings, asksOf, waitingCount, doneState, fold, releaseNote, muteKey, offerOf, DEFAULTS, MIN_WORK, COMMAND_HOLD, FOLD, STARTUP } from "../src/lib/notify.js";
+import { adoptShown, decide, prime, dismissed, parseSettings, asksOf, waitingCount, doneState, fold, releaseNote, muteKey, offerOf, DEFAULTS, MIN_WORK, COMMAND_HOLD, FOLD, STARTUP } from "../src/lib/notify.js";
 import { withHelperStates } from "../src/lib/helper.js";
 
 const T0 = 1_000_000;
-// A session the helper runs, as withHelperStates gives it.
+// A session the helper runs, as withHelperStates gives it; named by the
+// person (so the Mac shows its name) unless a test says otherwise.
 const s = (address, h = {}, more = {}) => ({
   address, state: "live", title: more.title ?? `Session ${address}`, labels: {},
-  helper: { key: `k-${address}`, agent: "claude", state: "idle", stateAt: T0, asks: [], background: [], queued: 0, inputAt: T0 - 60000, stopped: false, reply: "All tests pass.", failed: null, ...h },
+  helper: { key: `k-${address}`, agent: "claude", state: "idle", stateAt: T0, asks: [], background: [], queued: 0, inputAt: T0 - 60000, stopped: false, reply: "All tests pass.", failed: null, named: true, ...h },
   ...more,
 });
 const settings = parseSettings(null);
@@ -298,13 +299,13 @@ test("each question by when it was asked: one from before Sheepy started is old,
   const before = STARTED - 3 * 3600000;
   const late = [s("q", { state: "waiting", stateAt: before, asks: [{ id: "r1", text: "Old one?", at: before }, { id: "r2", text: "New one?", at: STARTED + 1000 }] })];
   assert.deepEqual(decide(prime({}, late, LATE), late, ctx()).out.map((n) => `${n.to}:${n.id}`), ["mac:q:ask:r2"]);
-  // At Sheepy's start: a question asked since, there at the first read and not seen, goes to the Mac when the person leaves.
+  // At Sheepy's start: a question asked since, there at the first read, is news like any other: a notice, then the Mac on leaving.
   const early = [s("e", { state: "waiting", stateAt: STARTED + 2000, asks: [{ id: "r1", text: "Deploy?", at: STARTED + 2000 }, { id: "r0", text: "Older?", at: STARTED - 1 }] })];
   const memo = prime({}, early, { now: STARTED + 3000, started: STARTED });
   const front = decide(memo, early, ctx({ focused: true }));
-  assert.deepEqual(front.out, [], "not shown while the person is in Sheepy: it was there as they came");
+  assert.deepEqual(front.out.map((n) => `${n.to}:${n.id}`), ["app:e:ask:r1"], "a notice: it was asked after Sheepy started, and the one from before isn't news");
   const away = decide(front.memo, early, ctx());
-  assert.deepEqual(away.out.map((n) => `${n.to}:${n.id}`), ["mac:e:ask:r1"], "the one from before Sheepy started isn't");
+  assert.deepEqual(away.out.map((n) => `${n.to}:${n.id}`), ["mac:e:ask:r1"], "still unanswered on leaving: once on the Mac");
   assert.deepEqual(decide(away.memo, early, ctx()).out, [], "once");
   // Read there first (its session opened): not sent.
   const read = decide(memo, early, ctx({ focused: true, open: "e" }));
@@ -324,6 +325,60 @@ test("needs you: a question read in Sheepy, or its notice dismissed, isn't sent 
   // Not dismissed, and not opened: once on the Mac.
   assert.deepEqual(kinds(decide(dismissed(opened.memo, front.out[0]), asking, ctx({ focused: false })).out), ["needs:mac:b"]);
   assert.equal(dismissed(opened.memo, { kind: "done", address: "b", id: "b:done:1" }), opened.memo, "only a question's notice");
+});
+
+test("on the Mac, a session's name only when the person gave it; else its folder's, as names can hold what was typed or made up", () => {
+  const shop = { foreground: { name: "Python", pid: 7, cwd: "/srv/shop" } };
+  const ask = [{ id: "r1", text: "Go?" }];
+  const firstMessage = s("a", { state: "waiting", asks: ask, named: false }, { ...shop, title: "psql -U admin -pPr0dPass123 then fix the failing…" });
+  const modelTitle = s("b", { named: false }, { ...shop, title: "Rotate key ghp_abcdefghijklmnopqrstuvwxyz0123" });
+  const older = s("c", { state: "waiting", asks: ask, named: undefined }, { ...shop, title: "token sk-live-51Habc123 for the release" });
+  const terminal = { address: "p", state: "live", title: "✳ token=sk-live-51Habc123 | shop", agent: "claude", status: { state: "blocked", msg: "Approve?" }, status_ms: 2, labels: {}, ...shop };
+  const renamed = s("d", { state: "waiting", asks: ask }, { ...shop, title: "Checkout fix" });
+  const started = s("e", { state: "waiting", asks: ask, named: false }, { ...shop, title: "Fix the cart", labels: { "sheepy.title": "Brie Otter" } });
+  const before = [s("a", { named: false }, shop), s("b", { state: "working", named: false }, shop), s("c", { named: undefined }, shop),
+    { ...terminal, status: { state: "working" }, status_ms: 1 }, s("d", {}, shop), s("e", { named: false }, shop)];
+  const now = [firstMessage, modelTitle, older, terminal, renamed, started];
+  const mac = decide(prime({}, before), now, ctx()).out;
+  assert.deepEqual(mac.map((n) => [n.to, n.title, n.body]), [
+    ["mac", "shop needs you", "It asks a question"],
+    ["mac", "shop needs you", "It asks a question"],
+    ["mac", "shop needs you", "It asks a question"],
+    ["mac", "Checkout fix needs you", "It asks a question"],
+    ["mac", "Brie Otter needs you", "It asks a question"],
+    ["mac", "shop is done", "It finished and is waiting for you"],
+  ]);
+  // Folded: the same names.
+  const two = [s("f", { named: false }, { ...shop, title: "Rotate key ghp_abcdefghijklmnopqrstuvwxyz0123" }), s("g", { named: false }, { foreground: { cwd: "/srv/api" }, title: "pass hunter2" })];
+  const folded = decide(prime({}, two.map((t) => ({ ...t, helper: { ...t.helper, state: "working" } }))), two, ctx()).out;
+  assert.deepEqual(folded.map((n) => [n.title, n.body]), [["2 sessions done", "shop, api"]]);
+  for (const n of [...mac, ...folded]) {
+    for (const bit of ["Pr0dPass", "psql", "ghp_", "sk-live", "token", "hunter2", "Rotate"]) assert.ok(!`${n.title} ${n.body}`.includes(bit), `${n.id}: ${bit}`);
+  }
+  // In the window: the session's full name, as the sidebar shows it.
+  const app = decide(prime({}, before), now, ctx({ focused: true })).out;
+  assert.deepEqual(app.map((n) => n.title), ["psql -U admin -pPr0dPass123 then fix the failing… needs you", "Rotate key ghp_abcdefghijklmnopqrstuvwxyz0123 is done",
+    "token sk-live-51Habc123 for the release needs you", "token=sk-live-51Habc123 needs you", "Checkout fix needs you", "Fix the cart needs you"]);
+});
+
+test("after a restart: what Notification Center still shows is taken back if stale, else kept to take back later", () => {
+  const shown = [
+    { address: "a", id: "a:ask:r1" },          // still asked
+    { address: "a", id: "a:ask:r0" },          // answered while Sheepy wasn't running
+    { address: "b", id: "b:done:5" },          // its session still there
+    { address: "gone", id: "gone:failed:7" },  // its session closed
+    { address: "c", id: "c:ask:r1" },          // its helper's state not read yet
+    { address: "devdesk/t1", id: "devdesk/t1:ask:9" }, // on a machine not reached yet
+    { address: null, id: "a:done:1,b:done:2" }, // a fold: nothing to judge it by
+  ];
+  const terms = [s("a", { state: "waiting", asks: [{ id: "r1", text: "Go?" }] }), s("b"), s("c", { state: null })];
+  const got = adoptShown(shown, terms);
+  assert.deepEqual(got.stale, [{ address: "a", id: "a:ask:r0" }, { address: "gone", id: "gone:failed:7" }]);
+  assert.deepEqual(got.keep, [{ address: "a", id: "a:ask:r1", kind: "needs" }, { address: "b", id: "b:done:5", kind: "done" }]);
+  assert.deepEqual(got.wait, [{ address: "c", id: "c:ask:r1" }, { address: "devdesk/t1", id: "devdesk/t1:ask:9" }]);
+  assert.deepEqual(adoptShown(got.wait, [...terms.slice(0, 2), s("c"), s("devdesk/t1", { state: "waiting", asks: [{ id: 9, text: "?" }] })]),
+    { stale: [{ address: "c", id: "c:ask:r1" }], keep: [{ address: "devdesk/t1", id: "devdesk/t1:ask:9", kind: "needs" }], wait: [] }, "judged once known");
+  assert.deepEqual(adoptShown([{ address: "a", id: "a:failed:3" }], [s("a")]).keep, [{ address: "a", id: "a:failed:3", kind: "stopped" }]);
 });
 
 test("needs you: dismissing one of a session's two questions marks only that one read", () => {

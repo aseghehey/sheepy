@@ -28,7 +28,9 @@ test("a helper's state becomes its terminal's status, title and details", () => 
   assert.equal(got[0].status_ms, 99);
   assert.equal(got[0].agent, "claude");
   assert.deepEqual(got[0].helper, { key: "aaaa1111", agent: "claude", session: "s1", fork: null, forkAt: null, log: "/l/s1.jsonl", model: "opus", effort: null, state: "waiting", version: 1, turns: 3,
-    stateAt: null, asks: [], background: [], queued: 0, inputAt: null, stopped: false, reply: undefined, failed: undefined }, "an older helper says nothing for notifications");
+    stateAt: null, asks: [], background: [], queued: 0, inputAt: null, stopped: false, named: false, reply: undefined, failed: undefined }, "an older helper says nothing for notifications");
+  assert.equal(withHelperStates([ts[0]], { devdesk: [{ key: "aaaa1111", title: "Checkout fix", named: true }] })[0].helper.named, true, "a name the person gave");
+  assert.equal(withHelperStates([ts[0]], { devdesk: [{ key: "aaaa1111", title: "Checkout fix", named: "yes" }] })[0].helper.named, false, "only true says so");
   const told = withHelperStates([ts[0]], { devdesk: [{ key: "aaaa1111", reply: "All tests pass.", failed: { at: 9, text: "usage limit" } }] })[0].helper;
   assert.deepEqual([told.reply, told.failed], ["All tests pass.", { at: 9, text: "usage limit" }]);
   const none = withHelperStates([ts[0]], { devdesk: [{ key: "aaaa1111", reply: null, failed: null }] })[0].helper;

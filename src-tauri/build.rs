@@ -37,6 +37,7 @@ const COMMANDS: &[&str] = &[
     "store_fork",
     "store_timings",
     "notify_send",
+    "notify_delivered",
     "notify_withdraw",
     "notify_status",
     "notify_request",

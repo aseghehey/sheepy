@@ -4,7 +4,7 @@ import { getCurrentWindow, UserAttentionType } from "@tauri-apps/api/window";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { info as logInfo, warn as logWarn } from "@tauri-apps/plugin-log";
-import { decide, prime, dismissed, parseSettings, waitingCount, muteKey, releaseNote, stillAsks, offerOf, WAITS, DEFAULTS } from "../lib/notify.js";
+import { adoptShown, decide, prime, dismissed, parseSettings, waitingCount, muteKey, releaseNote, stillAsks, offerOf, WAITS, DEFAULTS } from "../lib/notify.js";
 import { sessionTitle } from "../lib/sessions.js";
 import { useReturnFocus } from "./focus";
 import { BellIcon, BellOffIcon, CloseIcon } from "./icons";
@@ -83,6 +83,12 @@ export function useNotify({ terms, open, unread, onOpen, release }: {
   // each session it names is opened or gone (`about`: those still news).
   const sent = useRef<{ address: string; id: string; kind: string }[]>([]);
   const folds = useRef<{ id: string; about: string[] }[]>([]);
+  // What macOS still shows from before Sheepy started: judged on the looks
+  // below once each one's session is known (lib/notify.js adoptShown).
+  const shown = useRef<{ address: string | null; id: string }[]>([]);
+  useEffect(() => {
+    invoke<{ address: string | null; id: string }[]>("notify_delivered").then((s) => { shown.current = s ?? []; }).catch(() => {});
+  }, []);
   const live = useRef({ unread, onOpen, terms });
   live.current = { unread, onOpen, terms };
   useEffect(() => {
@@ -102,15 +108,19 @@ export function useNotify({ terms, open, unread, onOpen, release }: {
         setNotices((x) => [...x.filter((y) => !(y.address === n.address && y.kind === n.kind)), n].slice(-3));
       }
     }
+    // From before Sheepy started: the stale ones go now, the rest as the ones sent since.
+    const before = adoptShown(shown.current, terms);
+    shown.current = before.wait;
+    sent.current.push(...before.keep);
     // On the Mac: taken back the same way.
     const stale = sent.current.filter((x) => x.kind === "needs" && !(front && x.address === open) && !terms.some((t) => t.address === x.address && stillAsks(t, x.id)));
     const seen = front && open && sent.current.some((x) => x.address === open) ? open : null;
     folds.current = folds.current.map((f) => ({ ...f, about: f.about.filter((a) => !(front && a === open) && terms.some((t) => t.address === a)) }));
     const over = folds.current.filter((f) => !f.about.length);
-    if (stale.length || seen || over.length) {
+    if (stale.length || seen || over.length || before.stale.length) {
       sent.current = sent.current.filter((x) => !stale.includes(x) && x.address !== seen);
       folds.current = folds.current.filter((f) => f.about.length);
-      const back = [...stale.map(({ address, id }) => ({ address, id })), ...over.map(({ id }) => ({ address: null, id }))];
+      const back = [...before.stale, ...stale.map(({ address, id }) => ({ address, id })), ...over.map(({ id }) => ({ address: null, id }))];
       invoke("notify_withdraw", { sent: back, session: seen }).catch(() => {});
     }
     // In the window: gone once the session is opened, or its question answered.

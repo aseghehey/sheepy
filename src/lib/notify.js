@@ -73,6 +73,20 @@ export function waitingCount(terms, muted = []) {
 /** Whether all there is to know of a session is in: a helper's session once its state is read. */
 export const known = (t) => Boolean(t?.address) && (!t.helper || t.helper.state != null);
 
+/**
+ * A session's name for the Mac: one the person gave (the helper says so,
+ * `named`, or the name Sheepy started it with), else its folder's.
+ * Notification Center keeps what it's shown, and other names come from a
+ * first message, a model, or a terminal's title, any of which can hold a
+ * password or a token. The window shows the full name (sessionTitle).
+ */
+export function macName(t) {
+  if (t?.helper?.named && t.title) return t.title;
+  const given = String(t?.labels?.["sheepy.title"] ?? "").trim();
+  if (given) return given;
+  return String(t?.foreground?.cwd ?? t?.cwd ?? "").split("/").filter(Boolean).pop() ?? "A session";
+}
+
 /** A question's notification id: its session's address with the question's request id (Codex numbers them from 0 in each session). */
 export const askId = (address, questionId) => `${address}:ask:${questionId}`;
 
@@ -88,8 +102,7 @@ export const stillAsks = (t, id) => asksOf(t).some((q) => askId(t.address, q.id)
  * whose state isn't read yet waits.
  *
  * A question that says when it was asked (`at`) goes by that instead: from
- * before Sheepy started, old; since, news, and one there as Sheepy started
- * hasn't been seen, so it goes to the Mac when the person leaves ("app").
+ * before Sheepy started, old; since, news, even in Sheepy's first STARTUP.
  */
 export function prime(memo, terms, { now = 0, started = 0 } = {}) {
   const out = { asks: { ...(memo?.asks ?? {}) }, done: { ...(memo?.done ?? {}) }, failed: { ...(memo?.failed ?? {}) }, lastDone: memo?.lastDone ?? 0 };
@@ -101,11 +114,36 @@ export function prime(memo, terms, { now = 0, started = 0 } = {}) {
     const h = t.helper;
     // Its questions: each by when it was asked, else when its state last changed (a helper's), or its status did (herdr-core's blocked).
     const sessionOld = isOld(h ? h.stateAt : t.status_ms);
-    const asked = (q) => (Number.isFinite(q.at) ? (q.at < started ? "old" : there ? "app" : null) : sessionOld ? "old" : null);
+    const asked = (q) => ((Number.isFinite(q.at) ? q.at < started : sessionOld) ? "old" : null);
     out.asks[a] = Object.fromEntries(asksOf(t).map((q) => [q.id, asked(q)]).filter(([, was]) => was));
     // Work that was over is told; work still going will be, when it ends.
     if (!(a in out.done)) out.done[a] = h?.state === "idle" && isOld(h.stateAt) ? h.inputAt : null;
     if (!(a in out.failed)) out.failed[a] = isOld(h?.failed?.at) ? (h?.failed?.at ?? 0) : 0;
+  }
+  return out;
+}
+
+const machineOf = (address) => (address.includes("/") ? address.split("/")[0] : "");
+const kindOf = (id) => (id.includes(":ask:") ? "needs" : id.includes(":done:") ? "done" : "stopped");
+
+/**
+ * What Notification Center still shows of Sheepy's when it starts
+ * (`shown`: [{ address, id }]), judged once each one's session is known:
+ * `stale`, a question no longer asked or anything about a session that's
+ * gone, to take back now; `keep`, still news, with its kind, to take back
+ * as the ones sent since are; `wait`, its session's state not read yet, or
+ * on a machine not reached yet, to judge on a later look. A fold, about
+ * several sessions, is let go: nothing says when it's stale.
+ */
+export function adoptShown(shown, terms) {
+  const out = { stale: [], keep: [], wait: [] };
+  const reached = new Set((terms ?? []).map((t) => machineOf(t.address)));
+  for (const n of shown ?? []) {
+    if (!n?.address) continue;
+    const t = (terms ?? []).find((x) => x.address === n.address && x.state === "live");
+    if (!reached.has(machineOf(n.address)) || (t && !known(t))) out.wait.push(n);
+    else if (!t || (kindOf(n.id) === "needs" && !stillAsks(t, n.id))) out.stale.push(n);
+    else out.keep.push({ ...n, kind: kindOf(n.id) });
   }
   return out;
 }
@@ -152,7 +190,8 @@ export function doneState(t, memo, ctx) {
  * Notifications: { kind: "needs"|"done"|"stopped", to: "mac"|"app",
  * address, title, body, sound, id }, the id unique among all sessions'.
  * Done and Stopped for the Mac within FOLD of the last are held, then go as
- * one. A Mac notification's body is MAC_SAYS; a notice's is the agent's words.
+ * one. A Mac notification says the session's macName and MAC_SAYS; a notice,
+ * its full name and the agent's words.
  */
 export function decide(memo, terms, ctx) {
   const m = { asks: { ...(memo?.asks ?? {}) }, done: { ...(memo?.done ?? {}) }, failed: { ...(memo?.failed ?? {}) }, lastDone: memo?.lastDone ?? 0 };
@@ -164,12 +203,13 @@ export function decide(memo, terms, ctx) {
   for (const t of terms ?? []) {
     // Only sessions primed (lib's prime): one not yet known says nothing yet.
     if (!t?.address || t.state !== "live" || !(t.address in m.asks)) continue;
-    const title = sessionTitle(t) || "A session";
+    const full = sessionTitle(t) || "A session";
+    const titleFor = (to) => (to === "mac" ? macName(t) : full);
     const off = muted.has(muteKey(t));
     // Needs you: each question once; still unanswered when the person leaves Sheepy, once more on the Mac.
     const before = m.asks[t.address] ?? {};
     const now = {};
-    const needs = (to, q) => ({ kind: "needs", to, address: t.address, title: `${title} needs you`, body: to === "mac" ? MAC_SAYS.needs : q.text, sound: ctx.settings.needs.sound, id: askId(t.address, q.id) });
+    const needs = (to, q) => ({ kind: "needs", to, address: t.address, title: `${titleFor(to)} needs you`, body: to === "mac" ? MAC_SAYS.needs : q.text, sound: ctx.settings.needs.sound, id: askId(t.address, q.id) });
     for (const q of asksOf(t)) {
       let was = before[q.id];
       // Shown in the window, then read there (its session opened): not sent again on leaving.
@@ -193,7 +233,7 @@ export function decide(memo, terms, ctx) {
       const to = off || t.helper.stopped || looking(ctx, t) ? null : where(ctx.settings.stopped.how, ctx);
       if (!(to === "mac" && held)) {
         m.failed[t.address] = f.at;
-        if (to) (to === "mac" ? later : out).push({ kind: "stopped", to, address: t.address, title: `${title} stopped`, body: to === "mac" ? MAC_SAYS.stopped : f.text || MAC_SAYS.stopped, sound: ctx.settings.stopped.sound, id: `${t.address}:failed:${f.at}` });
+        if (to) (to === "mac" ? later : out).push({ kind: "stopped", to, address: t.address, title: `${titleFor(to)} stopped`, body: to === "mac" ? MAC_SAYS.stopped : f.text || MAC_SAYS.stopped, sound: ctx.settings.stopped.sound, id: `${t.address}:failed:${f.at}` });
       }
     }
     // Done: once per message the person sent, when the work is really over and they weren't looking.
@@ -202,7 +242,7 @@ export function decide(memo, terms, ctx) {
       const to = off || looking(ctx, t) || !ctx.unread(t) ? null : where(ctx.settings.done.how, ctx);
       if (to === "mac" && held) continue;
       m.done[t.address] = t.helper.inputAt;
-      if (to) (to === "mac" ? later : out).push({ kind: "done", to, address: t.address, title: `${title} is done`, body: to === "mac" ? MAC_SAYS.done : t.helper.reply || MAC_SAYS.done, sound: ctx.settings.done.sound, id: `${t.address}:done:${t.helper.inputAt}` });
+      if (to) (to === "mac" ? later : out).push({ kind: "done", to, address: t.address, title: `${titleFor(to)} is done`, body: to === "mac" ? MAC_SAYS.done : t.helper.reply || MAC_SAYS.done, sound: ctx.settings.done.sound, id: `${t.address}:done:${t.helper.inputAt}` });
     }
   }
   if (later.length) {

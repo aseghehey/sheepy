@@ -274,8 +274,9 @@ test("Claude Code: a new session's id and log come from its init, and a quick mo
     { t: "mcp", servers: [] },
     { t: "session", session: SESSION, log, model: "claude-opus-5-5", mode: "default" },
   ]);
-  assert.deepEqual(pick(s.state(), ["state", "session", "log", "model", "effort", "mode", "title", "turns", "error"]),
-    { state: "exited", session: SESSION, log, model: "claude-opus-5-5", effort: "high", mode: "default", title: "Fix the checkout timeout", turns: 1, error: undefined });
+  assert.deepEqual(pick(s.state(), ["state", "session", "log", "model", "effort", "mode", "title", "named", "turns", "error"]),
+    { state: "exited", session: SESSION, log, model: "claude-opus-5-5", effort: "high", mode: "default", title: "Fix the checkout timeout", named: false, turns: 1, error: undefined },
+    "a model's title: not a name the person gave");
 });
 
 test("Claude Code: a title still being made when the session stops ends with the helper, so nothing it started runs on or is saved after", async (t) => {
@@ -369,6 +370,7 @@ test("Claude Code: without a title from the quick model, the first message cut s
   await until("the turn's end", () => s.state()?.turns === 1);
   assert.equal(await s.stop(), 0);
   assert.equal(s.state().title, "Fix the checkout timeout when the cart has more…");
+  assert.equal(s.state().named, false, "the first message: not a name the person gave");
 });
 
 test("Claude Code: the quick model's first line as the title, at most 60 characters; asked about at most 2000 of the first message", async (t) => {
@@ -455,6 +457,7 @@ test("Claude Code: Sheepy's commands become its control requests and messages; o
     { t: "error", text: "unreadable command 0011.json: Expecting property name enclosed in double quotes: line 1 column 2 (char 1)" },
   ]);
   assert.deepEqual(pick(s.state(), ["state", "model", "mode", "title", "stopped"]), { state: "exited", model: "claude-sonnet-4-5", mode: "plan", title: "Checkout fix", stopped: true });
+  assert.equal(s.state().named, true, "/rename: a name the person gave");
   assert.deepEqual(readdirSync(join(s.folder, "inbox")), ["notes.txt"], "only commands are taken");
 });
 
@@ -595,6 +598,7 @@ test("Codex: a message sent during a turn waits for the next, and turns take the
   assert.deepEqual(pick(s.state(), ["state", "model", "effort", "title", "turns", "queued", "stopped"]),
     { state: "exited", model: "gpt-5.4", effort: "high", title: "Flaky checkout test", turns: 2, queued: 0, stopped: false },
     "the queued message's turn is new work, not stopped");
+  assert.equal(s.state().named, false, "Codex's own name for the thread: not one the person gave here");
 });
 
 test("Codex: a turn it ends as interrupted without Sheepy asking (stopped from another client) is marked stopped", async (t) => {

@@ -8,7 +8,7 @@
 //! anywhere else (`tauri dev`, tests) `notify_send` says no and the window
 //! falls back to the plugin.
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::process::Stdio;
 use std::sync::OnceLock;
 use std::sync::mpsc;
@@ -29,6 +29,14 @@ pub struct Note {
     /// The session it's about; none for one about several, or a release.
     #[serde(default)]
     pub address: Option<String>,
+}
+
+/// A notification the center still shows, as the window sent it: the
+/// session it's about (none for one about several) and its id.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Shown {
+    pub address: Option<String>,
+    pub id: String,
 }
 
 /// One notification to take back: the session it was about, and its id.
@@ -273,8 +281,16 @@ fn clicked(thread: &str) {
 }
 
 fn open_from<R: Runtime>(app: &AppHandle<R>, thread: &str) {
-    bring_up(app.get_webview_window("main").as_ref());
-    let _ = app.emit(OPENED, address_of_thread(thread));
+    open_at(app.get_webview_window("main").as_ref(), thread, |address| {
+        let _ = app.emit(OPENED, address);
+    });
+}
+
+/// A click on a notification about `thread`: Sheepy's window brought up,
+/// then the window told which session to open (`tell`, none for several).
+fn open_at(window: Option<&impl Front>, thread: &str, tell: impl FnOnce(Option<String>)) {
+    bring_up(window);
+    tell(address_of_thread(thread));
 }
 
 /// What a click asks of Sheepy's window (a trait, so a test can see it asked).
@@ -364,6 +380,41 @@ async fn open_settings(center: Platform, open: &str) -> Result<(), String> {
         return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
     }
     Ok(())
+}
+
+/// What the center still shows of Sheepy's, so the window can take back
+/// what went stale while Sheepy wasn't running; none when Sheepy can't send
+/// its own.
+#[tauri::command]
+pub async fn notify_delivered() -> Vec<Shown> {
+    shown(center::PLATFORM).await
+}
+
+async fn shown(center: Platform) -> Vec<Shown> {
+    let Some(center) = native(center) else {
+        return vec![];
+    };
+    let listed = tauri::async_runtime::spawn_blocking(move || shown_now(center)).await;
+    listed.unwrap_or_default()
+}
+
+/// The center's list, as the window's ids (`request_id` undone); nothing if
+/// it doesn't answer within STATUS_WAIT. Ones not made by request_id are left out.
+fn shown_now(center: &'static dyn Center) -> Vec<Shown> {
+    let (tx, rx) = mpsc::channel();
+    center.delivered(Box::new(move |all| {
+        let _ = tx.send(all);
+    }));
+    let all = rx.recv_timeout(STATUS_WAIT).unwrap_or_default();
+    all.iter()
+        .filter_map(|d| {
+            let (thread, id) = d.id.split_once('|')?;
+            (thread == OWN || thread.starts_with(PREFIX)).then(|| Shown {
+                address: address_of_thread(thread),
+                id: id.to_string(),
+            })
+        })
+        .collect()
 }
 
 /// Takes back notifications that are stale: questions answered, and
@@ -793,6 +844,54 @@ mod tests {
             self.0.borrow_mut().push("set_focus");
             Ok(())
         }
+    }
+
+    #[test]
+    fn a_click_brings_the_window_up_then_opens_its_session() {
+        let window = Window::default();
+        let mut told = vec![];
+        open_at(Some(&window), "session:t3n", |address| told.push(address));
+        assert_eq!(*window.0.borrow(), ["unminimize", "show", "set_focus"]);
+        assert_eq!(told, [Some("t3n".to_string())]);
+    }
+
+    #[test]
+    fn what_the_center_still_shows_comes_back_as_the_window_sent_it() {
+        let rt = runtime();
+        let (_, center) = native_fake(Fake {
+            shown: vec![
+                Delivered {
+                    id: request_id(Some("devdesk/t1"), "devdesk/t1:ask:0"),
+                    thread: thread_of(Some("devdesk/t1")),
+                },
+                Delivered {
+                    id: request_id(None, "a:done:1,b:done:2"),
+                    thread: OWN.into(),
+                },
+                Delivered {
+                    id: "not one of Sheepy's".into(),
+                    thread: "x".into(),
+                },
+            ],
+            ..Fake::default()
+        });
+        assert_eq!(
+            rt.block_on(shown(center)),
+            [
+                Shown {
+                    address: Some("devdesk/t1".into()),
+                    id: "devdesk/t1:ask:0".into()
+                },
+                Shown {
+                    address: None,
+                    id: "a:done:1,b:done:2".into()
+                },
+            ]
+        );
+        // Without a center of Sheepy's own (`tauri dev`, Linux): nothing.
+        assert_eq!(rt.block_on(shown(None)), []);
+        let (_, bare) = platform(Fake::default());
+        assert_eq!(rt.block_on(shown(bare)), []);
     }
 
     #[test]

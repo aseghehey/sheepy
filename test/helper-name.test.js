@@ -148,6 +148,7 @@ test("a new session's name: given to Claude Code, and its title from the start",
   assert.ok(at > 0, "--name passed");
   assert.equal(args[at + 1], "Brie Otter");
   assert.equal(state.title, "Brie Otter");
+  assert.equal(state.named, true, "a name the person gave: the Mac may show it");
 });
 
 test("a resumed session keeps the name in its log: no --name", async () => {
@@ -167,6 +168,7 @@ test("no name: none given", async () => {
   const { args, state } = await run([]);
   assert.ok(!args.includes("--name"));
   assert.equal(state.title, null);
+  assert.equal(state.named, false);
 });
 
 test("a fork: the conversation resumed as a new session, with Sheepy's name, and no session of its own yet", async () => {

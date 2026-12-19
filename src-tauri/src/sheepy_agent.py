@@ -71,7 +71,7 @@ class Helper:
         self.state = {"agent": agent, "state": "starting", "session": None, "log": None, "model": None,
                       "effort": None, "title": None, "turns": 0, "pid": os.getpid(), "updated": 0, "version": VERSION,
                       "state_at": None, "asks": [], "background": [], "queued": 0, "input_at": None, "stopped": False,
-                      "reply": None, "failed": None}
+                      "reply": None, "failed": None, "named": False}
         os.makedirs(os.path.join(folder, "inbox"), exist_ok=True)
         open(os.path.join(folder, "events.jsonl"), "a").close()
 
@@ -489,7 +489,7 @@ def run_claude(h, cwd, program, resume, model, effort, name=None, fork=False, fo
     # A fork's name is the one Sheepy gave it, not the log's it came from.
     if name and (not resume or fork):
         naming["named"] = naming["done"] = True
-        h.set(title=name)
+        h.set(title=name, named=True)
 
     def name_it():
         """The session's title: the person's name for it, else Claude Code's,
@@ -500,7 +500,7 @@ def run_claude(h, cwd, program, resume, model, effort, name=None, fork=False, fo
         named, title, first = log_names(log)
         if named:
             naming["named"] = naming["done"] = True
-            h.set(title=named)
+            h.set(title=named, named=True)
             return
         if title:
             naming["done"] = True
@@ -667,7 +667,7 @@ def run_claude(h, cwd, program, resume, model, effort, name=None, fork=False, fo
                     content = cmd.get("text") or ""
                     if content.startswith("/rename ") and content[8:].strip():
                         naming["named"] = True
-                        h.set(title=content[8:].strip())
+                        h.set(title=content[8:].strip(), named=True)
                     if cmd.get("images"):
                         content = ([{"type": "text", "text": content}] if content else []) + [
                             {"type": "image", "source": {"type": "base64", "media_type": "image/%s" % i.get("ext", "png"), "data": i["data"]}}
@@ -1014,7 +1014,7 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
                     h.emit("session", session=t.get("id"), log=t.get("path"), model=res.get("model"))
                     # A new thread's name from the start (Codex keeps it with the thread).
                     if name and (not resume or fork) and t.get("id") and (fork or not t.get("name")):
-                        h.set(title=name)
+                        h.set(title=name, named=True)
                         request("thread/name/set", {"threadId": t["id"], "name": name}, "name")
                     # Its MCP servers asked for on their own, so /mcp shows them at once.
                     request("mcpServerStatus/list", mcp_params(), "mcp")
@@ -1086,7 +1086,9 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
                         settled = h.state["state"] == "waiting" and not texts
                         asking(**({"state": now()} if settled else {}))
             elif method == "thread/name/updated":
-                h.set(title=par.get("threadName") or par.get("name"))
+                # Codex's own name, or one typed in another client: the person's only if it's the one they gave here.
+                new = par.get("threadName") or par.get("name")
+                h.set(title=new, named=bool(name) and new == name)
             elif method == "error" and not par.get("willRetry"):
                 # One it retries on its own isn't one yet.
                 h.emit("error", text=((par.get("error") or {}).get("message")) or "Codex hit an error")

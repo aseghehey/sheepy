@@ -316,7 +316,8 @@ const init = sys("init", { session_id: SESSION, model: "claude-test", permission
  * script's `until(name)` step goes on. `hold`: runs the helper
  * under HOLD, with that spec (and with a hold, waits for its outcome). Returns { states, events, requests (what the
  * stand-in was sent), stderr (the helper's), statuses and held (HOLD's), dir,
- * program, askedAt (when each question was asked, by its id, as the state says) }.
+ * program, askedAt (when each question was asked, by its id, as the state
+ * first says), asksAt (every time the state gave each question) }.
  */
 async function run(agent, scripts, commands, { gap = 300, settle = 600, gates = {}, hold = null } = {}) {
   const dir = scratch(`sheepy-signals-${agent}-`);
@@ -338,12 +339,16 @@ async function run(agent, scripts, commands, { gap = 300, settle = 600, gates = 
   closeSync(err);
   const states = [];
   const askedAt = {};
+  const asksAt = {};
   let last = "";
   const look = () => {
     try {
       const s = JSON.parse(readFileSync(join(home, "state"), "utf8"));
       // Each question's time is kept aside (askedAt), so the questions compare as asked.
-      for (const q of s.asks ?? []) if (!(q.id in askedAt)) askedAt[q.id] = q.at;
+      for (const q of s.asks ?? []) {
+        if (!(q.id in askedAt)) askedAt[q.id] = q.at;
+        if (!(asksAt[q.id] ??= []).includes(q.at)) asksAt[q.id].push(q.at);
+      }
       const pick = { state: s.state, turns: s.turns, asks: (s.asks ?? []).map(({ at, ...q }) => q), background: (s.background ?? []).map((b) => b.kind), queued: s.queued, stopped: s.stopped, title: s.title, input_at: s.input_at, state_at: s.state_at, reply: s.reply, failed: s.failed?.text ?? null };
       const key = JSON.stringify({ ...pick, input_at: Boolean(pick.input_at), state_at: undefined });
       if (key !== last) { last = key; states.push(pick); }
@@ -390,7 +395,7 @@ async function run(agent, scripts, commands, { gap = 300, settle = 600, gates = 
     p.kill();
   }
   const lines = (path) => readFileSync(path, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l));
-  return { states, askedAt, events: lines(join(home, "events.jsonl")), requests: lines(program + ".requests"), stderr: readFileSync(join(dir, "helper.err"), "utf8"),
+  return { states, askedAt, asksAt, events: lines(join(home, "events.jsonl")), requests: lines(program + ".requests"), stderr: readFileSync(join(dir, "helper.err"), "utf8"),
     statuses: existsSync(program + ".statuses") ? lines(program + ".statuses") : [], held: existsSync(program + ".held") ? readFileSync(program + ".held", "utf8") : null, dir, program };
 }
 // Waits until `done()`, or GATE_SECONDS; the test's assertions then say what was missing.
@@ -678,6 +683,23 @@ test("each question in the state says when it was asked: after the message, by t
     const waiting = states.find((st) => st.state === "waiting");
     assert.ok(Number.isFinite(askedAt[id]), `${agent}: ${JSON.stringify(askedAt)}`);
     assert.ok(waiting.input_at <= askedAt[id] && askedAt[id] <= waiting.state_at, `${agent}: ${waiting.input_at} <= ${askedAt[id]} <= ${waiting.state_at}`);
+  }
+});
+
+test("a question's time stays when it was asked: a second question doesn't re-date the first", async () => {
+  // The second is asked only once the clock has moved past when the first was written.
+  const gates = { first: (st) => st.asks.length === 1 && Date.now() > st.state_at, both: (st) => st.asks.length === 2 };
+  const [claude, codex] = await Promise.all([
+    run("claude", [[state("running"), bash("r1", "npm publish"), gate("first"), bash("r2", "git push"), gate("both"),
+      { type: "control_cancel_request", request_id: "r1" }, { type: "control_cancel_request", request_id: "r2" }, result(), state("idle")]], [send()], { gates }),
+    run("codex", [[note("turn/started", { threadId: "main", turn: { id: "T1" } }), approval(90, "make deploy"), gate("first"), approval(91, "make release"), gate("both"),
+      note("serverRequest/resolved", { threadId: "main", requestId: 90 }), note("serverRequest/resolved", { threadId: "main", requestId: 91 }),
+      note("turn/completed", { threadId: "main", turn: { id: "T1", status: "completed" } })]], [send()], { gates }),
+  ]);
+  for (const [agent, { states, asksAt }, [one, two]] of [["Claude Code", claude, ["r1", "r2"]], ["Codex", codex, [90, 91]]]) {
+    assert.ok(states.some((st) => st.asks.length === 2), `${agent}: both asked`);
+    assert.equal(asksAt[one]?.length, 1, `${agent}: the first question's time, every time the state gave it: ${JSON.stringify(asksAt)}`);
+    assert.ok(asksAt[two][0] > asksAt[one][0], `${agent}: the second asked after: ${JSON.stringify(asksAt)}`);
   }
 });
 
