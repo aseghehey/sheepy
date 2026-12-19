@@ -1129,10 +1129,10 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
         """Codex refused a Stop for a turn that settled a /compact, naming
         the turn that runs: the compaction, which replaced it (see
         compacted). The Stop goes to that turn, once (not again for a second
-        Stop, nor once it has ended), and the refusal isn't shown. Not a
-        follow-up Stop's (FOLLOW_UP_INTERRUPT): its first ask may have
-        stopped the compaction already. Whether it was such a refusal. Takes
-        queue_lock."""
+        Stop, nor once it has ended), and the refusal isn't shown: returns
+        whether it was such a refusal. The caller passes no follow-up Stop's
+        (FOLLOW_UP_INTERRUPT): its first ask may have stopped the compaction
+        already. Takes queue_lock."""
         words = STOP_ELSEWHERE.search(str(error.get("message")))
         with queue_lock:
             gone, runs = words.groups() if words else (None, None)
