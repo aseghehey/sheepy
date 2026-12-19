@@ -837,6 +837,11 @@ FOLLOW_UP_INTERRUPT = "interrupt the turn once named"
 # (turn_interrupt_inner, app-server/src/request_processors/
 # turn_processor.rs:1268-1273 at 0.140; the same at 0.130 to 0.178).
 NO_TURN_TO_INTERRUPT = "no active turn to interrupt"
+# Codex's words refusing a Stop for a turn that isn't the one running, which
+# they name: "expected active turn id <the Stop's> but found <the running
+# one>" (turn_interrupt_inner, app-server/src/request_processors/
+# turn_processor.rs:1029-1037 at 0.130, :1755-1760 at 0.178).
+STOP_ELSEWHERE = re.compile(r"expected active turn id `?([^`\s]+)`? but found `?([^`\s]+)`?")
 
 
 IMAGE_EXTS = {"png", "jpeg", "jpg", "gif", "webp"}
@@ -887,10 +892,11 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
     # STEER_PROBE, naming it), or that none will run: an error while no turn
     # runs (Codex 0.173 on reject a /compact so: core/src/session/
     # turn_context.rs:1255-1269 at 0.173, session/handlers.rs:377-411 at
-    # 0.178), an error answer, or a turn's end: on Codex 0.147's default path
-    # (remote compaction v2) a compaction whose setup fails ends with no
-    # turn/started and no error (core/src/compact_remote_v2.rs:96-107,
-    # tasks/compact.rs:79-84 at 0.147). The probe's "none" doesn't
+    # 0.178), an error answer, or a turn's end that isn't an interruption: on
+    # Codex 0.147's default path (remote compaction v2) a compaction whose
+    # setup fails ends with no turn/started and no error (core/src/
+    # compact_remote_v2.rs:96-107, tasks/compact.rs:79-84 at 0.147); an
+    # interrupted one asks again (see compacted). The probe's "none" doesn't
     # settle it: Codex 0.133 to 0.147 answer the probe before the compaction
     # is set up (turn/steer isn't queued behind it, request_processors/
     # turn_processor.rs:819 at 0.140), and every Codex read sets one up once
@@ -900,14 +906,17 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
     # own is set up, and can't drop one then. "stop": the person pressed Stop
     # before then, which stops that turn once it's named, and goes with the
     # start when it has none. "again": its turn is asked for again after
-    # this helper's Stop stopped the turn that settled it (see compacted),
-    # so Codex's "none", or an answer it doesn't know, settles it. A start with no request (rid
+    # this helper sent a Stop to a turn that settled it (see compacted),
+    # which may have been the compaction, so Codex's "none", or an answer it
+    # doesn't know, settles it. A start with no request (rid
     # None) is a turn Codex runs that Codex couldn't name (one without
     # turn/steer): a /compact's, or the one that refused a message, until it
     # names or ends it.
     starts = []
     # The turn that settled a /compact -> {"rid": the /compact's request id,
-    # "stop": a Stop went with it}, until it ends. Codex 0.140 and 0.147
+    # "again": its start's}, until it ends well (one ended as interrupted
+    # stays, for a Stop Codex refuses for it: see STOP_ELSEWHERE; turn ids
+    # don't repeat). Codex 0.140 and 0.147
     # start a turn of their own on mail for an idle thread (core/src/tasks/
     # mod.rs:452-470 at 0.140, :434-470 at 0.147), and a /compact replaces a
     # turn that runs (spawn_task's abort_all_tasks(Replaced), :313 at 0.140,
@@ -915,7 +924,14 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
     # just before the /compact, can be the one that settled it. One that ends
     # as interrupted isn't known to have been the compaction: the /compact is
     # unsettled again, and Codex is asked once more which turn runs. By the
-    # time Codex says the replaced turn ended, the compaction is its turn.
+    # time Codex says the replaced turn ended, the compaction is its turn. A
+    # Stop already sent isn't carried over: Codex 0.130 on refuse a Stop for
+    # the replaced turn naming the compaction's, which the Stop then goes to
+    # (see STOP_ELSEWHERE); 0.96 to 0.120 stop whatever turn runs; and one
+    # that stopped the compaction itself mustn't stop the turn Codex starts
+    # next for work waiting, such as a sub-agent's mail (abort_all_tasks,
+    # then maybe_start_turn_for_pending_work: core/src/tasks/mod.rs:510-512
+    # at 0.140, :504-506 at 0.147, :762-764 at 0.178).
     compacted = {}
     # A /compact an error ended the wait for while its probe was unanswered
     # -> a Stop is meant for it: on Codex 0.148 and later the probe's answer,
@@ -1073,7 +1089,7 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
             if not turn_id or turn_id in finished:
                 return []
             if compact:
-                compacted[turn_id] = {"rid": rid, "stop": st["stop"]}
+                compacted[turn_id] = {"rid": rid, "again": st.get("again", False)}
             if turn_id not in running:
                 running.append(turn_id)
                 if message:
@@ -1108,6 +1124,25 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
 
     def interrupt(turn_id, what=None):
         request("turn/interrupt", {"threadId": thread[0], "turnId": turn_id}, what)
+
+    def stop_elsewhere(error):
+        """Codex refused a Stop for a turn that settled a /compact, naming
+        the turn that runs: the compaction, which replaced it (see
+        compacted). The Stop goes to that turn, once (not again for a second
+        Stop, nor once it has ended), and the refusal isn't shown. Not a
+        follow-up Stop's (FOLLOW_UP_INTERRUPT): its first ask may have
+        stopped the compaction already. Whether it was such a refusal. Takes
+        queue_lock."""
+        words = STOP_ELSEWHERE.search(str(error.get("message")))
+        with queue_lock:
+            gone, runs = words.groups() if words else (None, None)
+            replaced = gone in compacted
+            onward = replaced and runs not in interrupted and runs not in finished
+            if onward:
+                interrupted.add(runs)
+        if onward:
+            interrupt(runs)
+        return replaced
 
     def interrupt_unnamed():
         """A Stop for a turn Codex runs and hasn't named (a /compact's on a
@@ -1171,8 +1206,8 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
         this helper doesn't know (a Codex without turn/steer) says nothing,
         and such a Codex may take a message into a compaction, where it's
         lost (0.96 to 0.119). So the start's turn is the next turn Codex
-        names or ends (nothing runs while it's unsettled, and a turn's end
-        settles it), and a Stop pressed before then asks Codex to stop the
+        names or ends (nothing runs while it's unsettled), and a Stop
+        pressed before then asks Codex to stop the
         turn that runs (interrupt_unnamed). "None" for a /compact settles
         nothing (see starts), unless its turn is asked for again: then the
         turn its Stop stopped may have been the compaction, and an unknown
@@ -1237,6 +1272,8 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
                 if what == UNNAMED_INTERRUPT:
                     continue
                 if what == FOLLOW_UP_INTERRUPT and NO_TURN_TO_INTERRUPT in str((m.get("error") or {}).get("message")):
+                    continue
+                if what == "turn/interrupt" and "error" in m and stop_elsewhere(m["error"] or {}):
                     continue
                 if "error" in m:
                     text = (m["error"] or {}).get("message") or "Codex refused %s" % what
@@ -1365,18 +1402,19 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
                     turn_id = t.get("id")
                     replaced = t.get("status") == "interrupted"
                     over = [] if replaced else compacting()
-                    again = compacted.pop(turn_id, None) if replaced else None
+                    again = compacted.get(turn_id) if replaced else None
+                    if not replaced:
+                        compacted.pop(turn_id, None)
                     if again is not None:
-                        # Not the compaction, or it was, and a Stop stopped it.
-                        stopped_here = turn_id in interrupted
-                        starts.append({"rid": again["rid"], "stop": again["stop"] or stopped_here, "again": stopped_here})
+                        # Not the compaction, or it was, and a Stop from here
+                        # (now or for this /compact before) may have stopped it.
+                        starts.append({"rid": again["rid"], "stop": False, "again": again["again"] or turn_id in interrupted})
                         asked[again["rid"]] = (COMPACT, ())
                     reprobe = []
                     for rid in compacting() if replaced else []:
                         if rid not in probes.values():
                             reprobe.append(new_id())
                             probes[reprobe[-1]] = rid
-                    compacted.pop(turn_id, None)
                     if turn_id in running:
                         running.remove(turn_id)
                     else:
