@@ -1,0 +1,136 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { terminalDraft, keyEffect, typedText, sameDraft, leftOf, contains, inTime } from "../src/lib/draft.js";
+
+// A Claude Code screen 80 columns wide, its input box holding `rows`.
+// Claude Code wraps a row at 76 columns: the box less its prompt and margin.
+const RULE = "─".repeat(80);
+const screen = (...rows) => ["⏺ Done.", "", "", RULE, ...rows, RULE, "  Opus | Context: 3%", "  ⏵⏵ auto mode on (shift+tab to cycle)"].join("\n");
+
+test("a named session's box: its name in the top rule", () => {
+  const named = ["⏺ Done.", "", "─".repeat(60) + " Brie Otter ─", "❯\u00a0fix it", "─".repeat(73), "  ⏵⏵ bypass permissions on · esc to interrupt"].join("\n");
+  assert.equal(terminalDraft(named), "fix it");
+  assert.equal(terminalDraft(named.replace("❯\u00a0fix it", "❯\u00a0")), "");
+});
+
+test("an empty input box is no draft; no input box is null", () => {
+  assert.equal(terminalDraft(screen("❯ ")), "");
+  assert.equal(terminalDraft(screen("❯\u00a0")), "");
+  assert.equal(terminalDraft(["Do you trust this folder?", " ❯ 1. Yes", "   2. No", "", "enter to confirm"].join("\n")), null);
+  assert.equal(terminalDraft(""), null);
+  assert.equal(terminalDraft(null), null);
+});
+
+test("a draft's lines, as typed: blank lines kept, a wrapped line joined back", () => {
+  assert.equal(terminalDraft(screen("❯ hello world", "  second line")), "hello world\nsecond line");
+  assert.equal(terminalDraft(screen("❯ first", "", "  after a blank", "")), "first\n\nafter a blank");
+  const long = "word ".repeat(15).trim(); // 74 columns: "wrapped" doesn't fit after it
+  assert.equal(terminalDraft(screen(`❯ ${long}`, "  wrapped here")), `${long} wrapped here`);
+  assert.equal(terminalDraft(screen("❯ short line", "  next")), "short line\nnext", "room for the word: a line of its own");
+});
+
+test("a wrapped line keeps the line breaks after it", () => {
+  const long = "word ".repeat(15).trim();
+  assert.equal(terminalDraft(screen(`❯ ${long}`, "  wrapped here", "  second paragraph", "  and a third")),
+    `${long} wrapped here\nsecond paragraph\nand a third`);
+  assert.equal(terminalDraft(screen(`❯ ${long}`, `  ${long}`, "  wrapped", "  next")), `${long} ${long} wrapped\nnext`);
+});
+
+test("where a row wraps: the next word one column too wide for the row, and not one less", () => {
+  const row = "ab ".repeat(23) + "a"; // 70 columns
+  assert.equal(terminalDraft(screen(`❯ ${row}`, "  abcde")), `${row}\nabcde`, "70 + a space + 5 = 76: it fit, so a break was typed");
+  assert.equal(terminalDraft(screen(`❯ ${row}`, "  abcdef")), `${row} abcdef`, "70 + a space + 6 = 77: it didn't fit");
+});
+
+test("a word too long for the box, broken at its edge, is one word again", () => {
+  const url = "https://example.com/" + "x".repeat(56); // 76 columns: the whole row
+  assert.equal(terminalDraft(screen(`❯ ${url}`, "  yyyy/end", "  next line")), `${url}yyyy/end\nnext line`);
+});
+
+test("wide characters take two columns: in the draft, and in a session's name in the rule", () => {
+  const han = "缓".repeat(38); // 76 columns
+  assert.equal(terminalDraft(screen(`❯ ${han}`, "  存存")), `${han}存存`, "broken at the edge: no break typed");
+  assert.equal(terminalDraft(screen("❯ 缓存", "  存")), "缓存\n存", "room left: a break typed");
+  const spaced = `你好 ${"缓".repeat(35)}`; // 75 columns: no room for one more wide character
+  assert.equal(terminalDraft(screen(`❯ ${spaced}`, "  存存")), `${spaced}存存`, "broken between wide characters");
+  // "─"×60 + " 缓存猫 ─" is 69 columns: rows wrap at 65.
+  const named = (...rows) => ["", "─".repeat(60) + " 缓存猫 ─", ...rows, "─".repeat(69), "  ⏵⏵ auto mode on"].join("\n");
+  const row = "ab ".repeat(20); // 60 columns
+  assert.equal(terminalDraft(named(`❯ ${row.trimEnd()}`, "  abc")), `${row.trimEnd()}\nabc`, "60 + a space + 3 fits in 65");
+  // Emoji, and the symbols drawn as emoji: two columns each.
+  for (const ch of ["🚀", "✅", "⚡", "❌", "⭐", "🛠", "🥳"]) {
+    const full = ch.repeat(38); // 76 columns
+    assert.equal(terminalDraft(screen(`❯ ${full}`, `  ${ch}`)), `${full}${ch}`, ch);
+  }
+  // A symbol drawn one column wide (✓, ☐) isn't counted as two.
+  const narrow = `${"✓ ".repeat(35)}ok`; // 72 columns
+  assert.equal(terminalDraft(screen(`❯ ${narrow}`, "  ab")), `${narrow}\nab`, "72 + a space + 2 fits in 76");
+});
+
+test("a line of rules typed in the draft stays in it: the box's edges are at the screen's left", () => {
+  assert.equal(terminalDraft(screen("❯ above", `  ${"─".repeat(30)}`, "  below")), `above\n${"─".repeat(30)}\nbelow`);
+});
+
+test("a key in the terminal: adds text, only edits it, or moves", () => {
+  for (const [key, what] of [
+    ["h", "adds"], ["pasted text", "adds"], ["\x1b[200~a log\x1b[201~", "adds"],
+    ["\t", "adds"], ["\x1b[A", "adds"], ["\x1b[B", "adds"], ["\x1bOA", "adds"], ["\x19", "adds"],
+    ["\x7f", "edits"], ["\b", "edits"], ["\x15", "edits"], ["\x17", "edits"], ["\x0b", "edits"], ["\x04", "edits"],
+    ["\x1b[3~", "edits"], ["\x1b\x7f", "edits"], ["\r", "edits"], ["\x1b\r", "edits"], ["\x03", "edits"], ["\x1b", "edits"],
+    ["\x7f\x7f\x7f", "edits"], ["\x1b[3~\x0b", "edits"],
+    ["\x1b[D", null], ["\x1b[C", null], ["\x1b[1;5C", null], ["\x1bOD", null], ["\x1b[H", null], ["\x1b[F", null],
+    ["\x1b[1~", null], ["\x1b[4~", null], ["\x1b[5~", null], ["\x01", null], ["\x05", null], ["\x1bb", null], ["\x1bf", null],
+    ["\x1b[<64;10;5M", null], ["\x1b[<0;3;4m", null], ["\x1b[I", null], ["\x1b[O", null], ["", null],
+    ["\x1b[D\x7f", "edits"], ["\x1b[Dx", "adds"],
+  ]) assert.equal(keyEffect(key), what, JSON.stringify(key));
+});
+
+test("the same draft, whatever its spacing: a screen can't show where a line wrapped or a space ended it", () => {
+  assert.equal(sameDraft("fix the cache", "fix the\ncache "), true);
+  assert.equal(sameDraft("", "  \n"), true);
+  assert.equal(sameDraft("fix the cache", "fix the cash"), false);
+  assert.equal(sameDraft(null, ""), true);
+});
+
+test("what deleting from a draft can leave: its characters in order, whatever the spacing", () => {
+  assert.equal(leftOf("fix", "fix the cache"), true);
+  assert.equal(leftOf("the cache", "fix the cache"), true);
+  assert.equal(leftOf("fx th", "fix the cache"), true);
+  assert.equal(leftOf("", "fix"), true);
+  assert.equal(leftOf('Try "refactor <filepath>"', "fix"), false);
+  assert.equal(leftOf("fix the cache!", "fix the cache"), false);
+  assert.equal(leftOf("cache fix", "fix the cache"), false, "in order");
+  assert.equal(leftOf("存", "缓存"), true);
+});
+
+test("the characters typing puts in: escape sequences and control keys left out", () => {
+  assert.equal(typedText("hello"), "hello");
+  assert.equal(typedText("\x1b[200~a log\x1b[201~"), "a log");
+  assert.equal(typedText("a\x1b[Ab\x1bOAc\x1b[1;5Cd\x1bbe\r\t\x7f"), "abcde");
+  assert.equal(typedText("\x1b[<64;10;5M"), "");
+});
+
+test("a message holds a draft: all of it, as one piece, whatever the spacing", () => {
+  assert.equal(contains("fix the cache please", "fix the cache"), true);
+  assert.equal(contains("please fix the\ncache", "fix the cache"), true);
+  assert.equal(contains("fix the big cache", "fix the cache"), false);
+  assert.equal(contains("fix", "fix the cache"), false);
+  assert.equal(contains(undefined, "fix"), false);
+});
+
+test("a step in time: its answer, or its own error", async () => {
+  assert.equal(await inTime(Promise.resolve(3), 10), 3);
+  await assert.rejects(inTime(Promise.reject("no box"), 10), (e) => e === "no box");
+});
+
+test("a step that takes too long: given up at its time limit, not before, and says so", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let gaveUp = null;
+  const late = inTime(new Promise(() => {}), 5000).catch((e) => { gaveUp = e; });
+  t.mock.timers.tick(4999);
+  await Promise.resolve();
+  assert.equal(gaveUp, null);
+  t.mock.timers.tick(1);
+  await late;
+  assert.equal(String(gaveUp), "took longer than 5 s");
+});
