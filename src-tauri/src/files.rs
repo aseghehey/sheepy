@@ -357,14 +357,21 @@ pub async fn find_written(
 /// Whether the files that paths name are there, for the links in an
 /// agent's message. $1 is how many folders follow (where the agent worked);
 /// then the folders, then the paths.
-/// - A full path is looked at where it is.
+/// - Each full path and folder is first resolved a part at a time from the
+///   root (`resolve`): a part that is a link is read and its target walked
+///   in its place, at most 40. One that leads into /net or /Network (any
+///   case: the automounter would reach the host named next, so nothing in
+///   them is looked at) or /proc (whose links lead anywhere), or through a
+///   link that can't be read, isn't checked.
+/// - A full path is looked at where it resolves to.
 /// - A relative one is looked for under the folders and their repositories
 ///   (the nearest folder up with a .git in it), each from itself, so its
 ///   depth limit counts from it as FIND_WRITTEN's does. A folder inside
 ///   another is left out of the outer one's look, so each file is gone
 ///   through once. A folder whose real path has a control character (a
-///   newline would split the list of folders) isn't gone through. FIND_WRITTEN's skips apply, and each path keeps its
-///   first 20 files, as FIND_WRITTEN keeps for one.
+///   newline would split the list of folders) isn't gone through.
+///   FIND_WRITTEN's skips apply, and each path keeps its first 20 files,
+///   as FIND_WRITTEN keeps for one.
 /// - The whole disk, the home folder and the folders above it (compared as
 ///   resolved, links followed) are too much to go through. A folder of the
 ///   agent's among them isn't looked through, and then the relative paths
@@ -374,7 +381,35 @@ pub async fn find_written(
 /// For each path it checked it prints "path<TAB>file" for each file found,
 /// or "path<TAB>" when there's none. A path it didn't check isn't printed.
 const WHERE: &str = r#"set -f
+nl='
+'
 x() { case $1 in "~") printf '%s' "$HOME" ;; "~/"*) printf '%s' "$HOME/${1#"~/"}" ;; *) printf '%s' "$1" ;; esac; }
+# $1 resolved into $res, or false (see the comment above WHERE).
+resolve() {
+  todo=$1 res='' links=0
+  while :; do
+    case $res in /[Nn][Ee][Tt] | /[Nn][Ee][Tt][Ww][Oo][Rr][Kk] | /proc) return 1 ;; esac
+    todo=${todo#"${todo%%[!/]*}"}
+    [ -n "$todo" ] || break
+    part=${todo%%/*}
+    todo=${todo#"$part"}
+    case $part in
+      .) continue ;;
+      ..) res=${res%/*}; continue ;;
+    esac
+    if [ -L "$res/$part" ]; then
+      links=$((links + 1))
+      [ "$links" -le 40 ] || return 1
+      to=$(readlink "$res/$part" && echo .) || return 1
+      to=${to%"$nl."}
+      case $to in '' | *[[:cntrl:]]*) return 1 ;; /*) res='' ;; esac
+      todo=$to/$todo
+    else
+      res=$res/$part
+    fi
+  done
+  res=${res:-/}
+}
 n=$1; shift
 places=''
 while [ "$n" -gt 0 ]; do places="$places$1
@@ -388,19 +423,21 @@ for p in "$@"; do
     *) wanted="$wanted${wanted:+
 }$p"; continue ;;
   esac
-  if [ -f "$f" ]; then printf '%s\t%s\n' "$p" "$f"; else printf '%s\t\n' "$p"; fi
+  resolve "$f" || continue
+  if [ -f "$res" ]; then printf '%s\t%s\n' "$p" "$f"; else printf '%s\t\n' "$p"; fi
 done
 [ -n "$wanted" ] && [ -n "$places" ] || exit 0
+# One slash in front, as bash's pwd -P may print two.
 home=$([ -n "$HOME" ] && cd "$HOME" 2>/dev/null && pwd -P)
+home=${home:+/${home#"${home%%[!/]*}"}}
 too_much() { [ "$1" = / ] || case $home/ in "$1"/*) true ;; *) false ;; esac; }
-nl='
-'
 IFS=$nl
 dirs=''
 all=1
 for r in $places; do
   r=$(x "$r")
-  r=$(cd "$r" 2>/dev/null && pwd -P && echo .) || continue
+  resolve "$r" || { all=''; continue; }
+  r=$(cd "$res" 2>/dev/null && pwd -P && echo .) || continue
   r=${r%"$nl."}
   case $r in *[[:cntrl:]]*) all=''; continue ;; esac
   if too_much "$r"; then all=''; continue; fi
@@ -530,12 +567,16 @@ pub async fn locate(
     Ok(found)
 }
 
-/// The folders the automounter serves on macOS (`/net -hosts` in
-/// /etc/auto_master) and on Linux with autofs: looking at a path in them
-/// makes the machine reach the host the path names.
-const MOUNTED: [&str; 2] = ["net", "Network"];
+/// The folders whose paths aren't looked at unasked: /net and /Network,
+/// which the automounter serves on macOS (`/net -hosts` in
+/// /etc/auto_master) and on Linux with autofs, so looking at a path in
+/// them makes the machine reach the host the path names; and /proc, whose
+/// links (/proc/self/root) lead anywhere, /net too. This is the first
+/// look, at the path as written; WHERE looks again at the path as it
+/// resolves, links followed, on the machine.
+const MOUNTED: [&str; 3] = ["net", "Network", "proc"];
 
-/// Whether `path` is in a folder the automounter serves (MOUNTED), in any
+/// Whether `path` is in one of the MOUNTED folders as written, in any
 /// case, as a Mac's disk doesn't tell `/NET` from `/net`. Neither the text
 /// nor a tool call the person may have denied makes the machine reach a
 /// host by naming it.
@@ -1213,27 +1254,41 @@ mod tests {
     async fn a_file_under_two_folders_is_gone_through_once_and_counts_once_toward_its_20() {
         let dir = crate::hc::fake::Home::new();
         let s = |p: &std::path::Path| p.to_string_lossy().into_owned();
-        // An inner folder's name as find's patterns would take it, too.
-        for inner in ["b", "b[1]*?"] {
-            let shop = dir.join(format!("shop-{}", inner.len()));
+        // An inner folder's name as find's patterns would take it, too, and
+        // the inner folder before the outer one or after it.
+        for (n, (inner, inner_first)) in [
+            ("b", true),
+            ("b[1]*?", true),
+            ("b", false),
+            ("b[1]*?", false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let shop = dir.join(format!("shop-{n}"));
             for i in 0..10 {
                 put(&shop, &format!("a/{inner}/{i}/README.md"));
+            }
+            put(&shop, "a/own/README.md");
+            for i in 0..9 {
                 put(&shop, &format!("c/{i}/README.md"));
             }
-            // a holds only a/b, which is left out of a's look: a/b's 10 and
-            // c's 10 make 20.
-            let places = [
-                s(&shop.join(format!("a/{inner}"))),
-                s(&shop.join("a")),
-                s(&shop.join("c")),
-            ];
+            // a/b is left out of a's look: a/b's 10, a's own 1 and c's 9
+            // make 20. Gone through twice, a/b's would fill the 20.
+            let (inner, outer) = (s(&shop.join(format!("a/{inner}"))), s(&shop.join("a")));
+            let mut places = if inner_first {
+                vec![inner, outer]
+            } else {
+                vec![outer, inner]
+            };
+            places.push(s(&shop.join("c")));
             let found = locate(None, &places, &strings(&["README.md"]))
                 .await
                 .unwrap();
             let mut files: Vec<_> = found["README.md"].iter().map(|f| real(f)).collect();
             files.sort();
             files.dedup();
-            assert_eq!(files.len(), 20, "{inner}");
+            assert_eq!(files.len(), 20, "{places:?}");
         }
     }
 
@@ -1331,6 +1386,200 @@ mod tests {
         assert_eq!(real(&found["docs/plan.md"][0]), real(&plan));
         assert!(!found.contains_key("docs/gone.md"), "{found:?}");
         assert!(!found.contains_key("docs/none.md"), "{found:?}");
+        // Each alone, beside a folder that's looked through: what it holds
+        // isn't drawn missing either.
+        for link in &places[..places.len() - 1] {
+            let found = locate(
+                None,
+                &[link.clone(), s(&dir.join("shop"))],
+                &strings(&["docs/plan.md", "docs/gone.md"]),
+            )
+            .await
+            .unwrap();
+            assert_eq!(found["docs/plan.md"].len(), 1, "{link:?}: {found:?}");
+            assert!(!found.contains_key("docs/gone.md"), "{link:?}: {found:?}");
+            // Nor is a full path through it.
+            let through = format!("{link}/docs/gone.md");
+            let found = locate(None, &[], std::slice::from_ref(&through))
+                .await
+                .unwrap();
+            assert!(!found.contains_key(&through), "{link:?}: {found:?}");
+        }
+    }
+
+    /// WHERE run by `shell` itself, past locate's own checks, with HOME
+    /// `home`: what it prints, or None when there's no such shell here. Like
+    /// locate, it gives the script LOCATE_SECS, so a walk that never ends
+    /// fails the test rather than hangs it.
+    fn where_by(
+        shell: &str,
+        home: &std::path::Path,
+        places: &[String],
+        paths: &[String],
+    ) -> Option<String> {
+        let mut script = crate::hc::fake::command(shell)
+            .arg("-c")
+            .arg(WHERE)
+            .arg("sh")
+            .arg(places.len().to_string())
+            .args(places)
+            .args(paths)
+            .env("HOME", home)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .ok()?;
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(LOCATE_SECS);
+        while script.try_wait().unwrap().is_none() {
+            if std::time::Instant::now() > until {
+                script.kill().unwrap();
+                panic!("{shell}: still going after {LOCATE_SECS}s");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let out = script.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "{shell}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        Some(String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+
+    /// The shells WHERE may meet as `sh`, those here: at least sh and bash.
+    fn shells() -> Vec<&'static str> {
+        let here: Vec<_> = ["sh", "bash", "dash"]
+            .into_iter()
+            .filter(|shell| {
+                crate::hc::fake::command(shell)
+                    .arg("-c")
+                    .arg(":")
+                    .output()
+                    .is_ok()
+            })
+            .collect();
+        assert!(here.len() >= 2, "{here:?}");
+        here
+    }
+
+    #[test]
+    fn the_script_resolves_each_path_before_looking_and_never_into_the_automounted_folders() {
+        let dir = crate::hc::fake::Home::new();
+        let s = |p: &std::path::Path| p.to_string_lossy().into_owned();
+        let link = |name: &str, to: &str| std::os::unix::fs::symlink(to, dir.join(name)).unwrap();
+        let real = put(&dir, "real/docs/plan.md");
+        // Planted links into them, straight or through others; a relative
+        // link with `..`; a loop; and chains of 40 and 41 links.
+        link("to-net", "/net/attacker.example");
+        link("to-NET", "//NET");
+        link("to-root", "/");
+        link("hop", "to-root");
+        link("up", "../");
+        link("loop", "loop");
+        for (name, length) in [("forty", 40), ("forty-one", 41)] {
+            for i in 0..length {
+                let to = if i + 1 == length {
+                    s(&dir.join("real"))
+                } else {
+                    format!("{name}{}", i + 1)
+                };
+                link(&format!("{name}{i}"), &to);
+            }
+        }
+        let d = s(&dir);
+        let base = dir.file_name().unwrap().to_string_lossy().into_owned();
+        let paths = [
+            format!("{d}/to-net/x.md"),
+            format!("{d}/to-NET/host/x.md"),
+            format!("{d}/to-root/net/host/x.md"),
+            format!("{d}/hop/NETWORK/x.md"),
+            "//net/host/x.md".to_string(),
+            "/./Net/host/x.md".to_string(),
+            "/net".to_string(),
+            "/proc/self/root/net/host/x.md".to_string(),
+            format!("{d}/loop/x.md"),
+            format!("{d}/forty-one0/docs/plan.md"),
+            // These are looked at, as they resolve.
+            format!("{d}/forty0/docs/plan.md"),
+            format!("{d}/up/{base}/real/docs/plan.md"),
+            format!(
+                "{d}/to-root/{}/docs/plan.md",
+                s(&dir.join("real")).trim_start_matches('/')
+            ),
+            format!("{d}/real/docs/gone.md"),
+        ];
+        let checked = |p: &str| {
+            p.contains("/forty0/")
+                || p.contains("/up/")
+                || p.ends_with("gone.md")
+                || (p.contains("/to-root/") && !p.contains("/net/"))
+        };
+        for shell in shells() {
+            let out = where_by(shell, &dir, &[], &paths).unwrap();
+            let lines: Vec<&str> = out.lines().collect();
+            let mut want: Vec<String> = paths
+                .iter()
+                .filter(|p| checked(p))
+                .map(|p| {
+                    if p.ends_with("gone.md") {
+                        format!("{p}\t")
+                    } else {
+                        format!("{p}\t{p}")
+                    }
+                })
+                .collect();
+            want.sort();
+            let mut got: Vec<String> = lines.iter().map(|l| l.to_string()).collect();
+            got.sort();
+            assert_eq!(got, want, "{shell}");
+            // The file a link chain leads to is the one there.
+            assert!(std::path::Path::new(&real).exists());
+            // As folders to look in: none of the refused ones is gone into,
+            // so a relative path not found stays unchecked.
+            for place in [&paths[0], &paths[2], &paths[7], &paths[8], &paths[9]] {
+                let place = place
+                    .trim_end_matches("/x.md")
+                    .trim_end_matches("/docs/plan.md")
+                    .to_string();
+                let out = where_by(
+                    shell,
+                    &dir,
+                    &[place.clone(), s(&dir.join("real"))],
+                    &strings(&["docs/plan.md", "docs/gone.md"]),
+                )
+                .unwrap();
+                assert!(
+                    out.contains("docs/plan.md\t") && !out.contains("docs/gone.md"),
+                    "{shell} {place}: {out}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_home_spelled_with_two_slashes_is_still_the_home_whatever_the_shell() {
+        let home = crate::hc::fake::Home::new();
+        put(&home, "proj/docs/x.md");
+        let at = real(&home.to_string_lossy()).to_string_lossy().into_owned();
+        for shell in shells() {
+            for home in [at.clone(), format!("/{at}")] {
+                for place in [
+                    format!("/{at}"),
+                    format!("/{at}/."),
+                    format!("//{at}/proj/.."),
+                ] {
+                    // Too much to go through: nothing searched, nothing missing.
+                    let out = where_by(
+                        shell,
+                        std::path::Path::new(&home),
+                        std::slice::from_ref(&place),
+                        &strings(&["docs/x.md", "docs/gone.md"]),
+                    )
+                    .unwrap();
+                    assert_eq!(out, "", "{shell} HOME={home} {place}");
+                }
+            }
+        }
     }
 
     #[tokio::test]
