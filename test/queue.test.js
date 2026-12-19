@@ -60,3 +60,17 @@ test("a message with a pasted image's path is taken when Claude Code logs it wit
   assert.equal(queuedView(pending, [], []).length, 1);
   assert.deepEqual(queuedView(pending, [user("what's this?")], []), []);
 });
+
+test("a helper's own queue shows as it is: a repeat, and a text the person sent before or holds in a longer one", () => {
+  const recent = [user("continue"), user("please run the tests again now")];
+  const view = queuedView([], recent, [], true, ["continue", "/compact", "/compact", "run the tests"]);
+  assert.deepEqual(view.map((v) => [v.text, v.state]), [["continue", "queued"], ["/compact", "queued"], ["/compact", "queued"], ["run the tests", "queued"]]);
+  assert.equal(new Set(view.map((v) => v.id)).size, 4, "each its own");
+  assert.deepEqual(queuedView([], recent, [], false, ["continue"]), [], "nothing once the agent is idle or gone");
+});
+
+test("a message sent from here that a helper lists shows there, once; one it doesn't list still shows", () => {
+  const pending = [{ id: "a", text: "continue", at: 0, working: true }, { id: "b", text: "continue", at: 0, working: true }, { id: "c", text: "next", at: 0, working: true }];
+  const view = queuedView(pending, [], [], true, ["continue"]);
+  assert.deepEqual(view.map((v) => [v.id, v.text]), [["h:0", "continue"], ["b", "continue"], ["c", "next"]]);
+});

@@ -30,7 +30,7 @@
 #                           [--model <m>] [--effort <e>]
 #
 # Python 3.7 and the standard library only, like agents.py.
-import glob, json, math, os, pwd, select, stat, subprocess, sys, tempfile, threading, time
+import glob, json, math, os, pwd, re, select, stat, subprocess, sys, tempfile, threading, time
 
 POLL = 0.15
 # This helper's version, in its state: Sheepy restarts an idle session's
@@ -789,6 +789,59 @@ CODEX_ASKS = {
 # The one Codex slash command Sheepy's chat runs: its own request
 # (thread/compact/start), a turn of its own once Codex starts it.
 COMPACT = "/compact"
+# Codex answers /compact ({}) once it has queued the compaction, and only then
+# sets its turn up, or rejects it with an error event (Codex 0.178: codex-rs/
+# app-server/src/request_processors/thread_processor.rs:2770-2787, core/src/
+# session/handlers.rs:377-411, session/turn_context.rs:1351-1366; 0.173 is
+# the first that can: turn_context.rs:1255-1269). So right after it the
+# helper asks Codex to steer a turn that can't exist (STEER_PROBE): Codex
+# handles a thread's requests one at a time, in order (app-server-protocol/
+# src/protocol/common.rs:1198-1221), after the compaction has been set up or
+# rejected (core/src/session/handlers.rs:819-835, :1090), and answers
+# "expected active turn id `<STEER_PROBE>` but found `<the compaction's
+# turn>`" while one runs,
+# else "no active turn to steer" (app-server/src/request_processors/
+# turn_processor.rs:1362-1385). The id is checked before anything is changed
+# (core/src/session/turn_input.rs:1131-1146), and the input is empty, which
+# Codex refuses even for a turn that matches: it steers nothing.
+STEER_PROBE = "sheepy-no-such-turn"
+STEER_FOUND = re.compile(r"expected active turn id `[^`]*` but found `([^`]+)`")
+STEER_NONE = "no active turn to steer"
+# Codex handles nothing else on the thread, a Stop included, until it has
+# answered /compact and the probe: if it hasn't in this long, the person is
+# told why the session can't go on.
+COMPACT_ANSWER_SECS = 5
+# Codex's words, lowercase, for a turn/start it won't take because the turn it
+# runs can't be steered (a compaction's, a review's): "failed to submit turn
+# input: ActiveTurnNotSteerable { turn_kind: Compact }" (codex-rs/core/src/
+# session/turn_input.rs:1147-1158, answered as app-server/src/
+# request_processors/turn_processor.rs:853-860); the schema's
+# activeTurnNotSteerable. Only Codex 0.148 and later answer a turn/start with
+# it. Codex 0.120 to 0.147 answer it with the id of the turn they mean to
+# start, then refuse the message in core with an error event that doesn't
+# affect the turn's status (codex-rs/protocol/src/protocol.rs:1683 at 0.140),
+# which the app-server passes on only as the thread's status, systemError, and
+# not even that when the thread already reads so (app-server/src/
+# thread_status.rs:145-180, :405-416 at 0.140). So the helper sends no message
+# while a compaction of its own is set up or runs (see starts).
+NOT_STEERABLE = "activeturnnotsteerable"
+
+# The pending kind of interrupt_unnamed's request, whose error isn't shown.
+UNNAMED_INTERRUPT = "interrupt the unnamed turn"
+# The pending kind of a Stop sent once Codex names a turn that an
+# UNNAMED_INTERRUPT was sent for. Codex 0.130 on take that first ask if their
+# core already runs the turn, and stop it; this one then finds it ended and
+# is refused with NO_TURN_TO_INTERRUPT, which isn't shown. Its other errors are.
+FOLLOW_UP_INTERRUPT = "interrupt the turn once named"
+# Codex's words refusing a Stop for a turn that has ended, or when none runs
+# (turn_interrupt_inner, app-server/src/request_processors/
+# turn_processor.rs:1268-1273 at 0.140; the same at 0.130 to 0.178).
+NO_TURN_TO_INTERRUPT = "no active turn to interrupt"
+# Codex's words refusing a Stop for a turn that isn't the one running, which
+# they name: "expected active turn id <the Stop's> but found <the running
+# one>" (turn_interrupt_inner, app-server/src/request_processors/
+# turn_processor.rs:1029-1037 at 0.130, :1755-1760 at 0.178).
+STOP_ELSEWHERE = re.compile(r"expected active turn id `?([^`\s]+)`? but found `?([^`\s]+)`?")
 
 
 IMAGE_EXTS = {"png", "jpeg", "jpg", "gif", "webp"}
@@ -816,15 +869,87 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
     pending = {}  # our request id -> what it was
     asks = {}     # Codex's request id -> (method, the turn that asks; None when Codex doesn't say)
     thread = [None]
-    turn = [None]  # the turn in progress
-    starting = [False]  # a turn asked for (turn/start, or /compact's) that Codex hasn't named yet
-    stop_asked = [False]  # a Stop pressed while a turn starts: sent once Codex names the turn
+    # Codex's turns on this thread, by the id its answers and events give:
+    # those that run (it runs one at a time, but its answer and its
+    # turn/started come on separate paths), and those that have ended, so a
+    # late answer for one doesn't bring it back.
+    running = []
+    finished = set()
+    # The turns a Stop has asked Codex to stop: a start settled later names
+    # one, and Codex isn't asked again.
+    interrupted = set()
+    # A message's turn Codex answered for but hasn't said started ->
+    # {"stop": a Stop meant for it, not yet sent (Codex 0.130 on refuse one
+    # for a turn that hasn't started), "late": a turn has ended since}. It
+    # starts, or went into a turn that runs (0.120 to 0.147 answer a message
+    # steered into one with its own id), so a turn's end frees the queue from
+    # it, and the next turn that starts forgets it.
+    unstarted = {}
+    # The starts of its own asked for (turn/start, or /compact's) that Codex
+    # hasn't settled yet, oldest first; while one is, nothing else is sent. A
+    # turn/start's answer names its turn. A /compact's is settled once Codex
+    # says its compaction's turn started (turn/started, or its probe,
+    # STEER_PROBE, naming it), or that none will run: an error while no turn
+    # runs (Codex 0.173 on reject a /compact so: core/src/session/
+    # turn_context.rs:1255-1269 at 0.173, session/handlers.rs:377-411 at
+    # 0.178), an error answer, or a turn's end that isn't an interruption: on
+    # Codex 0.147's default path (remote compaction v2) a compaction whose
+    # setup fails ends with no turn/started and no error (core/src/
+    # compact_remote_v2.rs:96-107, tasks/compact.rs:79-84 at 0.147); an
+    # interrupted one asks again (see compacted). The probe's "none" doesn't
+    # settle it: Codex 0.133 to 0.147 answer the probe before the compaction
+    # is set up (turn/steer isn't queued behind it, request_processors/
+    # turn_processor.rs:819 at 0.140), and every Codex read sets one up once
+    # it has queued it, or says why not (compact(), core/src/session/
+    # handlers.rs at 0.140, 0.147, 0.148, 0.160, 0.172, 0.173 and 0.178). So
+    # Codex never has a message of the helper's while a compaction of its
+    # own is set up, and can't drop one then. "stop": the person pressed Stop
+    # before then, which stops that turn once it's named, and goes with the
+    # start when it has none. "again": its turn is asked for again after
+    # this helper sent a Stop to a turn that settled it (see compacted),
+    # which may have been the compaction, so Codex's "none", or an answer it
+    # doesn't know, settles it. A start with no request (rid
+    # None) is a turn Codex runs that Codex couldn't name (one without
+    # turn/steer): a /compact's, or the one that refused a message, until it
+    # names or ends it.
+    starts = []
+    # The turn that settled a /compact -> {"rid": the /compact's request id,
+    # "again": its start's}, until it ends well (one ended as interrupted
+    # stays, for a Stop Codex refuses for it: see STOP_ELSEWHERE; turn ids
+    # don't repeat). Codex 0.140 and 0.147
+    # start a turn of their own on mail for an idle thread (core/src/tasks/
+    # mod.rs:452-470 at 0.140, :434-470 at 0.147), and a /compact replaces a
+    # turn that runs (spawn_task's abort_all_tasks(Replaced), :313 at 0.140,
+    # :282 at 0.147), which then ends as interrupted. So such a turn, started
+    # just before the /compact, can be the one that settled it. One that ends
+    # as interrupted isn't known to have been the compaction: the /compact is
+    # unsettled again, and Codex is asked once more which turn runs. By the
+    # time Codex says the replaced turn ended, the compaction is its turn. A
+    # Stop already sent isn't carried over: Codex 0.130 on refuse a Stop for
+    # the replaced turn naming the compaction's, which the Stop then goes to
+    # (see STOP_ELSEWHERE); 0.96 to 0.120 stop whatever turn runs; and one
+    # that stopped the compaction itself mustn't stop the turn Codex starts
+    # next for work waiting, such as a sub-agent's mail (abort_all_tasks,
+    # then maybe_start_turn_for_pending_work: core/src/tasks/mod.rs:510-512
+    # at 0.140, :504-506 at 0.147, :762-764 at 0.178).
+    compacted = {}
+    # A /compact an error ended the wait for while its probe was unanswered
+    # -> a Stop is meant for it: on Codex 0.148 and later the probe's answer,
+    # after the compaction is set up, says whether one runs, which the Stop
+    # then stops.
+    released = {}
+    # A probe's request id -> the start its answer settles: a /compact's, or
+    # its own, asked for when Codex refused a message (which turn refused it).
+    probes = {}
     queue = []     # messages (and /compact) sent while a turn starts or runs: the next turns'
-    # turn, starting, stop_asked and queue are changed by the reader (a turn's
-    # start and end) and by the person's messages, on two threads: each change
-    # is under queue_lock, so a message sent as a turn ends is either started at
-    # once or queued before the reader looks for the next one. Never held while
-    # writing to Codex, nor with asks_lock.
+    asked = {}     # a start's request id -> (text, images): a refused message goes back
+    closing = [False]  # the session is ending: no more turns
+    # running, finished, interrupted, unstarted, starts, compacted, released, probes, queue, asked and closing
+    # are changed by the reader (Codex's answers and events), by the person's
+    # messages and Stops, on two threads (a timer only reads starts): each
+    # change is under queue_lock, so a message sent as a turn ends is either
+    # started at once or queued before the reader looks for the next one.
+    # Never held while writing to Codex, nor with asks_lock.
     queue_lock = threading.Lock()
     settings = {"model": model, "effort": effort}
     changes = {}   # a proposed change's item id -> the files it touches
@@ -843,12 +968,12 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
         h.set(asks=[dict(texts[rid], id=rid) for rid in asks if rid in texts], **fields)
 
     def own_turn():
-        """A turn of its own is starting (asked for, not yet answered) or running."""
-        return starting[0] or turn[0] is not None
+        """A turn holds the queue: one runs, or one asked for isn't settled. Under queue_lock."""
+        return bool(running or starts)
 
     def now():
         """What it's doing: waiting while it lists a question, else working
-        while a turn of its own starts or runs, else idle. Under asks_lock."""
+        while a turn runs or one asked for isn't settled, else idle. Under asks_lock."""
         return "waiting" if texts else "working" if own_turn() else "idle"
 
     def withdraw(ended):
@@ -879,10 +1004,13 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
 
     seq_lock = threading.Lock()
 
-    def request(method, params, what=None):
+    def new_id():
         with seq_lock:
             seq[0] += 1
-            rid = seq[0]
+            return seq[0]
+
+    def request(method, params, what=None, rid=None):
+        rid = rid or new_id()
         pending[rid] = what or method
         write({"jsonrpc": "2.0", "id": rid, "method": method, "params": params})
 
@@ -894,7 +1022,7 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
             params["threadId"] = thread[0]
         return params
 
-    def start_turn(text, images=()):
+    def start_turn(rid, text, images=()):
         inputs = [{"type": "text", "text": text}] if text else []
         params = {"threadId": thread[0], "input": inputs + [{"type": "localImage", "path": i} for i in images]}
         if settings["model"]:
@@ -904,42 +1032,209 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
         # Working before it's asked for: a turn that ends at once then ends here
         # too. New work, even a message queued before the person stopped the last.
         busy(stopped=False)
-        request("turn/start", params)
+        request("turn/start", params, rid=rid)
 
-    def start(text, images=()):
-        """A turn of its own for what the person sent: /compact's, or the message's."""
+    def start(rid, text, images=()):
+        """A turn of its own for what the person sent, as request `rid`: /compact's, or the message's."""
         # Its answer is its own: none until it says one.
         said_last[0] = None
         if text == COMPACT:
             busy()
-            request("thread/compact/start", {"threadId": thread[0]})
+            request("thread/compact/start", {"threadId": thread[0]}, rid=rid)
+            with queue_lock:
+                probe = next(pid for pid, settles in probes.items() if settles == rid)
+            ask_turn(probe)
+            later(COMPACT_ANSWER_SECS, lambda: unanswered(rid))
         else:
-            start_turn(text, images)
+            start_turn(rid, text, images)
+
+    def begin(text, images):
+        """A start of its own for `text`, asked for now: its request id (and
+        its probe's, for /compact). Under queue_lock, with nothing holding the queue."""
+        rid = new_id()
+        starts.append({"rid": rid, "stop": False})
+        asked[rid] = (text, images)
+        if text == COMPACT:
+            probes[new_id()] = rid
+        return rid
+
+    def ask_turn(probe):
+        """The probe `probe`: which turn Codex runs, if any (STEER_PROBE)."""
+        request("turn/steer", {"threadId": thread[0], "expectedTurnId": STEER_PROBE, "input": []}, "probe", rid=probe)
+
+    def unsettled(rid):
+        """The start `rid` if Codex hasn't settled it, else None. Under queue_lock."""
+        return next((st for st in starts if st["rid"] == rid), None)
+
+    def is_message(rid):
+        """The start `rid` is a message's, not /compact's. Under queue_lock."""
+        return rid in asked and asked[rid][0] != COMPACT
+
+    def compacting():
+        """The starts Codex hasn't settled that aren't a message's: a /compact's,
+        or a probe's for a refused message. While there are any, no turn is
+        known to run: the next turn Codex says started settles them. Under queue_lock."""
+        return [st["rid"] for st in starts if st["rid"] is not None and not is_message(st["rid"])]
+
+    def settle(rid, turn_id):
+        """Codex settled the start `rid`: its turn is `turn_id`, or it has
+        none. The turns to stop now (a Stop pressed before). Takes queue_lock."""
+        with queue_lock:
+            message = is_message(rid)
+            compact = asked.pop(rid, ("",))[0] == COMPACT
+            st = unsettled(rid)
+            if st is None:
+                return []
+            starts.remove(st)
+            if not turn_id or turn_id in finished:
+                return []
+            if compact:
+                compacted[turn_id] = {"rid": rid, "again": st.get("again", False)}
+            if turn_id not in running:
+                running.append(turn_id)
+                if message:
+                    # Its Stop waits for its turn to start (or another's).
+                    unstarted[turn_id] = {"stop": st["stop"], "late": False}
+                    return []
+            if st["stop"] and turn_id not in interrupted:
+                interrupted.add(turn_id)
+                return [turn_id]
+            return []
+
+    def unanswered(rid):
+        """COMPACT_ANSWER_SECS after the /compact `rid`: if Codex still hasn't
+        started it or said it won't, what the person sends waits, so say so."""
+        with queue_lock:
+            stuck = unsettled(rid) is not None
+        if stuck:
+            h.emit("error", text="Codex hasn't started or refused /compact yet. Until it does, what you send in "
+                   "this session waits, a Stop too. If it stays stuck, restarting the session (at the top of the "
+                   "chat) ends it, but messages still waiting then aren't sent: copy them first.")
 
     def next_turn():
-        """The oldest queued message's turn, once none of its own starts or runs."""
+        """The oldest queued message's turn, once nothing holds the queue.
+        The queue is written first, so a refusal's put-back comes after it."""
         with queue_lock:
-            if not queue or own_turn() or thread[0] is None:
+            if not queue or own_turn() or thread[0] is None or closing[0]:
                 return
             text, images = queue.pop(0)
-            starting[0] = True
-        start(text, images)
+            rid = begin(text, images)
         queued()
+        start(rid, text, images)
 
-    def interrupt(turn_id):
-        request("turn/interrupt", {"threadId": thread[0], "turnId": turn_id})
+    def interrupt(turn_id, what=None):
+        request("turn/interrupt", {"threadId": thread[0], "turnId": turn_id}, what)
 
-    def began(turn_id):
-        """A turn of its own runs: Codex answered the turn/start, or said
-        turn/started. A Stop pressed before Codex named it stops it now."""
+    def stop_elsewhere(error):
+        """Codex refused a Stop for a turn that settled a /compact, naming
+        the turn that runs: the compaction, which replaced it (see
+        compacted). The Stop goes to that turn, once (not again for a second
+        Stop, nor once it has ended), and the refusal isn't shown: returns
+        whether it was such a refusal. The caller passes no follow-up Stop's
+        (FOLLOW_UP_INTERRUPT): its first ask may have stopped the compaction
+        already. Takes queue_lock."""
+        words = STOP_ELSEWHERE.search(str(error.get("message")))
         with queue_lock:
-            turn[0] = turn_id or turn[0]
-            starting[0] = False
-            stopping = turn[0] if stop_asked[0] else None
-            if stopping:
-                stop_asked[0] = False
-        if stopping:
+            gone, runs = words.groups() if words else (None, None)
+            replaced = gone in compacted
+            onward = replaced and runs not in interrupted and runs not in finished
+            if onward:
+                interrupted.add(runs)
+        if onward:
+            interrupt(runs)
+        return replaced
+
+    def interrupt_unnamed():
+        """A Stop for a turn Codex runs and hasn't named (a /compact's on a
+        Codex without turn/steer): Codex is asked to stop the turn that runs,
+        whatever its id (STEER_PROBE). Codex 0.96 to 0.120 stop it, as they
+        don't read the id (turn_interrupt in codex_message_processor.rs at
+        0.96, 0.110 and 0.120); 0.96 to 0.107 never name a compaction's turn,
+        so only this stops it. One that reads the id (0.130 on) answers with
+        an error, which isn't shown, and the Stop waits for the turn's name;
+        or, if its core runs the turn and the app-server hasn't noted it yet,
+        stops it (turn_interrupt_inner, turn_processor.rs:1258-1273 at 0.140)."""
+        request("turn/interrupt", {"threadId": thread[0], "turnId": STEER_PROBE}, UNNAMED_INTERRUPT)
+
+    def named(turn_id, rid):
+        """Codex named the turn of the start `rid` (`turn_id`), or said it has none: what follows."""
+        for stopping in settle(rid, turn_id):
             interrupt(stopping)
+        with asks_lock:
+            h.set(state=now())
+        next_turn()
+
+    def put_back(rid, error):
+        """Codex refused the turn/start `rid` because the turn it runs can't
+        be steered (a compaction's). The message goes back at the head of the
+        queue until that turn ends, and a Stop pressed for it goes to that
+        turn. If no turn is known to run, Codex is asked which one does: a
+        start whose probe settles it. True when it went back. Takes queue_lock."""
+        if NOT_STEERABLE not in json.dumps(error).lower():
+            return False
+        with queue_lock:
+            sent = asked.pop(rid, None)
+            st = unsettled(rid)
+            if sent is None or st is None:
+                return False
+            starts.remove(st)
+            queue.insert(0, sent)
+            stopping = [turn_id for turn_id in running if turn_id not in interrupted] if st["stop"] else []
+            interrupted.update(stopping)
+            probe = None
+            if not running:
+                probe = new_id()
+                starts.append({"rid": probe, "stop": st["stop"]})
+                probes[probe] = probe
+        queued()
+        for turn_id in stopping:
+            interrupt(turn_id)
+        if probe is not None:
+            ask_turn(probe)
+        return True
+
+    def not_started(rid):
+        """Codex refused the start `rid`: no turn for it, nor for a Stop pressed for it. Takes queue_lock."""
+        with queue_lock:
+            asked.pop(rid, None)
+            st = unsettled(rid)
+            if st is not None:
+                starts.remove(st)
+
+    def probed(probe, m):
+        """Codex's answer to a probe: the turn it runs, or none. An answer
+        this helper doesn't know (a Codex without turn/steer) says nothing,
+        and such a Codex may take a message into a compaction, where it's
+        lost (0.96 to 0.119). So the start's turn is the next turn Codex
+        names or ends (nothing runs while it's unsettled), and a Stop
+        pressed before then asks Codex to stop the
+        turn that runs (interrupt_unnamed). "None" for a /compact settles
+        nothing (see starts), unless its turn is asked for again: then the
+        turn its Stop stopped may have been the compaction, and an unknown
+        answer settles it too, since that Codex can't say. A Stop kept
+        for a /compact an error released (released) stops the turn found."""
+        with queue_lock:
+            rid = probes.pop(probe, None)
+            st = unsettled(rid)
+            words = str((m.get("error") or {}).get("message") or "")
+            found = STEER_FOUND.search(words)
+            turn_id = found.group(1) if found else None
+            placeholder = stop_unnamed = False
+            held = STEER_NONE in words and asked.get(rid, ("",))[0] == COMPACT and not (st or {}).get("again")
+            if st is not None and not found and STEER_NONE not in words and not st.get("again"):
+                asked.pop(rid, None)
+                st["rid"] = None
+                placeholder, stop_unnamed = True, st["stop"]
+                st["unnamed"] = stop_unnamed
+            kept = released.pop(rid, False) and found and turn_id not in finished and turn_id not in interrupted
+            if kept:
+                interrupted.add(turn_id)
+        if stop_unnamed:
+            interrupt_unnamed()
+        if kept:
+            interrupt(turn_id)
+        if rid is not None and not placeholder and not held:
+            named(turn_id, rid)
 
     def read():
         for line in p.stdout:
@@ -971,16 +1266,26 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
                 if "error" in m and what in ("mcp", "mcp_reload"):
                     h.emit("mcp", error=(m["error"] or {}).get("message") or "Codex refused it")
                     continue
+                if what == "probe":
+                    probed(m["id"], m)
+                    continue
+                if what == UNNAMED_INTERRUPT:
+                    continue
+                if what == FOLLOW_UP_INTERRUPT and NO_TURN_TO_INTERRUPT in str((m.get("error") or {}).get("message")):
+                    continue
+                if what == "turn/interrupt" and "error" in m and stop_elsewhere(m["error"] or {}):
+                    continue
                 if "error" in m:
                     text = (m["error"] or {}).get("message") or "Codex refused %s" % what
-                    h.emit("error", text=text)
+                    # A message refused only while a turn runs waits for it, unsaid.
+                    went_back = what == "turn/start" and put_back(m["id"], m["error"] or {})
+                    if not went_back:
+                        h.emit("error", text=text)
                     if what in ("turn/start", "thread/compact/start"):
                         # A turn it won't start: what it's doing without it,
-                        # and the next queued message's turn. A Stop pressed
-                        # for it has nothing left to stop.
-                        with queue_lock:
-                            starting[0] = False
-                            stop_asked[0] = False
+                        # and the next queued message's turn.
+                        if not went_back:
+                            not_started(m["id"])
                         with asks_lock:
                             h.set(state=now())
                         next_turn()
@@ -1028,7 +1333,7 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
                 elif what == "mcp_reload":
                     request("mcpServerStatus/list", mcp_params(), "mcp")
                 elif what == "turn/start":
-                    began((res.get("turn") or {}).get("id"))
+                    named((res.get("turn") or {}).get("id"), m["id"])
                 continue
             par = m.get("params") or {}
             if method == "item/completed" and (par.get("item") or {}).get("type") == "agentMessage" \
@@ -1051,15 +1356,79 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
                     asking(background=[{"kind": "agent", "since": at} for at in others.values()], **fields)
                 continue
             if method == "turn/started":
-                began((par.get("turn") or {}).get("id"))
+                turn_id = (par.get("turn") or {}).get("id")
+                with queue_lock:
+                    if turn_id and turn_id not in finished and turn_id not in running:
+                        running.append(turn_id)
+                    # The turn that refused a message, named.
+                    unknown = next((st for st in starts if st["rid"] is None), None)
+                    if unknown is not None:
+                        starts.remove(unknown)
+                    stops = unknown is not None and unknown["stop"]
+                    # A /compact's turn (Codex runs one at a time, and nothing
+                    # else of the helper's was sent), or one Codex started on
+                    # its own that the /compact replaces (see compacted): it
+                    # settles that start.
+                    compaction = compacting()
+                    own = unstarted.pop(turn_id, None)
+                    for gone in [t for t, u in unstarted.items() if u["late"]]:
+                        del unstarted[gone]
+                    if own is not None:
+                        stops = stops or own["stop"]
+                    else:
+                        # Another turn: one that takes a message still
+                        # unstarted, so a Stop for it goes here.
+                        for u in unstarted.values():
+                            stops = stops or u["stop"]
+                            u["stop"] = False
+                    stopping = turn_id if stops and turn_id not in interrupted else None
+                    if stopping:
+                        interrupted.add(stopping)
+                    # The Stop asked Codex to stop it before it was named, which may have.
+                    follow_up = unknown is not None and unknown.get("unnamed")
+                if stopping:
+                    interrupt(stopping, FOLLOW_UP_INTERRUPT if follow_up else None)
+                for rid in compaction:
+                    named(turn_id, rid)
                 busy()
             elif method == "turn/completed":
                 t = par.get("turn") or {}
-                # Its one turn is over, even one Codex never said had started.
+                # A turn is over, even one Codex never named (the one that
+                # refused a message), and a /compact's start, or a probe's,
+                # has none now. A message's start still waits for its answer.
+                # Not a /compact's that a turn ending as interrupted leaves
+                # unsure (see compacted): Codex is asked again which turn runs.
                 with queue_lock:
-                    turn[0] = None
-                    starting[0] = False
-                    stop_asked[0] = False
+                    turn_id = t.get("id")
+                    replaced = t.get("status") == "interrupted"
+                    over = [] if replaced else compacting()
+                    again = compacted.get(turn_id) if replaced else None
+                    if not replaced:
+                        compacted.pop(turn_id, None)
+                    if again is not None:
+                        # Not the compaction, or it was, and a Stop from here
+                        # (now or for this /compact before) may have stopped it.
+                        starts.append({"rid": again["rid"], "stop": False, "again": again["again"] or turn_id in interrupted})
+                        asked[again["rid"]] = (COMPACT, ())
+                    reprobe = []
+                    for rid in compacting() if replaced else []:
+                        if rid not in probes.values():
+                            reprobe.append(new_id())
+                            probes[reprobe[-1]] = rid
+                    if turn_id in running:
+                        running.remove(turn_id)
+                    else:
+                        starts[:] = [st for st in starts if st["rid"] is not None]
+                    if turn_id:
+                        finished.add(turn_id)
+                    unstarted.pop(turn_id, None)
+                    # A message still unstarted ran within this turn, or
+                    # starts next: it no longer holds the queue, and the next
+                    # turn that starts forgets it.
+                    for gone, u in unstarted.items():
+                        u["late"] = True
+                        if gone in running:
+                            running.remove(gone)
                 if t.get("status") == "failed":
                     why = ((t.get("error") or {}).get("message")) or "the turn failed"
                     h.emit("error", text=why)
@@ -1074,6 +1443,10 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
                     # still waits, and so does one with no turn.
                     withdraw(t.get("id"))
                     asking(state=now(), turns=h.state.get("turns", 0) + 1, reply=first_line(said_last[0]))
+                for rid in over:
+                    named(None, rid)
+                for pid in reprobe:
+                    ask_turn(pid)
                 next_turn()
             elif method == "serverRequest/resolved":
                 # A question settled without an answer from here (withdrawn, or the turn ended).
@@ -1092,6 +1465,17 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
             elif method == "error" and not par.get("willRetry"):
                 # One it retries on its own isn't one yet.
                 h.emit("error", text=((par.get("error") or {}).get("message")) or "Codex hit an error")
+                with queue_lock:
+                    # On this thread while a /compact is unsettled, so no turn's:
+                    # a /compact Codex won't run (see starts). Its Stop goes with
+                    # it, unless its probe is unanswered (see released).
+                    rejected = compacting() if par.get("threadId") == thread[0] else []
+                    for rid in rejected:
+                        st = unsettled(rid)
+                        if rid in probes.values() and asked.get(rid, ("",))[0] == COMPACT:
+                            released[rid] = st["stop"]
+                for rid in rejected:
+                    named(None, rid)
         h.emit("exit", code=p.wait())
 
     said = [None]  # its latest line on stderr: why, when it quits as it starts
@@ -1123,7 +1507,8 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
                 # Codex's slash commands aren't words to it here: its own requests, or said.
                 if text.startswith("/"):
                     name = text.split()[0]
-                    if not (name == COMPACT and thread[0]):
+                    # Before the thread is ready it waits, as a message does.
+                    if name != COMPACT:
                         h.emit("error", text="Codex's %s isn't available in Sheepy's chat: open the session in a terminal to use it." % name)
                         continue
                     # A turn of its own, so it starts or waits as a message does.
@@ -1137,11 +1522,11 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
                 with queue_lock:
                     start_now = thread[0] is not None and not queue and not own_turn()
                     if start_now:
-                        starting[0] = True
+                        rid = begin(text, images)
                     else:
                         queue.append((text, images))
                 if start_now:
-                    start(text, images)
+                    start(rid, text, images)
                 else:
                     queued()
             elif c == "answer":
@@ -1163,15 +1548,31 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
                     result = {"decision": cmd.get("decision") or ("accept" if cmd.get("behavior") == "allow" else "decline")}
                 write({"jsonrpc": "2.0", "id": rid, "result": result})
             elif c == "interrupt":
-                # A turn Codex has yet to name is stopped once it does (began).
+                # The turns that run stop now; a start Codex hasn't settled
+                # keeps the Stop, for its turn once Codex names it (a
+                # /compact's once it starts), and so do a turn not yet started
+                # and a /compact an error released whose probe is unanswered.
                 with queue_lock:
-                    running = turn[0]
-                    stop_asked[0] = running is None and starting[0]
-                    stopping = running is not None or stop_asked[0]
-                if stopping:
+                    # Not a turn Codex hasn't said started: it may never.
+                    stopping = [turn_id for turn_id in running if turn_id not in unstarted]
+                    interrupted.update(stopping)
+                    for st in starts:
+                        st["stop"] = True
+                    for u in unstarted.values():
+                        u["stop"] = True
+                    for rid in released:
+                        released[rid] = True
+                    stopped = bool(stopping or starts or unstarted or released)
+                    unnamed = not running and any(st["rid"] is None for st in starts)
+                    for st in starts:
+                        if unnamed and st["rid"] is None:
+                            st["unnamed"] = True
+                if stopped:
                     h.set(stopped=True)
-                if running:
-                    interrupt(running)
+                for turn_id in stopping:
+                    interrupt(turn_id)
+                if unnamed:
+                    interrupt_unnamed()
             elif c == "model":
                 settings["model"] = cmd.get("model")
                 h.set(model=cmd.get("model"))
@@ -1192,6 +1593,9 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
         except (BrokenPipeError, OSError) as e:
             h.emit("error", text="Codex stopped taking input: %s" % e)
             break
+    # No turn starts once it's ending: a turn's end or an answer finds the queue closed.
+    with queue_lock:
+        closing[0] = True
     stop(p)
     # All it said and sent, before saying why it ended.
     heard.join(2)

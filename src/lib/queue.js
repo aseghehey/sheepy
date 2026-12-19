@@ -24,8 +24,12 @@ const taken = (recent, t) => recent.some((r) => r === t || (t.length >= 12 && r.
  * (or asking). Claude Code takes what's queued as soon as it's ready, so
  * while it's idle nothing is: the log's queue then is only operations this
  * window didn't see (an older part of a long log, a restart), never shown.
+ * `held`: a helper's own queue (Codex's), exactly what it hasn't sent the
+ * agent yet: all of it shows while the agent works, a repeat or a text the
+ * person sent before too, and the messages sent from here that it lists
+ * show there, once each.
  */
-export function queuedView(pending, entries, queue, busy = true) {
+export function queuedView(pending, entries, queue, busy = true, held = []) {
   const recent = (entries ?? []).slice(-30).filter((e) => e.kind === "user").map((e) => norm(e.text));
   // In the queue, as its records say, and not already in the conversation.
   const inQueue = busy ? (queue ?? []).filter((q) => !OWN.test(String(q ?? "").trimStart())).map(norm).filter((t) => t && !taken(recent, t)) : [];
@@ -36,8 +40,16 @@ export function queuedView(pending, entries, queue, busy = true) {
     shown.add(text);
     out.push({ id: `q:${text}`, text, state: "queued" });
   }
+  const listed = busy ? (held ?? []).map(String) : [];
+  listed.forEach((text, i) => out.push({ id: `h:${i}`, text, state: "queued" }));
+  const unclaimed = listed.map(norm);
   for (const p of pending ?? []) {
     const t = norm(p.text);
+    const claimed = unclaimed.indexOf(t);
+    if (claimed >= 0) {
+      unclaimed.splice(claimed, 1);
+      continue;
+    }
     if (!t || taken(recent, t) || shown.has(t)) continue;
     shown.add(t);
     out.push({ id: p.id, text: p.text, state: p.working ? "queued" : "sending" });

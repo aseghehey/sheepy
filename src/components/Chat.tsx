@@ -36,6 +36,11 @@ import { TerminalView } from "./TerminalView";
 
 type Entry = any;
 
+/** What a queued bubble says: a command (/compact) runs, a message is sent. */
+function queuedTag(text: string, agentName: string) {
+  return `◷ Queued · ${isSlash(text) ? "runs" : "sends"} when ${agentName} is ready`;
+}
+
 /** Follows a log: its transcript, re-read when the log is rewritten. */
 /**
  * What the helper running a session says (lib/helper.js readEvents): what
@@ -949,7 +954,7 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
             footer: (
               <div className="queued-list">
                 {forkedAt != null && forkedAt > 0 && forkedAt >= entries.length && forkedFrom}
-                {queuedView(pending, entries, transcript?.queue ?? [], busy).map((m: any) => (
+                {queuedView(pending, entries, transcript?.queue ?? [], busy, helper ? helped.queue : []).map((m: any) => (
                   <div key={m.id} className="entry">
                     <div className="msg-row mine">
                       <div className={`bubble queued ${m.state}`}>
@@ -958,7 +963,7 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
                           return <>{text && <Markdown text={text} typed />}{paths.map((p: string) => <SavedImage key={p} machine={machine} path={p} />)}</>;
                         })()}
                         <div className="queued-tag">
-                          {m.state === "queued" ? <>◷ Queued · sends when {agentName} is ready</> : <>Sending…</>}
+                          {m.state === "queued" ? queuedTag(m.text, agentName) : "Sending…"}
                         </div>
                       </div>
                     </div>
