@@ -354,37 +354,41 @@ async function run(agent, scripts, commands, { gap = 300, settle = 600, gates = 
   };
   const opened = new Set();
   const poll = setInterval(look, 10);
-  await until(() => states.at(-1)?.state === "idle");
-  let n = 0;
-  const inbox = join(home, "inbox");
-  const taken = () => readdirSync(inbox).filter((f) => f.endsWith(".json")).length === 0;
-  for (const c of commands) {
-    if (c.when) await until(() => states.some(c.when));
-    // Whole before it's named .json, as Sheepy writes it (agentd.rs SEND): the helper never reads half a command.
-    const file = join(inbox, `${String(++n).padStart(4, "0")}.json`);
-    writeFileSync(`${file}.part`, JSON.stringify(c));
-    renameSync(`${file}.part`, file);
-    // Taken by the helper before the next, then a while for what it does.
+  // However it ends: a helper left running would keep the test runner waiting.
+  try {
+    await until(() => states.at(-1)?.state === "idle");
+    let n = 0;
+    const inbox = join(home, "inbox");
+    const taken = () => readdirSync(inbox).filter((f) => f.endsWith(".json")).length === 0;
+    for (const c of commands) {
+      if (c.when) await until(() => states.some(c.when));
+      // Whole before it's named .json, as Sheepy writes it (agentd.rs SEND): the helper never reads half a command.
+      const file = join(inbox, `${String(++n).padStart(4, "0")}.json`);
+      writeFileSync(`${file}.part`, JSON.stringify(c));
+      renameSync(`${file}.part`, file);
+      // Taken by the helper before the next, then a while for what it does.
+      await until(taken);
+      await new Promise((r) => setTimeout(r, gap));
+    }
+    if (scripts.length) await until(() => existsSync(`${program}.${DRAINED}`) || states.at(-1)?.state === "exited");
+    if (hold?.hold) await until(() => existsSync(program + ".held"));
+    // Done when every command is taken and nothing has changed for `settle`
+    // (its state, its events, what the stand-in was sent): measured from the
+    // last change, not the last command, so a slow helper is waited for.
     await until(taken);
-    await new Promise((r) => setTimeout(r, gap));
+    const marks = () => ["state", "events.jsonl"].map((f) => join(home, f)).concat(program + ".requests")
+      .map((f) => { try { const st = statSync(f); return `${st.size}:${st.mtimeMs}`; } catch { return ""; } }).join("|");
+    let seen = marks(), since = Date.now();
+    await until(() => {
+      const now = marks();
+      if (now !== seen) { seen = now; since = Date.now(); }
+      return Date.now() - since >= settle;
+    });
+  } finally {
+    clearInterval(poll);
+    look();
+    p.kill();
   }
-  if (scripts.length) await until(() => existsSync(`${program}.${DRAINED}`) || states.at(-1)?.state === "exited");
-  if (hold?.hold) await until(() => existsSync(program + ".held"));
-  // Done when every command is taken and nothing has changed for `settle`
-  // (its state, its events, what the stand-in was sent): measured from the
-  // last change, not the last command, so a slow helper is waited for.
-  await until(taken);
-  const marks = () => ["state", "events.jsonl"].map((f) => join(home, f)).concat(program + ".requests")
-    .map((f) => { try { const st = statSync(f); return `${st.size}:${st.mtimeMs}`; } catch { return ""; } }).join("|");
-  let seen = marks(), since = Date.now();
-  await until(() => {
-    const now = marks();
-    if (now !== seen) { seen = now; since = Date.now(); }
-    return Date.now() - since >= settle;
-  });
-  clearInterval(poll);
-  look();
-  p.kill();
   const lines = (path) => readFileSync(path, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l));
   return { states, askedAt, events: lines(join(home, "events.jsonl")), requests: lines(program + ".requests"), stderr: readFileSync(join(dir, "helper.err"), "utf8"),
     statuses: existsSync(program + ".statuses") ? lines(program + ".statuses") : [], held: existsSync(program + ".held") ? readFileSync(program + ".held", "utf8") : null, dir, program };
