@@ -694,12 +694,13 @@ COMPACT = "/compact"
 # sets its turn up, or rejects it with an error event (Codex 0.178: codex-rs/
 # app-server/src/request_processors/thread_processor.rs:2770-2787, core/src/
 # session/handlers.rs:377-411, session/turn_context.rs:1351-1366; 0.173 is
-# the first that can: turn_context.rs:1255-1269). So right after it the helper asks Codex to
-# steer a turn that can't exist (STEER_PROBE): Codex handles a thread's
-# requests one at a time, in order (app-server-protocol/src/protocol/
-# common.rs:1198-1221), after the compaction has been set up or rejected
-# (core/src/session/handlers.rs:819-835, :1090), and answers "expected active
-# turn id `<STEER_PROBE>` but found `<the compaction's turn>`" while one runs,
+# the first that can: turn_context.rs:1255-1269). So right after it the
+# helper asks Codex to steer a turn that can't exist (STEER_PROBE): Codex
+# handles a thread's requests one at a time, in order (app-server-protocol/
+# src/protocol/common.rs:1198-1221), after the compaction has been set up or
+# rejected (core/src/session/handlers.rs:819-835, :1090), and answers
+# "expected active turn id `<STEER_PROBE>` but found `<the compaction's
+# turn>`" while one runs,
 # else "no active turn to steer" (app-server/src/request_processors/
 # turn_processor.rs:1362-1385). The id is checked before anything is changed
 # (core/src/session/turn_input.rs:1131-1146), and the input is empty, which
@@ -777,9 +778,9 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
     # {"sent": the message (text, images), "stop": a Stop meant for it, not
     # yet sent (Codex 0.130 on refuse one for a turn that hasn't started),
     # "ends": turn_ends when it was asked for, "late": a turn has ended
-    # since}. It starts, or it went into a turn that runs (0.120 to 0.147 answer a message steered into one
-    # with the message's own id), so a turn's end frees the queue from it, and
-    # the next turn that starts forgets it.
+    # since}. It starts, or went into a turn that runs (0.120 to 0.147 answer
+    # a message steered into one with its own id), so a turn's end frees the
+    # queue from it, and the next turn that starts forgets it.
     unstarted = {}
     turn_ends = [0]  # how many of its turns have ended, named or not
     # The starts of its own asked for (turn/start, or /compact's) that Codex
