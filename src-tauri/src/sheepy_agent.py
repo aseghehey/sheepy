@@ -932,13 +932,10 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
         """The start `rid` is a message's, not /compact's. Under queue_lock."""
         return rid in asked and asked[rid][0] != COMPACT
 
-    def turn_runs():
-        """A turn of Codex's runs, not a message's it hasn't said started. Under queue_lock."""
-        return any(turn_id not in unstarted for turn_id in running)
-
     def compacting():
         """The starts Codex hasn't settled that aren't a message's: a /compact's,
-        or a probe's for a refused message. Under queue_lock."""
+        or a probe's for a refused message. While there are any, no turn is
+        known to run: the next turn Codex says started settles them. Under queue_lock."""
         return [st["rid"] for st in starts if st["rid"] is not None and not is_message(st["rid"])]
 
     def settle(rid, turn_id):
@@ -1274,9 +1271,9 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
                 # One it retries on its own isn't one yet.
                 h.emit("error", text=((par.get("error") or {}).get("message")) or "Codex hit an error")
                 with queue_lock:
-                    # No turn's, on this thread: a /compact Codex won't run (see
-                    # starts), whose Stop goes with it.
-                    rejected = compacting() if par.get("threadId") == thread[0] and not turn_runs() else []
+                    # On this thread while a /compact is unsettled, so no turn's:
+                    # a /compact Codex won't run (see starts), whose Stop goes with it.
+                    rejected = compacting() if par.get("threadId") == thread[0] else []
                 for rid in rejected:
                     named(None, rid)
         h.emit("exit", code=p.wait())

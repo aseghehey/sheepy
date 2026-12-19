@@ -1408,14 +1408,21 @@ test("Codex: a compaction's turn the probe names before Codex says it started ho
   }
 });
 
-// A Stop pressed once Codex has said a compaction's turn started, before the
-// probe's answer names it, stops that turn once. HOLD holds the reader as it
-// reads that the turn started, and presses Stop there (the review's probe P1).
+// A Stop pressed once Codex has said a turn started, before Codex has
+// settled the start that asked for it, stops that turn once: a compaction's
+// turn before the probe's answer names it (the review's probe P1), or a
+// message's turn before Codex answers its turn/start ("reply" after it).
+// HOLD holds the reader as it reads that the turn started, and presses Stop there.
 test("Codex: a Stop pressed between a turn's start and Codex settling it asks Codex to stop that turn once", async () => {
-  const { states, requests } = await run("codex", [[turn("main", "C1"), "interrupt", turn("main", "C1", "interrupted")]], [send("/compact")],
-    { hold: { hold: { at: "line:busy()", thread: "reader", write: { c: "interrupt" }, until: "never" } }, done: (s) => s.turns === 1 });
-  assert.deepEqual(requests.filter((r) => r.method === "turn/interrupt").map((r) => r.params), [{ threadId: "main", turnId: "C1" }]);
-  assert.deepEqual(settled(states.at(-1)), idle(1, { stopped: true }));
+  const stopAtStart = { hold: { hold: { at: "line:busy()", thread: "reader", write: { c: "interrupt" }, until: "never" } }, done: (s) => s.turns === 1 };
+  const runs = await Promise.all([
+    ["a compaction's", run("codex", [[turn("main", "C1"), "interrupt", turn("main", "C1", "interrupted")]], [send("/compact")], stopAtStart), "C1"],
+    ["a message's, answered after", run("codex", [[turn("main", "T1"), "reply", "interrupt", turn("main", "T1", "interrupted")]], [send("hello")], stopAtStart), "T1"],
+  ].map(async ([how, r, stopped]) => [how, await r, stopped]));
+  for (const [how, { states, requests }, stopped] of runs) {
+    assert.deepEqual(requests.filter((r) => r.method === "turn/interrupt").map((r) => r.params), [{ threadId: "main", turnId: stopped }], how);
+    assert.deepEqual(settled(states.at(-1)), idle(1, { stopped: true }), how);
+  }
 });
 
 // Codex handles nothing else on the thread until it answers /compact, a Stop
