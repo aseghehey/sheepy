@@ -1761,11 +1761,13 @@ sed() { _c=sed; looked "$@" && return 1; "$_sed" "$@"; }
         };
         // Looks inside, the negated ones too (the forms WHERE had in
         // 64be813: `[ ! -d ]`, `[ ! -r ]`, `[ ! -x ]`, `[ ! -e ]`), aren't
-        // made.
+        // made. A root that isn't there stands in for /net and /Network:
+        // the watch matches a folder of that name anywhere, and a watch
+        // gone wrong then makes the automounter look up nothing.
         let (out, _, seen) = watched(
             "[ -e /proc/self/root ] || [ ! -d /proc/self/root ] || [ ! -r /proc/self/root ] || \
              [ ! -x /proc/self/root ] || [ ! -e /proc/self/root/.git ] || test ! -d /proc/self/root || \
-             test -L /net/host || readlink /net/host || ls -d /Network/x || echo refused",
+             test -L /no-such-root/net/host || readlink /no-such-root/net/host || ls -d /no-such-root/Network/x || echo refused",
         );
         assert_eq!(out, "refused\n");
         assert_eq!(
@@ -1777,9 +1779,9 @@ sed() { _c=sed; looked "$@" && return 1; "$_sed" "$@"; }
                 "INSIDE [ /proc/self/root",
                 "INSIDE [ /proc/self/root/.git",
                 "INSIDE test /proc/self/root",
-                "INSIDE test /net/host",
-                "INSIDE readlink /net/host",
-                "INSIDE ls /Network/x",
+                "INSIDE test /no-such-root/net/host",
+                "INSIDE readlink /no-such-root/net/host",
+                "INSIDE ls /no-such-root/Network/x",
                 ""
             ]
             .join("\n")
