@@ -9,7 +9,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { writeFileSync, readFileSync, renameSync, chmodSync, existsSync, openSync, closeSync, mkdirSync } from "node:fs";
+import { mkdirSync, writeFileSync, readFileSync, readdirSync, renameSync, statSync, chmodSync, existsSync, openSync, closeSync } from "node:fs";
 import { join } from "node:path";
 import { scratch } from "./scratch.js";
 
@@ -18,8 +18,10 @@ const HELPER = new URL("../src-tauri/src/sheepy_agent.py", import.meta.url).path
 // A script step that holds the stand-in until the test has seen the state
 // its gate names (see run's \`gates\`), so a short-lived state is always
 // seen, however slow the helper is. Gives up after GATE_SECONDS, and the
-// test's assertion then says what was missing.
-const GATE_SECONDS = 5;
+// test's assertion then says what was missing. A guard against a test that
+// would hang, not a measure: on a busy computer (the suites run in parallel)
+// the helper can take many times longer than on an idle one.
+const GATE_SECONDS = 30;
 const GATE = `
 def gate(step):
     deadline = time.time() + ${GATE_SECONDS}
@@ -222,7 +224,7 @@ def at(point):
         with open(path + ".tmp", "w") as fh:
             json.dump(held["write"], fh)
         os.replace(path + ".tmp", path)
-        deadline = time.time() + 5
+        deadline = time.time() + ${GATE_SECONDS}
         while os.path.exists(path) and time.time() < deadline:
             time.sleep(0.005)
     if held.get("open"):
@@ -282,6 +284,8 @@ def sent(h, p, lock, obj):
             or (obj.get("type") == "control_request" and obj["request"].get("subtype") == "interrupt"))
     if spec.get("sent") and work and main_thread():
         with news:
+            # Not a gate: a turn that waits on the next command (a Stop) never
+            # ends while this holds it, and a test passes in either order.
             news.wait_for(lambda: any(t == "status" and st in ("idle", "waiting") for _, t, st in seen[since:]), timeout=1)
 sa.to_agent = sent
 
@@ -312,7 +316,8 @@ const init = sys("init", { session_id: SESSION, model: "claude-test", permission
  * script's `until(name)` step goes on. `hold`: runs the helper
  * under HOLD, with that spec (and with a hold, waits for its outcome). Returns { states, events, requests (what the
  * stand-in was sent), stderr (the helper's), statuses and held (HOLD's), dir,
- * program }.
+ * program, askedAt (when each question was asked, by its id, as the state
+ * first says), asksAt (every time the state gave each question) }.
  */
 async function run(agent, scripts, commands, { gap = 300, settle = 600, gates = {}, hold = null } = {}) {
   const dir = scratch(`sheepy-signals-${agent}-`);
@@ -333,11 +338,18 @@ async function run(agent, scripts, commands, { gap = 300, settle = 600, gates = 
   const p = spawn("python3", argv, { stdio: ["ignore", "ignore", err], env: { ...process.env, HOME: userHome, PYTHONDONTWRITEBYTECODE: "1", PYTHONUNBUFFERED: "1", SHEEPY_SHELL_ENV: "0" } });
   closeSync(err);
   const states = [];
+  const askedAt = {};
+  const asksAt = {};
   let last = "";
   const look = () => {
     try {
       const s = JSON.parse(readFileSync(join(home, "state"), "utf8"));
-      const pick = { state: s.state, turns: s.turns, asks: s.asks, background: (s.background ?? []).map((b) => b.kind), queued: s.queued, stopped: s.stopped, title: s.title, input_at: s.input_at, state_at: s.state_at };
+      // Each question's time is kept aside (askedAt), so the questions compare as asked.
+      for (const q of s.asks ?? []) {
+        if (!(q.id in askedAt)) askedAt[q.id] = q.at;
+        if (!(asksAt[q.id] ??= []).includes(q.at)) asksAt[q.id].push(q.at);
+      }
+      const pick = { state: s.state, turns: s.turns, asks: (s.asks ?? []).map(({ at, ...q }) => q), background: (s.background ?? []).map((b) => b.kind), queued: s.queued, stopped: s.stopped, title: s.title, input_at: s.input_at, state_at: s.state_at, reply: s.reply, failed: s.failed?.text ?? null };
       const key = JSON.stringify({ ...pick, input_at: Boolean(pick.input_at), state_at: undefined });
       if (key !== last) { last = key; states.push(pick); }
       for (const [name, seen] of Object.entries(gates)) {
@@ -351,24 +363,39 @@ async function run(agent, scripts, commands, { gap = 300, settle = 600, gates = 
   try {
     await until(() => states.at(-1)?.state === "idle");
     let n = 0;
+    const inbox = join(home, "inbox");
+    const taken = () => readdirSync(inbox).filter((f) => f.endsWith(".json")).length === 0;
     for (const c of commands) {
       if (c.when) await until(() => states.some(c.when));
       // Whole before it's named .json, as Sheepy writes it (agentd.rs SEND): the helper never reads half a command.
-      const file = join(home, "inbox", `${String(++n).padStart(4, "0")}.json`);
+      const file = join(inbox, `${String(++n).padStart(4, "0")}.json`);
       writeFileSync(`${file}.part`, JSON.stringify(c));
       renameSync(`${file}.part`, file);
+      // Taken by the helper before the next, then a while for what it does.
+      await until(taken);
       await new Promise((r) => setTimeout(r, gap));
     }
     if (scripts.length) await until(() => existsSync(`${program}.${DRAINED}`) || states.at(-1)?.state === "exited");
     if (hold?.hold) await until(() => existsSync(program + ".held"));
-    await new Promise((r) => setTimeout(r, settle));
+    // Done when every command is taken and nothing has changed for `settle`
+    // (its state, its events, what the stand-in was sent): measured from the
+    // last change, not the last command, so a slow helper is waited for.
+    await until(taken);
+    const marks = () => ["state", "events.jsonl"].map((f) => join(home, f)).concat(program + ".requests")
+      .map((f) => { try { const st = statSync(f); return `${st.size}:${st.mtimeMs}`; } catch { return ""; } }).join("|");
+    let seen = marks(), since = Date.now();
+    await until(() => {
+      const now = marks();
+      if (now !== seen) { seen = now; since = Date.now(); }
+      return Date.now() - since >= settle;
+    });
   } finally {
     clearInterval(poll);
     look();
     p.kill();
   }
   const lines = (path) => readFileSync(path, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l));
-  return { states, events: lines(join(home, "events.jsonl")), requests: lines(program + ".requests"), stderr: readFileSync(join(dir, "helper.err"), "utf8"),
+  return { states, askedAt, asksAt, events: lines(join(home, "events.jsonl")), requests: lines(program + ".requests"), stderr: readFileSync(join(dir, "helper.err"), "utf8"),
     statuses: existsSync(program + ".statuses") ? lines(program + ".statuses") : [], held: existsSync(program + ".held") ? readFileSync(program + ".held", "utf8") : null, dir, program };
 }
 // Waits until `done()`, or GATE_SECONDS; the test's assertions then say what was missing.
@@ -384,7 +411,8 @@ const trail = (events) => events.flatMap((e) => e.t === "status" ? [`status ${e.
   : e.t === "ask" || e.t === "asked" ? [`${e.t} ${e.id}${e.cancelled ? " cancelled" : ""}`]
   : e.t === "error" ? [`error ${e.text}`] : e.t === "exit" ? [`exit ${e.code}`] : []);
 // A state as the tests compare it: all but its times.
-const settled = ({ input_at, state_at, title, ...s }) => s;
+// The state without its times, name, and what notifications read (their own tests look at those).
+const settled = ({ input_at, state_at, title, reply, failed, ...s }) => s;
 const send = (text = "go") => ({ c: "send", text });
 const bash = (id, command) => askOf(id, "Bash", { command });
 const ask = (id, method, params) => ({ jsonrpc: "2.0", id, method, params });
@@ -520,6 +548,7 @@ test("Claude Code: the person stopping it, as recorded: stopped until their next
     { state: "idle", stopped: true, asks: [] }, { state: "working", stopped: false, asks: [] }, { state: "idle", stopped: false, asks: [] }],
   "stopped before the Stop reaches it, however quick its turn's end");
   assert.deepEqual(settled(states.find((s) => s.stopped && s.state === "idle")), idle(1, { stopped: true }));
+  assert.deepEqual(states.filter((s) => s.failed), [], "a turn the person stopped isn't a failed one");
   assert.deepEqual(settled(states.at(-1)), idle(2), "a new message is new work");
   assert.deepEqual(requests.filter((r) => r.type === "control_request").map((r) => r.request.subtype), ["initialize", "mcp_status", "interrupt"]);
 });
@@ -642,6 +671,38 @@ test("Codex: a retried error isn't an error; a final one is", async () => {
   assert.ok(errors.includes("usage limit reached"));
 });
 
+test("each question in the state says when it was asked: after the message, by the time it's waited on", async () => {
+  const [claude, codex] = await Promise.all([
+    run("claude", [[state("running"), bash("r1", "npm publish"), gate("waiting"), { type: "control_cancel_request", request_id: "r1" }, result(), state("idle")]],
+      [send()], { gates: { waiting: (st) => st.state === "waiting" } }),
+    run("codex", [[note("turn/started", { threadId: "main", turn: { id: "T1" } }), approval(90, "make deploy"), gate("waiting"),
+      note("serverRequest/resolved", { threadId: "main", requestId: 90 }), note("turn/completed", { threadId: "main", turn: { id: "T1", status: "completed" } })]],
+      [send()], { gates: { waiting: (st) => st.state === "waiting" } }),
+  ]);
+  for (const [agent, { states, askedAt }, id] of [["Claude Code", claude, "r1"], ["Codex", codex, 90]]) {
+    const waiting = states.find((st) => st.state === "waiting");
+    assert.ok(Number.isFinite(askedAt[id]), `${agent}: ${JSON.stringify(askedAt)}`);
+    assert.ok(waiting.input_at <= askedAt[id] && askedAt[id] <= waiting.state_at, `${agent}: ${waiting.input_at} <= ${askedAt[id]} <= ${waiting.state_at}`);
+  }
+});
+
+test("a question's time stays when it was asked: a second question doesn't re-date the first", async () => {
+  // The second is asked only once the clock has moved past when the first was written.
+  const gates = { first: (st) => st.asks.length === 1 && Date.now() > st.state_at, both: (st) => st.asks.length === 2 };
+  const [claude, codex] = await Promise.all([
+    run("claude", [[state("running"), bash("r1", "npm publish"), gate("first"), bash("r2", "git push"), gate("both"),
+      { type: "control_cancel_request", request_id: "r1" }, { type: "control_cancel_request", request_id: "r2" }, result(), state("idle")]], [send()], { gates }),
+    run("codex", [[note("turn/started", { threadId: "main", turn: { id: "T1" } }), approval(90, "make deploy"), gate("first"), approval(91, "make release"), gate("both"),
+      note("serverRequest/resolved", { threadId: "main", requestId: 90 }), note("serverRequest/resolved", { threadId: "main", requestId: 91 }),
+      note("turn/completed", { threadId: "main", turn: { id: "T1", status: "completed" } })]], [send()], { gates }),
+  ]);
+  for (const [agent, { states, asksAt }, [one, two]] of [["Claude Code", claude, ["r1", "r2"]], ["Codex", codex, [90, 91]]]) {
+    assert.ok(states.some((st) => st.asks.length === 2), `${agent}: both asked`);
+    assert.equal(asksAt[one]?.length, 1, `${agent}: the first question's time, every time the state gave it: ${JSON.stringify(asksAt)}`);
+    assert.ok(asksAt[two][0] > asksAt[one][0], `${agent}: the second asked after: ${JSON.stringify(asksAt)}`);
+  }
+});
+
 test("Codex: a withdrawn question goes, and a turn that ended stays idle", async () => {
   // The turn's end and then serverRequest/resolved, with request id 0, as recorded.
   const { states, events } = await run("codex", [[
@@ -722,6 +783,7 @@ test("Codex: the person stopping a turn as it runs: stopped until their next mes
     assert.deepEqual(statuses, [{ state: "idle", stopped: false, asks: [] }, { state: "working", stopped: false, asks: [] },
       { state: "idle", stopped: true, asks: [] }, { state: "working", stopped: false, asks: [] }, { state: "idle", stopped: false, asks: [] }],
     `${how}: stopped before the Stop reaches it`);
+    assert.deepEqual(states.filter((s) => s.failed), [], `${how}: a turn the person stopped isn't a failed one`);
     assert.deepEqual(settled(states.at(-1)), idle(2), `${how}: a new message is new work`);
   }
 });
@@ -1113,4 +1175,89 @@ for tool, inp, reason in json.loads(sys.argv[1]): print(ask_text(tool, inp, reas
   const long = execFileSync("python3", ["-c", py, JSON.stringify([["Bash", { command: "x".repeat(500) }, null]])], { encoding: "utf8", env: { ...process.env, PYTHONDONTWRITEBYTECODE: "1" } }).trim();
   assert.equal([...long].length, 200, "cut to a notification's length");
   assert.ok(long.endsWith("…"));
+});
+
+/** A gate open once the helper has said it's working on `k` messages (each its own input_at). */
+function workingOn(k) {
+  const seen = new Set();
+  return (st) => {
+    if (st.state === "working" && st.input_at) seen.add(st.input_at);
+    return seen.size >= k;
+  };
+}
+
+test("Claude Code: the first line of its last answer (not a sub-agent's), and a failed turn, until the next message", async () => {
+  const sub = { type: "assistant", parent_tool_use_id: "u9", message: { content: [{ type: "text", text: "sub-agent words" }] } };
+  // Each turn ends once the helper has said it's working on that message; each message after the state it follows.
+  const { states } = await run("claude", [
+    [state("running"), said("Looking."), sub, said("## Done\n\nAll 12 tests pass.\nMore below."), sub, gate("w1"), result(), state("idle")],
+    [state("running"), gate("w2"), result({ subtype: "error_during_execution", is_error: true, result: "API error: overloaded" }), state("idle")],
+    [state("running"), said("Fine now."), gate("w3"), result(), state("idle")],
+  ], [send(), { ...send("again"), when: (st) => st.state === "idle" && st.turns === 1 }, { ...send("third"), when: (st) => st.failed === "API error: overloaded" }],
+  { gates: { w1: workingOn(1), w2: workingOn(2), w3: workingOn(3) } });
+  const firstIdle = states.find((s) => s.state === "idle" && s.turns === 1);
+  assert.equal(firstIdle.reply, "Done", "its first line, without the heading's marks");
+  assert.ok(states.some((s) => s.failed === "API error: overloaded"));
+  const end = states.at(-1);
+  assert.equal(end.failed, null, "a new message clears it");
+  assert.equal(end.reply, "Fine now.");
+});
+
+test("Codex: the first line of its last answer, and a failed turn", async () => {
+  const { states } = await run("codex", [[
+    note("turn/started", { threadId: "main", turn: { id: "T1" } }),
+    note("item/completed", { threadId: "sub-1", item: { type: "agentMessage", id: "x", text: "a sub-agent's" } }),
+    note("item/completed", { threadId: "main", item: { type: "agentMessage", id: "a", text: "\nShipped the fix.\nDetails…" } }),
+    // A sub-agent's words after the main answer: still not the answer.
+    note("item/completed", { threadId: "sub-1", item: { type: "agentMessage", id: "y", text: "a sub-agent's last" } }), gate("w1"),
+    note("turn/completed", { threadId: "main", turn: { id: "T1", status: "failed", error: { message: "context window exceeded" } } }),
+  ]], [send()], { gates: { w1: workingOn(1) } });
+  const end = states.at(-1);
+  assert.equal(end.reply, "Shipped the fix.");
+  assert.equal(end.failed, "context window exceeded");
+});
+
+// A message sent while a turn runs waits for it. If that turn then fails and
+// the queued one ends well, the session's latest turn didn't fail: `failed`
+// is cleared, so its Done is sent (src/lib/notify.js).
+test("Claude Code: a message queued behind a turn that fails: the failure, then none once the queued turn ends well", async () => {
+  const sent = new Set();
+  const { states } = await run("claude", [
+    [state("running"), init, said("on A"), gate("queued"), result({ is_error: true, result: "API Error: 529 overloaded", queued_turn_count: 1 })],
+    [gate("failed"), init, said("B is finished."), result(), state("idle")],
+  ], [send("A"), send("B")], { gates: {
+    queued: (st) => { if (st.input_at) sent.add(st.input_at); return sent.size >= 2; },
+    failed: (st) => st.failed === "API Error: 529 overloaded",
+  } });
+  assert.ok(states.some((st) => st.failed === "API Error: 529 overloaded"), "A's failure is said");
+  const end = states.at(-1);
+  assert.deepEqual([end.state, end.failed, end.reply], ["idle", null, "B is finished."]);
+});
+
+test("Codex: a message queued behind a turn that fails: the failure, then none once the queued turn ends well", async () => {
+  const { states } = await run("codex", [
+    [turn("main", "T1"), gate("queued"), note("turn/completed", { threadId: "main", turn: { id: "T1", status: "failed", error: { message: "usage limit reached" } } })],
+    [gate("failed"), turn("main", "T2"), note("item/completed", { threadId: "main", item: { type: "agentMessage", id: "b", text: "B is finished." } }), turn("main", "T2", "completed")],
+  ], [send("A"), send("B")], { gates: { queued: (st) => st.queued === 1, failed: (st) => st.failed === "usage limit reached" } });
+  assert.ok(states.some((st) => st.failed === "usage limit reached"), "A's failure is said");
+  const end = states.at(-1);
+  assert.deepEqual([end.state, end.failed, end.reply], ["idle", null, "B is finished."]);
+});
+
+test("a turn that says nothing of its own has no answer: not the turn before's", async () => {
+  const [claude, codex] = await Promise.all([
+    run("claude", [
+      [state("running"), init, said("Migrated 40 files."), result(), state("idle")],
+      [state("running"), init, result(), state("idle")],
+    ], [send(), { ...send("again"), when: (st) => st.turns === 1 }]),
+    run("codex", [
+      [turn("main", "T1"), note("item/completed", { threadId: "main", item: { type: "agentMessage", id: "a", text: "Deployed v2." } }), turn("main", "T1", "completed")],
+      [turn("main", "T2"), turn("main", "T2", "completed")],
+    ], [send(), { ...send("again"), when: (st) => st.turns === 1 }]),
+  ]);
+  for (const [agent, { states }] of [["Claude Code", claude], ["Codex", codex]]) {
+    const idles = states.filter((st) => st.state === "idle" && st.turns > 0).map((st) => [st.turns, st.reply]);
+    assert.deepEqual(idles.at(0)?.[1], agent === "Codex" ? "Deployed v2." : "Migrated 40 files.", agent);
+    assert.deepEqual(idles.at(-1), [2, null], `${agent}: its second turn said nothing`);
+  }
 });

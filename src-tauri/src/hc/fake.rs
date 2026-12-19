@@ -16,8 +16,9 @@
 //!   `setup::status`, agentd's inbox), and every one a test starts itself
 //!   with `fake::command`, runs with exactly `HOME=<home>`,
 //!   `SHELL=<home>/.harness/login-sh`, `TMPDIR=<home>/.tmp`,
-//!   `PATH=<home>/.harness/bin:<home>/bin` and `SHEEPY_TEST_PROCESS=<the
-//!   test's pid>`, and nothing else of the test's environment. Scripts'
+//!   `PATH=<home>/.harness/bin:<home>/bin`, `SHEEPY_TEST_PROCESS=<the
+//!   test's pid>` and `SHEEPY_PATIENCE` (see [`patience`]), and nothing
+//!   else of the test's environment. Scripts'
 //!   `"$HOME"/.sheepy/…` land in the fake home; a program put in
 //!   `<home>/bin` is found. (The pty's terminals and the opener need a
 //!   running app, which tests can't make.)
@@ -241,7 +242,7 @@ pub(super) fn bin() -> PathBuf {
 /// The whole environment of a program run on a test machine whose home is
 /// `home`. Its PATH is the harness's bin and the home's `bin`, nothing
 /// else; for a home that isn't there (`NO_HOME`), nothing is found on it.
-pub fn machine_env(home: &Path) -> [(&'static str, OsString); 5] {
+pub fn machine_env(home: &Path) -> [(&'static str, OsString); 6] {
     let mut path = home.join(HARNESS_BIN).into_os_string();
     path.push(":");
     path.push(home.join("bin"));
@@ -251,7 +252,57 @@ pub fn machine_env(home: &Path) -> [(&'static str, OsString); 5] {
         ("TMPDIR", home.join(".tmp").into()),
         ("PATH", path),
         (TEST_PROCESS, std::process::id().to_string().into()),
+        (PATIENCE, patience_secs().to_string().into()),
     ]
+}
+
+/// How long, at least, Sheepy waits in tests where in real use it would
+/// give up sooner: on herdr-core's first answer, on `ssh -G`, on a program
+/// it runs here, on herdr-core past a call's own time. Those limits guard
+/// against a program that hangs. In tests they'd instead decide whether a
+/// test passes, by how busy the computer is: the suite starts hundreds of
+/// programs at once, and on a Mac each is scanned before it runs, so one
+/// that answers at once can take many seconds. A test of a limit itself
+/// asks for the real one with [`impatient`].
+pub const PATIENT: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// The environment variable that tells Sheepy's Python helpers the same:
+/// the seconds they wait at least (0 when a test is [`impatient`]).
+pub const PATIENCE: &str = "SHEEPY_PATIENCE";
+
+thread_local! {
+    /// How many [`Impatient`]s this thread's test holds.
+    static IMPATIENT: Cell<usize> = const { Cell::new(0) };
+}
+
+/// `limit` as Sheepy keeps it in this thread's test: at least [`PATIENT`],
+/// or `limit` itself while the test is [`impatient`].
+pub fn patience(limit: std::time::Duration) -> std::time::Duration {
+    if IMPATIENT.with(Cell::get) > 0 {
+        limit
+    } else {
+        limit.max(PATIENT)
+    }
+}
+
+fn patience_secs() -> u64 {
+    patience(std::time::Duration::ZERO).as_secs()
+}
+
+/// Sheepy's real limits for this thread's test, until dropped: for a test
+/// of what happens when one runs out. Not `Send`: it can't be dropped on
+/// another thread.
+pub struct Impatient(std::marker::PhantomData<*const ()>);
+
+pub fn impatient() -> Impatient {
+    IMPATIENT.with(|c| c.set(c.get() + 1));
+    Impatient(std::marker::PhantomData)
+}
+
+impl Drop for Impatient {
+    fn drop(&mut self) {
+        IMPATIENT.with(|c| c.set(c.get() - 1));
+    }
 }
 
 /// A program to run on this computer as Sheepy runs one in tests: with only
@@ -1681,7 +1732,7 @@ if [ "${{1:-}}" = exec ]; then
     case $a in --) break ;; -i|--stdin) reads=1 ;; esac
   done
 fi
-if [ "$reads" = 1 ] && [ -e "$d/stalls" ]; then exec sleep 30; fi
+if [ "$reads" = 1 ] && [ -e "$d/stalls" ]; then exec sleep 3600; fi
 if [ "$reads" = 1 ]; then
   head -c {over} > "$w/stdin"
   mv "$w/stdin" "$d/stdin/$n"
@@ -2023,6 +2074,46 @@ mod tests {
         assert!(!is_test_path(dir.join("not-there").to_str().unwrap()));
     }
 
+    /// Sheepy's limits are patient in tests, and real in a test that asks
+    /// (as long as it holds the guard); Python helpers are told the same.
+    #[test]
+    fn limits_are_patient_unless_a_test_wants_them_real() {
+        let one = std::time::Duration::from_secs(1);
+        let long = PATIENT * 2;
+        assert_eq!(
+            (crate::hc::patience(one), crate::hc::patience(long)),
+            (PATIENT, long)
+        );
+        let told = || {
+            machine_env(&home())
+                .into_iter()
+                .find(|(k, _)| *k == PATIENCE)
+                .map(|(_, v)| v)
+        };
+        assert_eq!(told(), Some(OsString::from("120")));
+        {
+            let _real = impatient();
+            assert_eq!(crate::hc::patience(one), one);
+            assert_eq!(told(), Some(OsString::from("0")));
+            {
+                let _again = impatient();
+                assert_eq!(crate::hc::patience(one), one);
+            }
+            assert_eq!(crate::hc::patience(one), one, "still the outer one's");
+        }
+        assert_eq!(
+            crate::hc::patience(one),
+            PATIENT,
+            "patient again once it's dropped"
+        );
+        // Another thread's test isn't this one's.
+        let _real = impatient();
+        let there = std::thread::spawn(move || crate::hc::patience(one))
+            .join()
+            .unwrap();
+        assert_eq!(there, PATIENT);
+    }
+
     /// A test machine's `uname -s` is the system a test chose (`runs_on`),
     /// else the computer's; anything else asked of `uname` is the
     /// computer's own answer.
@@ -2091,7 +2182,10 @@ mod tests {
         let herdr = Herdr::machine("");
         for h in [home.path().to_path_buf(), herdr.home()] {
             assert!(is_test_path(h.to_str().unwrap()), "{}", h.display());
-            let [.., (_, path), _] = machine_env(&h);
+            let (_, path) = machine_env(&h)
+                .into_iter()
+                .find(|(k, _)| *k == "PATH")
+                .unwrap();
             for dir in std::env::split_paths(&path) {
                 assert!(dir.starts_with(&h), "{} on PATH", dir.display());
             }
@@ -2125,7 +2219,7 @@ mod tests {
         assert_eq!(
             set_by_sheepy(&out.stdout),
             format!(
-                "HOME={h}\nPATH={h}/.harness/bin:{h}/bin\nSHEEPY_TEST_PROCESS={}\nSHELL={h}/.harness/login-sh\nTMPDIR={h}/.tmp\n",
+                "HOME={h}\nPATH={h}/.harness/bin:{h}/bin\nSHEEPY_PATIENCE=120\nSHEEPY_TEST_PROCESS={}\nSHELL={h}/.harness/login-sh\nTMPDIR={h}/.tmp\n",
                 std::process::id()
             )
         );
@@ -2271,13 +2365,16 @@ mod tests {
         let _home = Home::new();
         // Its parent exits at once: the sleep is no longer this run's.
         let out = command("sh")
-            .args(["-c", "sleep 30 > /dev/null 2>&1 & echo $!"])
+            .args(["-c", "sleep 3600 > /dev/null 2>&1 & echo $!"])
             .output()
             .unwrap();
         let outside = String::from_utf8_lossy(&out.stdout).trim().to_string();
         let started = EndsOnPanic::default();
         started.add(&outside);
-        let mut ours = crate::hc::local_command("sleep").arg("30").spawn().unwrap();
+        let mut ours = crate::hc::local_command("sleep")
+            .arg("3600")
+            .spawn()
+            .unwrap();
         let mine = ours.id().unwrap().to_string();
         let listed = crate::hc::sh(None, "ps -e -o pid= -o args=", &[], 5)
             .await
@@ -2298,7 +2395,7 @@ mod tests {
                 (o.code, o.stdout)
             }
         };
-        assert_eq!(one(&mine).await, (0, "sleep 30\n".into()));
+        assert_eq!(one(&mine).await, (0, "sleep 3600\n".into()));
         assert_eq!(one(&outside).await, (1, String::new()));
         // The real ps still sees it: it's alive, and only the test ends it.
         let real = |pid: &str| {
@@ -2412,7 +2509,7 @@ mod tests {
         assert_eq!(
             set_by_sheepy(&out),
             format!(
-                "0={d}/herdr-core\nHERDR_STAND_IN={d}\nHOME={d}/home\nPATH={d}/home/.harness/bin:{d}/home/bin\nSHEEPY_TEST_PROCESS={}\nSHELL={d}/home/.harness/login-sh\nTMPDIR={d}/home/.tmp\n",
+                "0={d}/herdr-core\nHERDR_STAND_IN={d}\nHOME={d}/home\nPATH={d}/home/.harness/bin:{d}/home/bin\nSHEEPY_PATIENCE=120\nSHEEPY_TEST_PROCESS={}\nSHELL={d}/home/.harness/login-sh\nTMPDIR={d}/home/.tmp\n",
                 std::process::id()
             )
         );

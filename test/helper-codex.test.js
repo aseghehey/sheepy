@@ -6,6 +6,7 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { writeFileSync, readFileSync, chmodSync } from "node:fs";
 import { join } from "node:path";
+import { PATIENCE_ENV, PATIENT } from "./patience.js";
 import { scratch } from "./scratch.js";
 
 const HELPER = new URL("../src-tauri/src/sheepy_agent.py", import.meta.url).pathname;
@@ -46,9 +47,9 @@ for line in sys.stdin:
 `;
 const THREAD = ["thread/fork", "thread/resume", "thread/start"];
 
-/** Once the stand-in's answers, after the helper has acted on them all, are `done`, looking every 20 ms for up to 15 s. */
+/** Once the stand-in's answers, after the helper has acted on them all, are `done`, looking every 20 ms for up to PATIENT (test/patience.js). */
 async function drained(program, done) {
-  const end = Date.now() + 15000;
+  const end = Date.now() + PATIENT;
   for (;;) {
     let answered = null;
     try { answered = JSON.parse(readFileSync(`${program}.${DRAINED}`, "utf8")); } catch { /* not yet */ }
@@ -63,12 +64,14 @@ async function run(extra) {
   const program = join(dir, "codex");
   writeFileSync(program, FAKE);
   chmodSync(program, 0o755);
-  const p = spawn("python3", [HELPER, join(dir, "agent"), "codex", dir, program, ...extra], { stdio: "ignore", env: { ...process.env, SHEEPY_SHELL_ENV: "0" } });
+  const p = spawn("python3", [HELPER, join(dir, "agent"), "codex", dir, program, ...extra], { stdio: "ignore", env: { ...process.env, SHEEPY_SHELL_ENV: "0", ...PATIENCE_ENV } });
+  const exited = new Promise((r) => p.on("exit", r));
   try {
     // The thread answered, and the helper done with it (it names it, and asks for MCP servers).
     await drained(program, (answered) => answered.some((m) => THREAD.includes(m)));
   } finally {
     p.kill();
+    await exited;
   }
   const requests = readFileSync(program + ".requests", "utf8").trim().split("\n").map((l) => JSON.parse(l));
   return { requests, state: JSON.parse(readFileSync(join(dir, "agent", "state"), "utf8")) };
@@ -82,6 +85,7 @@ test("a Codex fork from a turn: thread/fork through it, the new thread named as 
   assert.equal(fork.lastTurnId, "T1", "through that turn");
   assert.equal(params(requests, "thread/resume"), null, "not a resume");
   assert.deepEqual(params(requests, "thread/name/set"), { threadId: "new-thread", name: "Brie Otter (fork)" });
+  assert.deepEqual([state.title, state.named], ["Brie Otter (fork)", true], "the name Sheepy was given, the person's");
   assert.equal(state.fork, "old-thread");
   assert.equal(state.fork_at, "T1");
   assert.equal(state.state, "idle");

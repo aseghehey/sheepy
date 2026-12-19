@@ -9,19 +9,20 @@
 // and agents.py asks lsof (the stand-in) for their folders on both.
 import { test as nodeTest } from "node:test";
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawnSync, execFileSync } from "node:child_process";
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, copyFileSync, chmodSync, utimesSync, realpathSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { pythonArgs } from "./python.js";
+import { PATIENCE_ENV, PATIENT } from "./patience.js";
 
 const AGENTS = new URL("../src-tauri/src/agents.py", import.meta.url).pathname;
 
 // Time limits, so an agents.py that hangs fails its test, saying so, instead of
-// hanging the run: each run of it, and each test. Far above what they take
-// (under load, a run at most about 2.5 s).
-const RUN_LIMIT = 30000;
-const test = (name, fn) => nodeTest(name, { timeout: 120000 }, fn);
+// hanging the run: each run of it, and each test. Long enough that only one
+// that won't finish runs one out (test/patience.js).
+const RUN_LIMIT = PATIENT;
+const test = (name, fn) => nodeTest(name, { timeout: 5 * PATIENT }, fn);
 
 // Node's SQLite (node:sqlite: Node 22.13 and later, as CONTRIBUTING.md asks), loaded by the
 // tests that make a stand-in for Codex's database. Without it they skip, saying why.
@@ -143,6 +144,11 @@ function machine(t, procs = []) {
     paths.forEach((path, i) => symlinkSync(path, join(fd, String(i + 3))));
   };
   const noProc = () => { env.SHEEPY_PROC = join(root, "no-proc"); };
+  // Patient, as Sheepy's own tests are (src-tauri/src/hc/fake.rs PATIENT):
+  // on a busy computer a stand-in can take longer than agents.py's limits.
+  // A test of a limit itself makes it impatient: agents.py's own limits.
+  let patience = PATIENCE_ENV;
+  const impatient = () => { patience = {}; };
   for (const [name, script] of [["ps", PS], ["lsof", LSOF]]) {
     writeFileSync(join(bin, name), script);
     chmodSync(join(bin, name), 0o755);
@@ -160,14 +166,14 @@ function machine(t, procs = []) {
     const done = spawnSync("python3", pythonArgs(AGENTS, args), {
       encoding: "utf8",
       timeout: RUN_LIMIT,
-      env: { ...process.env, ...env, HOME: home, PATH: `${bin}:${process.env.PATH}`, PYTHONDONTWRITEBYTECODE: "1" },
+      env: { ...process.env, ...env, HOME: home, PATH: `${bin}:${process.env.PATH}`, PYTHONDONTWRITEBYTECODE: "1", ...patience },
     });
     assert.equal(done.error?.code, undefined, `agents.py ${args.join(" ")} ended within ${RUN_LIMIT / 1000} s`);
     assert.equal(done.stderr, "", "agents.py said nothing on stderr");
     return { code: done.status, out: done.stdout };
   };
   t.after(() => rmSync(root, { recursive: true, force: true }));
-  return { root, home, bin, env, write, run, holds, noProc };
+  return { root, home, bin, env, write, run, holds, noProc, impatient };
 }
 
 const lines = (...records) => records.map((r) => JSON.stringify(r) + "\n").join("");
@@ -945,6 +951,7 @@ test("discover: lsof is asked once a run, for every Codex, and each process's st
   assert.deepEqual(starts, [...new Set(starts)], "each process's start asked once");
   writeFileSync(join(m.bin, "calls.log"), "");
   writeFileSync(join(m.bin, "lsof-hangs"), "");
+  m.impatient();
   const [hung, took] = timed();
   assert.equal(hung.code, 0);
   assert.ok(took - normal < 10, `with lsof hanging, discover took ${took} s, ${normal} s without: one 5 s limit, not one for each Codex`);
@@ -1219,6 +1226,24 @@ test("codex-models: a Codex that won't list them, or none, gives no models; a co
   assert.deepEqual(JSON.parse(m.run("codex-models", join(m.bin, "no-codex")).out), { models: [], default: null });
   assert.deepEqual(JSON.parse(m.run("codex-models").out), { models: [], default: null });
 });
+
+// agents.py and the helper (sheepy_agent.py) wait on the programs they run the same way.
+for (const [name, script] of [["agents.py", AGENTS], ["the helper", new URL("../src-tauri/src/sheepy_agent.py", import.meta.url).pathname]]) {
+  test(`patience (${name}): a limit, or more only when Sheepy's tests ask for it`, () => {
+    const say = (env) => execFileSync("python3", ["-I", "-c", `import importlib.util
+spec = importlib.util.spec_from_file_location("script", ${JSON.stringify(script)})
+m = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(m)
+print(m.patience(10), m.patience(200))`], { encoding: "utf8", timeout: RUN_LIMIT, env: { PATH: process.env.PATH, ...env } }).trim();
+    const inTest = (patience) => say({ SHEEPY_PATIENCE: patience, SHEEPY_TEST_PROCESS: "4242" });
+    assert.equal(say({}), "10 200", "real use: the limit as it is");
+    assert.equal(say({ SHEEPY_PATIENCE: "120" }), "10 200", "real use with one set by chance: the limit as it is");
+    assert.equal(inTest("120"), "120.0 200", "a test: at least what's asked, never less than the limit");
+    assert.equal(inTest("0"), "10 200", "an impatient test: the limit");
+    assert.equal(inTest("soon"), "10 200", "not a number: the limit");
+    assert.equal(inTest("inf"), "10 200", "not a finite number: the limit, never no limit");
+  });
+}
 
 // Claude Code with no record of its session (some versions write no
 // ~/.claude/sessions/<pid>.json): found by the id it was resumed with, only

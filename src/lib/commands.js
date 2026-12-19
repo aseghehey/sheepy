@@ -32,6 +32,8 @@ export function commandList(hosts, view, keys = {}) {
     { id: "timings", title: "How long things take…", detail: "starting, resuming, forking, opening", group: "Help", run: { kind: "event", name: "sheepy:timings" } },
     { id: "setup", title: "Check setup…", group: "Help", run: { kind: "event", name: "sheepy:setup" } },
     { id: "agent-settings", title: "Agent settings…", group: "Sessions", run: { kind: "event", name: "sheepy:agent-settings" } },
+    { id: "notifications", title: "Notifications…", detail: "what's sent, where, and its sound", group: "Sessions", run: { kind: "event", name: "sheepy:notifications" } },
+    { id: "toggle-mute", title: "Mute or unmute this session's notifications", group: "Sessions", run: { kind: "event", name: "sheepy:toggle-mute" } },
     { id: "reload", title: "Reload window", group: "Help", run: { kind: "reload" } },
     { id: "restart", title: "Restart Sheepy", group: "Help", run: { kind: "restart" } },
     { id: "sidebar", title: view?.sidebar === false ? "Show sidebar" : "Hide sidebar", group: "View", run: { kind: "view", change: { sidebar: view?.sidebar === false } } },
