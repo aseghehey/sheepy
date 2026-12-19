@@ -1514,9 +1514,12 @@ mod tests {
         run_script(shell, script, env, places, paths).map(|(out, _)| out)
     }
 
-    /// As run_where, with what it says on stderr too. Like locate, it gives
-    /// the script LOCATE_SECS, so a walk that never ends fails the test
-    /// rather than hangs it.
+    /// How long a script may run in a test before it's taken as hung: far
+    /// longer than any takes, even on a busy machine measuring coverage.
+    const HANG_SECS: u64 = 60;
+
+    /// As run_where, with what it says on stderr too. A script still going
+    /// after HANG_SECS fails the test rather than hangs it.
     fn run_script(
         shell: &str,
         script: &str,
@@ -1546,14 +1549,14 @@ mod tests {
         };
         let out = read(Box::new(run.stdout.take().unwrap()));
         let err = read(Box::new(run.stderr.take().unwrap()));
-        let until = std::time::Instant::now() + std::time::Duration::from_secs(LOCATE_SECS);
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(HANG_SECS);
         let status = loop {
             if let Some(status) = run.try_wait().unwrap() {
                 break status;
             }
             if std::time::Instant::now() > until {
                 run.kill().unwrap();
-                panic!("{shell}: still going after {LOCATE_SECS}s");
+                panic!("{shell}: still going after {HANG_SECS}s");
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
         };
@@ -2196,6 +2199,10 @@ sed() { _c=sed; looked "$@" && return 1; "$_sed" "$@"; }
         assert!(!seen.contains("/to-proc"), "{seen}");
     }
 
+    /// The most looks at files WHERE may make for a path of a kilobyte that
+    /// isn't there.
+    const MOST_LOOKS_PER_PATH: usize = 10;
+
     /// `count` paths in `dir` of about 1,000 bytes each, made of `part`
     /// after a first part of their own.
     fn long_paths(dir: &str, count: usize, part: &str) -> Vec<String> {
@@ -2214,23 +2221,28 @@ sed() { _c=sed; looked "$@" && return 1; "$_sed" "$@"; }
     }
 
     #[test]
-    fn two_hundred_paths_of_a_kilobyte_are_looked_at_in_under_a_second_whatever_the_shell() {
+    fn two_hundred_paths_of_a_kilobyte_cost_a_few_looks_each_whatever_their_parts() {
         let dir = crate::hc::fake::Home::new();
         let d = resolved(&dir);
+        std::fs::create_dir_all(dir.join("home")).unwrap();
         // Under 64 parts, as locate lets through, and of 500 (it doesn't).
         for part in ["aaaaaaaaaaaaaaa", "a"] {
             let paths = long_paths(&d, MOST_PATHS, part);
             for shell in shells() {
-                let start = std::time::Instant::now();
                 let out = where_standing_in(shell, &d, &d, &[], &paths);
-                let took = start.elapsed();
                 assert_eq!(out.lines().count(), MOST_PATHS, "{shell}");
                 assert!(out.lines().all(|l| l.ends_with('\t')), "{shell}");
-                assert!(
-                    took < std::time::Duration::from_secs(1),
-                    "{shell} {part}: {took:?}"
-                );
             }
+            // The work, counted as the looks at files the script makes: a
+            // few for each path, past the folder they're all in, however many
+            // parts follow (a walk of each part would make 60 or 500).
+            let (out, seen) = watched_where(&d, &[], &[], &paths);
+            assert_eq!(out.lines().count(), MOST_PATHS);
+            let looks = seen.lines().count();
+            assert!(
+                looks <= MOST_LOOKS_PER_PATH * MOST_PATHS,
+                "{part}: {looks} looks"
+            );
         }
     }
 
