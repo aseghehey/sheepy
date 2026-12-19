@@ -36,7 +36,12 @@ export const MISSING_MS = 15_000;
  * line.
  */
 export const MOST_MISSING_MS = 5 * 60_000;
-/** How long before a machine that didn't answer is asked again. */
+/**
+ * How long before a machine that didn't answer is asked again the first
+ * time. Each time it fails again in a row, twice as long, up to
+ * MOST_MISSING_MS: a machine whose look runs out of time (files.rs
+ * LOCATE_SECS) isn't kept busy.
+ */
 export const FAILED_MS = 10_000;
 /**
  * How long before a search of the agent's folders that failed is tried
@@ -212,18 +217,21 @@ export function locator(lookUp, { now = () => Date.now(), later = (f, ms) => set
   // together; each path is one question among them.
   const groupOf = (kind, machine, places) => `${kind}\u0000${machine ?? ""}\u0000${folderSetOf(places)}`;
   const keyOf = (kind, machine, places, path) => `${groupOf(kind, machine, places)}\u0000${path}`;
-  // `misses`: how many times in a row it was found missing.
-  const lifetime = (kind, place, misses) => {
-    if (place.unknown) return kind === SEARCH ? SEARCH_FAILED_MS : FAILED_MS;
-    if (!place.missing) return FOUND_MS;
-    const first = kind === SEARCH ? MISSING_MS : HERE_MISSING_MS;
-    return Math.min(first * 2 ** (misses - 1), MOST_MISSING_MS);
+  // `times`: how many answers in a row were like this one, missing or
+  // unknown.
+  const lifetime = (kind, place, times) => {
+    if (!place.unknown && !place.missing) return FOUND_MS;
+    if (place.unknown && kind === SEARCH) return SEARCH_FAILED_MS;
+    const first = place.unknown ? FAILED_MS : kind === SEARCH ? MISSING_MS : HERE_MISSING_MS;
+    return Math.min(first * 2 ** (times - 1), MOST_MISSING_MS);
   };
   // `asked`: when the machine was asked.
   const keep = (key, kind, place, asked) => {
-    const misses = place.missing ? (kept.get(key)?.misses ?? 0) + 1 : 0;
+    const before = kept.get(key);
+    const misses = place.missing ? (before?.misses ?? 0) + 1 : 0;
+    const fails = place.unknown ? (before?.fails ?? 0) + 1 : 0;
     kept.delete(key);
-    kept.set(key, { place, misses, asked, until: now() + lifetime(kind, place, misses) });
+    kept.set(key, { place, misses, fails, asked, until: now() + lifetime(kind, place, place.unknown ? fails : misses) });
     if (kept.size > MOST_KEPT) kept.delete(kept.keys().next().value);
   };
 

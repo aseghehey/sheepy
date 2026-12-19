@@ -241,6 +241,38 @@ test("a machine that doesn't answer leaves the links as they are; asked again so
   assert.deepEqual(r.calls.slice(4).map((c) => c[1]), [[], ["/srv/shop"]]);
 });
 
+test("a machine that keeps failing is asked less and less often, up to 5 minutes, and soon again once it has answered", async () => {
+  let fail = true;
+  const r = rig((m, w, paths) => {
+    if (fail) throw new Error("devdesk isn't connected");
+    return { [paths[0]]: [paths[0]] };
+  });
+  const q = { ...here("/srv/a.md"), machine: "devdesk" };
+  // The link is drawn again every second; the waits between the calls made.
+  const waits = [];
+  const drawnFor = async (seconds) => {
+    for (let i = 0; i < seconds; i++) {
+      const before = r.calls.length;
+      r.l.locate(q);
+      await r.gather();
+      if (r.calls.length > before && r.asked.length > 1) waits.push(r.asked.at(-1) - r.asked.at(-2));
+      r.tick(1000);
+    }
+  };
+  await drawnFor(20 * 60);
+  assert.deepEqual(waits.slice(0, 7), [1, 2, 4, 8, 16, 30, 30].map((n) => n * FAILED_MS));
+  assert.ok(waits.every((w) => w <= MOST_MISSING_MS), `${waits}`);
+  // It answers once, then fails again: back to the first wait.
+  const answered = r.calls.length;
+  fail = false;
+  await drawnFor(MOST_MISSING_MS / 1000 + 1);
+  assert.equal(r.calls.length, answered + 1);
+  fail = true;
+  waits.length = 0;
+  await drawnFor((FOUND_MS + FAILED_MS) / 1000 + 1);
+  assert.deepEqual(waits.slice(0, 2), [FOUND_MS, FAILED_MS]);
+});
+
 test("a call that never answers is given up on, and the next goes on", async () => {
   let hang = true;
   const r = rig((m, w, paths) => (hang ? new Promise(() => {}) : { [paths[0]]: [paths[0]] }));
