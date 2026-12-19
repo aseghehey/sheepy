@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { navigate, goBack, goForward, forget, moved, historyKey, placeOf, EMPTY_HISTORY, HISTORY_MAX } from "../src/lib/history.js";
+import { navigate, goBack, goForward, forget, moved, placeOf, EMPTY_HISTORY, HISTORY_MAX } from "../src/lib/history.js";
 
 const s = (address) => ({ kind: "session", address, title: address });
 
@@ -58,12 +58,3 @@ test("closed sessions leave the history; a replaced terminal keeps its place", (
   assert.deepEqual(moved(h, "t1", "t8").back[0], { ...s("t1"), address: "t8" });
 });
 
-test("⌘[ goes back and ⌘] forward; nothing else does", () => {
-  assert.equal(historyKey({ key: "[", metaKey: true }), -1);
-  assert.equal(historyKey({ key: "]", metaKey: true }), 1);
-  assert.equal(historyKey({ key: "ö", code: "BracketLeft", metaKey: true }), -1, "a keyboard with other keys there");
-  assert.equal(historyKey({ key: "[" }), 0);
-  assert.equal(historyKey({ key: "[", metaKey: true, shiftKey: true }), 0, "⌘⇧[ is a tab switch elsewhere");
-  assert.equal(historyKey({ key: "k", metaKey: true }), 0);
-  assert.equal(historyKey(null), 0);
-});

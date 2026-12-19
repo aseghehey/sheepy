@@ -7,7 +7,10 @@ import { Sidebar, type Target } from "./components/Sidebar";
 import { Chat } from "./components/Chat";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { Palette } from "./components/Palette";
-import { CommandPalette } from "./components/CommandPalette";
+import { CommandPalette, runCommand } from "./components/CommandPalette";
+import { Shortcuts, KeysContext, useKeys, recording } from "./components/Shortcuts";
+import { pressed, runsAt, inTextField, shortcutHint, chordOf, CANCEL } from "./lib/keys.js";
+import { commandList } from "./lib/commands.js";
 import { useView } from "./components/ViewMenu";
 import { useModels } from "./components/ModelMenu";
 import { isUnread, markRead, markUnread, noticeNew, parseSeen } from "./lib/unread.js";
@@ -20,8 +23,7 @@ import { AgentSettings } from "./components/AgentSettings";
 import { ThemeGallery } from "./components/ThemeGallery";
 import { Timings } from "./components/Timings";
 import { ShellPanel } from "./components/ShellPanel";
-import { isShellKey } from "./lib/view.js";
-import { EMPTY_HISTORY, navigate, goBack, goForward, forget, moved, historyKey } from "./lib/history.js";
+import { EMPTY_HISTORY, navigate, goBack, goForward, forget, moved } from "./lib/history.js";
 import { newLinks, forkOf, forkedAddresses, forkParents, parentAddress, sessionOf } from "./lib/forks.js";
 import { checkDue, UPDATE_EVERY } from "./lib/update.js";
 import type { Machine } from "./lib/core";
@@ -64,17 +66,14 @@ export default function App() {
     setTarget(r.target);
   };
   useEffect(() => {
-    const key = (e: KeyboardEvent) => { const dir = historyKey(e); if (dir) { e.preventDefault(); step(dir); } };
     // Buttons 3 and 4: a mouse's back and forward.
     const mouse = (e: MouseEvent) => { if (e.button === 3 || e.button === 4) { e.preventDefault(); step(e.button === 3 ? -1 : 1); } };
     const back = () => step(-1);
     const forward = () => step(1);
-    window.addEventListener("keydown", key);
     window.addEventListener("mouseup", mouse);
     window.addEventListener("sheepy:back", back);
     window.addEventListener("sheepy:forward", forward);
     return () => {
-      window.removeEventListener("keydown", key);
       window.removeEventListener("mouseup", mouse);
       window.removeEventListener("sheepy:back", back);
       window.removeEventListener("sheepy:forward", forward);
@@ -98,24 +97,14 @@ export default function App() {
   // ⌘K: the command palette. ⌘⇧F: search every session (or Archived).
   const [commands, setCommands] = useState(false);
   const [search, setSearch] = useState<null | "search" | "archived">(null);
-  useEffect(() => {
-    const key = (e: KeyboardEvent) => {
-      if (e.metaKey && !e.shiftKey && e.key.toLowerCase() === "k") { e.preventDefault(); setSearch(null); setCommands((p) => !p); }
-      else if (e.metaKey && !e.shiftKey && e.key.toLowerCase() === "r") { e.preventDefault(); window.location.reload(); }
-      else if (e.metaKey && e.shiftKey && e.key.toLowerCase() === "f") { e.preventDefault(); setCommands(false); setSearch((s) => (s ? null : "search")); }
-    };
-    window.addEventListener("keydown", key);
-    return () => window.removeEventListener("keydown", key);
-  }, []);
   // The terminal panel (⌃`, ⌘K, the header's button): a shell where the open session runs.
   const [shell, setShell] = useState(false);
   useEffect(() => {
-    // Caught before the shell itself sees it, which would take ⌃` as a key of its own.
-    const key = (e: KeyboardEvent) => { if (isShellKey(e)) { e.preventDefault(); e.stopPropagation(); setShell((p) => !p); } };
     const toggle = () => setShell((p) => !p);
-    window.addEventListener("keydown", key, true);
+    const find = () => { setCommands(false); setSearch((s) => (s ? null : "search")); };
     window.addEventListener("sheepy:toggle-shell", toggle);
-    return () => { window.removeEventListener("keydown", key, true); window.removeEventListener("sheepy:toggle-shell", toggle); };
+    window.addEventListener("sheepy:search", find);
+    return () => { window.removeEventListener("sheepy:toggle-shell", toggle); window.removeEventListener("sheepy:search", find); };
   }, []);
   // Development only: open a session on request (see watch_snapshot_requests).
   useEffect(() => {
@@ -450,7 +439,7 @@ export default function App() {
         };
         await Promise.all([work(), work(), work()]);
         core.refreshNow().catch(() => {});
-        setNotices((x) => [...x.filter((y) => y.id !== id), { id, text: done === n ? `Reopened ${done} session${done === 1 ? "" : "s"} on ${where}.` : `Reopened ${done} of ${n} sessions on ${where}; the rest are in Archived (⌘⇧F).`, failed: done < n }]);
+        setNotices((x) => [...x.filter((y) => y.id !== id), { id, text: done === n ? `Reopened ${done} session${done === 1 ? "" : "s"} on ${where}.` : `Reopened ${done} of ${n} sessions on ${where}; the rest are in Archived${shortcutHint(now.current.keys, "search")}.`, failed: done < n }]);
         if (done === n) setTimeout(() => setNotices((x) => x.filter((y) => y.id !== id)), 8000);
       })();
     }
@@ -487,12 +476,60 @@ export default function App() {
     return () => { window.removeEventListener("sheepy:mark-unread", unread); window.removeEventListener("sheepy:mark-all-read", allRead); };
   }, [target?.address, facts]);
 
+  // Keyboard shortcuts (lib/keys.js), as the person set them: one listener
+  // for all of them, before the rest of the window sees the keys, so a
+  // terminal doesn't take ⌃` and the message box doesn't take ⌥↑.
+  const shortcuts = useKeys();
+  const [keysOpen, setKeysOpen] = useState(false);
+  const now = useRef({ keys: shortcuts.keys, list, view, setView, go });
+  now.current = { keys: shortcuts.keys, list, view, setView, go };
+  useEffect(() => {
+    const openKeys = () => { setCommands(false); setKeysOpen(true); };
+    window.addEventListener("sheepy:shortcuts", openKeys);
+    const run = (id: string) => {
+      const n = now.current;
+      if (id !== "palette") setCommands(false);
+      if (id === "palette") { setSearch(null); setCommands((p) => !p); return; }
+      if (id === "search") { window.dispatchEvent(new Event("sheepy:search")); return; }
+      const step = STEPS.get(id);
+      if (step) { window.dispatchEvent(new CustomEvent("sheepy:step-session", { detail: step })); return; }
+      const nth = /^session-([1-9])$/.exec(id);
+      if (nth) { window.dispatchEvent(new CustomEvent("sheepy:session-at", { detail: Number(nth[1]) })); return; }
+      if (id === "find-next" || id === "find-previous" || id === "focus-message") { window.dispatchEvent(new Event(`sheepy:${id}`)); return; }
+      const c = commandList(n.list, n.view).find((x) => x.id === id);
+      if (c) runCommand(c.run, { onOpen: n.go, onSearch: (tab) => { setCommands(false); setSearch(tab); }, setView: n.setView });
+    };
+    const press = (e: KeyboardEvent) => {
+      if (recording.on || e.isComposing) return;
+      const target = e.target as HTMLElement | null;
+      const dialog = dialogOf(target);
+      if (dialog && chordOf(e) === CANCEL) {
+        e.preventDefault();
+        e.stopPropagation();
+        dialog.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", code: "Escape", bubbles: true, cancelable: true }));
+        return;
+      }
+      const hit = pressed(e, now.current.keys);
+      if (!hit || !runsAt(hit.chord, placeOf(target))) return;
+      e.preventDefault();
+      e.stopPropagation();
+      run(hit.id);
+    };
+    window.addEventListener("keydown", press, true);
+    return () => { window.removeEventListener("keydown", press, true); window.removeEventListener("sheepy:shortcuts", openKeys); };
+  }, []);
+  // Palette commands without a shortcut of their own can take one too (a theme, a font).
+  const sidebarHint = shortcutHint(shortcuts.keys, "sidebar");
+  const paletteHint = shortcutHint(shortcuts.keys, "palette");
+  const moreActions = useMemo(() => commandList([], view).map((c) => ({ id: c.id, title: c.title, group: c.group, keys: [] as string[] })), [view]);
+
   return (
+    <KeysContext.Provider value={shortcuts.keys}>
     <OpenFile.Provider value={viewer.open}>
     <div className={`app ${view.sidebar ? "" : "no-sidebar"}`}>
       {/* The sidebar hidden (⌃⌘S): a button to bring it back, past the window's buttons. */}
       {!view.sidebar && (
-        <button className="head-btn sidebar-show" title="Show sidebar (⌃⌘S)" aria-label="Show sidebar" onClick={() => setView({ sidebar: true })}>
+        <button className="head-btn sidebar-show" title={`Show sidebar${sidebarHint}`} aria-label="Show sidebar" onClick={() => setView({ sidebar: true })}>
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><rect x="3" y="4" width="18" height="16" rx="2.5" /><path d="M9 4v16" /></svg>
         </button>
       )}
@@ -529,9 +566,10 @@ export default function App() {
       )}
       {settings && <AgentSettings machines={reachable} onClose={() => setSettings(false)} />}
       {timings && <Timings onClose={() => setTimings(false)} />}
+      {keysOpen && <Shortcuts changes={shortcuts.changes} onChange={shortcuts.set} more={moreActions} onClose={() => setKeysOpen(false)} />}
       {gallery && <ThemeGallery theme={view.theme} onPick={(theme) => setView({ theme })} onClose={() => setGallery(false)} />}
       <Palette open={search !== null} tab={search ?? "search"} onClose={() => setSearch(null)} machines={reachable} known={machines} terminals={facts?.terminals ?? []} onOpen={go} />
-      <CommandPalette open={commands} onClose={() => setCommands(false)} hosts={list} view={view} setView={setView}
+      <CommandPalette open={commands} onClose={() => setCommands(false)} hosts={list} view={view} setView={setView} keys={shortcuts.keys}
         onOpen={go} onSearch={(tab) => { setCommands(false); setSearch(tab); }} />
       <ErrorBoundary label="sidebar">
       <Sidebar
@@ -589,7 +627,7 @@ export default function App() {
           </ErrorBoundary>
         ) : (
           <div className="empty" data-tauri-drag-region>
-            <div className="empty-body">{view.sidebar ? "Pick a session on the left, or start one with +." : "Show the sidebar (⌃⌘S) to pick a session, or start one from ⌘K."}</div>
+            <div className="empty-body">{view.sidebar ? "Pick a session on the left, or start one with +." : `Show the sidebar${sidebarHint} to pick a session, or start one from the commands${paletteHint}.`}</div>
           </div>
         )}
         <ErrorBoundary label="terminal">
@@ -606,5 +644,47 @@ export default function App() {
       )}
     </div>
     </OpenFile.Provider>
+    </KeysContext.Provider>
   );
+}
+
+// The shortcuts that go up and down the sidebar: which way, and whether only to unread sessions.
+const STEPS = new Map([
+  ["previous-session", { dir: -1, unread: false }], ["next-session", { dir: 1, unread: false }],
+  ["previous-unread", { dir: -1, unread: true }], ["next-unread", { dir: 1, unread: true }],
+]);
+
+// Places that use plain keys and Esc themselves, as text fields do: dialogs,
+// menus and the file viewer.
+const OWN_KEYS = '[role="dialog"], [role="alertdialog"], .popover, .viewer';
+// Modal dialogs and confirmations, which sit over the page's menus.
+const MODALS = '[aria-modal="true"], [role="alertdialog"]';
+// What takes Esc wherever the focus is, while it's open: a modal dialog, a
+// confirmation, a menu.
+const HOLDS_KEYS = `${MODALS}, .popover`;
+
+// Dialogs and menus, where ⌘. is Cancel, as in every Mac dialog.
+const DIALOGS = '[role="dialog"], [role="alertdialog"], .popover';
+
+/** The last match of a selector in the page: the one on top, as they share a layer. */
+function topmost(selector: string): HTMLElement | null {
+  const open = document.querySelectorAll<HTMLElement>(selector);
+  return open[open.length - 1] ?? null;
+}
+
+/**
+ * The dialog or menu a key press is for: where it was pressed, or, when the
+ * focus isn't in one, the dialog on top, else the open menu; or null. Its Esc
+ * closes it.
+ */
+function dialogOf(el: HTMLElement | null): HTMLElement | null {
+  if (el?.closest?.(DIALOGS)) return el;
+  return topmost(MODALS) ?? topmost(".popover");
+}
+
+/** Where a key was pressed, for which shortcuts run there (lib/keys.js runsAt). */
+function placeOf(el: HTMLElement | null): "window" | "field" | "terminal" {
+  if (el?.closest?.(".xterm")) return "terminal";
+  if (inTextField(el) || el?.closest?.(OWN_KEYS) || document.querySelector(HOLDS_KEYS)) return "field";
+  return "window";
 }

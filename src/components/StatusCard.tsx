@@ -3,7 +3,8 @@
 export function StatusCard({ rows, onClose }: { rows: [string, string | null | undefined][]; onClose: () => void }) {
   const shown = rows.filter(([, v]) => v != null && String(v).trim() !== "");
   return (
-    <div className="question status-card" role="dialog" aria-label="Session status">
+    <div className="question status-card" role="dialog" aria-label="Session status"
+      onKeyDown={(e) => { if (e.key === "Escape") { e.preventDefault(); onClose(); } }}>
       <div className="question-head"><span>Status</span></div>
       <dl className="status-rows">
         {shown.map(([k, v]) => (

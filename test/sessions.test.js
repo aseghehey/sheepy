@@ -273,3 +273,42 @@ test("folders of the same name on a host are told apart; one list, newest first,
     ["local:group:Mine", "Mine", ["t4"]],
   ]);
 });
+
+import { sidebarSessions, stepSession } from "../src/lib/sessions.js";
+test("the sessions as the sidebar lists them: hosts, groups in the person's order, forks after their parents", () => {
+  const s = (address) => ({ address, title: address });
+  const list = [
+    { id: "local", groups: [{ id: "a", sessions: [s("a1"), s("a2")] }, { id: "b", sessions: [s("b1")] }] },
+    { id: "vps", groups: [{ id: "c", sessions: [s("c1")] }] },
+  ];
+  const at = (rows) => rows.map((r) => r.session.address);
+  assert.deepEqual(at(sidebarSessions(list)), ["a1", "a2", "b1", "c1"]);
+  assert.deepEqual(at(sidebarSessions(list, { order: { local: ["b", "a"] } })), ["b1", "a1", "a2", "c1"]);
+  assert.deepEqual(at(sidebarSessions(list, { closed: new Set(["a2"]) })), ["a1", "b1", "c1"]);
+  assert.deepEqual(at(sidebarSessions(list, { nest: (x) => [...x].reverse().map((session) => ({ session })) })), ["a2", "a1", "b1", "c1"]);
+  const folded = sidebarSessions(list, { folded: new Set(["b", "vps"]) });
+  assert.deepEqual(folded.map((r) => r.hidden), [false, false, true, true], "a folded group, and a folded host");
+  assert.deepEqual(folded.map((r) => r.folds), [[], [], ["b"], ["vps"]], "what to unfold for each");
+  assert.deepEqual(sidebarSessions(list, { folded: new Set(["local", "a"]) })[0].folds, ["local", "a"], "its host and its group");
+  assert.deepEqual(sidebarSessions(null), []);
+  assert.deepEqual(sidebarSessions([{ id: "x", groups: [] }]), []);
+});
+
+test("the next and previous session, going round, past folded ones; or the next unread", () => {
+  const rows = ["a", "b", "c", "d"].map((address) => ({ session: { address }, hidden: address === "c" }));
+  const step = (cur, dir, o) => stepSession(rows, cur, dir, o)?.address ?? null;
+  assert.equal(step("a", 1), "b");
+  assert.equal(step("b", 1), "d", "c is folded away");
+  assert.equal(step("d", 1), "a", "round from the bottom");
+  assert.equal(step("a", -1), "d", "round from the top");
+  assert.equal(step(null, 1), "a", "nothing open: the first");
+  assert.equal(step(null, -1), "d", "nothing open: the last");
+  assert.equal(step("gone", 1), "a", "the open one isn't listed");
+  const unread = { ok: (s) => s.address === "c", folded: true };
+  assert.equal(step("a", 1, unread), "c", "an unread one in a folded group");
+  assert.equal(step("d", -1, unread), "c");
+  assert.equal(step("c", 1, unread), null, "the open one is the only unread one");
+  assert.equal(step("a", 1, { ok: () => false }), null);
+  assert.equal(stepSession([], "a", 1), null);
+  assert.equal(stepSession([{ session: { address: "a" }, hidden: false }], "a", 1), null, "only the open one");
+});

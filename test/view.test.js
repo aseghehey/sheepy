@@ -38,7 +38,6 @@ test("zoom steps stop at the ends", () => {
   assert.equal(stepZoom(1.3, 1), 1.1, "an unknown zoom steps from 100%");
 });
 
-import { isSidebarKey } from "../src/lib/view.js";
 test("the sidebar's shown unless it was hidden, and an odd stored value doesn't hide it", () => {
   assert.equal(DEFAULT_VIEW.sidebar, true);
   assert.equal(parseView(null).sidebar, true);
@@ -46,17 +45,6 @@ test("the sidebar's shown unless it was hidden, and an odd stored value doesn't 
   assert.equal(parseView(JSON.stringify({ sidebar: true, zoom: 1.1 })).sidebar, true);
   assert.equal(parseView(JSON.stringify({ sidebar: "no" })).sidebar, true);
   assert.equal(parseView(JSON.stringify({ font: "system" })).sidebar, true, "views saved before there was a setting");
-});
-
-test("⌃⌘S hides and shows the sidebar; nothing else does", () => {
-  assert.ok(isSidebarKey({ key: "s", metaKey: true, ctrlKey: true }));
-  assert.ok(isSidebarKey({ key: "S", metaKey: true, ctrlKey: true }));
-  assert.ok(!isSidebarKey({ key: "s", metaKey: true }), "⌘S");
-  assert.ok(!isSidebarKey({ key: "s", ctrlKey: true }), "⌃S");
-  assert.ok(!isSidebarKey({ key: "s", metaKey: true, ctrlKey: true, shiftKey: true }));
-  assert.ok(!isSidebarKey({ key: "s", metaKey: true, ctrlKey: true, altKey: true }));
-  assert.ok(!isSidebarKey({ key: "d", metaKey: true, ctrlKey: true }));
-  assert.ok(!isSidebarKey(null));
 });
 
 import { clampSidebar, SIDEBAR_MIN, SIDEBAR_MAX } from "../src/lib/view.js";
@@ -92,7 +80,7 @@ test("a row's card sits just above it, or below when there's no room above", () 
   assert.deepEqual(cardPlace(null, 90), { left: 12, top: 6 });
 });
 
-import { clampShell, isShellKey, SHELL_MIN, SHELL_MAX } from "../src/lib/view.js";
+import { clampShell, SHELL_MIN, SHELL_MAX } from "../src/lib/view.js";
 test("the terminal panel's height: kept, within its limits, the usual one for anything odd", () => {
   assert.equal(parseView(null).shellHeight, 280);
   assert.equal(parseView(JSON.stringify({ shellHeight: 400 })).shellHeight, 400);
@@ -101,16 +89,6 @@ test("the terminal panel's height: kept, within its limits, the usual one for an
   assert.equal(parseView(JSON.stringify({ shellHeight: "tall" })).shellHeight, 280);
   assert.equal(parseView(JSON.stringify({ font: "system" })).shellHeight, 280, "views saved before there was a panel");
   assert.equal(clampShell(300.6), 301);
-});
-
-test("⌃` shows and hides the terminal panel; nothing else does", () => {
-  assert.ok(isShellKey({ key: "`", ctrlKey: true }));
-  assert.ok(isShellKey({ key: "Dead", code: "Backquote", ctrlKey: true }), "a keyboard where ` is a dead key");
-  assert.ok(!isShellKey({ key: "`" }));
-  assert.ok(!isShellKey({ key: "`", metaKey: true }), "⌘` goes between windows");
-  assert.ok(!isShellKey({ key: "`", ctrlKey: true, altKey: true }));
-  assert.ok(!isShellKey({ key: "a", ctrlKey: true }));
-  assert.ok(!isShellKey(null));
 });
 
 // The column as CSS: `min(<px>px, <share>%)`. Its two parts, as numbers.

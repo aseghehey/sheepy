@@ -101,6 +101,11 @@ describe("a session Sheepy's helper runs", () => {
     expect(within(card).getByText("s1")).toBeTruthy();
     expect(within(card).getByText("/srv/shop")).toBeTruthy();
     expect(within(card).getByText("devdesk")).toBeTruthy();
+    // ⌘. on its button closes it, as Esc does.
+    const close = within(card).getByRole("button", { name: "Close" });
+    close.focus();
+    fireEvent.keyDown(close, { key: ".", code: "Period", metaKey: true });
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Session status" })).toBeNull());
     let opened = 0;
     window.addEventListener("sheepy:agent-settings", () => opened++);
     fireEvent.change(box, { target: { value: "/config" } });

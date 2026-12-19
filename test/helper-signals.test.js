@@ -27,10 +27,17 @@ def gate(step):
         time.sleep(0.005)
 `;
 
+// What a stand-in asks once it has played its last script: something the
+// helper refuses. The helper reads its agent's lines in order, so its refusal
+// says it has read and acted on every line before it; the stand-in then
+// writes <program>.drained, which run waits for. The refusal isn't kept
+// with what the stand-in was sent.
+const DRAINED = "drained";
+
 // Claude Code: answers initialize, then for each message plays the next
-// script: lines out, a wait (ms), a gate, "answer" (until Sheepy answers
-// a question), "interrupt" (until Sheepy asks it to stop, answered as
-// recorded) or "exit" (it quits at once).
+// script: lines out, a gate, "answer" (until Sheepy answers a question),
+// "interrupt" (until Sheepy asks it to stop, answered as recorded) or "exit"
+// (it quits at once). After the last script, its DRAINED request.
 const CLAUDE = `#!/usr/bin/env python3
 import json, os, sys, time
 base = sys.argv[0]${GATE}
@@ -46,15 +53,16 @@ def until(wanted):
         if wanted(got):
             return got
 for line in lines:
-    seen.write(line); seen.flush()
     m = json.loads(line)
+    if m.get("type") == "control_response" and m["response"].get("request_id") == "${DRAINED}":
+        open(base + ".${DRAINED}", "w").close()
+        continue
+    seen.write(line); seen.flush()
     if m.get("type") == "control_request" and m["request"].get("subtype") == "initialize":
         out({"type": "control_response", "response": {"subtype": "success", "request_id": m["request_id"], "response": {}}})
     elif m.get("type") == "user" and scripts:
         for step in scripts.pop(0):
-            if isinstance(step, (int, float)):
-                time.sleep(step / 1000)
-            elif isinstance(step, str) and step.startswith("until:"):
+            if isinstance(step, str) and step.startswith("until:"):
                 gate(step)
             elif step == "answer":
                 until(lambda got: got.get("type") == "control_response")
@@ -65,11 +73,13 @@ for line in lines:
                 os._exit(1)
             else:
                 out(step)
+        if not scripts:
+            out({"type": "control_request", "request_id": "${DRAINED}", "request": {"subtype": "${DRAINED}"}})
 `;
 
 // Codex's app-server: answers initialize and the thread, then plays a script
-// for each turn/start (or /compact, a turn of its own): lines out, a wait
-// (ms), a gate, "answer" (until Sheepy answers one of its requests),
+// for each turn/start (or /compact, a turn of its own): lines out, a gate,
+// "answer" (until Sheepy answers one of its requests),
 // "interrupt" (until Sheepy has asked it to stop the turn), "nosteer",
 // "steer", "found", "inject", "idcheck", "direct", "held", "taken", "dropped"
 // and "ran" (see below), "exit", "reply" (its answer to the request, there
@@ -77,7 +87,7 @@ for line in lines:
 // own id that never starts, as Codex 0.120 to 0.147 answer a message steered
 // into a turn that runs: turn_processor.rs:460-507 at 0.140),
 // "refuse" (an error answer instead; its words are REFUSED) or "unanswered"
-// (no answer at all).
+// (no answer at all). After the last script, its DRAINED request.
 //
 // As Codex 0.178 does, it handles a thread's requests (turn/start,
 // thread/compact/start, turn/steer, turn/interrupt) one at a time, in the
@@ -216,8 +226,11 @@ def probed():
             thread["probe"] = None
 def reading():
     for l in sys.stdin:
-        seen.write(l); seen.flush()
         m = json.loads(l)
+        if m.get("id") == "${DRAINED}" and "method" not in m:
+            open(base + ".${DRAINED}", "w").close()
+            continue
+        seen.write(l); seen.flush()
         if "method" not in m:
             answers.put(m)
         elif m["method"] in SERIAL:
@@ -279,9 +292,7 @@ def play(m, script):
     if not {"reply", "refuse", "unanswered", "subreply"} & words:
         answer(reply)
     for step in script:
-        if isinstance(step, (int, float)):
-            time.sleep(step / 1000)
-        elif isinstance(step, str) and step.startswith("until:"):
+        if isinstance(step, str) and step.startswith("until:"):
             gate(step)
         elif step == "reply":
             answer(reply)
@@ -367,7 +378,10 @@ while True:
     m = turns.get()
     if m is None:
         break
+    last = len(scripts) == 1
     play(m, scripts.pop(0) if scripts else [])
+    if last:
+        out({"jsonrpc": "2.0", "id": "${DRAINED}", "method": "${DRAINED}"})
 `;
 
 // The helper under a harness that makes a meeting of its two threads (the
@@ -546,8 +560,11 @@ const init = sys("init", { session_id: SESSION, model: "claude-test", permission
 /**
  * Runs the helper on a stand-in playing `scripts` (one per message), sends
  * `commands` (each after `gap` ms, and once the state matches its `when`,
- * if it has one), and records every change of the state's notification
- * fields. `gates` names states to wait for: once one is seen, its gate
+ * if it has one; a `when` taking two arguments is given the events so far
+ * too, which a short-lived state can't slip past), and records every change of the state's notification
+ * fields until the helper has acted on every line of the last script (the
+ * stand-in's DRAINED), or its agent has quit, and then for `settle` ms.
+ * `gates` names states to wait for: once one is seen, its gate
  * opens and a script's `until(name)` step goes on (a gate taking two
  * arguments is given the events so far too, which a short-lived state can't
  * slip past). `hold`: runs the helper
@@ -593,13 +610,14 @@ async function run(agent, scripts, commands, { gap = 300, settle = 600, gates = 
   await until(() => states.at(-1)?.state === "idle");
   let n = 0;
   for (const c of commands) {
-    if (c.when) await until(() => states.some(c.when));
+    if (c.when) await until(() => c.when.length > 1 ? c.when(states.at(-1) ?? {}, logged()) : states.some(c.when));
     // Whole, then renamed into place, as Sheepy writes one (src-tauri/src/agentd.rs:74-76).
     const name = String(++n).padStart(4, "0");
     writeFileSync(join(home, "inbox", `.${name}`), JSON.stringify(c));
     renameSync(join(home, "inbox", `.${name}`), join(home, "inbox", `${name}.json`));
     await new Promise((r) => setTimeout(r, gap));
   }
+  if (scripts.length) await until(() => existsSync(`${program}.${DRAINED}`) || states.at(-1)?.state === "exited");
   if (hold?.hold) await until(() => existsSync(program + ".held"));
   if (done) await until(() => states.some(done));
   await new Promise((r) => setTimeout(r, settle));
@@ -683,8 +701,8 @@ test("Claude Code: a turn ending while a sub-agent runs isn't idle; idle is when
 test("Claude Code: idle while a background command still runs, then a turn of its own when it ends", async () => {
   // As recorded: idle at once with the command running; it wakes when it's done.
   const { states, events } = await run("claude", [[
-    state("running"), tasks("local_bash"), said("started"), 80, result(), state("idle"), gate("pause"),
-    tasks(), state("running"), said("all done"), 80, result(), state("idle"),
+    state("running"), tasks("local_bash"), said("started"), result(), state("idle"), gate("pause"),
+    tasks(), state("running"), said("all done"), result(), state("idle"),
   ]], [send()], { gates: { pause: (s) => s.state === "idle" && s.turns === 1 } });
   assert.deepEqual(words(events), ["idle", "working", "idle", "working", "idle"]);
   const pause = states.find((s) => s.state === "idle" && s.turns === 1);
@@ -694,7 +712,7 @@ test("Claude Code: idle while a background command still runs, then a turn of it
 });
 
 test("Claude Code without session state (an older one): a turn's end is idle, as before", async () => {
-  const { states, events } = await run("claude", [[said("hi"), 100, result()]], [send()]);
+  const { states, events } = await run("claude", [[said("hi"), result()]], [send()]);
   assert.deepEqual(words(events), ["idle", "working", "idle"]);
   assert.equal(states.at(-1).turns, 1);
 });
@@ -886,8 +904,8 @@ test("Codex: a withdrawn question goes, and a turn that ended stays idle", async
   const { states, events } = await run("codex", [[
     note("turn/started", { threadId: "main", turn: { id: "T1" } }),
     approval(90, "make deploy"), gate("waiting"),
-    note("serverRequest/resolved", { threadId: "main", requestId: 90 }), 80,
-    ask(91, "item/tool/requestUserInput", { threadId: "main", turnId: "T1", itemId: "i2", isBlocking: false, questions: [{ id: "q", header: "h", question: "Any notes?" }] }), 80,
+    note("serverRequest/resolved", { threadId: "main", requestId: 90 }),
+    ask(91, "item/tool/requestUserInput", { threadId: "main", turnId: "T1", itemId: "i2", isBlocking: false, questions: [{ id: "q", header: "h", question: "Any notes?" }] }),
     ask(0, "item/fileChange/requestApproval", { threadId: "main", turnId: "T1", itemId: "i3" }), gate("second"),
     note("turn/completed", { threadId: "main", turn: { id: "T1", status: "completed" } }),
     note("serverRequest/resolved", { threadId: "main", requestId: 0 }),
@@ -1331,8 +1349,10 @@ const COMPACT_SENT = "(compact)";
 // Its states when the compaction's turn runs, then the next message's: working
 // until the compaction ends, then again for the message.
 const compactedThenRan = ["status idle", "status working", "status idle", "status working", "status idle"];
+// Its status events say it worked, though that was too short to see in the state.
+const worked = (times) => (s, events) => events.filter((e) => e.t === "status" && e.state === "working").length >= times;
 // A message queued behind /compact, and the turn Codex then gives it.
-const behindCompact = [send("/compact"), { ...send("hello"), when: (s) => s.state === "working" }];
+const behindCompact = [send("/compact"), { ...send("hello"), when: worked(1) }];
 const hellosTurn = [turn("main", "T2"), turn("main", "T2", "completed")];
 // HOLD: the stand-in's gate "probed" opens once the helper has read a
 // probe's answer, and done all it does for it.
@@ -1433,7 +1453,7 @@ test("Codex: a /compact Codex doesn't answer holds its thread: the person is tol
   const told = (_, events) => events.some((e) => e.t === "error" && e.text.startsWith(STUCK));
   const short = { set: { COMPACT_ANSWER_SECS: 0.05 } };
   const [stuck, late, answered] = await Promise.all([
-    run("codex", [["unanswered"], hellosTurn], [...behindCompact, { c: "interrupt", when: (s) => s.queued === 1 }], { hold: short }),
+    run("codex", [["unanswered"]], [...behindCompact, { c: "interrupt", when: (s) => s.queued === 1 }], { hold: short }),
     run("codex", [[gate("told"), "reply", turn("main", "C1"), turn("main", "C1", "completed")], hellosTurn], behindCompact, { gates: { told }, hold: short }),
     run("codex", [[gate("go"), turn("main", "C1"), turn("main", "C1", "completed")]], [send("/compact")],
       // The timer's thread, as it calls unanswered (the commands thread asked for the /compact, so it set the timer).
@@ -1648,7 +1668,7 @@ test("Codex: on a Codex that answers a message it takes with an id that doesn't 
       [send("hello"), { c: "interrupt", when: (s) => s.turns === 1 }, send("again")], { done: (s) => s.turns === 2 }), ["hello", "again"], 2, []],
     ["a later message dropped before the next compaction says it started", run("codex", [["subreply", ...X1],
       ["direct", "idcheck", "taken", "dropped", turn("main", "C2"), turn("main", "C2", "completed")], [turn("main", "T3"), turn("main", "T3", "completed")]],
-      [send("hello"), { ...send("/compact"), when: (s) => s.turns === 1 }, { ...send("again"), when: (s) => s.turns === 1 && s.state === "working" }],
+      [send("hello"), { ...send("/compact"), when: (s) => s.turns === 1 }, { ...send("again"), when: worked(2) }],
       { done: (s) => s.turns === 3 }), ["hello", COMPACT_SENT, "again", "again"], 3, []],
     ["it goes into a turn Codex started", run("codex", [["subreply", turn("main", "X1"), turn("main", "X1", "completed")]], [send("hello")],
       { done: (s) => s.turns === 1 }), ["hello"], 1, []],
