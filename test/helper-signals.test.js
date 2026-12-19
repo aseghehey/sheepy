@@ -347,22 +347,26 @@ async function run(agent, scripts, commands, { gap = 300, settle = 600, gates = 
   };
   const opened = new Set();
   const poll = setInterval(look, 10);
-  await until(() => states.at(-1)?.state === "idle");
-  let n = 0;
-  for (const c of commands) {
-    if (c.when) await until(() => states.some(c.when));
-    // Whole before it's named .json, as Sheepy writes it (agentd.rs SEND): the helper never reads half a command.
-    const file = join(home, "inbox", `${String(++n).padStart(4, "0")}.json`);
-    writeFileSync(`${file}.part`, JSON.stringify(c));
-    renameSync(`${file}.part`, file);
-    await new Promise((r) => setTimeout(r, gap));
+  // However it ends: a helper left running would keep the test runner waiting.
+  try {
+    await until(() => states.at(-1)?.state === "idle");
+    let n = 0;
+    for (const c of commands) {
+      if (c.when) await until(() => states.some(c.when));
+      // Whole before it's named .json, as Sheepy writes it (agentd.rs SEND): the helper never reads half a command.
+      const file = join(home, "inbox", `${String(++n).padStart(4, "0")}.json`);
+      writeFileSync(`${file}.part`, JSON.stringify(c));
+      renameSync(`${file}.part`, file);
+      await new Promise((r) => setTimeout(r, gap));
+    }
+    if (scripts.length) await until(() => existsSync(`${program}.${DRAINED}`) || states.at(-1)?.state === "exited");
+    if (hold?.hold) await until(() => existsSync(program + ".held"));
+    await new Promise((r) => setTimeout(r, settle));
+  } finally {
+    clearInterval(poll);
+    look();
+    p.kill();
   }
-  if (scripts.length) await until(() => existsSync(`${program}.${DRAINED}`) || states.at(-1)?.state === "exited");
-  if (hold?.hold) await until(() => existsSync(program + ".held"));
-  await new Promise((r) => setTimeout(r, settle));
-  clearInterval(poll);
-  look();
-  p.kill();
   const lines = (path) => readFileSync(path, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l));
   return { states, events: lines(join(home, "events.jsonl")), requests: lines(program + ".requests"), stderr: readFileSync(join(dir, "helper.err"), "utf8"),
     statuses: existsSync(program + ".statuses") ? lines(program + ".statuses") : [], held: existsSync(program + ".held") ? readFileSync(program + ".held", "utf8") : null, dir, program };

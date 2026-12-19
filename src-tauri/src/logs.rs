@@ -87,7 +87,7 @@ pub async fn locate(address: &str, pid: u64) -> Result<Option<String>, String> {
     if let Some(log) = first_line(&out) {
         return Ok(Some(log));
     }
-    // Not Claude Code: a Codex session, found by codex.py.
+    // Resolve a resumed Claude session without a PID record, or a Codex session.
     let out = hc::sh(on, PYTHON, &[AGENTS_PY, "locate", &pid], 30).await?;
     Ok(first_line(&out))
 }

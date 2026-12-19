@@ -4,20 +4,34 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn, execFileSync } from "node:child_process";
-import { writeFileSync, readFileSync, chmodSync, existsSync, mkdirSync, appendFileSync, readlinkSync, realpathSync, statSync, utimesSync } from "node:fs";
+import { writeFileSync, readFileSync, renameSync, chmodSync, existsSync, mkdirSync, appendFileSync, readlinkSync, realpathSync, statSync, utimesSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { scratch } from "./scratch.js";
 
 const HELPER = new URL("../src-tauri/src/sheepy_agent.py", import.meta.url).pathname;
 
 // Writes its arguments to a file, answers initialize, then waits for input.
+// After each answer it asks the helper something it refuses (a DRAINED
+// request): the helper reads its agent's lines in order, so once the
+// refusal for its latest answer comes back, the helper has acted on every
+// answer, and has sent anything those made it ask. It then writes the
+// requests it has answered, by subtype, to <program>.drained.
+const DRAINED = "drained";
 const FAKE = `#!/usr/bin/env python3
 import json, sys
 import os
 open(sys.argv[0] + ".args", "w").write(json.dumps(sys.argv[1:]))
 open(sys.argv[0] + ".env", "w").write(json.dumps({k: os.environ.get(k) for k in ("FROM_SHELL", "PATH", "SHLVL", "SSH_AUTH_SOCK", "ANTHROPIC_API_KEY", "CLAUDE_CONFIG_DIR")}))
+answered = []
+def drained_id():
+    return "${DRAINED}-%d" % len(answered)
 for line in sys.stdin:
     m = json.loads(line)
+    if m.get("type") == "control_response":
+        if m["response"].get("request_id") == drained_id():
+            open(sys.argv[0] + ".${DRAINED}.part", "w").write(json.dumps(answered))
+            os.replace(sys.argv[0] + ".${DRAINED}.part", sys.argv[0] + ".${DRAINED}")
+        continue
     if m.get("type") == "control_request":
         sub = m["request"].get("subtype")
         if sub == "mcp_status":
@@ -30,7 +44,34 @@ for line in sys.stdin:
         else:
             body = {"commands": []}
         print(json.dumps({"type": "control_response", "response": {"subtype": "success", "request_id": m["request_id"], "response": body}}), flush=True)
+        answered.append(sub)
+        print(json.dumps({"type": "control_request", "request_id": drained_id(), "request": {"subtype": "${DRAINED}"}}), flush=True)
 `;
+
+/** What the stand-in has answered, by subtype, once the helper has acted on it all (its DRAINED), or null before. */
+function answered(program) {
+  try { return JSON.parse(readFileSync(`${program}.${DRAINED}`, "utf8")); } catch { return null; }
+}
+
+// What each command in run's inbox has the helper ask Claude Code, in order.
+const ASKS = { mcp: ["mcp_status"], mcp_reconnect: ["mcp_reconnect", "mcp_status"] };
+/** Whether `answers` has `subtypes` in that order, among others. */
+const inOrder = (answers, subtypes) => {
+  let at = 0;
+  for (const a of answers) if (a === subtypes[at]) at += 1;
+  return at === subtypes.length;
+};
+
+/** The stand-in's answers once `done(answers)`, looking every 20 ms for up to 15 s. */
+async function drained(program, done) {
+  const end = Date.now() + 15000;
+  for (;;) {
+    const answers = answered(program);
+    if (answers && done(answers)) return answers;
+    if (Date.now() > end) throw new Error(`timed out waiting for the helper to act on the stand-in's answers (it has answered ${JSON.stringify(answers)})`);
+    await new Promise((r) => setTimeout(r, 20));
+  }
+}
 
 async function run(extra, env = undefined, inbox = [], cwd = undefined) {
   const dir = scratch("sheepy-helper-");
@@ -40,14 +81,20 @@ async function run(extra, env = undefined, inbox = [], cwd = undefined) {
   const folder = join(dir, "agent");
   // As Sheepy starts it (agentd.rs): in the session's folder, which it's told is ".".
   const p = spawn("python3", [HELPER, folder, "claude", ".", program, ...extra], { cwd: cwd ?? dir, stdio: "ignore", env: { ...process.env, SHEEPY_SHELL_ENV: "0", ...env } });
-  const deadline = Date.now() + 5000;
-  while (!existsSync(program + ".args") && Date.now() < deadline) await new Promise((r) => setTimeout(r, 50));
-  await new Promise((r) => setTimeout(r, 300));
-  for (const [i, cmd] of inbox.entries()) {
-    writeFileSync(join(folder, "inbox", `${String(i).padStart(3, "0")}.json`), JSON.stringify(cmd));
-    await new Promise((r) => setTimeout(r, 900));
+  try {
+    // Ready, with its MCP servers listed, as it asks for them on its own.
+    let answers = await drained(program, (a) => a.includes("mcp_status"));
+    for (const [i, cmd] of inbox.entries()) {
+      // Whole before it's named .json, as Sheepy writes it (agentd.rs SEND).
+      const file = join(folder, "inbox", `${String(i).padStart(3, "0")}.json`);
+      writeFileSync(`${file}.part`, JSON.stringify(cmd));
+      renameSync(`${file}.part`, file);
+      const before = answers.length;
+      answers = await drained(program, (a) => inOrder(a.slice(before), ASKS[cmd.c]));
+    }
+  } finally {
+    p.kill();
   }
-  p.kill();
   const state = JSON.parse(readFileSync(join(folder, "state"), "utf8"));
   const events = readFileSync(join(folder, "events.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
   const reconnected = existsSync(program + ".reconnected") ? readFileSync(program + ".reconnected", "utf8") : null;

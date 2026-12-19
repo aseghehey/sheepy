@@ -11,8 +11,10 @@
 # Discovery: every Claude Code and Codex session running here, wherever it
 # was started (a terminal app, an editor, tmux), so Sheepy can show the ones
 # it didn't start. Claude Code writes ~/.claude/sessions/<pid>.json for each.
+# A Claude that leaves none is found by the id it was resumed with, when its
+# transcript can be told to be its own (resumed_claude).
 #
-#   python3 agents.py locate <pid>      -> a Codex log's path (exit 1: none yet)
+#   python3 agents.py locate <pid>      -> an agent log's path (exit 1: none yet)
 #   python3 agents.py models <pid>...   -> pid<TAB>model<TAB>effort<TAB>time per line
 #   python3 agents.py discover          -> {"sessions": [...]} as JSON
 #   python3 agents.py codex-models <codex path>
@@ -47,9 +49,9 @@ PROC = os.environ.get("SHEEPY_PROC", "/proc")
 # Listing or reading a log never takes it. Any Codex on the machine makes the
 # folder, so its being there doesn't say that a given Codex keeps locks.
 LOCKS = os.path.expanduser("~/.codex/thread-writer-locks")
-# How long lsof may take for every Codex process at once. When it takes longer,
-# what they have open can't be read (not "nothing"). Sheepy waits 30 s for all of
-# discovery (src-tauri/src/logs.rs:99).
+# How long lsof may take for every agent process (Claude Code and Codex) at
+# once. When it takes longer, what they have open can't be read (not
+# "nothing"). Sheepy waits 30 s for all of discovery (src-tauri/src/logs.rs:99).
 LSOF_LIMIT = 5
 # A new session's log begins as its thread does, while the terminal program
 # starts (codex-rs/rollout/src/recorder.rs:933-941), and long before its first
@@ -72,6 +74,18 @@ VALUED_OPTIONS = ("-c", "--config", "--enable", "--disable", "-m", "--model", "-
 # column (None) counts too: a label that counts when Codex's wouldn't only gives
 # none more often.
 RESUMABLE_SOURCES = (None, "cli", "vscode")
+# Claude Code options after which the id it resumes isn't the transcript a
+# person watches it write: a fork writes a new session of its own (Claude Code
+# gives it a new id: sheepy_agent.py's run_claude), and -p (--print) answers
+# one prompt and isn't a terminal session (Sheepy's own helper runs it so).
+NOT_WATCHED_RESUME = ("--fork-session", "-p", "--print")
+# How much of a transcript's end is read for the folder Claude Code last wrote
+# it in (transcript_folder): as much as latest_turn reads of a Codex log.
+# Claude Code writes the folder in every message's record, so the end holds
+# many; the bound keeps a long session's transcript from being read whole.
+TRANSCRIPT_TAIL = 3_000_000
+# The JavaScript runtimes Claude Code's npm install runs under (lib.rs INTERPRETERS).
+JS_RUNTIMES = ("node", "nodejs", "bun")
 
 
 # ps: each column its own -o (Linux's ps reads "-o pid=,ppid=" as one
@@ -98,12 +112,12 @@ def tree(root):
 
 @once_per_run
 def cwd_of(pid):
-    """The folder Codex process `pid` runs in, or None."""
+    """The folder agent process `pid` (Claude Code or Codex) runs in, or None."""
     try:
         return os.path.realpath(os.readlink(os.path.join(PROC, str(pid), "cwd")))
     except Exception:
         pass
-    return lsof_codex().get(pid, (None, None))[0]
+    return lsof_agents().get(pid, (None, None))[0]
 
 
 def when(ts):
@@ -121,6 +135,166 @@ def meta_of(path):
         return meta if isinstance(meta, dict) else None
     except Exception:
         return None
+
+
+def claude_log(session):
+    if not isinstance(session, str) or not re.fullmatch(r"[0-9A-Za-z-]+", session):
+        return None
+    logs = glob.glob(os.path.expanduser("~/.claude/projects/*/%s.jsonl" % session))
+    return newest(logs)
+
+
+def command_line(pid):
+    """Process `pid`'s command line as words (ps drops quotes), or []."""
+    return all_processes().get(pid, (0, []))[1]
+
+
+def is_claude(words):
+    """Whether a command line runs Claude Code: its program is named claude."""
+    return bool(words) and os.path.basename(words[0]) == "claude"
+
+
+def runs_claude_code(words):
+    """Whether a command line runs Claude Code as its program (is_claude), or
+    through a JavaScript runtime: npm's `node …/bin/claude`, or its package's
+    `node …/claude-code/cli.js`. Generous, as it's only asked to give none."""
+    if is_claude(words):
+        return True
+    if not words or os.path.basename(words[0]) not in JS_RUNTIMES:
+        return False
+    return any(os.path.basename(word) in ("claude", "claude-code") or "/claude-code/" in word for word in words[1:])
+
+
+def is_agent(words):
+    """Whether a command line runs Claude Code or Codex (not a wrapper that
+    runs one: npm's node, or a shell script named for it)."""
+    return is_claude(words) or is_codex(words)
+
+
+def resumed_claude(pid, words):
+    """The (session, transcript) of Claude process `pid`, whose command line
+    is `words`, from the id after its --resume (or -r); None unless that
+    transcript can be told to be the one it writes. Some Claude versions leave
+    no record of a process's session (~/.claude/sessions/<pid>.json), and a
+    command line never changes, so its id can be another session's:
+      - a fork or -p (NOT_WATCHED_RESUME);
+      - a prompt's words, which ps shows without their quotes;
+      - after /clear or /resume inside it, which move it to another transcript.
+    So it counts only when its transcript has been written since the process
+    started, no other transcript in the same project folder has been since
+    (one /clear began, one /resume took up, or a new session's own), and
+    Claude Code last wrote it in the process's own folder (a prompt can name a
+    session running in another), and no other running Claude could be that
+    session (could_be). None when either folder can't be read."""
+    if not is_claude(words) or any(word in NOT_WATCHED_RESUME for word in words):
+        return None
+    session = claude_resumed_id(words)
+    log = claude_log(session) if session else None
+    start = started_at(pid)
+    t = written(log) if log else None
+    if t is None or start is None or t < start - CLOCK_SLACK:
+        return None
+    # Another transcript that's gone since the listing isn't being written.
+    others = [written(path) for path in glob.glob(os.path.join(os.path.dirname(log), "*.jsonl")) if path != log]
+    if any(other is not None and other >= start - CLOCK_SLACK for other in others):
+        return None
+    folder = cwd_of(pid)
+    if folder is None or transcript_folder(log) != folder:
+        return None
+    if any(could_be(other, session, folder) for other in other_claudes(pid)):
+        return None
+    return session, log
+
+
+@once_per_run
+def claude_records():
+    """Claude Code's records of the sessions it runs (~/.claude/sessions/<pid>.json),
+    as (pid it names, record) pairs: every one, two naming one pid too. One that
+    can't be read, or is being written, is (the pid its file is named for, None):
+    that process has a record, but which session it names can't be told."""
+    records = []
+    for f in glob.glob(os.path.expanduser("~/.claude/sessions/*.json")):
+        try:
+            with open(f) as fh:
+                d = json.load(fh)
+            records.append((int(d.get("pid") or 0), d))
+        except Exception:
+            name = os.path.basename(f)[:-len(".json")]
+            if name.isdecimal():
+                records.append((int(name), None))
+    return records
+
+
+def recorded_pids():
+    """The processes a Claude Code record names, readable or not."""
+    return {pid for pid, _ in claude_records()}
+
+
+def other_claudes(pid):
+    """The running Claude Code processes other than `pid` (by command line, or
+    by a record), and not above or below it: a wrapper and the Claude it runs
+    are one session."""
+    procs = all_processes()
+    mine = set(above(pid, procs)) | {pid}
+    recorded = recorded_pids()
+    return [other for other, (_, words) in procs.items()
+            if (runs_claude_code(words) or other in recorded) and other not in mine and pid not in above(other, procs)]
+
+
+def could_be(other, session, folder):
+    """Whether Claude process `other` could be running session `session`,
+    which is written in `folder`: it runs there or its folder can't be read
+    (a new session's first write, or /resume, would make it that one), it was
+    resumed with that id, or a record of it names it or can't be read."""
+    return (cwd_of(other) in (None, folder) or claude_resumed_id(command_line(other)) == session
+            or any(d is None or d.get("sessionId") == session for p, d in claude_records() if p == other))
+
+
+def claude_resumed_id(words):
+    """The id after a Claude command line's last --resume (or -r), as Claude
+    Code takes it, or None."""
+    ids = [after for word, after in zip(words, words[1:]) if word in ("--resume", "-r")]
+    return ids[-1] if ids else None
+
+
+def transcript_folder(log):
+    """The real path of the folder Claude Code last wrote transcript `log` in:
+    the cwd of its latest record that has one, in its last TRANSCRIPT_TAIL
+    bytes. None when none there says, or it can't be read."""
+    try:
+        with open(log, "rb") as f:
+            f.seek(0, 2)
+            f.seek(max(0, f.tell() - TRANSCRIPT_TAIL))
+            tail = f.read().decode("utf-8", "replace").splitlines()
+    except OSError:
+        return None
+    for line in reversed(tail):
+        try:
+            cwd = json.loads(line).get("cwd")
+        except Exception:
+            continue  # cut by the read, half-written, or not a record
+        if isinstance(cwd, str) and cwd:
+            return os.path.realpath(cwd)
+    return None
+
+
+def locate_transcript(root):
+    """The log of the outermost agent under process `root`, or None: a resumed
+    Claude's transcript (resumed_claude), else a Codex's (locate). Only the
+    outermost counts: what it starts, even another agent, isn't the pane's
+    session. A Claude there with a record is its record's session, whose
+    transcript logs.rs reads first: none here, even before that exists."""
+    pids = tree(root)
+    for pid in pids:
+        words = command_line(pid)
+        if is_claude(words):
+            if recorded_pids() & set(pids):
+                return None
+            resumed = resumed_claude(pid, words)
+            return resumed[1] if resumed else None
+        if is_codex(words):
+            break
+    return locate(root)
 
 
 def locate(root):
@@ -195,7 +369,7 @@ def open_files(pid):
     """The paths process `pid` has open, or None when they can't be read (it
     has ended, or is another user's): /proc/<pid>/fd on Linux, else lsof."""
     if not os.path.isdir(PROC):
-        return lsof_codex().get(pid, (None, None))[1]
+        return lsof_agents().get(pid, (None, None))[1]
     fd = os.path.join(PROC, str(pid), "fd")
     try:
         names = os.listdir(fd)
@@ -218,13 +392,14 @@ def open_logs(pid):
 
 
 @once_per_run
-def lsof_codex():
-    """{pid: (folder, [paths open])} of every Codex process lsof shows, asked
-    once for them all, within LSOF_LIMIT. One it doesn't show (it has ended,
-    is another user's, or lsof took too long) isn't there. lsof's field output
-    is p<pid>, then f<descriptor> and n<name> for each file; -b and -w keep it
-    from waiting on a network mount (lsof's manual)."""
-    pids = [str(pid) for pid, (_, words) in all_processes().items() if is_codex(words)]
+def lsof_agents():
+    """{pid: (folder, [paths open])} of every agent process (Claude Code or
+    Codex: is_agent) lsof shows, asked once for them all, within LSOF_LIMIT.
+    One it doesn't show (it has ended, is another user's, or lsof took too
+    long) isn't there. lsof's field output is p<pid>, then f<descriptor> and
+    n<name> for each file; -b and -w keep it from waiting on a network mount
+    (lsof's manual)."""
+    pids = [str(pid) for pid, (_, words) in all_processes().items() if is_agent(words)]
     shown = {}
     pid = fd = None
     out = run("lsof", "-n", "-P", "-b", "-w", "-Fpfn", "-p", ",".join(pids), limit=LSOF_LIMIT) if pids else ""
@@ -609,7 +784,8 @@ def latest_turn(path):
 
 
 # What a session runs in, from the names of the processes above it.
-APPS = [("iterm", "iTerm"), ("terminal", "Terminal"), ("code helper", "VS Code"), ("code", "VS Code"),
+APPS = [("iterm", "iTerm"), ("terminal", "Terminal"), ("code helper", "VS Code"), ("code-insiders", "VS Code"),
+        ("code-oss", "VS Code"), ("code-server", "VS Code"), ("code", "VS Code"),
         ("cursor", "Cursor"), ("ghostty", "Ghostty"), ("wezterm", "WezTerm"), ("kitty", "kitty"),
         ("alacritty", "Alacritty"), ("warp", "Warp"), ("tmux", "tmux"), ("screen", "screen"),
         ("herdr", "herdr"), ("sshd", "ssh")]
@@ -640,7 +816,7 @@ def app_of(chain, procs):
     for p in chain:
         name = procs.get(p, (0, "", ""))[2].lower()
         for key, label in APPS:
-            if name.startswith(key):
+            if name == key or name.startswith(key + " ") or (key != "code" and name.startswith(key)):
                 return label
     return None
 
@@ -846,23 +1022,40 @@ def codex_names():
 def discover():
     procs = processes()
     found = []
+    claude_pids = set()
     # Claude Code: its own record of each running session.
-    for f in glob.glob(os.path.expanduser("~/.claude/sessions/*.json")):
-        try:
-            with open(f) as fh:
-                d = json.load(fh)
-            pid = int(d.get("pid") or 0)
-        except Exception:
+    for pid, d in claude_records():
+        if pid not in procs:
             continue
-        if pid not in procs or d.get("kind", "interactive") != "interactive":
+        # Every record claims its process, whatever its kind and even one that
+        # can't be read yet, so the search below doesn't list one that isn't a
+        # terminal session, or guess at one whose record is being written.
+        claude_pids.add(pid)
+        if d is None or d.get("kind", "interactive") != "interactive":
             continue
         sid = d.get("sessionId") or ""
-        log = newest(glob.glob(os.path.expanduser("~/.claude/projects/*/%s.jsonl" % sid))) if sid else None
         chain = above(pid, procs)
         app = "VS Code" if str(d.get("entrypoint", "")).endswith("vscode") else app_of(chain, procs)
         found.append({"agent": "claude", "pid": pid, "ancestors": chain, "cwd": d.get("cwd"),
-                      "session": sid, "log": log,
+                      "session": sid, "log": claude_log(sid) if sid else None,
                       "title": d.get("name"), "status": d.get("status"), "app": app})
+    # Claude with no record of its own, started with --resume (resumed_claude),
+    # on a terminal. Only the outermost agent there (is_agent) counts: not one
+    # a Claude or Codex started, and not one above a recorded Claude, whose
+    # session that is.
+    above_recorded = {p for pid in claude_pids for p in above(pid, procs)}
+    for pid, (_, tty, name) in procs.items():
+        if name != "claude" or tty in ("?", "??", "-", "") or pid in claude_pids or pid in above_recorded:
+            continue
+        chain = above(pid, procs)
+        if any(p in claude_pids or is_agent(command_line(p)) for p in chain):
+            continue
+        resumed = resumed_claude(pid, command_line(pid))
+        if resumed:
+            session, log = resumed
+            found.append({"agent": "claude", "pid": pid, "ancestors": chain, "cwd": cwd_of(pid),
+                          "session": session, "log": log, "title": None, "status": None,
+                          "app": app_of(chain, procs)})
     # Codex: interactive codex processes (on a terminal), the outermost one,
     # named as Codex names the task.
     names = None
@@ -920,7 +1113,7 @@ def codex_models(codex):
 if __name__ == "__main__":
     mode, rest = sys.argv[1], [int(a) for a in sys.argv[2:] if a.isdigit()]  # pids, for the modes that take them
     if mode == "locate":
-        found = locate(rest[0]) if rest else None
+        found = locate_transcript(rest[0]) if rest else None
         if not found:
             sys.exit(1)
         print(found)
