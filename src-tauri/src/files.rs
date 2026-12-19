@@ -374,9 +374,13 @@ pub async fn find_written(
 ///   another is left out of the outer one's look, so each file is gone
 ///   through once. A folder whose real path has a control character (a
 ///   newline would split the list of folders), or that can't be gone
-///   through (not a folder, or not one this account may read), isn't gone
-///   through; one that isn't there has nothing to find. A repository's
-///   .git must be a folder or a file, not a link: that could lead anywhere.
+///   through (not a folder, not one this account may read, or below one it
+///   may not go through), isn't gone through; one plainly not there has
+///   nothing to find. A repository's .git may be a link, walked as any
+///   path; one the walk refuses leaves the paths unchecked.
+/// - The walk answers what is there itself: nothing below a part that
+///   isn't a folder is looked at, and a part that is neither plainly there
+///   nor plainly not there (a look failed) leaves the path unchecked.
 ///   FIND_WRITTEN's skips apply, and each path keeps its first 20 files,
 ///   as FIND_WRITTEN keeps for one.
 /// - The whole disk, the home folder and the folders above it (compared as
@@ -393,25 +397,26 @@ export LC_ALL
 nl='
 '
 x() { case $1 in "~") printf '%s' "$HOME" ;; "~/"*) printf '%s' "$HOME/${1#"~/"}" ;; *) printf '%s' "$1" ;; esac; }
-# $1 resolved into $res, or false (see the comment above WHERE). The walk
-# of the path before is kept: its Kth part as written in wpK, the folder
-# it led to in wsK and the links followed by then in wlK, for the first
-# $walked parts. $hops counts the links followed in the whole look.
+# $1 resolved into $res, or false (see the comment above WHERE); $got
+# then says what is there: dir (a folder), other (there, not a folder) or
+# none (plainly not there). The walk of the path before is kept: its Kth
+# part as written in wpK, and where it led, the links followed by then and
+# what was there in wsK, wlK and wgK, for the first $walked parts. $hops
+# counts the links followed in the whole look.
 hops=0 walked=0
 resolve() {
   ifs=$IFS; IFS=/; set -- $1; IFS=$ifs
-  res='' links=0 k=0 same=1 left=$# gone=''
+  res='' links=0 k=0 same=1 left=$# got=dir
   while :; do
     case $res in /[Nn][Ee][Tt] | /[Nn][Ee][Tt][Ww][Oo][Rr][Kk] | /proc) return 1 ;; esac
     # A part as written gone through, its links too: where it led. (Tests
     # are in arithmetic and case: the walk runs a part at a time.)
-    case $(($# == left && walked < k)) in 1) eval "ws$k=\$res wl$k=\$links"; walked=$k ;; esac
+    case $(($# == left && walked < k)) in 1) eval "ws$k=\$res wl$k=\$links wg$k=\$got"; walked=$k ;; esac
     case $# in 0) break ;; esac
-    # Below what isn't a folder nothing can be a link, or be there: the
-    # rest as it is.
-    if [ -n "$gone" ]; then
-      IFS=/; res="$res/$*"; IFS=$ifs
-      [ "${#res}" -lt 1024 ] || return 1
+    # Below what isn't a folder nothing is there, and nothing more is
+    # looked at.
+    if [ "$got" != dir ]; then
+      got=none
       break
     fi
     part=$1
@@ -421,7 +426,7 @@ resolve() {
       case $part in '' | .) continue ;; esac
       k=$((k + 1))
       if [ -n "$same" ] && [ "$k" -le "$walked" ] && eval "[ \"\$wp$k\" = \"\$part\" ]"; then
-        eval "res=\$ws$k links=\$wl$k"
+        eval "res=\$ws$k links=\$wl$k got=\$wg$k"
         continue
       fi
       same='' walked=$((k - 1))
@@ -441,12 +446,27 @@ resolve() {
       IFS=/; set -- $to "$@"; IFS=$ifs
       [ "$(($# - before))" -le 64 ] || return 1
     else
+      up=${res:-/}
       res=$res/$part
       [ "${#res}" -lt 1024 ] || return 1
-      [ -d "$res" ] || gone=1
+      [ -d "$res" ] || what || return 1
     fi
   done
   res=${res:-/}
+}
+# What $res is, as it isn't a folder: $got, or false when that isn't
+# plain. There and not a folder, asked again; or not there, in a folder
+# this account may go through, by the error itself (ls -d doesn't follow
+# a link, so a link lstat missed is there to it). A look that failed (an
+# unreadable folder above, a disk error) is neither.
+what() {
+  if [ -e "$res" ]; then
+    [ -d "$res" ] && return 1
+    got=other
+  else
+    [ -x "$up" ] || return 1
+    case $(ls -d -- "$res" 2>&1) in *'No such file or directory') got=none ;; *) return 1 ;; esac
+  fi
 }
 # The home folder first, while no links have been followed.
 home=''
@@ -465,7 +485,7 @@ for p in "$@"; do
 }$p"; continue ;;
   esac
   resolve "$f" || continue
-  if [ -f "$res" ]; then printf '%s\t%s\n' "$p" "$f"; else printf '%s\t\n' "$p"; fi
+  if [ "$got" = other ] && [ -f "$res" ]; then printf '%s\t%s\n' "$p" "$f"; else printf '%s\t\n' "$p"; fi
 done
 [ -n "$wanted" ] && [ -n "$places" ] || exit 0
 too_much() { [ "$1" = / ] || case $home/ in "$1"/*) true ;; *) false ;; esac; }
@@ -476,13 +496,24 @@ for r in $places; do
   r=$(x "$r")
   resolve "$r" || { all=''; continue; }
   r=$res
-  # One gone has nothing; one that can't be gone through might.
-  [ -e "$r" ] || continue
-  if [ ! -d "$r" ] || [ ! -r "$r" ] || [ ! -x "$r" ]; then all=''; continue; fi
+  # One plainly gone has nothing; one that can't be gone through might.
+  case $got in none) continue ;; other) all=''; continue ;; esac
+  [ -r "$r" ] && [ -x "$r" ] || { all=''; continue; }
   case $r in *[[:cntrl:]]*) all=''; continue ;; esac
   if too_much "$r"; then all=''; continue; fi
+  # Its repository: the nearest folder up with a .git there, which a link
+  # may be, resolved as any path. One that can't be told leaves the
+  # paths unchecked.
   top=$r
-  while [ -n "$top" ] && { [ -L "$top/.git" ] || [ ! -e "$top/.git" ]; }; do top=${top%/*}; done
+  while [ -n "$top" ]; do
+    if [ -L "$top/.git" ]; then
+      resolve "$top/.git" || { all=''; top=''; break; }
+      [ "$got" = none ] || break
+    elif [ -e "$top/.git" ]; then
+      break
+    fi
+    top=${top%/*}
+  done
   if [ -n "$top" ] && too_much "$top"; then top=''; fi
   dirs="$dirs$r
 $top
@@ -1472,8 +1503,7 @@ mod tests {
 
     /// `script` run by `shell` itself, past locate's own checks, with `env`
     /// besides the harness's: what it prints, or None when there's no such
-    /// shell here. Like locate, it gives the script LOCATE_SECS, so a walk
-    /// that never ends fails the test rather than hangs it.
+    /// shell here.
     fn run_where(
         shell: &str,
         script: &str,
@@ -1481,6 +1511,19 @@ mod tests {
         places: &[String],
         paths: &[String],
     ) -> Option<String> {
+        run_script(shell, script, env, places, paths).map(|(out, _)| out)
+    }
+
+    /// As run_where, with what it says on stderr too. Like locate, it gives
+    /// the script LOCATE_SECS, so a walk that never ends fails the test
+    /// rather than hangs it.
+    fn run_script(
+        shell: &str,
+        script: &str,
+        env: &[(&str, &str)],
+        places: &[String],
+        paths: &[String],
+    ) -> Option<(String, String)> {
         let mut run = crate::hc::fake::command(shell)
             .arg("-c")
             .arg(script)
@@ -1516,7 +1559,7 @@ mod tests {
         };
         let err = err.join().unwrap();
         assert!(status.success(), "{shell}: {err}");
-        Some(out.join().unwrap())
+        Some((out.join().unwrap(), err))
     }
 
     /// WHERE run by `shell` with HOME `home`, as run_where.
@@ -1569,12 +1612,29 @@ mod tests {
         .unwrap()
     }
 
-    /// Put before WHERE run by bash: each look at a file it makes (a file
-    /// test, cd, readlink, find) is logged to $CALLS. One at /net or /Network or
-    /// in a folder named net, Network or proc (any case: the real ones and
-    /// the stand-ins) is logged and not made, so a walk gone wrong can't
-    /// reach them either.
-    const WATCHED: &str = r#"looked() {
+    /// Put before WHERE run by bash: each look at a file it makes is logged
+    /// to $CALLS, and only looks the watch knows are made at all.
+    /// - The tools WHERE runs (readlink, find, ls, awk, sed) are found first,
+    ///   then PATH leads nowhere: any other program can't be run, and the
+    ///   shell says so.
+    /// - `[` and `test` are read as POSIX reads them, by how many
+    ///   arguments they have, negations too; a form the watch doesn't know
+    ///   is logged UNKNOWN and not made. `cd` and the tools have each
+    ///   argument looked at.
+    /// - A look at /net or /Network, or in a folder named net, Network or
+    ///   proc (any case: the real ones and the stand-ins), is logged and
+    ///   not made, so a walk gone wrong can't reach them either.
+    /// - The first $FAULTS file tests of $FAULT fail, as a disk error would.
+    ///
+    /// What the shell itself might open (a redirect, `[[ ]]`, `.`) can't be
+    /// watched: `looks_only_as_watched` checks WHERE has none.
+    const WATCHED: &str = r#"for _t in readlink find ls awk sed; do
+  _p=$(command -v "$_t") || exit 9
+  eval "_$_t=\$_p"
+done
+PATH=/nowhere
+_faults=0
+looked() {
   for _a in "$@"; do
     case $_a in /*) ;; *) continue ;; esac
     case $_a in
@@ -1586,12 +1646,175 @@ mod tests {
   done
   return 1
 }
-[() { _c=[; case $1 in -[bcdefghkLprsSuwxOGN]) looked "$2" && return 1 ;; esac; command [ "$@"; }
-test() { _c=test; case $1 in -[bcdefghkLprsSuwxOGN]) looked "$2" && return 1 ;; esac; command test "$@"; }
-cd() { _c=cd; looked "$@" && return 1; command cd "$@"; }
-readlink() { _c=readlink; looked "$@" && return 1; command readlink "$@"; }
-find() { _c=find; looked "$1" && return 1; command find "$@"; }
+# Whether a test with these arguments may be made, its files looked at.
+form() {
+  case $# in
+    0 | 1) return 0 ;;
+    2)
+      case $1 in
+        -[nz] | '!') return 0 ;;
+        -[bcdefghkLprsSuwxOGN]) looked "$2" && return 1; return 0 ;;
+      esac ;;
+    3)
+      case $2 in
+        = | != | -eq | -ne | -lt | -le | -gt | -ge) return 0 ;;
+        -ef | -nt | -ot) looked "$1" "$3" && return 1; return 0 ;;
+      esac
+      case $1 in '!') form "$2" "$3"; return ;; esac ;;
+  esac
+  printf 'UNKNOWN %s %s\n' "$_c" "$*" >> "$CALLS"
+  return 1
+}
+# Whether this file test is one made to fail.
+faulty() {
+  case $#:$2 in "2:$FAULT") ;; *) return 1 ;; esac
+  case $1 in -[bcdefghkLprsSuwxOGN]) ;; *) return 1 ;; esac
+  case $((_faults < ${FAULTS:-0})) in 1) ;; *) return 1 ;; esac
+  _faults=$((_faults + 1))
+  printf 'FAULT %s %s\n' "$1" "$2" >> "$CALLS"
+}
+[() {
+  _c='['
+  case ${!#} in ']') ;; *) printf 'UNKNOWN [ %s\n' "$*" >> "$CALLS"; return 2 ;; esac
+  set -- "${@:1:$#-1}"
+  form "$@" || return 1
+  faulty "$@" && return 1
+  builtin test "$@"
+}
+test() { _c=test; form "$@" || return 1; faulty "$@" && return 1; builtin test "$@"; }
+cd() { _c=cd; looked "$@" && return 1; builtin cd "$@"; }
+readlink() { _c=readlink; looked "$@" && return 1; "$_readlink" "$@"; }
+find() { _c=find; looked "$@" && return 1; "$_find" "$@"; }
+ls() { _c=ls; looked "$@" && return 1; "$_ls" "$@"; }
+awk() { _c=awk; looked "$@" && return 1; "$_awk" "$@"; }
+sed() { _c=sed; looked "$@" && return 1; "$_sed" "$@"; }
 "#;
+
+    /// `script` as the shell reads it, less what it can't open a file
+    /// with: comment lines, single-quoted text and arithmetic.
+    fn bare(script: &str) -> String {
+        let code: String = script
+            .lines()
+            .filter(|line| !line.trim_start().starts_with('#'))
+            .map(|line| format!("{line}\n"))
+            .collect();
+        let mut unquoted = String::new();
+        let mut quoted = false;
+        for c in code.chars() {
+            if c == '\'' {
+                quoted = !quoted;
+            } else if !quoted {
+                unquoted.push(c);
+            }
+        }
+        assert!(!quoted, "an unclosed quote");
+        let mut bare = String::new();
+        let mut rest = unquoted.as_str();
+        while let Some(at) = rest.find("$((") {
+            bare.push_str(&rest[..at]);
+            let end = rest[at..].find("))").expect("unclosed arithmetic");
+            rest = &rest[at + end + 2..];
+        }
+        bare.push_str(rest);
+        bare
+    }
+
+    /// Whether `script` opens files only through what WATCHED sees: no
+    /// redirect but to /dev/null or stderr to stdout, no `[[ ]]`, no
+    /// program run past the functions (`command`, `builtin`, `exec`, a
+    /// path), no file read in awk.
+    fn looks_only_as_watched(script: &str) -> Result<(), String> {
+        let bare = bare(script).replace("2>/dev/null", "").replace("2>&1", "");
+        for form in [
+            "<", ">", "[[ ", "command ", "builtin ", "exec ", ". /", "/bin/",
+        ] {
+            if bare.contains(form) {
+                return Err(form.to_string());
+            }
+        }
+        for form in ["getline", "system", "close("] {
+            if script.contains(form) {
+                return Err(form.to_string());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn the_watch_sees_every_kind_of_look_and_makes_none_it_doesnt_know() {
+        let dir = crate::hc::fake::Home::new();
+        let calls = dir.join("calls");
+        let watched = |script: &str| {
+            std::fs::write(&calls, "").unwrap();
+            let (out, err) = run_script(
+                "bash",
+                &format!("{WATCHED}{script}"),
+                &[("CALLS", &calls.to_string_lossy())],
+                &[],
+                &[],
+            )
+            .unwrap();
+            (out, err, std::fs::read_to_string(&calls).unwrap())
+        };
+        // Looks inside, the negated ones too (the forms WHERE had in
+        // 64be813: `[ ! -d ]`, `[ ! -r ]`, `[ ! -x ]`, `[ ! -e ]`), aren't
+        // made.
+        let (out, _, seen) = watched(
+            "[ -e /proc/self/root ] || [ ! -d /proc/self/root ] || [ ! -r /proc/self/root ] || \
+             [ ! -x /proc/self/root ] || [ ! -e /proc/self/root/.git ] || test ! -d /proc/self/root || \
+             test -L /net/host || readlink /net/host || ls -d /Network/x || echo refused",
+        );
+        assert_eq!(out, "refused\n");
+        assert_eq!(
+            seen,
+            [
+                "INSIDE [ /proc/self/root",
+                "INSIDE [ /proc/self/root",
+                "INSIDE [ /proc/self/root",
+                "INSIDE [ /proc/self/root",
+                "INSIDE [ /proc/self/root/.git",
+                "INSIDE test /proc/self/root",
+                "INSIDE test /net/host",
+                "INSIDE readlink /net/host",
+                "INSIDE ls /Network/x",
+                ""
+            ]
+            .join("\n")
+        );
+        // A form it doesn't know isn't made; a program it doesn't know
+        // can't be run.
+        let (out, err, seen) =
+            watched("[ -e /tmp -a -d /tmp ] || test -e; [ -e /tmp; cat /etc/hostname || echo none");
+        assert_eq!(out, "none\n");
+        assert!(err.contains("cat"), "{err}");
+        assert_eq!(seen, "UNKNOWN [ -e /tmp -a -d /tmp\nUNKNOWN [ -e /tmp\n");
+        // What the shell would open itself isn't in WHERE; it would be seen.
+        assert_eq!(looks_only_as_watched(WHERE), Ok(()));
+        for opens in [
+            ": < \"$f\"",
+            "[[ -e $f ]]",
+            "command [ -e \"$f\" ]",
+            "printf x > \"$f\"",
+            "awk '{ getline x < f }'",
+        ] {
+            assert!(looks_only_as_watched(opens).is_err(), "{opens}");
+        }
+        // A file test made to fail fails, the first times only.
+        std::fs::write(&calls, "").unwrap();
+        let (out, _) = run_script(
+            "bash",
+            &format!("{WATCHED}[ -d /tmp ] || echo failed; [ -d /tmp ] && echo then"),
+            &[
+                ("CALLS", &calls.to_string_lossy()),
+                ("FAULT", "/tmp"),
+                ("FAULTS", "1"),
+            ],
+            &[],
+            &[],
+        )
+        .unwrap();
+        assert_eq!(out, "failed\nthen\n");
+    }
 
     /// The shells WHERE may meet as `sh`, those here: at least sh and bash.
     fn shells() -> Vec<&'static str> {
@@ -1715,43 +1938,42 @@ find() { _c=find; looked "$1" && return 1; command find "$@"; }
         }
     }
 
+    /// WHERE with stand-ins in `dir`, run by bash under WATCHED with HOME
+    /// `dir`/home and `env` besides: what it prints, and the looks it made.
+    /// It runs nothing the watch doesn't know.
+    fn watched_where(
+        dir: &str,
+        env: &[(&str, &str)],
+        places: &[String],
+        paths: &[String],
+    ) -> (String, String) {
+        let calls = format!("{dir}/calls");
+        std::fs::write(&calls, "").unwrap();
+        let home = format!("{dir}/home");
+        let mut all = vec![("HOME", home.as_str()), ("STANDIN", dir), ("CALLS", &calls)];
+        all.extend(env);
+        let (out, err) = run_script(
+            "bash",
+            &format!("{WATCHED}{}", where_with_stand_ins()),
+            &all,
+            places,
+            paths,
+        )
+        .unwrap();
+        let seen = std::fs::read_to_string(&calls).unwrap();
+        assert_eq!(err, "", "{seen}");
+        assert!(
+            !seen.contains("UNKNOWN") && !seen.contains("INSIDE"),
+            "{seen}"
+        );
+        (out, seen)
+    }
+
     #[test]
     fn no_look_lands_in_the_automounted_folders_or_their_stand_ins() {
         let dir = crate::hc::fake::Home::new();
         let d = resolved(&dir);
-        let calls = dir.join("calls");
-        let bash = |places: &[String], paths: &[String]| {
-            std::fs::write(&calls, "").unwrap();
-            let out = run_where(
-                "bash",
-                &format!("{WATCHED}{}", where_with_stand_ins()),
-                &[
-                    ("HOME", &format!("{d}/home")),
-                    ("STANDIN", &d),
-                    ("CALLS", &calls.to_string_lossy()),
-                ],
-                places,
-                paths,
-            )
-            .unwrap();
-            (out, std::fs::read_to_string(&calls).unwrap())
-        };
-        // The watch sees a look inside, and doesn't make it.
-        std::fs::write(&calls, "").unwrap();
-        let out = run_where(
-            "bash",
-            &format!("{WATCHED}[ -e /proc/self/root ] || readlink /net/host || echo refused"),
-            &[("CALLS", &calls.to_string_lossy())],
-            &[],
-            &[],
-        )
-        .unwrap();
-        let seen = std::fs::read_to_string(&calls).unwrap();
-        assert_eq!(out, "refused\n");
-        assert_eq!(
-            seen,
-            "INSIDE [ /proc/self/root\nINSIDE readlink /net/host\n"
-        );
+        let bash = |places: &[String], paths: &[String]| watched_where(&d, &[], places, paths);
         let link = |name: &str, to: &str| std::os::unix::fs::symlink(to, dir.join(name)).unwrap();
         std::fs::create_dir_all(dir.join("home")).unwrap();
         let plan = put(&dir, "real/docs/plan.md");
@@ -1804,9 +2026,9 @@ find() { _c=find; looked "$1" && return 1; command find "$@"; }
             format!("{d}/real"),
         ];
         let (out, seen) = bash(&places, &paths);
-        // Only the file looked at is found; the refused folders leave the
-        // relative paths not found unchecked; the .git link made no
-        // repository of `work`.
+        // Only the file looked at is found; the refused folders, and the
+        // .git link into a stand-in, leave the relative paths not found
+        // unchecked.
         assert_eq!(
             sorted_lines(&out),
             [format!("{plan}\t{plan}"), format!("docs/plan.md\t{plan}"),],
@@ -1817,34 +2039,161 @@ find() { _c=find; looked "$1" && return 1; command find "$@"; }
     }
 
     #[test]
-    fn a_repository_whose_git_is_a_link_isnt_one() {
+    fn a_repository_whose_git_is_a_link_is_the_repository_it_leads_to() {
         let dir = crate::hc::fake::Home::new();
         let d = resolved(&dir);
         put(&dir, "work/other/docs/x.md");
         put(&dir, "net/host/repo/x.md");
         std::fs::create_dir_all(dir.join("work/sub")).unwrap();
-        std::os::unix::fs::symlink(format!("{d}/net/host/repo"), dir.join("work/.git")).unwrap();
-        for shell in shells() {
-            let out = where_standing_in(
-                shell,
-                &d,
-                &format!("{d}/home"),
-                &[format!("{d}/work/sub")],
-                &strings(&["docs/x.md"]),
-            );
-            assert_eq!(out, "docs/x.md\t\n", "{shell}");
+        std::fs::create_dir_all(dir.join("git/work.git")).unwrap();
+        let git = dir.join("work/.git");
+        let found = format!("docs/x.md\t{d}/work/other/docs/x.md\n");
+        let cases: [(&str, &dyn Fn(), String); 5] = [
+            // Into a stand-in: refused, so unchecked, never missing.
+            (
+                "into net",
+                &|| std::os::unix::fs::symlink(format!("{d}/net/host/repo"), &git).unwrap(),
+                String::new(),
+            ),
+            // To a git folder elsewhere, as Google's repo tool lays them out.
+            (
+                "to a folder",
+                &|| std::os::unix::fs::symlink("../git/work.git", &git).unwrap(),
+                found.clone(),
+            ),
+            // To nothing: no repository.
+            (
+                "to nothing",
+                &|| std::os::unix::fs::symlink(format!("{d}/git/none.git"), &git).unwrap(),
+                "docs/x.md\t\n".to_string(),
+            ),
+            // A file, as in a worktree or a submodule, or a folder.
+            (
+                "a file",
+                &|| std::fs::write(&git, "gitdir: ../git/work.git\n").unwrap(),
+                found.clone(),
+            ),
+            (
+                "a folder",
+                &|| std::fs::create_dir(&git).unwrap(),
+                found.clone(),
+            ),
+        ];
+        for (name, make, want) in cases {
+            make();
+            for shell in shells() {
+                let out = where_standing_in(
+                    shell,
+                    &d,
+                    &format!("{d}/home"),
+                    &[format!("{d}/work/sub")],
+                    &strings(&["docs/x.md"]),
+                );
+                assert_eq!(out, want, "{shell} {name}");
+            }
+            if git.is_dir() && !git.is_symlink() {
+                std::fs::remove_dir(&git).unwrap();
+            } else {
+                std::fs::remove_file(&git).unwrap();
+            }
         }
-        // A .git folder makes one.
-        std::fs::remove_file(dir.join("work/.git")).unwrap();
-        std::fs::create_dir(dir.join("work/.git")).unwrap();
-        let out = where_standing_in(
-            "sh",
+    }
+
+    #[test]
+    fn a_folder_below_one_this_account_cant_go_through_leaves_the_paths_unchecked() {
+        let dir = crate::hc::fake::Home::new();
+        // Root goes through any folder, so it can't be locked out of one.
+        if crate::hc::fake::command("id")
+            .arg("-u")
+            .output()
+            .unwrap()
+            .stdout
+            == b"0\n"
+        {
+            return;
+        }
+        use std::os::unix::fs::PermissionsExt;
+        let d = resolved(&dir);
+        put(&dir, "shop/docs/plan.md");
+        put(&dir, "locked/sub/docs/gone.md");
+        let locked = dir.join("locked");
+        for mode in [0o600, 0o000] {
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(mode)).unwrap();
+            for shell in shells() {
+                let out = where_standing_in(
+                    shell,
+                    &d,
+                    &format!("{d}/home"),
+                    &[format!("{d}/locked/sub"), format!("{d}/shop")],
+                    &strings(&["docs/plan.md", "docs/gone.md"]),
+                );
+                assert_eq!(
+                    out,
+                    format!("docs/plan.md\t{d}/shop/docs/plan.md\n"),
+                    "{shell} {mode:o}"
+                );
+                // As a full path: unchecked too.
+                let gone = format!("{d}/locked/sub/docs/gone.md");
+                let out = where_standing_in(shell, &d, &d, &[], std::slice::from_ref(&gone));
+                assert_eq!(out, "", "{shell} {mode:o}");
+            }
+        }
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    #[test]
+    fn a_look_that_fails_leaves_the_path_unchecked_and_nothing_past_it_is_looked_at() {
+        let dir = crate::hc::fake::Home::new();
+        let d = resolved(&dir);
+        std::fs::create_dir_all(dir.join("home")).unwrap();
+        put(&dir, "proc/self/x.md");
+        put(&dir, "proc/self/docs/y.md");
+        std::fs::create_dir_all(dir.join("a")).unwrap();
+        std::os::unix::fs::symlink(format!("{d}/proc/self"), dir.join("a/to-proc")).unwrap();
+        let a = format!("{d}/a");
+        let full = format!("{a}/to-proc/x.md");
+        for faults in ["2", "99"] {
+            let fault = [("FAULT", a.as_str()), ("FAULTS", faults)];
+            // The folder the link is in fails its first looks (a disk
+            // error): neither the file through it nor the folders through it
+            // are looked at, and none is drawn missing.
+            let (out, seen) = watched_where(&d, &fault, &[], std::slice::from_ref(&full));
+            assert_eq!(out, "", "{faults}: {seen}");
+            assert!(seen.contains("FAULT"), "{seen}");
+            assert!(!seen.contains(&format!("{a}/to-proc/")), "{seen}");
+            for place in [format!("{a}/to-proc/docs"), format!("{a}/to-proc")] {
+                let (out, seen) = watched_where(
+                    &d,
+                    &fault,
+                    std::slice::from_ref(&place),
+                    &strings(&["y.md", "docs/y.md"]),
+                );
+                assert_eq!(out, "", "{faults} {place}: {seen}");
+            }
+        }
+        // With no fault, the link is walked and refused.
+        let (out, _) = watched_where(&d, &[], &[], std::slice::from_ref(&full));
+        assert_eq!(out, "");
+        // A part that is plainly a file, or plainly not there, is missing
+        // whatever is written after it, and that isn't looked at.
+        put(&dir, "a/file.md");
+        let (out, seen) = watched_where(
             &d,
-            &format!("{d}/home"),
-            &[format!("{d}/work/sub")],
-            &strings(&["docs/x.md"]),
+            &[],
+            &[],
+            &[
+                format!("{a}/file.md/to-proc/x.md"),
+                format!("{a}/none/to-proc/x.md"),
+            ],
         );
-        assert_eq!(out, format!("docs/x.md\t{d}/work/other/docs/x.md\n"));
+        assert_eq!(
+            sorted_lines(&out),
+            [
+                format!("{a}/file.md/to-proc/x.md\t"),
+                format!("{a}/none/to-proc/x.md\t")
+            ]
+        );
+        assert!(!seen.contains("/to-proc"), "{seen}");
     }
 
     /// `count` paths in `dir` of about 1,000 bytes each, made of `part`
@@ -1954,10 +2303,13 @@ find() { _c=find; looked "$1" && return 1; command find "$@"; }
     async fn a_path_too_long_to_be_a_link_or_a_folder_isnt_looked_at() {
         let dir = crate::hc::fake::Home::new();
         let d = resolved(&dir);
+        // Of parts a folder may have (at most 255 bytes).
         let at = |length: usize| {
-            let mut path = format!("{d}/");
-            path.push_str(&"a".repeat(length - path.len() - 5));
-            path.push_str("/x.md");
+            let mut path = d.clone();
+            while length - path.len() - 5 > 201 {
+                path.push_str(&format!("/{}", "a".repeat(99)));
+            }
+            path.push_str(&format!("/{}/x.md", "a".repeat(length - path.len() - 6)));
             assert_eq!(path.len(), length);
             path
         };
@@ -2089,8 +2441,13 @@ os.close(os.open("x.md", os.O_WRONLY | os.O_CREAT, 0o644, dir_fd=at))"#,
         let lockable = std::fs::read_dir(&locked).is_err();
         let home = format!("{d}/home");
         let mut places = vec![file];
+        // One that can be gone into but not read: its files can't be found.
+        let unreadable = dir.join("unreadable");
+        put(&unreadable, "docs/gone.md");
+        std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o300)).unwrap();
         if lockable {
             places.push(resolved(&locked));
+            places.push(format!("{d}/unreadable"));
         }
         for shell in shells() {
             for place in &places {
@@ -2117,6 +2474,7 @@ os.close(os.open("x.md", os.O_WRONLY | os.O_CREAT, 0o644, dir_fd=at))"#,
             assert_eq!(out, "docs/gone.md\t\n", "{shell}");
         }
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
 
     #[test]
