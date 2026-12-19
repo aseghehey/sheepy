@@ -41,6 +41,8 @@ test("a helper's state becomes its terminal's status, title and details", () => 
   const now = withHelperStates([ts[0]], { devdesk: [{ key: "aaaa1111", state: "waiting", version: 7, state_at: 7, asks: [{ id: "r1", text: "Tea or coffee?" }],
     background: [{ kind: "agent", since: 5 }], queued: 2, input_at: 3, stopped: true }] })[0].helper;
   assert.deepEqual([now.stateAt, now.asks, now.background, now.queued, now.inputAt, now.stopped], [7, [{ id: "r1", text: "Tea or coffee?" }], [{ kind: "agent", since: 5 }], 2, 3, true]);
+  const unsent = withHelperStates([ts[0]], { devdesk: [{ key: "aaaa1111", state: "idle", version: 7, input_at: 0 }] })[0].helper;
+  assert.equal(unsent.inputAt, null, "input_at 0: nothing sent yet, so no Done for it");
   const odd = withHelperStates([ts[0]], { devdesk: [{ key: "aaaa1111", asks: "x", background: {} }] })[0].helper;
   assert.deepEqual([odd.asks, odd.background], [[], []], "anything else there is nothing");
   const fork = withHelperStates([ts[1]], { "": [{ key: "bbbb2222", fork: "p1", fork_at: "T1" }] })[0].helper;

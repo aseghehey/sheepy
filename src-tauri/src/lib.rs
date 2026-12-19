@@ -4550,7 +4550,6 @@ pub fn run() {
             store::store_forks,
             store::store_fork,
             store::store_timings,
-            notify::notify_native,
             notify::notify_send,
             notify::notify_withdraw,
             notify::notify_status,

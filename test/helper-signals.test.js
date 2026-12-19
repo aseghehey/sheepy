@@ -1117,7 +1117,7 @@ for tool, inp, reason in json.loads(sys.argv[1]): print(ask_text(tool, inp, reas
 test("Claude Code: the first line of its last answer (not a sub-agent's), and a failed turn, until the next message", async () => {
   const sub = { type: "assistant", parent_tool_use_id: "u9", message: { content: [{ type: "text", text: "sub-agent words" }] } };
   const { states } = await run("claude", [
-    [state("running"), said("Looking."), sub, said("## Done\n\nAll 12 tests pass.\nMore below."), 80, result(), state("idle")],
+    [state("running"), said("Looking."), sub, said("## Done\n\nAll 12 tests pass.\nMore below."), sub, 80, result(), state("idle")],
     [state("running"), 80, result({ subtype: "error_during_execution", is_error: true, result: "API error: overloaded" }), state("idle")],
     [state("running"), said("Fine now."), 80, result(), state("idle")],
   ], [send(), send("again"), send("third")], { gap: 600 });
@@ -1133,7 +1133,9 @@ test("Codex: the first line of its last answer, and a failed turn", async () => 
   const { states } = await run("codex", [[
     note("turn/started", { threadId: "main", turn: { id: "T1" } }),
     note("item/completed", { threadId: "sub-1", item: { type: "agentMessage", id: "x", text: "a sub-agent's" } }),
-    note("item/completed", { threadId: "main", item: { type: "agentMessage", id: "a", text: "\nShipped the fix.\nDetails…" } }), 80,
+    note("item/completed", { threadId: "main", item: { type: "agentMessage", id: "a", text: "\nShipped the fix.\nDetails…" } }),
+    // A sub-agent's words after the main answer: still not the answer.
+    note("item/completed", { threadId: "sub-1", item: { type: "agentMessage", id: "y", text: "a sub-agent's last" } }), 80,
     note("turn/completed", { threadId: "main", turn: { id: "T1", status: "failed", error: { message: "context window exceeded" } } }),
   ]], [send()]);
   const end = states.at(-1);

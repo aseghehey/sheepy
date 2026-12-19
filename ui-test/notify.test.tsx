@@ -51,7 +51,7 @@ async function reads(n = 2) {
 const READS = { timeout: 60_000 };
 
 describe("notifications", READS, () => {
-  it("a question, with Sheepy in the background: on the Mac with its words and a sound, the dock bounces, the badge counts it", async () => {
+  it("a question, with Sheepy in the background: on the Mac (its session and that it asks, not its words) with a sound, the dock bounces, the badge counts it", async () => {
     stubFocus();
     serve([base(1), base(2)]);
     render(<App />);
@@ -60,7 +60,7 @@ describe("notifications", READS, () => {
     expect(log().sent).toEqual([]);
     states = [base(1, { state: "waiting", asks: [{ id: "r1", text: "Tea or coffee?" }] }), base(2)];
     await waitFor(() => expect(log().sent).toHaveLength(1), SLOW);
-    expect(log().sent[0]).toMatchObject({ title: "Fix checkout needs you", body: "Tea or coffee?", sound: "NSUserNotificationDefaultSoundName", extra: { address: "t1" } });
+    expect(log().sent[0]).toMatchObject({ title: "Fix checkout needs you", body: "It asks a question", sound: "NSUserNotificationDefaultSoundName", extra: { address: "t1" } });
     expect(log().window).toContainEqual(["requestUserAttention", 2]);
     await waitFor(() => expect(log().window).toContainEqual(["setBadgeCount", 1]));
     // Clicking it: Sheepy comes to the front, at that session.
@@ -78,7 +78,7 @@ describe("notifications", READS, () => {
     await reads();
     states = [base(1, { state: "waiting", asks: [{ id: "r1", text: "Tea or coffee?" }] }), base(2, { state: "waiting", asks: [{ id: "q2", text: "Ship it?" }] })];
     await waitFor(() => expect(callsOf("notify_send")).toHaveLength(2), SLOW);
-    expect(callsOf("notify_send")[0].note).toEqual({ id: "t1:ask:r1", title: "Fix checkout needs you", body: "Tea or coffee?", sound: true, address: "t1" });
+    expect(callsOf("notify_send")[0].note).toEqual({ id: "t1:ask:r1", title: "Fix checkout needs you", body: "It asks a question", sound: true, address: "t1" });
     expect(log().sent).toEqual([]); // not the plugin as well
     expect(log().window).toContainEqual(["requestUserAttention", 2]);
     // Router work's question answered elsewhere: its notification goes.
@@ -96,6 +96,31 @@ describe("notifications", READS, () => {
     // Clicks about several sessions, or one that's gone, open nothing.
     act(() => { emit("sheepy:notification-open", null); emit("sheepy:notification-open", "t9"); });
     expect(document.querySelector(".chat-head")?.textContent).toContain("Fix checkout");
+  });
+
+  it("two sessions done at once: one Mac notification naming both, taken back once both are opened", async () => {
+    stubFocus();
+    serve([base(1), base(2)]);
+    handlers.notify_send = () => true;
+    render(<App />);
+    await side().findByText("Fix checkout");
+    await reads();
+    states = [1, 2].map((n) => base(n, { state: "idle", state_at: Date.now(), turns: 1, reply: "Finished." }));
+    await waitFor(() => expect(callsOf("notify_send")).toHaveLength(1), SLOW);
+    const folded = callsOf("notify_send")[0].note;
+    expect(folded).toEqual({ id: `t1:done:${NOW - 90000},t2:done:${NOW - 90000}`, title: "2 sessions done", body: "Fix checkout, Router work", sound: false, address: null });
+    const takenBack = () => callsOf("notify_withdraw").filter((c: any) => c.sent.some((x: any) => x.id === folded.id));
+    // One of them opened: the other is still news.
+    focus(true);
+    fireEvent.click(side().getByText("Fix checkout"));
+    await waitFor(() => expect(document.querySelector(".chat-head")?.textContent).toContain("Fix checkout"));
+    await reads();
+    expect(takenBack()).toEqual([]);
+    // Both: it goes, once.
+    fireEvent.click(side().getByText("Router work"));
+    await waitFor(() => expect(takenBack()).toEqual([{ sent: [{ address: null, id: folded.id }], session: null }]), SLOW);
+    await reads();
+    expect(takenBack()).toHaveLength(1);
   });
 
   it("done, in front on another session: a notice in Sheepy, not the Mac; Open goes there", async () => {
@@ -135,7 +160,7 @@ describe("notifications", READS, () => {
     // Leaving Sheepy: only the unread one goes to the Mac (both are looked at in one pass).
     focus(false);
     act(() => { window.dispatchEvent(new Event("blur")); });
-    await waitFor(() => expect(log().sent.map((n: any) => n.body)).toEqual(["Ship it?"]), SLOW);
+    await waitFor(() => expect(log().sent.map((n: any) => n.title)).toEqual(["Router work needs you"]), SLOW);
   });
 
   it("two Codex sessions asking their question 0: two notices, each dismissed on its own and then not sent to the Mac", async () => {
@@ -157,7 +182,7 @@ describe("notifications", READS, () => {
     // Away: only the one not dismissed goes to the Mac (both are looked at in one pass), with an id Rust takes.
     focus(false);
     act(() => { window.dispatchEvent(new Event("blur")); });
-    await waitFor(() => expect(callsOf("notify_send").map((c: any) => c.note)).toEqual([{ id: "t2:ask:0", title: "Router work needs you", body: "Edit a.js?", sound: true, address: "t2" }]), SLOW);
+    await waitFor(() => expect(callsOf("notify_send").map((c: any) => c.note)).toEqual([{ id: "t2:ask:0", title: "Router work needs you", body: "It asks a question", sound: true, address: "t2" }]), SLOW);
   });
 
   it("nothing replayed when Sheepy starts, and nothing for quick work", async () => {

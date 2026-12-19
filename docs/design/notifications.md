@@ -4,7 +4,7 @@
 
 ## Signals (the only things that notify)
 
-| Signal | Fires when | Shows | Goes away when |
+| Signal | Fires when | Shows in the window (on the Mac: the session's name and what happened only) | Goes away when |
 |---|---|---|---|
 | **Needs you** | The agent is blocked on a person: a question, a plan or a permission it is waiting on | The question, in the agent's words | It's answered, or the agent withdraws it |
 | **Done** | The session is idle with nothing left running, you weren't looking at it, and the work took at least 30 seconds | First line of the final reply | The session is opened |
@@ -53,7 +53,7 @@ Also:
 - **Withdrawn when stale**: opening the session, answering, or the agent resuming removes its notification. Questions answered and sessions opened are taken back from Notification Center.
 - **Once more on leaving**: if a Needs you was shown in-app and is still unanswered when the person switches away from Sheepy, it's sent once as a macOS notification.
 - **Sound**: the macOS notification sound, for Needs you only by default.
-- **Secrets**: Notification Center keeps what it's shown, so a token in a question's command, an error, an answer or a title is shown as `•••` (`src/lib/secrets.js`). It knows common shapes only: provider keys with their own prefix, JSON web tokens, bearer and Authorization credentials, a URL's password, and a value given to a name such as `API_KEY=` or `"password":`.
+- **No agent text on the Mac**: Notification Center keeps what it's shown, and a question's command, an error or an answer can hold a password, a key or a token. So a macOS notification says only the session's name and what happened: "Fix checkout needs you" with "It asks a question", "… is done" with "It finished and is waiting for you", "… stopped" with "Its turn failed"; a folded one names the sessions. The in-app notice shows the agent's words, as the chat already does. Hiding secrets by pattern was tried and dropped: there are too many shapes (a key's body, `curl -u user:pass`, `-pPASS`, a token as a URL's user) to catch them all.
 - **Permission**: macOS refuses an app that is off in System Settings without asking, and an ad-hoc signed app can lose its permission when an update changes its signature. So Sheepy looks at what macOS allows when it starts and whenever it comes to the front. If something is set to go to the Mac and it isn't allowed, a card says so: "Turn on" brings macOS's prompt, or "Open Settings" goes to Sheepy's notifications in System Settings. "Not now" hides it for good; the Notifications panel still says so. The app bundle is signed ad hoc as a whole (`bundle.macOS.signingIdentity: "-"`): with only the linker's signature on the binary, macOS refuses its notifications.
 - **Dock**: the badge counts the sessions that need you (unread replies don't count; the sidebar shows those). The icon bounces once for Needs you while Sheepy is in the background.
 

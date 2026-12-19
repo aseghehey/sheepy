@@ -50,7 +50,6 @@
     "allow-store-forks",
     "allow-store-fork",
     "allow-store-timings",
-    "allow-notify-native",
     "allow-notify-send",
     "allow-notify-withdraw",
     "allow-notify-status",

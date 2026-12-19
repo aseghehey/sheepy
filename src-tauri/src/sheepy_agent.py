@@ -334,8 +334,16 @@ class Beside:
             self.running.append(p)
             return p
 
+    def keep(self, save):
+        """save() unless the helper is ending: what a program beside the agent
+        gave is kept only while the helper runs, never after it says "exited"."""
+        with self.lock:
+            if not self.over:
+                save()
+
     def end(self):
-        """Ends every one still running, and waits for each: none starts after."""
+        """Ends every one still running, and waits for each: none starts after,
+        and nothing is kept after (keep)."""
         with self.lock:
             self.over = True
             running = list(self.running)
@@ -505,9 +513,12 @@ def run_claude(h, cwd, program, resume, model, effort, name=None, fork=False, fo
 
             def ask():
                 t = make_title(program, cwd, first, beside)
-                if t and not naming["named"]:
-                    naming["done"] = True
-                    h.set(title=t)
+
+                def save():
+                    if t and not naming["named"]:
+                        naming["done"] = True
+                        h.set(title=t)
+                beside.keep(save)
             threading.Thread(target=ask, daemon=True).start()
 
     def read():
@@ -645,70 +656,73 @@ def run_claude(h, cwd, program, resume, model, effort, name=None, fork=False, fo
 
     # Claude Code quitting is noticed at once, not at the next message:
     # Sheepy waits for this helper to start, and stops waiting then.
-    for cmd in h.commands(alive=lambda: p.poll() is None):
-        if p.poll() is not None:
-            break
-        c = cmd.get("c")
-        try:
-            if c == "send":
-                content = cmd.get("text") or ""
-                if content.startswith("/rename ") and content[8:].strip():
-                    naming["named"] = True
-                    h.set(title=content[8:].strip())
-                if cmd.get("images"):
-                    content = ([{"type": "text", "text": content}] if content else []) + [
-                        {"type": "image", "source": {"type": "base64", "media_type": "image/%s" % i.get("ext", "png"), "data": i["data"]}}
-                        for i in cmd["images"]]
-                # Working before it's sent: a turn that ends at once then ends
-                # here too. Still waiting while a question is open; and a Stop
-                # is over once the person goes on.
-                interrupting[0] = False
-                in_turn[0] = True
-                with asks_lock:
-                    h.set(state="waiting" if asks else "working", input_at=int(time.time() * 1000), stopped=False, failed=None)
-                send({"type": "user", "message": {"role": "user", "content": content}})
-            elif c == "answer":
-                rid = cmd.get("id")
-                with asks_lock:
-                    r = asks.pop(rid, None)
-                    if r is not None:
-                        if cmd.get("behavior") == "allow":
-                            resp = {"behavior": "allow", "updatedInput": cmd.get("updatedInput") or r.get("input") or {}}
-                            if cmd.get("updatedPermissions"):
-                                resp["updatedPermissions"] = cmd["updatedPermissions"]
-                        else:
-                            resp = {"behavior": "deny", "message": cmd.get("message") or "The person said no."}
-                            if cmd.get("interrupt"):
-                                resp["interrupt"] = True
-                        h.emit("asked", id=rid, behavior=resp["behavior"])
-                        asking(input_at=int(time.time() * 1000))
-                if r is None:
-                    h.emit("error", text="that question was already answered")
-                    continue
-                send({"type": "control_response", "response": {"subtype": "success", "request_id": rid, "response": resp}})
-            elif c == "interrupt":
-                interrupting[0] = in_turn[0]
-                h.set(stopped=True)
-                control("interrupt")
-            elif c == "model":
-                control("set_model", ("model", cmd.get("model")), model=cmd.get("model"))
-            elif c == "mode":
-                control("set_permission_mode", mode=cmd.get("mode"))
-                h.set(mode=cmd.get("mode"))
-            elif c == "mcp":
-                ask_mcp()
-            elif c == "mcp_reconnect" and cmd.get("name"):
-                rechecks[0] = 0
-                control("mcp_reconnect", track=("reconnect", cmd["name"]), serverName=cmd["name"])
-            elif c == "stop":
+    # The agent and what runs beside it end with the helper, however it ends.
+    try:
+        for cmd in h.commands(alive=lambda: p.poll() is None):
+            if p.poll() is not None:
                 break
-            else:
-                h.emit("error", text="unknown command %r" % c)
-        except (BrokenPipeError, OSError) as e:
-            h.emit("error", text="the agent stopped taking input: %s" % e)
-            break
-    stop(p)
-    beside.end()
+            c = cmd.get("c")
+            try:
+                if c == "send":
+                    content = cmd.get("text") or ""
+                    if content.startswith("/rename ") and content[8:].strip():
+                        naming["named"] = True
+                        h.set(title=content[8:].strip())
+                    if cmd.get("images"):
+                        content = ([{"type": "text", "text": content}] if content else []) + [
+                            {"type": "image", "source": {"type": "base64", "media_type": "image/%s" % i.get("ext", "png"), "data": i["data"]}}
+                            for i in cmd["images"]]
+                    # Working before it's sent: a turn that ends at once then ends
+                    # here too. Still waiting while a question is open; and a Stop
+                    # is over once the person goes on.
+                    interrupting[0] = False
+                    in_turn[0] = True
+                    with asks_lock:
+                        h.set(state="waiting" if asks else "working", input_at=int(time.time() * 1000), stopped=False, failed=None)
+                    send({"type": "user", "message": {"role": "user", "content": content}})
+                elif c == "answer":
+                    rid = cmd.get("id")
+                    with asks_lock:
+                        r = asks.pop(rid, None)
+                        if r is not None:
+                            if cmd.get("behavior") == "allow":
+                                resp = {"behavior": "allow", "updatedInput": cmd.get("updatedInput") or r.get("input") or {}}
+                                if cmd.get("updatedPermissions"):
+                                    resp["updatedPermissions"] = cmd["updatedPermissions"]
+                            else:
+                                resp = {"behavior": "deny", "message": cmd.get("message") or "The person said no."}
+                                if cmd.get("interrupt"):
+                                    resp["interrupt"] = True
+                            h.emit("asked", id=rid, behavior=resp["behavior"])
+                            asking(input_at=int(time.time() * 1000))
+                    if r is None:
+                        h.emit("error", text="that question was already answered")
+                        continue
+                    send({"type": "control_response", "response": {"subtype": "success", "request_id": rid, "response": resp}})
+                elif c == "interrupt":
+                    interrupting[0] = in_turn[0]
+                    h.set(stopped=True)
+                    control("interrupt")
+                elif c == "model":
+                    control("set_model", ("model", cmd.get("model")), model=cmd.get("model"))
+                elif c == "mode":
+                    control("set_permission_mode", mode=cmd.get("mode"))
+                    h.set(mode=cmd.get("mode"))
+                elif c == "mcp":
+                    ask_mcp()
+                elif c == "mcp_reconnect" and cmd.get("name"):
+                    rechecks[0] = 0
+                    control("mcp_reconnect", track=("reconnect", cmd["name"]), serverName=cmd["name"])
+                elif c == "stop":
+                    break
+                else:
+                    h.emit("error", text="unknown command %r" % c)
+            except (BrokenPipeError, OSError) as e:
+                h.emit("error", text="the agent stopped taking input: %s" % e)
+                break
+    finally:
+        stop(p)
+        beside.end()
     # All it said and sent, before saying why it ended.
     heard.join(2)
     reading.join(2)

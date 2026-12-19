@@ -10,7 +10,7 @@ import { useReturnFocus } from "./focus";
 import { BellIcon, BellOffIcon, CloseIcon } from "./icons";
 import { useShortcutHint } from "./Shortcuts";
 
-type Note = { kind: string; to: string; address: string | null; title: string; body: string; sound: boolean; id: string };
+type Note = { kind: string; to: string; address: string | null; title: string; body: string; sound: boolean; id: string; about?: string[] };
 type Settings = ReturnType<typeof parseSettings>;
 
 // macOS's own notification sound.
@@ -79,8 +79,10 @@ export function useNotify({ terms, open, unread, onOpen, release }: {
   const notNow = () => { localStorage.setItem("notify.offer", "declined"); setDeclined(true); };
 
   // What went to the Mac, so it can be taken back once stale: a question
-  // answered, or a session the person has opened.
+  // answered, or a session the person has opened. A fold of several, once
+  // each session it names is opened or gone (`about`: those still news).
   const sent = useRef<{ address: string; id: string; kind: string }[]>([]);
+  const folds = useRef<{ id: string; about: string[] }[]>([]);
   const live = useRef({ unread, onOpen, terms });
   live.current = { unread, onOpen, terms };
   useEffect(() => {
@@ -93,6 +95,7 @@ export function useNotify({ terms, open, unread, onOpen, release }: {
       told(n);
       if (n.to === "mac") {
         if (n.address) sent.current.push({ address: n.address, id: n.id, kind: n.kind });
+        else if (n.about) folds.current.push({ id: n.id, about: n.about });
         toMac(n).then(() => setTimeout(look, 1000)).catch((e) => logWarn(`notify: ${n.kind} for ${n.address ?? "several"} failed: ${e}`).catch(() => {}));
         if (n.kind === "needs") getCurrentWindow().requestUserAttention(UserAttentionType.Informational).catch(() => {});
       } else {
@@ -102,9 +105,13 @@ export function useNotify({ terms, open, unread, onOpen, release }: {
     // On the Mac: taken back the same way.
     const stale = sent.current.filter((x) => x.kind === "needs" && !(front && x.address === open) && !terms.some((t) => t.address === x.address && stillAsks(t, x.id)));
     const seen = front && open && sent.current.some((x) => x.address === open) ? open : null;
-    if (stale.length || seen) {
+    folds.current = folds.current.map((f) => ({ ...f, about: f.about.filter((a) => !(front && a === open) && terms.some((t) => t.address === a)) }));
+    const over = folds.current.filter((f) => !f.about.length);
+    if (stale.length || seen || over.length) {
       sent.current = sent.current.filter((x) => !stale.includes(x) && x.address !== seen);
-      invoke("notify_withdraw", { sent: stale.map(({ address, id }) => ({ address, id })), session: seen }).catch(() => {});
+      folds.current = folds.current.filter((f) => f.about.length);
+      const back = [...stale.map(({ address, id }) => ({ address, id })), ...over.map(({ id }) => ({ address: null, id }))];
+      invoke("notify_withdraw", { sent: back, session: seen }).catch(() => {});
     }
     // In the window: gone once the session is opened, or its question answered.
     setNotices((x) => {

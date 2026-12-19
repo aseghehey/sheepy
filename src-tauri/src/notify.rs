@@ -5,7 +5,7 @@
 //! The notification plugin's older macOS API (NSUserNotification) never
 //! registers the app with Notification Center, so its banners don't show.
 //! The notification center only works for an app started from its bundle;
-//! anywhere else (`tauri dev`, tests) `notify_native` says no and the window
+//! anywhere else (`tauri dev`, tests) `notify_send` says no and the window
 //! falls back to the plugin.
 
 use serde::Deserialize;
@@ -273,19 +273,36 @@ fn clicked(thread: &str) {
 }
 
 fn open_from<R: Runtime>(app: &AppHandle<R>, thread: &str) {
-    if let Some(window) = app.get_webview_window("main") {
+    bring_up(app.get_webview_window("main").as_ref());
+    let _ = app.emit(OPENED, address_of_thread(thread));
+}
+
+/// What a click asks of Sheepy's window (a trait, so a test can see it asked).
+trait Front {
+    fn unminimize(&self) -> tauri::Result<()>;
+    fn show(&self) -> tauri::Result<()>;
+    fn set_focus(&self) -> tauri::Result<()>;
+}
+
+impl<R: Runtime> Front for tauri::WebviewWindow<R> {
+    fn unminimize(&self) -> tauri::Result<()> {
+        tauri::WebviewWindow::unminimize(self)
+    }
+    fn show(&self) -> tauri::Result<()> {
+        tauri::WebviewWindow::show(self)
+    }
+    fn set_focus(&self) -> tauri::Result<()> {
+        tauri::WebviewWindow::set_focus(self)
+    }
+}
+
+/// Sheepy's window, if it has one yet: out of the Dock, shown, and in front.
+fn bring_up(window: Option<&impl Front>) {
+    if let Some(window) = window {
         let _ = window.unminimize();
         let _ = window.show();
         let _ = window.set_focus();
     }
-    let _ = app.emit(OPENED, address_of_thread(thread));
-}
-
-/// Whether Sheepy sends its own notifications (an app on macOS started from
-/// its bundle); if not, the window uses the notification plugin.
-#[tauri::command]
-pub fn notify_native() -> bool {
-    native(center::PLATFORM).is_some()
 }
 
 /// Sends a notification; false when Sheepy can't (the window then uses the
@@ -471,7 +488,6 @@ mod tests {
         if cfg!(target_os = "macos") {
             return;
         }
-        assert!(!notify_native());
         assert!(!notify_send(note("t3n:ask:0", Some("t3n"))));
         notify_withdraw(vec![], Some("t3n".into()));
         let rt = runtime();
@@ -758,6 +774,33 @@ mod tests {
             rt.block_on(open_settings(None, OPEN)),
             Err("only on macOS".into())
         );
+    }
+
+    /// A window that keeps what was asked of it, in order.
+    #[derive(Default)]
+    struct Window(std::cell::RefCell<Vec<&'static str>>);
+
+    impl Front for Window {
+        fn unminimize(&self) -> tauri::Result<()> {
+            self.0.borrow_mut().push("unminimize");
+            Ok(())
+        }
+        fn show(&self) -> tauri::Result<()> {
+            self.0.borrow_mut().push("show");
+            Ok(())
+        }
+        fn set_focus(&self) -> tauri::Result<()> {
+            self.0.borrow_mut().push("set_focus");
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_click_brings_the_window_out_of_the_dock_shown_and_in_front() {
+        let window = Window::default();
+        bring_up(Some(&window));
+        assert_eq!(*window.0.borrow(), ["unminimize", "show", "set_focus"]);
+        bring_up(None::<&Window>); // no window yet: nothing to bring up
     }
 
     #[test]

@@ -56,7 +56,9 @@ base = sys.argv[0]
 if "--no-session-persistence" in sys.argv:
     json.dump(sys.argv[1:], open(base + ".title-args", "w"))
     if os.path.exists(base + ".title-hang"):
-        # A title run that never answers: its pid, whole, then a wait for good.
+        # A title run that never answers: half a title, its pid, whole, then a wait for good.
+        sys.stdout.write("Half a title")
+        sys.stdout.flush()
         open(base + ".title-pid.part", "w").write(str(os.getpid()))
         os.rename(base + ".title-pid.part", base + ".title-pid")
         import time
@@ -273,7 +275,7 @@ test("Claude Code: a new session's id and log come from its init, and a quick mo
     { state: "exited", session: SESSION, log, model: "claude-opus-5-5", effort: "high", mode: "default", title: "Fix the checkout timeout", turns: 1, error: undefined });
 });
 
-test("Claude Code: a title still being made when the session stops ends with the helper, so nothing it started runs on", async (t) => {
+test("Claude Code: a title still being made when the session stops ends with the helper, so nothing it started runs on or is saved after", async (t) => {
   const { home } = homeWith(t, firstMessages);
   const s = chat(t, "claude", { answers: READY, reactions: [{ on: { type: "user" }, say: [init(), reply("Found it."), result()] }] }, { home });
   writeFileSync(s.program + ".title-hang", "");
@@ -281,8 +283,64 @@ test("Claude Code: a title still being made when the session stops ends with the
   await s.command({ c: "send", text: FIRST });
   const pid = Number(await until("the title run's pid", () => existsSync(s.program + ".title-pid") && readFileSync(s.program + ".title-pid", "utf8")));
   t.after(() => { try { process.kill(pid, "SIGKILL"); } catch { /* ended, as it should be */ } });
+  const shortTitle = s.state().title;
   assert.equal(await s.stop(), 0);
   assert.throws(() => process.kill(pid, 0), { code: "ESRCH" }, "the title run was ended and waited for before the helper exited");
+  assert.deepEqual(pick(s.state(), ["state", "title"]), { state: "exited", title: shortTitle }, "what the ended run printed isn't taken as the title");
+});
+
+test("Claude Code: a title being made when the helper fails ends with it too", async (t) => {
+  const { home } = homeWith(t, firstMessages);
+  const s = chat(t, "claude", { answers: READY, reactions: [{ on: { type: "user" }, say: [init(), reply("Found it."), result()] }] }, { home });
+  writeFileSync(s.program + ".title-hang", "");
+  await s.event("the MCP servers", (e) => e.t === "mcp");
+  await s.command({ c: "send", text: FIRST });
+  const pid = Number(await until("the title run's pid", () => existsSync(s.program + ".title-pid") && readFileSync(s.program + ".title-pid", "utf8")));
+  t.after(() => { try { process.kill(pid, "SIGKILL"); } catch { /* ended, as it should be */ } });
+  // An image without its data: the helper itself fails, out of its loop.
+  const exit = within(s.exited, EXIT_LIMIT, "the helper's exit after it failed");
+  await s.command({ c: "send", text: "Look", images: [{ ext: "png" }] });
+  assert.equal(await exit, 1);
+  assert.match(s.state().error, /^the helper stopped: /);
+  assert.throws(() => process.kill(pid, 0), { code: "ESRCH" }, "the title run was ended and waited for before the helper exited");
+});
+
+// The title run's own rules, by calling the helper's functions: none starts
+// once the helper is ending; one past its limit (made short here, for a
+// stand-in that never answers) is ended and waited for, with no title;
+// ending waits for each; and nothing beside the agent is saved once it ends.
+test("title runs: not once ending, ended past their limit, waited for at the end, and saved only before it", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "sheepy-title-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const prog = join(dir, "claude");
+  writeFileSync(prog, "#!/usr/bin/env python3\nimport sys, time\nsys.stdout.write('Half a title')\nsys.stdout.flush()\nwhile True:\n    time.sleep(60)\n");
+  chmodSync(prog, 0o755);
+  const py = `import json, os, sys
+sys.path.insert(0, sys.argv[1])
+import sheepy_agent as a
+prog = sys.argv[2]
+def gone(pid):
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return True
+    return False
+ending = a.Beside()
+ending.end()
+late = a.make_title(prog, os.path.dirname(prog), "Fix it", ending)
+a.TITLE_SECONDS = 0.5
+slow = a.Beside()
+over = a.make_title(prog, os.path.dirname(prog), "Fix it", slow)
+b = a.Beside()
+p = b.start([prog], stdout=a.subprocess.DEVNULL)
+saved = []
+b.keep(lambda: saved.append("before"))
+b.end()
+b.keep(lambda: saved.append("after"))
+print(json.dumps({"late": [late, ending.running], "over": [over, gone(slow.running[0].pid)], "ended": gone(p.pid), "saved": saved}))`;
+  const out = spawnSync("python3", ["-c", py, HELPER.replace(/\/[^/]+$/, ""), prog], { encoding: "utf8", timeout: 30000, env: { ...process.env, PYTHONDONTWRITEBYTECODE: "1" } });
+  assert.equal(out.status, 0, out.stderr);
+  assert.deepEqual(JSON.parse(out.stdout), { late: [null, []], over: [null, true], ended: true, saved: ["before"] });
 });
 
 test("Claude Code from before session_state_changed: its turn ends at its result, counted, and named then", async (t) => {

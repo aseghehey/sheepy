@@ -3,7 +3,6 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { decide, prime, dismissed, parseSettings, asksOf, waitingCount, doneState, fold, releaseNote, muteKey, offerOf, DEFAULTS, MIN_WORK, COMMAND_HOLD, FOLD, STARTUP } from "../src/lib/notify.js";
 import { withHelperStates } from "../src/lib/helper.js";
-import { HIDDEN } from "../src/lib/secrets.js";
 
 const T0 = 1_000_000;
 // A session the helper runs, as withHelperStates gives it.
@@ -29,18 +28,20 @@ test("settings: defaults, and anything saved that isn't a choice falls back", ()
   assert.equal(parseSettings(JSON.stringify({ done: { wait: 60000 } })).done.wait, 60000);
 });
 
-test("needs you: each question once, with its words, at once", () => {
+test("needs you: each question once, at once; its words in the window, not on the Mac", () => {
   const memo = prime({}, [s("a")]);
   const q = [{ id: "r1", text: "Tea or coffee?" }];
   const first = decide(memo, [s("a", { state: "waiting", asks: q })], ctx());
   assert.deepEqual(kinds(first.out), ["needs:mac:a"]);
   assert.equal(first.out[0].title, "Session a needs you");
-  assert.equal(first.out[0].body, "Tea or coffee?");
+  assert.equal(first.out[0].body, "It asks a question");
   assert.equal(first.out[0].sound, true, "needs you plays a sound by default");
   const again = decide(first.memo, [s("a", { state: "waiting", asks: q })], ctx({ now: T0 + 5000 }));
   assert.deepEqual(again.out, [], "not twice");
   const second = decide(again.memo, [s("a", { state: "waiting", asks: [...q, { id: "r2", text: "And sugar?" }] })], ctx());
-  assert.deepEqual(second.out.map((n) => n.body), ["And sugar?"], "a new question is new");
+  assert.deepEqual(second.out.map((n) => n.id), ["a:ask:r2"], "a new question is new");
+  const front = decide(memo, [s("a", { state: "waiting", asks: q })], ctx({ focused: true }));
+  assert.equal(front.out[0].body, "Tea or coffee?", "in the window, where the chat shows it anyway");
 });
 
 test("needs you: nothing for the session in view; in the window when Sheepy is in front; once more on leaving", () => {
@@ -84,17 +85,19 @@ test("a session the helper doesn't run: needs you from herdr-core's blocked, and
   const memo = prime({}, [plain("working", 1)]);
   const got = decide(memo, [plain("blocked", 2)], ctx());
   assert.deepEqual(kinds(got.out), ["needs:mac:p"]);
-  assert.equal(got.out[0].body, "Approve the edit?");
+  assert.equal(got.out[0].body, "It asks a question");
+  assert.equal(decide(memo, [plain("blocked", 2)], ctx({ focused: true })).out[0].body, "Approve the edit?");
   assert.deepEqual(decide(got.memo, [plain("idle", 3)], ctx()).out, [], "no Done without the helper's word on it");
   assert.equal(asksOf(plain("idle", 3)).length, 0);
 });
 
-test("done: once, after the real end, with its answer's first line", () => {
+test("done: once, after the real end; its answer's first line in the window", () => {
   const memo = prime({}, [s("a", { state: "working", inputAt: T0 - 90000 })]);
   const got = decide(memo, [s("a", { inputAt: T0 - 90000 })], ctx());
   assert.deepEqual(kinds(got.out), ["done:mac:a"]);
   assert.equal(got.out[0].title, "Session a is done");
-  assert.equal(got.out[0].body, "All tests pass.");
+  assert.equal(got.out[0].body, "It finished and is waiting for you");
+  assert.equal(decide(memo, [s("a", { inputAt: T0 - 90000 })], ctx({ focused: true })).out[0].body, "All tests pass.");
   assert.equal(got.out[0].sound, false, "done is quiet by default");
   assert.deepEqual(decide(got.memo, [s("a", { inputAt: T0 - 90000 })], ctx({ now: T0 + 60000 })).out, [], "once per message the person sent");
 });
@@ -168,12 +171,27 @@ test("done and stopped for the Mac close together fold into one", () => {
   assert.equal(fold([{ kind: "stopped", title: "X stopped", id: "1" }, { kind: "done", title: "Y is done", id: "2" }])[0].title, "1 session done, 1 stopped");
 });
 
+test("stopped for the Mac is held with Done: within FOLD of the last, it waits, then goes (folded with what came meanwhile)", () => {
+  const memo = prime({}, ["a", "b", "c"].map((x) => s(x, { state: "working" })));
+  const first = decide(memo, [s("a")], ctx());
+  assert.deepEqual(kinds(first.out), ["done:mac:a"]);
+  const failed = { at: T0 + 2000, text: "overloaded" };
+  const soon = decide(first.memo, [s("a"), s("b", { state: "working", failed })], ctx({ now: T0 + 3000 }));
+  assert.deepEqual(soon.out, [], "held");
+  const later = decide(soon.memo, [s("a"), s("b", { state: "working", failed }), s("c")], ctx({ now: T0 + 1000 + FOLD }));
+  assert.deepEqual(later.out.map((n) => [n.title, n.about]), [["1 session done, 1 stopped", ["b", "c"]]]);
+  assert.deepEqual(decide(later.memo, [s("a"), s("b", { state: "working", failed }), s("c")], ctx({ now: T0 + 3 * FOLD })).out, [], "and told once");
+  // In the window, nothing is held.
+  assert.deepEqual(kinds(decide(first.memo, [s("b", { state: "working", failed })], ctx({ now: T0 + 3000, focused: true })).out), ["stopped:app:b"]);
+});
+
 test("stopped: a failed turn, once; not when the person stopped it", () => {
   const memo = prime({}, [s("a", { state: "working" })]);
   const failed = { at: T0, text: "usage limit reached" };
   const got = decide(memo, [s("a", { failed })], ctx());
   assert.deepEqual(kinds(got.out), ["stopped:mac:a"]);
-  assert.equal(got.out[0].body, "usage limit reached");
+  assert.equal(got.out[0].body, "Its turn failed");
+  assert.equal(decide(memo, [s("a", { failed })], ctx({ focused: true })).out[0].body, "usage limit reached");
   assert.deepEqual(decide(got.memo, [s("a", { failed })], ctx({ now: T0 + FOLD * 2 })).out, [], "once");
   assert.deepEqual(decide(memo, [s("a", { failed, stopped: true })], ctx()).out.filter((n) => n.kind === "stopped"), []);
   const old = prime({}, [s("a", { failed })]);
@@ -248,7 +266,7 @@ test("a helper that doesn't say whether its turn failed (a version 7 from before
   assert.deepEqual(decide(memo, [old], ctx()).out, []);
   // This Sheepy's helper, saying there was no failure: its Done, with its answer.
   const [now] = withHelperStates([term], { "": [{ ...v7, reply: "Migrated 40 files.", failed: null }] });
-  assert.deepEqual(decide(memo, [now], ctx()).out.map((n) => [n.kind, n.body]), [["done", "Migrated 40 files."]]);
+  assert.deepEqual(decide(memo, [now], ctx({ focused: true })).out.map((n) => [n.kind, n.body]), [["done", "Migrated 40 files."]]);
 });
 
 test("a machine reached late: what happened since Sheepy started is told, what came before isn't", () => {
@@ -290,14 +308,47 @@ test("needs you: a question read in Sheepy, or its notice dismissed, isn't sent 
   assert.equal(dismissed(opened.memo, { kind: "done", address: "b", id: "b:done:1" }), opened.memo, "only a question's notice");
 });
 
-test("secrets in what's sent are hidden: the question, the error, the answer and the title", () => {
-  const memo = prime({}, [s("a", { state: "working" }), s("b", { state: "working" })]);
-  const asked = decide(memo, [s("a", { state: "waiting", asks: [{ id: "r1", text: "curl -H 'Authorization: Bearer sk-live-51Habc123' https://api.example.com" }] })], ctx());
-  assert.equal(asked.out[0].body, `curl -H 'Authorization: Bearer ${HIDDEN}' https://api.example.com`);
-  const failed = decide(memo, [s("a", { failed: { at: T0, text: "401 for key ghp_abcdefghijklmnopqrstuvwxyz0123" } })], ctx({ focused: true }));
-  assert.equal(failed.out[0].body, `401 for key ${HIDDEN}`);
-  const done = decide(memo, [s("b", { reply: "Rotated STRIPE_API_KEY=sk_live_51Habc123def456." }, { title: "Use AKIAIOSFODNN7EXAMPLE" })], ctx({ focused: true }));
-  assert.deepEqual([done.out[0].title, done.out[0].body], [`Use ${HIDDEN} is done`, `Rotated STRIPE_API_KEY=${HIDDEN}.`]);
+test("needs you: dismissing one of a session's two questions marks only that one read", () => {
+  const memo = prime({}, [s("a")]);
+  const asking = [s("a", { state: "waiting", asks: [{ id: "r1", text: "Deploy now?" }, { id: "r2", text: "And tag it?" }] })];
+  const front = decide(memo, asking, ctx({ focused: true }));
+  assert.deepEqual(front.out.map((n) => n.id), ["a:ask:r1", "a:ask:r2"]);
+  const away = decide(dismissed(front.memo, front.out[0]), asking, ctx());
+  assert.deepEqual(away.out.map((n) => `${n.to}:${n.id}`), ["mac:a:ask:r2"], "the other is still sent on leaving");
+});
+
+test("done: not for a turn that failed as it was sent (the failure at the very time of the message)", () => {
+  const memo = prime({}, [s("a", { state: "working" })]);
+  const at = T0 - 60000;
+  assert.equal(doneState(s("a", { inputAt: at, failed: { at, text: "overloaded" } }), memo, ctx()), "no");
+  assert.equal(doneState(s("a", { inputAt: at, failed: { at: at - 1, text: "the turn before" } }), memo, ctx()), "ready");
+});
+
+test("a Mac notification says only the session's name and what happened: no question, command, reply or error", () => {
+  const key = "-----BEGIN OPENSSH PRIVATE KEY----- b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQ -----END OPENSSH PRIVATE KEY-----";
+  const url = "https://deploy:Pr0dPass@git.example.com/x.git";
+  const curl = "curl -u admin:hunter2222 https://api.example.com";
+  const secret = `${key} ${url} ${curl}`;
+  const memo = prime({}, [s("a", { state: "working" }), s("b", { state: "working" }), s("c", { state: "working" })]);
+  const terms = [
+    s("a", { state: "waiting", asks: [{ id: "r1", text: `Allow Bash: ${secret}?` }] }),
+    s("b", { failed: { at: T0, text: `401 from ${secret}` } }),
+    s("c", { reply: `Ran ${secret}` }),
+  ];
+  const mac = decide(memo, terms, ctx()).out;
+  // b's Stopped and c's Done fold into one, which names the sessions only.
+  assert.deepEqual(mac.map((n) => [n.title, n.body]), [["Session a needs you", "It asks a question"], ["1 session done, 1 stopped", "Session b, Session c"]]);
+  const one = (t) => decide(memo, [t], ctx()).out[0];
+  assert.deepEqual([one(terms[1]), one(terms[2])].map((n) => [n.title, n.body]), [["Session b stopped", "Its turn failed"], ["Session c is done", "It finished and is waiting for you"]]);
+  const left = decide(decide(memo, terms.slice(0, 1), ctx({ focused: true })).memo, terms.slice(0, 1), ctx()).out;
+  assert.deepEqual(left.map((n) => [n.to, n.body]), [["mac", "It asks a question"]], "an unanswered question sent on leaving Sheepy too");
+  for (const n of [...mac, one(terms[1]), one(terms[2]), ...left]) {
+    for (const bit of ["PRIVATE KEY", "b3BlbnNz", "Pr0dPass", "deploy:", "hunter2222", "admin:", "curl"]) {
+      assert.ok(!`${n.title} ${n.body}`.includes(bit), `${n.id}: ${bit}`);
+    }
+  }
+  // In the window the words stay, as the chat shows them anyway.
+  assert.deepEqual(decide(memo, terms, ctx({ focused: true })).out.map((n) => n.body), [`Allow Bash: ${secret}?`, `401 from ${secret}`, `Ran ${secret}`]);
 });
 
 test("stopped: nothing for the session the person is looking at; told once they look away, if it's new", () => {

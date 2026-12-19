@@ -5,11 +5,12 @@
 //
 // Signals: a session needs you (a question it waits on), it's done (idle
 // with nothing left running, after work of its own), or it stopped (a turn
-// failed). Nothing else notifies. What they say has secrets hidden
-// (lib/secrets.js), since the Mac keeps its notifications.
+// failed). Nothing else notifies. A Mac notification says only the
+// session's name and what happened (MAC_SAYS): Notification Center keeps
+// what it's shown, and an agent's words can hold a password or a key. A
+// notice in the window shows the words, as the chat does.
 
 import { sessionTitle } from "./sessions.js";
-import { hideSecrets } from "./secrets.js";
 
 /** How much work makes a finished session worth telling: less, and the person saw it come. */
 export const MIN_WORK = 30000;
@@ -21,6 +22,8 @@ export const FOLD = 10000;
 export const WAITS = [0, 30000, 60000, 300000];
 /** Sessions found this soon after Sheepy starts were there before it: what they say isn't news. */
 export const STARTUP = 15000;
+/** What a Mac notification says under the session's name, for each signal: never the agent's own words. */
+export const MAC_SAYS = { needs: "It asks a question", done: "It finished and is waiting for you", stopped: "Its turn failed" };
 /** How a signal may reach the person. */
 export const HOWS = ["both", "app", "off"];
 
@@ -143,22 +146,24 @@ export function doneState(t, memo, ctx) {
  * Notifications: { kind: "needs"|"done"|"stopped", to: "mac"|"app",
  * address, title, body, sound, id }, the id unique among all sessions'.
  * Done and Stopped for the Mac within FOLD of the last are held, then go as
- * one. Titles and bodies have their secrets hidden.
+ * one. A Mac notification's body is MAC_SAYS; a notice's is the agent's words.
  */
 export function decide(memo, terms, ctx) {
   const m = { asks: { ...(memo?.asks ?? {}) }, done: { ...(memo?.done ?? {}) }, failed: { ...(memo?.failed ?? {}) }, lastDone: memo?.lastDone ?? 0 };
   const muted = new Set(ctx.muted ?? []);
   const out = [];
   const later = [];
+  // Done and Stopped for the Mac this soon after the last are held: told on a later look, folded.
+  const held = ctx.now - m.lastDone < FOLD;
   for (const t of terms ?? []) {
     // Only sessions primed (lib's prime): one not yet known says nothing yet.
     if (!t?.address || t.state !== "live" || !(t.address in m.asks)) continue;
-    const title = hideSecrets(sessionTitle(t) || "A session");
+    const title = sessionTitle(t) || "A session";
     const off = muted.has(muteKey(t));
     // Needs you: each question once; still unanswered when the person leaves Sheepy, once more on the Mac.
     const before = m.asks[t.address] ?? {};
     const now = {};
-    const needs = (to, q) => ({ kind: "needs", to, address: t.address, title: `${title} needs you`, body: hideSecrets(q.text), sound: ctx.settings.needs.sound, id: askId(t.address, q.id) });
+    const needs = (to, q) => ({ kind: "needs", to, address: t.address, title: `${title} needs you`, body: to === "mac" ? MAC_SAYS.needs : q.text, sound: ctx.settings.needs.sound, id: askId(t.address, q.id) });
     for (const q of asksOf(t)) {
       let was = before[q.id];
       // Shown in the window, then read there (its session opened): not sent again on leaving.
@@ -179,17 +184,19 @@ export function decide(memo, terms, ctx) {
     // Stopped: a turn that failed, unless the person stopped it.
     const f = t.helper?.failed;
     if (f && f.at > (m.failed[t.address] ?? 0)) {
-      m.failed[t.address] = f.at;
       const to = off || t.helper.stopped || looking(ctx, t) ? null : where(ctx.settings.stopped.how, ctx);
-      if (to) (to === "mac" ? later : out).push({ kind: "stopped", to, address: t.address, title: `${title} stopped`, body: hideSecrets(f.text || "Its turn failed"), sound: ctx.settings.stopped.sound, id: `${t.address}:failed:${f.at}` });
+      if (!(to === "mac" && held)) {
+        m.failed[t.address] = f.at;
+        if (to) (to === "mac" ? later : out).push({ kind: "stopped", to, address: t.address, title: `${title} stopped`, body: to === "mac" ? MAC_SAYS.stopped : f.text || MAC_SAYS.stopped, sound: ctx.settings.stopped.sound, id: `${t.address}:failed:${f.at}` });
+      }
     }
     // Done: once per message the person sent, when the work is really over and they weren't looking.
     const d = doneState(t, m, ctx);
     if (d === "ready") {
       const to = off || looking(ctx, t) || !ctx.unread(t) ? null : where(ctx.settings.done.how, ctx);
-      if (to === "mac" && ctx.now - m.lastDone < FOLD) continue;  // held: folded with the next ones
+      if (to === "mac" && held) continue;
       m.done[t.address] = t.helper.inputAt;
-      if (to) (to === "mac" ? later : out).push({ kind: "done", to, address: t.address, title: `${title} is done`, body: hideSecrets(t.helper.reply || "It finished and is waiting for you"), sound: ctx.settings.done.sound, id: `${t.address}:done:${t.helper.inputAt}` });
+      if (to) (to === "mac" ? later : out).push({ kind: "done", to, address: t.address, title: `${title} is done`, body: to === "mac" ? MAC_SAYS.done : t.helper.reply || MAC_SAYS.done, sound: ctx.settings.done.sound, id: `${t.address}:done:${t.helper.inputAt}` });
     }
   }
   if (later.length) {
@@ -199,7 +206,7 @@ export function decide(memo, terms, ctx) {
   return { memo: m, out };
 }
 
-/** Several Done and Stopped for the Mac at once: one notification, naming them. */
+/** Several Done and Stopped for the Mac at once: one notification, naming them (`about`: their addresses). */
 export function fold(list) {
   if (list.length < 2) return list;
   const done = list.filter((n) => n.kind === "done").length;
@@ -209,7 +216,7 @@ export function fold(list) {
   return [{
     kind: stopped ? "stopped" : "done", to: "mac", address: null, title: parts.join(", "),
     body: names.length > 3 ? `${names.slice(0, 3).join(", ")} and ${names.length - 3} more` : names.join(", "),
-    sound: list.some((n) => n.sound), id: list.map((n) => n.id).join(","),
+    sound: list.some((n) => n.sound), id: list.map((n) => n.id).join(","), about: list.map((n) => n.address),
   }];
 }
 
