@@ -4,18 +4,32 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { writeFileSync, readFileSync, chmodSync, existsSync } from "node:fs";
+import { writeFileSync, readFileSync, chmodSync } from "node:fs";
 import { join } from "node:path";
 import { scratch } from "./scratch.js";
 
 const HELPER = new URL("../src-tauri/src/sheepy_agent.py", import.meta.url).pathname;
 
 // Keeps every request it's sent; answers initialize and the thread requests.
+// After each answer it asks the helper something it refuses (a DRAINED
+// request): the helper reads Codex's lines in order, so once the refusal for
+// its latest answer comes back, the helper has acted on every answer, and
+// has sent anything those made it ask. It then writes the methods it has
+// answered to <program>.drained. The refusals aren't kept with the requests.
+const DRAINED = "drained";
 const FAKE = `#!/usr/bin/env python3
-import json, sys
+import json, os, sys
 seen = open(sys.argv[0] + ".requests", "a")
+answered = []
+def drained_id():
+    return "${DRAINED}-%d" % len(answered)
 for line in sys.stdin:
     m = json.loads(line)
+    if "method" not in m:
+        if m.get("id") == drained_id():
+            open(sys.argv[0] + ".${DRAINED}.part", "w").write(json.dumps(answered))
+            os.replace(sys.argv[0] + ".${DRAINED}.part", sys.argv[0] + ".${DRAINED}")
+        continue
     seen.write(line if line.endswith("\\n") else line + "\\n")
     seen.flush()
     if "id" not in m:
@@ -27,7 +41,22 @@ for line in sys.stdin:
     else:
         result = {}
     print(json.dumps({"jsonrpc": "2.0", "id": m["id"], "result": result}), flush=True)
+    answered.append(m["method"])
+    print(json.dumps({"jsonrpc": "2.0", "id": drained_id(), "method": "${DRAINED}"}), flush=True)
 `;
+const THREAD = ["thread/fork", "thread/resume", "thread/start"];
+
+/** Once the stand-in's answers, after the helper has acted on them all, are `done`, looking every 20 ms for up to 15 s. */
+async function drained(program, done) {
+  const end = Date.now() + 15000;
+  for (;;) {
+    let answered = null;
+    try { answered = JSON.parse(readFileSync(`${program}.${DRAINED}`, "utf8")); } catch { /* not yet */ }
+    if (answered && done(answered)) return;
+    if (Date.now() > end) throw new Error(`timed out waiting for the helper to act on the stand-in's answers (it has answered ${JSON.stringify(answered)})`);
+    await new Promise((r) => setTimeout(r, 20));
+  }
+}
 
 async function run(extra) {
   const dir = scratch("sheepy-codex-");
@@ -35,13 +64,13 @@ async function run(extra) {
   writeFileSync(program, FAKE);
   chmodSync(program, 0o755);
   const p = spawn("python3", [HELPER, join(dir, "agent"), "codex", dir, program, ...extra], { stdio: "ignore", env: { ...process.env, SHEEPY_SHELL_ENV: "0" } });
-  const file = program + ".requests";
-  const deadline = Date.now() + 5000;
-  const has = (method) => existsSync(file) && readFileSync(file, "utf8").includes(`"${method}"`);
-  while (!has("thread/name/set") && !has("thread/resume") && !has("thread/start") && Date.now() < deadline) await new Promise((r) => setTimeout(r, 50));
-  await new Promise((r) => setTimeout(r, 300));
-  p.kill();
-  const requests = readFileSync(file, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+  try {
+    // The thread answered, and the helper done with it (it names it, and asks for MCP servers).
+    await drained(program, (answered) => answered.some((m) => THREAD.includes(m)));
+  } finally {
+    p.kill();
+  }
+  const requests = readFileSync(program + ".requests", "utf8").trim().split("\n").map((l) => JSON.parse(l));
   return { requests, state: JSON.parse(readFileSync(join(dir, "agent", "state"), "utf8")) };
 }
 const params = (requests, method) => requests.find((r) => r.method === method)?.params ?? null;

@@ -577,23 +577,27 @@ async function run(agent, scripts, commands, { gap = 300, settle = 600, gates = 
   const logged = () => { try { return readFileSync(join(home, "events.jsonl"), "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l)); } catch { return []; } };
   const opened = new Set();
   const poll = setInterval(look, 10);
-  await until(() => states.at(-1)?.state === "idle");
-  let n = 0;
-  for (const c of commands) {
-    if (c.when) await until(() => c.when.length > 1 ? c.when(states.at(-1) ?? {}, logged()) : states.some(c.when));
-    // Whole, then renamed into place, as Sheepy writes one (src-tauri/src/agentd.rs:74-76).
-    const name = String(++n).padStart(4, "0");
-    writeFileSync(join(home, "inbox", `.${name}`), JSON.stringify(c));
-    renameSync(join(home, "inbox", `.${name}`), join(home, "inbox", `${name}.json`));
-    await new Promise((r) => setTimeout(r, gap));
+  // However it ends: a helper left running would keep the test runner waiting.
+  try {
+    await until(() => states.at(-1)?.state === "idle");
+    let n = 0;
+    for (const c of commands) {
+      if (c.when) await until(() => c.when.length > 1 ? c.when(states.at(-1) ?? {}, logged()) : states.some(c.when));
+      // Whole, then renamed into place, as Sheepy writes one (src-tauri/src/agentd.rs:74-76).
+      const name = String(++n).padStart(4, "0");
+      writeFileSync(join(home, "inbox", `.${name}`), JSON.stringify(c));
+      renameSync(join(home, "inbox", `.${name}`), join(home, "inbox", `${name}.json`));
+      await new Promise((r) => setTimeout(r, gap));
+    }
+    if (scripts.length) await until(() => existsSync(`${program}.${DRAINED}`) || states.at(-1)?.state === "exited");
+    if (hold?.hold) await until(() => existsSync(program + ".held"));
+    if (done) await until(() => states.some(done));
+    await new Promise((r) => setTimeout(r, settle));
+  } finally {
+    clearInterval(poll);
+    look();
+    p.kill();
   }
-  if (scripts.length) await until(() => existsSync(`${program}.${DRAINED}`) || states.at(-1)?.state === "exited");
-  if (hold?.hold) await until(() => existsSync(program + ".held"));
-  if (done) await until(() => states.some(done));
-  await new Promise((r) => setTimeout(r, settle));
-  clearInterval(poll);
-  look();
-  p.kill();
   const lines = (path) => readFileSync(path, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l));
   return { states, events: lines(join(home, "events.jsonl")), requests: lines(program + ".requests"), stderr: readFileSync(join(dir, "helper.err"), "utf8"),
     statuses: existsSync(program + ".statuses") ? lines(program + ".statuses") : [], held: existsSync(program + ".held") ? readFileSync(program + ".held", "utf8") : null, dir, program };
