@@ -82,7 +82,7 @@ for line in lines:
 // Codex's app-server: answers initialize and the thread, then plays a script
 // for each turn/start (or /compact, a turn of its own): lines out, a gate,
 // "answer" (until Sheepy answers one of its requests),
-// "interrupt" (until Sheepy has asked it to stop the turn), "nosteer",
+// "interrupt" (until Sheepy has asked it to stop the turn, or GATE_SECONDS), "nosteer",
 // "steer", "found", "inject", "idcheck", "direct" and "dropped" (see
 // below), "exit", "reply" (its answer to the request, there
 // rather than first), "subreply" (the same, naming a turn of the request's
@@ -115,7 +115,9 @@ for line in lines:
 // With "nosteer" in any of its scripts, this Codex doesn't know turn/steer:
 // it answers every one with an error. With "steer" steps, each turn/steer
 // waits for the next "steer" step to be answered, so a test can place the
-// answer before or after a turn's events. A "found" step answers the
+// answer before or after a turn's events; one with no step left for it (the
+// helper asks again once a turn that settled a /compact is stopped) is
+// answered as without steps. A "found" step answers the
 // turn/steer waiting for the compaction there, naming its turn before the
 // script says it started: Codex sets the turn up before it looks at the
 // steer, and says it started from the turn's own task, on another path
@@ -204,10 +206,11 @@ def turn_of(script):
 # The thread, as the requests handled while scripts play see it: the answers
 # out, the compaction whose script plays, the main turn running, a turn/steer
 # waiting for the compaction, those waiting for "steer" steps, Stops seen,
-# the turn/starts refused but not yet answered ("lateRefuse"), and how many
-# it has refused as not steerable.
+# the turn/starts refused but not yet answered ("lateRefuse"), how many it
+# has refused as not steerable, and the "steer" steps still to play.
 now = threading.Condition()
-thread = {"answered": set(), "compaction": None, "turn": None, "core": False, "probe": None, "steers": [], "interrupts": 0, "refused": [], "refusals": 0}
+thread = {"answered": set(), "compaction": None, "turn": None, "core": False, "probe": None, "steers": [], "interrupts": 0, "refused": [], "refusals": 0,
+          "steer_left": sum(s.count("steer") for s in scripts)}
 answers = queue.Queue()
 requests = queue.Queue()
 turns = queue.Queue()
@@ -266,7 +269,7 @@ def dispatching():
                 now.notify_all()
                 continue
             if method == "turn/steer":
-                if steps_steer:
+                if thread["steer_left"] > len(thread["steers"]):
                     thread["steers"].append(m)
                     now.notify_all()
                 elif nosteer or direct:
@@ -349,11 +352,12 @@ def play(m, script):
             answers.get()
         elif step == "interrupt":
             with now:
-                now.wait_for(lambda: thread["interrupts"] > 0)
-                thread["interrupts"] -= 1
+                if now.wait_for(lambda: thread["interrupts"] > 0, timeout=${GATE_SECONDS}):
+                    thread["interrupts"] -= 1
         elif step == "steer":
             with now:
                 now.wait_for(lambda: thread["steers"])
+                thread["steer_left"] -= 1
                 steer_answer(thread["steers"].pop(0))
         elif step in ("unanswered", "nosteer", "inject", "idcheck", "direct", "lateRefuse"):
             pass
@@ -1619,15 +1623,20 @@ test("Codex: an error while no turn runs before Codex has said whether it compac
 // on 0.148 and later (where the first probe's answer is still to come). The
 // replaced turn may say only that it ended. The gate "read" holds the
 // compaction until the helper has read that end. A Stop pressed during the
-// hold goes to the turn that settled it, and then to the compaction.
+// hold goes to the turn that settled it, and then to the compaction, also
+// one pressed once that turn has started (the title "Own" says the helper
+// has read its start).
 test("Codex: a turn Codex starts on its own just before /compact, which the compaction replaces, doesn't end the hold: nothing is lost, and a Stop goes to the compaction", async () => {
   const C1 = turn("main", "C1");
   const C1done = turn("main", "C1", "completed");
   const C1stopped = ["interrupt", turn("main", "C1", "interrupted")];
   // The helper has read that the turn ended: the title Codex says next.
   const read = note("thread/name/updated", { threadId: "main", threadName: "Replaced" });
-  const gates = { queued: (s) => s.queued === 1, stopped: (s) => s.stopped && s.queued === 1, read: (s) => s.title === "Replaced" };
+  const own = note("thread/name/updated", { threadId: "main", threadName: "Own" });
+  const gates = { queued: (s) => s.queued === 1, stopped: (s) => s.stopped && s.queued === 1, read: (s) => s.title === "Replaced",
+    ownStopped: (s) => s.stopped && s.title === "Own" };
   const stop = { c: "interrupt", when: (s) => s.queued === 1 };
+  const stopOwn = { c: "interrupt", when: (s) => s.title === "Own" };
   const replaced = (script, more = []) => run("codex", [[...script], hellosTurn], [...behindCompact, ...more], { gates, done: (s) => s.turns === 3 });
   const swap = ["replaced:X1:C1", read, gate("read")];
   const direct = ["direct", "idcheck"];
@@ -1635,9 +1644,11 @@ test("Codex: a turn Codex starts on its own just before /compact, which the comp
     ["0.133-0.147: it starts, then is replaced", replaced([...direct, gate("queued"), "own:X1", ...swap, C1, C1done]), []],
     ["0.133-0.147: it is replaced before it says it started", replaced([...direct, gate("queued"), ...swap, C1, C1done]), []],
     ["0.133-0.147: a Stop during the hold", replaced([...direct, gate("stopped"), "own:X1", "interrupt", ...swap, ...C1stopped], [stop]), ["X1", "C1"]],
+    ["0.133-0.147: a Stop once it has started", replaced([...direct, gate("queued"), "own:X1", own, gate("ownStopped"), "interrupt", ...swap, ...C1stopped], [stopOwn]), ["X1", "C1"]],
     ["0.148 on: it starts, then is replaced", replaced([gate("queued"), "own:X1", ...swap, C1, C1done]), []],
     ["0.148 on: it is replaced before it says it started", replaced([gate("queued"), ...swap, C1, C1done]), []],
     ["0.148 on: a Stop during the hold", replaced([gate("stopped"), "own:X1", ...swap, C1, "interrupt", ...C1stopped], [stop]), ["X1", "C1"]],
+    ["0.148 on: a Stop once it has started", replaced([gate("queued"), "own:X1", own, gate("ownStopped"), ...swap, C1, "interrupt", ...C1stopped], [stopOwn]), ["X1", "C1"]],
   ].map(async ([how, r, interrupts]) => [how, await r, interrupts]));
   for (const [how, { states, events, requests }, interrupts] of runs) {
     assert.deepEqual(starts(requests), [COMPACT_SENT, "hello"], `${how}: the message once, after the compaction`);

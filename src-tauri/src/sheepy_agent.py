@@ -899,8 +899,9 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
     # Codex never has a message of the helper's while a compaction of its
     # own is set up, and can't drop one then. "stop": the person pressed Stop
     # before then, which stops that turn once it's named, and goes with the
-    # start when it has none. "again": its turn is asked for again (see
-    # compacted), so Codex's "none" settles it. A start with no request (rid
+    # start when it has none. "again": its turn is asked for again after
+    # this helper's Stop stopped the turn that settled it (see compacted),
+    # so Codex's "none", or an answer it doesn't know, settles it. A start with no request (rid
     # None) is a turn Codex runs that Codex couldn't name (one without
     # turn/steer): a /compact's, or the one that refused a message, until it
     # names or ends it.
@@ -1173,7 +1174,9 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
         names or ends (nothing runs while it's unsettled, and a turn's end
         settles it), and a Stop pressed before then asks Codex to stop the
         turn that runs (interrupt_unnamed). "None" for a /compact settles
-        nothing (see starts), unless its turn is asked for again. A Stop kept
+        nothing (see starts), unless its turn is asked for again: then the
+        turn its Stop stopped may have been the compaction, and an unknown
+        answer settles it too, since that Codex can't say. A Stop kept
         for a /compact an error released (released) stops the turn found."""
         with queue_lock:
             rid = probes.pop(probe, None)
@@ -1183,7 +1186,7 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
             turn_id = found.group(1) if found else None
             placeholder = stop_unnamed = False
             held = STEER_NONE in words and asked.get(rid, ("",))[0] == COMPACT and not (st or {}).get("again")
-            if st is not None and not found and STEER_NONE not in words:
+            if st is not None and not found and STEER_NONE not in words and not st.get("again"):
                 asked.pop(rid, None)
                 st["rid"] = None
                 placeholder, stop_unnamed = True, st["stop"]
