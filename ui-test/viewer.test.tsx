@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { render, screen, fireEvent, waitFor, within, act } from "@testing-library/react";
 import App from "../src/App";
 import { handlers, emit, callsOf } from "./tauri";
+import { WAIT } from "./patience";
 
 const web = vi.hoisted(() => ({ opened: [] as string[] }));
 vi.mock("@tauri-apps/plugin-opener", () => ({ openUrl: async (u: string) => { web.opened.push(u); }, revealItemInDir: async () => {} }));
@@ -181,7 +182,7 @@ describe("the viewer", () => {
     expect(callsOf("find_written")[0]).toEqual({ machine: null, places: ["/srv/review/r8/src/Shop", "/srv/review/r7/src/Shop", "/srv/shop"], written: "configuration/mod.rs" });
     expect(document.querySelector(".viewer-title")!.getAttribute("title")).toBe(`${real} on this computer`);
     // Looked at for changes from where it was found, not looked for again.
-    await waitFor(() => expect(reads().filter((r: any) => r.path === real).length).toBeGreaterThan(1), { timeout: 4000 });
+    await waitFor(() => expect(reads().filter((r: any) => r.path === real).length).toBeGreaterThan(1), WAIT);
     expect(callsOf("find_written").length).toBe(1);
   });
 

@@ -4,8 +4,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn, execFileSync } from "node:child_process";
-import { writeFileSync, readFileSync, renameSync, chmodSync, existsSync, mkdirSync, appendFileSync, readlinkSync, realpathSync, statSync, utimesSync } from "node:fs";
+import { writeFileSync, readFileSync, chmodSync, existsSync, mkdirSync, appendFileSync, readlinkSync, realpathSync, renameSync, statSync, utimesSync } from "node:fs";
 import { join, dirname } from "node:path";
+import { PATIENCE_ENV, PATIENT, jsonLines, until } from "./patience.js";
 import { scratch } from "./scratch.js";
 
 const HELPER = new URL("../src-tauri/src/sheepy_agent.py", import.meta.url).pathname;
@@ -20,8 +21,11 @@ const DRAINED = "drained";
 const FAKE = `#!/usr/bin/env python3
 import json, sys
 import os
-open(sys.argv[0] + ".args", "w").write(json.dumps(sys.argv[1:]))
-open(sys.argv[0] + ".env", "w").write(json.dumps({k: os.environ.get(k) for k in ("FROM_SHELL", "PATH", "SHLVL", "SSH_AUTH_SOCK", "ANTHROPIC_API_KEY", "CLAUDE_CONFIG_DIR")}))
+def keep(ext, value):  # whole or not at all: the test reads them while this runs
+    open(sys.argv[0] + ext + ".part", "w").write(json.dumps(value))
+    os.replace(sys.argv[0] + ext + ".part", sys.argv[0] + ext)
+keep(".env", {k: os.environ.get(k) for k in ("FROM_SHELL", "PATH", "SHLVL", "SSH_AUTH_SOCK", "ANTHROPIC_API_KEY", "CLAUDE_CONFIG_DIR")})
+keep(".args", sys.argv[1:])
 answered = []
 def drained_id():
     return "${DRAINED}-%d" % len(answered)
@@ -39,7 +43,8 @@ for line in sys.stdin:
                                     "config": {"headers": {"Authorization": "Bearer secret"}}},
                                    {"name": "files", "status": "pending", "scope": "project", "tools": []}]}
         elif sub == "mcp_reconnect":
-            open(sys.argv[0] + ".reconnected", "w").write(m["request"].get("serverName", ""))
+            open(sys.argv[0] + ".reconnected.part", "w").write(m["request"].get("serverName", ""))
+            os.replace(sys.argv[0] + ".reconnected.part", sys.argv[0] + ".reconnected")
             body = None
         else:
             body = {"commands": []}
@@ -47,6 +52,19 @@ for line in sys.stdin:
         answered.append(sub)
         print(json.dumps({"type": "control_request", "request_id": drained_id(), "request": {"subtype": "${DRAINED}"}}), flush=True)
 `;
+
+// The helper is ready (its agent answered initialize) and has Claude Code's
+// MCP servers, which it asks for on its own as soon as it is.
+const ready = ({ state, events }) => state?.ready_ms && events.some((e) => e.t === "mcp");
+
+// How long the helper takes, of its own, from its start (its folder made)
+// to starting its agent: reading the shell's environment comes between.
+// Python's own start and the stand-in's don't count, so a busy computer
+// doesn't fail it; a helper that waited out a limit (the shell's 10 s) does.
+const AT_ONCE = 3000;
+// ready_ms's bound, as before: the stand-in answers at once, so a helper
+// that says it's ready seconds later waited on something of its own.
+const READY_LIMIT = 5000;
 
 /** What the stand-in has answered, by subtype, once the helper has acted on it all (its DRAINED), or null before. */
 function answered(program) {
@@ -62,9 +80,9 @@ const inOrder = (answers, subtypes) => {
   return at === subtypes.length;
 };
 
-/** The stand-in's answers once `done(answers)`, looking every 20 ms for up to 15 s. */
+/** The stand-in's answers once `done(answers)`, looking every 20 ms for up to PATIENT (test/patience.js). */
 async function drained(program, done) {
-  const end = Date.now() + 15000;
+  const end = Date.now() + PATIENT;
   for (;;) {
     const answers = answered(program);
     if (answers && done(answers)) return answers;
@@ -73,17 +91,39 @@ async function drained(program, done) {
   }
 }
 
-async function run(extra, env = undefined, inbox = [], cwd = undefined) {
+/**
+ * Starts the helper on the stand-in, puts `inbox`'s commands in its inbox one
+ * at a time once it's ready, each once it has acted on the one before (the
+ * stand-in's DRAINED), and stops it once `done` holds of its state and events
+ * (by default, once it's ready).
+ * `waited`: how long, from the start, until the test saw it ready;
+ * `spawned`: from the helper's start to the stand-in's first word.
+ */
+async function run(extra, env = undefined, inbox = [], cwd = undefined, done = ready) {
   const dir = scratch("sheepy-helper-");
   const program = join(dir, "claude");
   writeFileSync(program, FAKE);
   chmodSync(program, 0o755);
   const folder = join(dir, "agent");
+  const seen = () => {
+    let state = null;
+    try { state = JSON.parse(readFileSync(join(folder, "state"), "utf8")); } catch { /* not yet */ }
+    const log = join(folder, "events.jsonl");
+    const reconnected = existsSync(program + ".reconnected") ? readFileSync(program + ".reconnected", "utf8") : null;
+    return { state, events: existsSync(log) ? jsonLines(readFileSync(log, "utf8")) : [], reconnected };
+  };
+  const began = Date.now();
   // As Sheepy starts it (agentd.rs): in the session's folder, which it's told is ".".
-  const p = spawn("python3", [HELPER, folder, "claude", ".", program, ...extra], { cwd: cwd ?? dir, stdio: "ignore", env: { ...process.env, SHEEPY_SHELL_ENV: "0", ...env } });
+  const p = spawn("python3", [HELPER, folder, "claude", ".", program, ...extra], { cwd: cwd ?? dir, stdio: "ignore", env: { ...process.env, SHEEPY_SHELL_ENV: "0", ...PATIENCE_ENV, ...env } });
+  const exited = new Promise((r) => p.on("exit", r));
+  let waited, spawned;
   try {
     // Ready, with its MCP servers listed, as it asks for them on its own.
     let answers = await drained(program, (a) => a.includes("mcp_status"));
+    await until("the helper to be ready", () => existsSync(program + ".args") && ready(seen()));
+    waited = Date.now() - began;
+    // Before any command goes in its inbox, which would change the folder's time.
+    spawned = statSync(program + ".env").mtimeMs - statSync(join(folder, "inbox")).mtimeMs;
     for (const [i, cmd] of inbox.entries()) {
       // Whole before it's named .json, as Sheepy writes it (agentd.rs SEND).
       const file = join(folder, "inbox", `${String(i).padStart(3, "0")}.json`);
@@ -92,14 +132,14 @@ async function run(extra, env = undefined, inbox = [], cwd = undefined) {
       const before = answers.length;
       answers = await drained(program, (a) => inOrder(a.slice(before), ASKS[cmd.c]));
     }
+    await until("what the test waits for", () => done(seen()));
   } finally {
     p.kill();
+    await exited;
   }
-  const state = JSON.parse(readFileSync(join(folder, "state"), "utf8"));
-  const events = readFileSync(join(folder, "events.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
-  const reconnected = existsSync(program + ".reconnected") ? readFileSync(program + ".reconnected", "utf8") : null;
+  const { state, events, reconnected } = seen();
   const agentEnv = JSON.parse(readFileSync(program + ".env", "utf8"));
-  return { args: JSON.parse(readFileSync(program + ".args", "utf8")), state, events, reconnected, agentEnv };
+  return { args: JSON.parse(readFileSync(program + ".args", "utf8")), state, events, reconnected, agentEnv, waited, spawned };
 }
 
 test("a new session's name: given to Claude Code, and its title from the start", async () => {
@@ -108,6 +148,7 @@ test("a new session's name: given to Claude Code, and its title from the start",
   assert.ok(at > 0, "--name passed");
   assert.equal(args[at + 1], "Brie Otter");
   assert.equal(state.title, "Brie Otter");
+  assert.equal(state.named, true, "a name the person gave: the Mac may show it");
 });
 
 test("a resumed session keeps the name in its log: no --name", async () => {
@@ -117,15 +158,17 @@ test("a resumed session keeps the name in its log: no --name", async () => {
 });
 
 test("ready: the helper says how long its agent took to take messages", async () => {
-  const { state } = await run([]);
+  const { state, waited } = await run([]);
   assert.equal(state.state, "idle");
-  assert.ok(Number.isInteger(state.ready_ms) && state.ready_ms > 0 && state.ready_ms < 5000, `ready_ms ${state.ready_ms}`);
+  assert.ok(Number.isInteger(state.ready_ms) && state.ready_ms > 0 && state.ready_ms < READY_LIMIT, `ready_ms ${state.ready_ms}`);
+  assert.ok(state.ready_ms <= waited, `in milliseconds, from its own start: ${state.ready_ms} ms, seen ready after ${waited} ms`);
 });
 
 test("no name: none given", async () => {
   const { args, state } = await run([]);
   assert.ok(!args.includes("--name"));
   assert.equal(state.title, null);
+  assert.equal(state.named, false);
 });
 
 test("a fork: the conversation resumed as a new session, with Sheepy's name, and no session of its own yet", async () => {
@@ -222,7 +265,9 @@ test("/mcp: Claude Code's servers asked for on their own once it's ready, never 
 });
 
 test("/mcp: asked, and a server reconnected, then the list again", async () => {
-  const { events, reconnected } = await run([], undefined, [{ c: "mcp" }, { c: "mcp_reconnect", name: "files" }]);
+  const lists = ({ events }) => events.filter((e) => e.t === "mcp").length;
+  const { events, reconnected } = await run([], undefined, [{ c: "mcp" }, { c: "mcp_reconnect", name: "files" }], undefined,
+    (seen) => seen.reconnected && lists(seen) >= 3);
   assert.ok(events.filter((e) => e.t === "mcp").length >= 3, "on its own, when asked, after the reconnect");
   assert.equal(reconnected, "files");
 });
@@ -411,14 +456,15 @@ function endJob(shell) {
   return alive;
 }
 
+// The job keeps the shell's output open for an hour: a helper that read to
+// the end of it would give up (its limit) and the agent get none of it.
 test("a startup file that leaves a job running: the shell's environment at once, not after its 10 s", async () => {
   const dir = shellDir();
-  const shell = standIn(dir, '#!/bin/sh\nsleep 30 &\necho $! > "$0.job"\nexport FROM_SHELL=yes\neval "$4"\n');
-  const started = Date.now();
-  const { agentEnv } = await run([], reading(dir, shell));
+  const shell = standIn(dir, '#!/bin/sh\nsleep 3600 &\necho $! > "$0.job"\nexport FROM_SHELL=yes\neval "$4"\n');
+  const { agentEnv, spawned } = await run([], reading(dir, shell));
   assert.equal(agentEnv.FROM_SHELL, "yes");
-  assert.ok(Date.now() - started < 5000, `started in ${Date.now() - started} ms`);
-  endJob(shell);
+  assert.ok(spawned < AT_ONCE, `its agent started ${spawned} ms after the helper did`);
+  assert.equal(endJob(shell), true, "the shell's output was still open when it was read");
 });
 
 test("a folder's own Python modules aren't imported while the shell is read: a cloned repository may have a json.py", async () => {
@@ -434,7 +480,7 @@ test("a folder's own Python modules aren't imported while the shell is read: a c
 
 test("a job a startup file starts in the background keeps running, as it does in a terminal", async () => {
   const dir = shellDir();
-  const shell = standIn(dir, '#!/bin/sh\nsleep 30 >/dev/null 2>&1 &\necho $! > "$0.job"\nexport FROM_SHELL=yes\neval "$4"\n');
+  const shell = standIn(dir, '#!/bin/sh\nsleep 3600 >/dev/null 2>&1 &\necho $! > "$0.job"\nexport FROM_SHELL=yes\neval "$4"\n');
   const { agentEnv } = await run([], reading(dir, shell));
   assert.equal(agentEnv.FROM_SHELL, "yes");
   assert.equal(endJob(shell), true, "still running after the shell was read");

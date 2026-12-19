@@ -413,10 +413,10 @@ mod tests {
     }
 
     impl Events {
-        /// The next event, waiting for it (at most 10 s, then the test fails).
+        /// The next event, waiting for it (up to `hc::fake::PATIENT`, then the test fails).
         fn next(&self) -> serde_json::Value {
             self.0
-                .recv_timeout(std::time::Duration::from_secs(10))
+                .recv_timeout(hc::fake::PATIENT)
                 .expect("the view sent nothing more")
         }
 
@@ -803,7 +803,7 @@ while IFS= read -r line; do printf 'typed %s\n' "$line"; done"#;
         writer.write_all(b"hello\r").unwrap();
         let mut out = String::new();
         let mut buf = [0u8; 1024];
-        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let until = std::time::Instant::now() + hc::fake::PATIENT;
         // Its environment is the fake home's.
         let in_home = format!("home:{}", home.display());
         while !out.contains(&in_home) && std::time::Instant::now() < until {

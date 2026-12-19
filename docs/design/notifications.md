@@ -4,11 +4,11 @@
 
 ## Signals (the only things that notify)
 
-| Signal | Fires when | Shows | Goes away when |
+| Signal | Fires when | Shows in the window (on the Mac: the session's name and what happened only) | Goes away when |
 |---|---|---|---|
 | **Needs you** | The agent is blocked on a person: a question, a plan or a permission it is waiting on | The question, in the agent's words | It's answered, or the agent withdraws it |
 | **Done** | The session is idle with nothing left running, you weren't looking at it, and the work took at least 30 seconds | First line of the final reply | The session is opened |
-| **Stopped** | A turn failed for good, or the agent quit | The error | The session is opened |
+| **Stopped** | A turn failed for good | The error | The session is opened |
 | **New release** | The update check finds a new version (once per version) | The version and first note | Updated or dismissed |
 
 "Needs you" is the strongest signal: the agent can't continue without the person. "Done" is filtered harder because agents finish often.
@@ -22,7 +22,7 @@
 - Questions that don't block (`isBlocking: false` on Codex). Claude Code 2.1.351 has no such flag: every `can_use_tool` blocks.
 - Quick exchanges under 30 seconds: a reply that fast is seen anyway. Whether the person is looking does the real filtering: Done never fires for the session that's open while the window has focus.
 - Anything about the session that's open while the window has focus.
-- Anything already shown: no replay when Sheepy starts, and nothing more from a session that is already unread.
+- Anything already shown: no replay when Sheepy starts, and nothing more from a session that is already unread. A machine reached later (a login, a reconnect) tells only what happened there since Sheepy started, by the helper's own times. Each question goes by when it was asked (the helper writes its time, `at`): one from before Sheepy started is old, and one asked since is news, even in Sheepy's first 15 s. A question the person read in Sheepy, or whose notice they dismissed, isn't sent again on leaving.
 
 ## Where the signals come from
 
@@ -44,15 +44,17 @@ Codex's own terminal app makes the same call: it notifies on a finished turn onl
 ## Delivery
 
 Each signal goes to one place, picked by where the person is:
-- **Sheepy in the background**: a macOS notification (Notification Center, the same plugin the machine-health alerts already use). Clicking it opens the session.
-- **Sheepy in front, another session**: a small in-app notice at the edge of the window, which also opens the session. No macOS banner, so it never shows twice.
+- **Sheepy in the background**: a macOS notification, sent through macOS's own notification center (UNUserNotificationCenter, `src-tauri/src/notify.rs`), as are the machine-health alerts. Clicking it opens the session. The notification plugin's older API never registers the app with Notification Center, so its banners don't show; it is kept only for `tauri dev`, which doesn't run from an app bundle.
+- **Sheepy in front, another session**: a small in-app notice at the edge of the window, which also opens the session. It goes by itself after 8 s (held while the pointer is on it), so notices never pile up. No macOS banner, so it never shows twice.
 - **Sheepy in front, this session**: nothing; the person is looking at it.
 
 Also:
-- **One per session**: a session's notifications are grouped under it in Notification Center, and a newer one stands in for older ones. Several sessions finishing within 10 s fold into one ("3 sessions done"). Needs you is never held back.
-- **Withdrawn when stale**: opening the session, answering, or the agent resuming removes its notification. The plugin can't do this on macOS (only Linux), so it needs a small native addition.
+- **One per session**: a session's notifications are grouped under it in Notification Center, and a newer one stands in for older ones (by thread, one per session). Done and Stopped within 10 s of the last one are held and then sent as one ("3 sessions done"). Needs you is never held back.
+- **Withdrawn when stale**: opening the session, answering, or the agent resuming removes its notification. Questions answered and sessions opened are taken back from Notification Center, and a folded one ("2 sessions done") once every session it names has been opened in front or closed. When Sheepy starts, it looks at what Notification Center still shows from before: anything about a session that's gone, or a question no longer asked, is taken back once that session's state is read, and the rest is taken back later like the ones sent since.
 - **Once more on leaving**: if a Needs you was shown in-app and is still unanswered when the person switches away from Sheepy, it's sent once as a macOS notification.
 - **Sound**: the macOS notification sound, for Needs you only by default.
+- **No agent text on the Mac**: Notification Center keeps what it's shown, and a question's command, an error or an answer can hold a password, a key or a token. So a macOS notification says only the session's name and what happened, and the name only when the person gave it (`--name`, `/rename`, or the name Sheepy started it with); otherwise the session's folder ("shop needs you"), since a name can also come from the first message, a model, or a terminal's title. The helper says which (`named`); an older helper doesn't, so its sessions show as their folder. The forms are: "Fix checkout needs you" with "It asks a question", "… is done" with "It finished and is waiting for you", "… stopped" with "Its turn failed"; a folded one names the sessions. The in-app notice shows the agent's words, as the chat already does. Hiding secrets by pattern was tried and dropped: there are too many shapes (a key's body, `curl -u user:pass`, `-pPASS`, a token as a URL's user) to catch them all.
+- **Permission**: macOS refuses an app that is off in System Settings without asking, and an ad-hoc signed app can lose its permission when an update changes its signature. So Sheepy looks at what macOS allows when it starts and whenever it comes to the front. If something is set to go to the Mac and it isn't allowed, a card says so: "Turn on" brings macOS's prompt, or "Open Settings" goes to Sheepy's notifications in System Settings. "Not now" hides it for good; the Notifications panel still says so. The app bundle is signed ad hoc as a whole (`bundle.macOS.signingIdentity: "-"`): with only the linker's signature on the binary, macOS refuses its notifications.
 - **Dock**: the badge counts the sessions that need you (unread replies don't count; the sidebar shows those). The icon bounces once for Needs you while Sheepy is in the background.
 
 ## Settings
@@ -66,7 +68,7 @@ A Notifications panel (from ⌘K), with one row per signal:
 | Stopped | macOS and in-app | Off | |
 | New release | In-app (the update bar) | Off | |
 
-"How" is one of: macOS and in-app, in-app only, off. The 30 s minimum work time stays fixed; it isn't a setting. Each session can also be muted from its row menu and ⌘K. macOS's own settings (Focus modes, Sheepy's entry in Notifications) apply on top. Sheepy asks for macOS permission the first time a signal is sent, not at launch.
+"How" is one of: macOS and in-app, in-app only, off. The 30 s minimum work time stays fixed; it isn't a setting. Each session can also be muted from ⌘K while it's open. macOS's own settings (Focus modes, Sheepy's entry in Notifications) apply on top. Sheepy asks for macOS permission the first time a signal is sent, not at launch.
 
 Sessions not run by the helper (a plain `claude` in a terminal) get Needs you from herdr-core's `blocked` status and nothing else.
 
@@ -79,6 +81,8 @@ Sessions not run by the helper (a plain `claude` in a terminal) get Needs you fr
    - on Codex, handle `serverRequest/resolved`, ignore retried errors, and take idle from the main thread's `turn/completed` (other threads' turns are its sub-agents).
 
    Older helpers keep working; their sessions get Needs you only, until they're moved to the new helper.
+
+   The helper also writes `reply` (the first line of a turn's answer), `failed` (the latest turn's failure), each question's `at`, and `named` (its title is a name the person gave), still as version 7, so running sessions aren't restarted for it. A version 7 helper from before writes none of them: the window takes that as "not known", so such a session gets no Done (its turn may have failed) and no Stopped, and its questions go by when its state last changed.
 2. **Window**:
    - `src/lib/notify.js`: one plain function from (previous states, new states, focus, open session, settings, mutes, clock) to the notifications to send. It holds every rule above.
    - A small hook sends the notifications (macOS or in-app), plays the sound, sets the badge and handles clicks.

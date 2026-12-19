@@ -71,3 +71,12 @@ test("the gallery's pictures get each theme's colours, and Sheepy's own light an
   }
   assert.ok(ids("dark").includes("dark") && !ids("dark").includes("light") && ids("light").includes("gruvbox-light"));
 });
+
+test("text on the accent (your messages' colour) is each theme's own colour for it, never a fixed one", async () => {
+  const styles = (await import("node:fs")).readFileSync(new URL("../src/styles.css", import.meta.url), "utf8");
+  const onAccent = [...styles.matchAll(/([^{}]+)\{([^{}]*background:\s*var\(--mine\)[^{}]*)\}/g)]
+    .map(([, selector, body]) => [selector.trim(), /(?:^|;)\s*color:\s*([^;]+)/.exec(body)?.[1].trim()])
+    .filter(([, color]) => color);
+  assert.ok(onAccent.length >= 5, "the buttons and bubbles on the accent are found");
+  assert.deepEqual(onAccent.filter(([, color]) => color !== "var(--mine-fg)"), []);
+});

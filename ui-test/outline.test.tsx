@@ -4,6 +4,7 @@ import { describe, expect, it } from "vitest";
 import { render, screen, fireEvent, waitFor, within } from "@testing-library/react";
 import App from "../src/App";
 import { handlers, callsOf, emit } from "./tauri";
+import { WAIT } from "./patience";
 
 const LOG = "/h/.claude/projects/-srv-api/0412402d-2239-43de-b2a4-2e360538da88.jsonl";
 function serve() {
@@ -40,7 +41,7 @@ describe("the outline", () => {
     fireEvent.click(items[2]);
     expect((globalThis as any).__scrolledTo).toEqual([{ index: 4, align: "start", behavior: "smooth", offset: -12 }]);
     await waitFor(() => expect(document.querySelector('.entry[data-index="4"]')?.classList.contains("landed")).toBe(true));
-    await waitFor(() => expect(document.querySelector(".entry.landed")).toBeNull(), { timeout: 2500 });
+    await waitFor(() => expect(document.querySelector(".entry.landed")).toBeNull(), WAIT);
     expect((globalThis as any).__scrolledTo).toEqual([{ index: 4, align: "start", behavior: "smooth", offset: -12 }]);
   });
 

@@ -17,7 +17,9 @@
 #                          (work still running: kind agent|command, since),
 #                          queued (messages waiting for the next turn),
 #                          input_at (when the person last sent or answered),
-#                          stopped (the person interrupted this work)
+#                          stopped (the person interrupted this work), reply
+#                          (the first line of its last answer), failed (a
+#                          turn that failed: at, text)
 #
 # The conversation itself is the agent's own log (Claude Code's
 # ~/.claude/projects/…/<id>.jsonl, Codex's rollout): Sheepy reads it as
@@ -28,7 +30,7 @@
 #                           [--model <m>] [--effort <e>]
 #
 # Python 3.7 and the standard library only, like agents.py.
-import glob, json, os, pwd, re, select, stat, subprocess, sys, tempfile, threading, time
+import glob, json, math, os, pwd, re, select, stat, subprocess, sys, tempfile, threading, time
 
 POLL = 0.15
 # This helper's version, in its state: Sheepy restarts an idle session's
@@ -43,6 +45,23 @@ def since_start():
     return int((time.time() - STARTED) * 1000)
 
 
+def patience(limit):
+    """`limit` seconds, or more when one of Sheepy's tests asks for it: there
+    the computer may be too busy for the programs a test stands in to answer
+    in time, and a limit that runs out would decide the test, not what it
+    tests. A test says so with SHEEPY_PATIENCE (seconds) beside
+    SHEEPY_TEST_PROCESS, which only the tests set (test/patience.js,
+    src-tauri/src/hc/fake.rs). In real use, a stray SHEEPY_PATIENCE, or one
+    that isn't a finite number, leaves the limit as it is."""
+    if not os.environ.get("SHEEPY_TEST_PROCESS"):
+        return limit
+    try:
+        asked = float(os.environ.get("SHEEPY_PATIENCE") or 0)
+    except ValueError:
+        return limit
+    return max(limit, asked) if math.isfinite(asked) else limit
+
+
 class Helper:
     def __init__(self, folder, agent):
         self.dir = folder
@@ -51,7 +70,8 @@ class Helper:
         self.lock = threading.RLock()
         self.state = {"agent": agent, "state": "starting", "session": None, "log": None, "model": None,
                       "effort": None, "title": None, "turns": 0, "pid": os.getpid(), "updated": 0, "version": VERSION,
-                      "state_at": None, "asks": [], "background": [], "queued": 0, "input_at": None, "stopped": False}
+                      "state_at": None, "asks": [], "background": [], "queued": 0, "input_at": None, "stopped": False,
+                      "reply": None, "failed": None, "named": False}
         os.makedirs(os.path.join(folder, "inbox"), exist_ok=True)
         open(os.path.join(folder, "events.jsonl"), "a").close()
 
@@ -105,6 +125,15 @@ class Helper:
                 if cmd:
                     yield cmd
             time.sleep(POLL)
+
+
+def first_line(text):
+    """An answer's first line that says something (not a heading's marks), cut short."""
+    for line in str(text or "").splitlines():
+        line = line.strip().lstrip("#>*-` ").strip()
+        if line:
+            return clip(line)
+    return None
 
 
 def clip(text, n=200):
@@ -284,16 +313,65 @@ TITLE_ASK = ("Write a title of two to six words for a coding session that starts
              "no quotes and no full stop.\n\n")
 
 
-def make_title(program, cwd, first):
+TITLE_SECONDS = 60
+
+
+class Beside:
+    """Programs the helper runs beside its agent (a session's title): ended
+    with it, so none runs on after the helper has exited."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.running = []
+        self.over = False
+
+    def start(self, argv, **how):
+        """`argv` started as subprocess.Popen(argv, **how); None once the helper is ending."""
+        with self.lock:
+            if self.over:
+                return None
+            p = subprocess.Popen(argv, **how)
+            self.running.append(p)
+            return p
+
+    def keep(self, save):
+        """save() unless the helper is ending: what a program beside the agent
+        gave is kept only while the helper runs, never after it says "exited"."""
+        with self.lock:
+            if not self.over:
+                save()
+
+    def end(self):
+        """Ends every one still running, and waits for each: none starts after,
+        and nothing is kept after (keep)."""
+        with self.lock:
+            self.over = True
+            running = list(self.running)
+        for p in running:
+            if p.poll() is None:
+                p.kill()
+            p.wait()
+
+
+def make_title(program, cwd, first, beside):
     """A short title for a session from its first message, by a small, fast
-    model, saved nowhere (Claude Code titles its own sessions this way)."""
+    model, saved nowhere (Claude Code titles its own sessions this way).
+    None when it can't, or the helper ends first (`beside`)."""
     try:
-        out = subprocess.run([program, "-p", "--no-session-persistence", "--model", "haiku", "--output-format", "text",
-                              TITLE_ASK + first[:2000]], cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                             stderr=subprocess.DEVNULL, universal_newlines=True, timeout=60)
+        p = beside.start([program, "-p", "--no-session-persistence", "--model", "haiku", "--output-format", "text",
+                          TITLE_ASK + first[:2000]], cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                         stderr=subprocess.DEVNULL, universal_newlines=True)
+        if p is None:
+            return None
     except Exception:
         return None
-    line = (out.stdout or "").strip().splitlines()[0].strip().strip('"\'`*#. ') if (out.stdout or "").strip() else ""
+    try:
+        out = p.communicate(timeout=TITLE_SECONDS)[0]
+    except subprocess.TimeoutExpired:
+        p.kill()
+        p.wait()
+        return None
+    line = (out or "").strip().splitlines()[0].strip().strip('"\'`*#. ') if (out or "").strip() else ""
     return line[:60] or None
 
 
@@ -350,6 +428,7 @@ def run_claude(h, cwd, program, resume, model, effort, name=None, fork=False, fo
     asks_lock = threading.Lock()
     seq = [0]
     says_state = [False]  # it sends session_state_changed (older ones don't)
+    said_last = [None]    # its latest words in this conversation (not a sub-agent's)
     # The person stopped this turn: Claude Code ends it as an error
     # (error_during_execution), which isn't one to show them. Once only: the
     # turn's end, or the person's next message, clears it.
@@ -364,7 +443,7 @@ def run_claude(h, cwd, program, resume, model, effort, name=None, fork=False, fo
         """The questions it's waiting on into the state, with `fields`:
         waiting while there are any, working again once the last one goes.
         Under asks_lock."""
-        listed = [{"id": rid, "text": ask_text(r.get("tool_name"), r.get("input"), r.get("decision_reason"))}
+        listed = [{"id": rid, "text": ask_text(r.get("tool_name"), r.get("input"), r.get("decision_reason")), "at": r["asked_at"]}
                   for rid, r in asks.items()]
         if listed:
             fields.setdefault("state", "waiting")
@@ -406,10 +485,11 @@ def run_claude(h, cwd, program, resume, model, effort, name=None, fork=False, fo
     h.set(state="starting", session=None if fork else resume, fork=resume if fork else None,
           fork_at=fork_at if fork else None, model=model, effort=effort)
     naming = {"named": False, "asked": False, "done": False}
+    beside = Beside()
     # A fork's name is the one Sheepy gave it, not the log's it came from.
     if name and (not resume or fork):
         naming["named"] = naming["done"] = True
-        h.set(title=name)
+        h.set(title=name, named=True)
 
     def name_it():
         """The session's title: the person's name for it, else Claude Code's,
@@ -420,7 +500,7 @@ def run_claude(h, cwd, program, resume, model, effort, name=None, fork=False, fo
         named, title, first = log_names(log)
         if named:
             naming["named"] = naming["done"] = True
-            h.set(title=named)
+            h.set(title=named, named=True)
             return
         if title:
             naming["done"] = True
@@ -432,10 +512,13 @@ def run_claude(h, cwd, program, resume, model, effort, name=None, fork=False, fo
             naming["asked"] = True
 
             def ask():
-                t = make_title(program, cwd, first)
-                if t and not naming["named"]:
-                    naming["done"] = True
-                    h.set(title=t)
+                t = make_title(program, cwd, first, beside)
+
+                def save():
+                    if t and not naming["named"]:
+                        naming["done"] = True
+                        h.set(title=t)
+                beside.keep(save)
             threading.Thread(target=ask, daemon=True).start()
 
     def read():
@@ -446,6 +529,8 @@ def run_claude(h, cwd, program, resume, model, effort, name=None, fork=False, fo
                 continue
             t = m.get("type")
             if t == "system" and m.get("subtype") == "init":
+                # Each turn's answer is its own: none until it says one.
+                said_last[0] = None
                 if not in_turn[0]:
                     # A turn it starts on its own: new work, not what the person stopped.
                     in_turn[0] = True
@@ -498,7 +583,7 @@ def run_claude(h, cwd, program, resume, model, effort, name=None, fork=False, fo
                 says_state[0] = True
                 s = m.get("state")
                 if s == "idle":
-                    h.set(state="idle", turns=h.state.get("turns", 0) + 1)
+                    h.set(state="idle", turns=h.state.get("turns", 0) + 1, reply=first_line(said_last[0]))
                     name_it()
                 elif s == "running":
                     with asks_lock:
@@ -513,7 +598,7 @@ def run_claude(h, cwd, program, resume, model, effort, name=None, fork=False, fo
                 r = m.get("request") or {}
                 if r.get("subtype") == "can_use_tool":
                     with asks_lock:
-                        asks[m["request_id"]] = r
+                        asks[m["request_id"]] = dict(r, asked_at=int(time.time() * 1000))  # when, for the window
                         h.emit("ask", id=m["request_id"], tool=r.get("tool_name"), input=r.get("input"),
                                suggestions=r.get("permission_suggestions") or [], reason=r.get("decision_reason"),
                                blocking=True)
@@ -528,6 +613,11 @@ def run_claude(h, cwd, program, resume, model, effort, name=None, fork=False, fo
                         h.emit("asked", id=rid, cancelled=True)
                         asking()
             elif t in ("assistant", "user", "stream_event"):
+                if t == "assistant" and not m.get("parent_tool_use_id"):
+                    words = [b.get("text") for b in (m.get("message") or {}).get("content") or []
+                             if isinstance(b, dict) and b.get("type") == "text" and b.get("text")]
+                    if words:
+                        said_last[0] = words[-1]
                 if h.state["state"] not in ("working", "waiting"):
                     h.set(state="working")
             elif t == "result":
@@ -536,11 +626,16 @@ def run_claude(h, cwd, program, resume, model, effort, name=None, fork=False, fo
                 in_turn[0] = False
                 if m.get("is_error") and not stop_asked:
                     h.emit("error", text=m.get("result") or m.get("subtype") or "the turn failed")
+                    h.set(failed={"at": int(time.time() * 1000), "text": clip(m.get("result") or "Its turn failed")})
+                else:
+                    # `failed` is the latest turn's: one queued behind a failed turn that then
+                    # ends well, or one the person stopped, has none.
+                    h.set(failed=None)
                 h.set(queued=m.get("queued_turn_count") or 0)
                 # A turn's end; idle is when Claude Code says so (more turns
                 # follow while its sub-agents run), else, on one that doesn't, now.
                 if not says_state[0]:
-                    h.set(state="idle", turns=h.state.get("turns", 0) + 1)
+                    h.set(state="idle", turns=h.state.get("turns", 0) + 1, reply=first_line(said_last[0]))
                     name_it()
         h.emit("exit", code=p.wait())
 
@@ -561,69 +656,73 @@ def run_claude(h, cwd, program, resume, model, effort, name=None, fork=False, fo
 
     # Claude Code quitting is noticed at once, not at the next message:
     # Sheepy waits for this helper to start, and stops waiting then.
-    for cmd in h.commands(alive=lambda: p.poll() is None):
-        if p.poll() is not None:
-            break
-        c = cmd.get("c")
-        try:
-            if c == "send":
-                content = cmd.get("text") or ""
-                if content.startswith("/rename ") and content[8:].strip():
-                    naming["named"] = True
-                    h.set(title=content[8:].strip())
-                if cmd.get("images"):
-                    content = ([{"type": "text", "text": content}] if content else []) + [
-                        {"type": "image", "source": {"type": "base64", "media_type": "image/%s" % i.get("ext", "png"), "data": i["data"]}}
-                        for i in cmd["images"]]
-                # Working before it's sent: a turn that ends at once then ends
-                # here too. Still waiting while a question is open; and a Stop
-                # is over once the person goes on.
-                interrupting[0] = False
-                in_turn[0] = True
-                with asks_lock:
-                    h.set(state="waiting" if asks else "working", input_at=int(time.time() * 1000), stopped=False)
-                send({"type": "user", "message": {"role": "user", "content": content}})
-            elif c == "answer":
-                rid = cmd.get("id")
-                with asks_lock:
-                    r = asks.pop(rid, None)
-                    if r is not None:
-                        if cmd.get("behavior") == "allow":
-                            resp = {"behavior": "allow", "updatedInput": cmd.get("updatedInput") or r.get("input") or {}}
-                            if cmd.get("updatedPermissions"):
-                                resp["updatedPermissions"] = cmd["updatedPermissions"]
-                        else:
-                            resp = {"behavior": "deny", "message": cmd.get("message") or "The person said no."}
-                            if cmd.get("interrupt"):
-                                resp["interrupt"] = True
-                        h.emit("asked", id=rid, behavior=resp["behavior"])
-                        asking(input_at=int(time.time() * 1000))
-                if r is None:
-                    h.emit("error", text="that question was already answered")
-                    continue
-                send({"type": "control_response", "response": {"subtype": "success", "request_id": rid, "response": resp}})
-            elif c == "interrupt":
-                interrupting[0] = in_turn[0]
-                h.set(stopped=True)
-                control("interrupt")
-            elif c == "model":
-                control("set_model", ("model", cmd.get("model")), model=cmd.get("model"))
-            elif c == "mode":
-                control("set_permission_mode", mode=cmd.get("mode"))
-                h.set(mode=cmd.get("mode"))
-            elif c == "mcp":
-                ask_mcp()
-            elif c == "mcp_reconnect" and cmd.get("name"):
-                rechecks[0] = 0
-                control("mcp_reconnect", track=("reconnect", cmd["name"]), serverName=cmd["name"])
-            elif c == "stop":
+    # The agent and what runs beside it end with the helper, however it ends.
+    try:
+        for cmd in h.commands(alive=lambda: p.poll() is None):
+            if p.poll() is not None:
                 break
-            else:
-                h.emit("error", text="unknown command %r" % c)
-        except (BrokenPipeError, OSError) as e:
-            h.emit("error", text="the agent stopped taking input: %s" % e)
-            break
-    stop(p)
+            c = cmd.get("c")
+            try:
+                if c == "send":
+                    content = cmd.get("text") or ""
+                    if content.startswith("/rename ") and content[8:].strip():
+                        naming["named"] = True
+                        h.set(title=content[8:].strip(), named=True)
+                    if cmd.get("images"):
+                        content = ([{"type": "text", "text": content}] if content else []) + [
+                            {"type": "image", "source": {"type": "base64", "media_type": "image/%s" % i.get("ext", "png"), "data": i["data"]}}
+                            for i in cmd["images"]]
+                    # Working before it's sent: a turn that ends at once then ends
+                    # here too. Still waiting while a question is open; and a Stop
+                    # is over once the person goes on.
+                    interrupting[0] = False
+                    in_turn[0] = True
+                    with asks_lock:
+                        h.set(state="waiting" if asks else "working", input_at=int(time.time() * 1000), stopped=False, failed=None)
+                    send({"type": "user", "message": {"role": "user", "content": content}})
+                elif c == "answer":
+                    rid = cmd.get("id")
+                    with asks_lock:
+                        r = asks.pop(rid, None)
+                        if r is not None:
+                            if cmd.get("behavior") == "allow":
+                                resp = {"behavior": "allow", "updatedInput": cmd.get("updatedInput") or r.get("input") or {}}
+                                if cmd.get("updatedPermissions"):
+                                    resp["updatedPermissions"] = cmd["updatedPermissions"]
+                            else:
+                                resp = {"behavior": "deny", "message": cmd.get("message") or "The person said no."}
+                                if cmd.get("interrupt"):
+                                    resp["interrupt"] = True
+                            h.emit("asked", id=rid, behavior=resp["behavior"])
+                            asking(input_at=int(time.time() * 1000))
+                    if r is None:
+                        h.emit("error", text="that question was already answered")
+                        continue
+                    send({"type": "control_response", "response": {"subtype": "success", "request_id": rid, "response": resp}})
+                elif c == "interrupt":
+                    interrupting[0] = in_turn[0]
+                    h.set(stopped=True)
+                    control("interrupt")
+                elif c == "model":
+                    control("set_model", ("model", cmd.get("model")), model=cmd.get("model"))
+                elif c == "mode":
+                    control("set_permission_mode", mode=cmd.get("mode"))
+                    h.set(mode=cmd.get("mode"))
+                elif c == "mcp":
+                    ask_mcp()
+                elif c == "mcp_reconnect" and cmd.get("name"):
+                    rechecks[0] = 0
+                    control("mcp_reconnect", track=("reconnect", cmd["name"]), serverName=cmd["name"])
+                elif c == "stop":
+                    break
+                else:
+                    h.emit("error", text="unknown command %r" % c)
+            except (BrokenPipeError, OSError) as e:
+                h.emit("error", text="the agent stopped taking input: %s" % e)
+                break
+    finally:
+        stop(p)
+        beside.end()
     # All it said and sent, before saying why it ended.
     heard.join(2)
     reading.join(2)
@@ -641,7 +740,7 @@ def to_agent(h, p, lock, obj):
             p.stdin.flush()
     except (BrokenPipeError, ValueError):  # ValueError: its input closed here
         try:
-            p.wait(timeout=2)
+            p.wait(timeout=patience(2))
         except Exception:
             pass
         if p.poll() is None:
@@ -822,7 +921,8 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
     first = [True]
     refused = [None]  # why Codex wouldn't start or resume the thread
     others = {}    # other threads' turns in progress (its sub-agents) -> since
-    texts = {}     # Codex's request id -> what it's asking, for the state (the ones it waits on)
+    texts = {}     # Codex's request id -> what it's asking and when, for the state (the ones it waits on)
+    said_last = [None]  # its latest answer in this thread
     # asks and texts are used by the reader and by the person's answers, on
     # two threads: each use is under asks_lock, and so is writing them into
     # the state. Never held while writing to Codex.
@@ -830,7 +930,7 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
 
     def asking(**fields):
         """The questions it's waiting on into the state, oldest first, with `fields`. Under asks_lock."""
-        h.set(asks=[{"id": rid, "text": texts[rid]} for rid in asks if rid in texts], **fields)
+        h.set(asks=[dict(texts[rid], id=rid) for rid in asks if rid in texts], **fields)
 
     def own_turn():
         """A turn holds the queue: one runs, or one asked for isn't settled. Under queue_lock."""
@@ -901,6 +1001,8 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
 
     def start(rid, text, images=()):
         """A turn of its own for what the person sent, as request `rid`: /compact's, or the message's."""
+        # Its answer is its own: none until it says one.
+        said_last[0] = None
         if text == COMPACT:
             busy()
             request("thread/compact/start", {"threadId": thread[0]}, rid=rid)
@@ -1093,7 +1195,7 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
                         h.emit("ask", id=m["id"], tool=CODEX_ASKS[method], kind=method, input=par,
                                reason=par.get("reason"), blocking=blocking)
                         if blocking:
-                            texts[m["id"]] = ask_text(CODEX_ASKS[method], par, par.get("reason"))
+                            texts[m["id"]] = {"text": ask_text(CODEX_ASKS[method], par, par.get("reason")), "at": int(time.time() * 1000)}
                             asking(state="waiting")
                 else:
                     write({"jsonrpc": "2.0", "id": m["id"], "error": {"code": -32601, "message": "not supported by Sheepy"}})
@@ -1154,7 +1256,7 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
                     h.emit("session", session=t.get("id"), log=t.get("path"), model=res.get("model"))
                     # A new thread's name from the start (Codex keeps it with the thread).
                     if name and (not resume or fork) and t.get("id") and (fork or not t.get("name")):
-                        h.set(title=name)
+                        h.set(title=name, named=True)
                         request("thread/name/set", {"threadId": t["id"], "name": name}, "name")
                     # Its MCP servers asked for on their own, so /mcp shows them at once.
                     request("mcpServerStatus/list", mcp_params(), "mcp")
@@ -1171,6 +1273,9 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
                     named((res.get("turn") or {}).get("id"), m["id"])
                 continue
             par = m.get("params") or {}
+            if method == "item/completed" and (par.get("item") or {}).get("type") == "agentMessage" \
+                    and par.get("threadId") in (None, thread[0]):
+                said_last[0] = (par.get("item") or {}).get("text") or said_last[0]
             if method == "item/started" and ((par.get("item") or {}).get("type") == "fileChange"):
                 it = par["item"]
                 changes[it.get("id")] = [c.get("path") for c in it.get("changes") or [] if c.get("path")]
@@ -1245,14 +1350,19 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
                         if gone in running:
                             running.remove(gone)
                 if t.get("status") == "failed":
-                    h.emit("error", text=((t.get("error") or {}).get("message")) or "the turn failed")
+                    why = ((t.get("error") or {}).get("message")) or "the turn failed"
+                    h.emit("error", text=why)
+                    h.set(failed={"at": int(time.time() * 1000), "text": clip(why)})
+                else:
+                    # The latest turn's, as for Claude Code: a later turn that ends well has none.
+                    h.set(failed=None)
                 if t.get("status") == "interrupted":
                     h.set(stopped=True)
                 with asks_lock:
                     # The questions this turn asked go with it; a sub-agent's
                     # still waits, and so does one with no turn.
                     withdraw(t.get("id"))
-                    asking(state=now(), turns=h.state.get("turns", 0) + 1)
+                    asking(state=now(), turns=h.state.get("turns", 0) + 1, reply=first_line(said_last[0]))
                 for rid in over:
                     named(None, rid)
                 next_turn()
@@ -1267,7 +1377,9 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
                         settled = h.state["state"] == "waiting" and not texts
                         asking(**({"state": now()} if settled else {}))
             elif method == "thread/name/updated":
-                h.set(title=par.get("threadName") or par.get("name"))
+                # Codex's own name, or one typed in another client: the person's only if it's the one they gave here.
+                new = par.get("threadName") or par.get("name")
+                h.set(title=new, named=bool(name) and new == name)
             elif method == "error" and not par.get("willRetry"):
                 # One it retries on its own isn't one yet.
                 h.emit("error", text=((par.get("error") or {}).get("message")) or "Codex hit an error")
@@ -1319,7 +1431,7 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
                     if first[0] and not h.state.get("title") and text:
                         h.set(title=short(text))
                     first[0] = False
-                    h.set(input_at=int(time.time() * 1000), stopped=False)
+                    h.set(input_at=int(time.time() * 1000), stopped=False, failed=None)
                 with queue_lock:
                     start_now = thread[0] is not None and not queue and not own_turn()
                     if start_now:
@@ -1450,7 +1562,7 @@ def shell_env(cwd, timeout=10):
     if env is None:
         # Before the shell runs, so a file saved while it runs counts as changed.
         stamp = startup_stamp(startup_paths())
-        made = read_shell_env(shell, folder, timeout)
+        made = read_shell_env(shell, folder, patience(timeout))
         if made is None:  # not kept: the next start tries again
             return None
         env = {k: v for k, v in made.items() if os.environ.get(k) != v}
@@ -1613,7 +1725,7 @@ def end_shell(p, read):
     failed or hung is killed with everything it started."""
     if read:
         try:
-            p.wait(SHELL_EXIT_SECONDS)
+            p.wait(patience(SHELL_EXIT_SECONDS))
             return
         except subprocess.TimeoutExpired:
             pass

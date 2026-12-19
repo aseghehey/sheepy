@@ -19,4 +19,20 @@ describe("machines' health", () => {
     expect(latest.slow).toBeUndefined();
     expect(callsOf("machine_stats").map((c) => c.machine).sort()).toEqual([null, "slow", "vps"].sort() as any);
   });
+
+  it("alerts through Sheepy's own notifications from the app, else the plugin", async () => {
+    handlers.machine_stats = () => "cpu=10\nmem=20\ndisk=/|100|97\n";
+    handlers.notify_send = () => true;
+    render(<Probe names={["vps"]} onStats={() => {}} />);
+    await waitFor(() => expect(callsOf("notify_send")).toHaveLength(1));
+    expect(callsOf("notify_send")[0].note).toMatchObject({ title: "vps: disk / 97% full", sound: false, address: null, id: "health:vps:vps: disk / 97% full" });
+    expect((globalThis as any).__notify.sent).toEqual([]);
+  });
+
+  it("without them (tauri dev), the plugin", async () => {
+    handlers.machine_stats = () => "cpu=10\nmem=20\ndisk=/|100|97\n";
+    render(<Probe names={["vps"]} onStats={() => {}} />);
+    await waitFor(() => expect((globalThis as any).__notify.sent).toHaveLength(1));
+    expect((globalThis as any).__notify.sent[0]).toMatchObject({ title: "vps: disk / 97% full" });
+  });
 });

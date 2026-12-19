@@ -13,16 +13,19 @@ import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, renameSync, chmodS
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pythonArgs } from "./python.js";
+import { PATIENCE_ENV, PATIENT, jsonLines, until } from "./patience.js";
 
 const HELPER = new URL("../src-tauri/src/sheepy_agent.py", import.meta.url).pathname;
 
 // Time limits, so a helper that hangs fails its test, saying so, instead of
-// hanging the run: each test, the helper's exit once it's told to stop, and a
-// helper run to its end. Far above what they take (under load, a test at
-// most about 15 s, and an exit well under 3 s).
-const TEST_LIMIT = 90000;
-const EXIT_LIMIT = 20000;
-const RUN_LIMIT = 30000;
+// hanging the run: a helper run to its end, and each test, which waits for
+// several things. Long enough that only a helper that won't do it runs one
+// out (test/patience.js).
+const RUN_LIMIT = PATIENT;
+// The helper's exit once it's told to stop, from when Sheepy tells it: Sheepy
+// gives up on it after 20 s (agentd.rs), so it has to be over by then.
+const EXIT_LIMIT = 20_000;
+const TEST_LIMIT = 5 * PATIENT;
 const test = (name, fn) => nodeTest(name, { timeout: TEST_LIMIT }, fn);
 
 /** `promise`, or a failure saying what didn't happen within `ms`. */
@@ -52,6 +55,15 @@ import json, os, sys
 base = sys.argv[0]
 if "--no-session-persistence" in sys.argv:
     json.dump(sys.argv[1:], open(base + ".title-args", "w"))
+    if os.path.exists(base + ".title-hang"):
+        # A title run that never answers: half a title, its pid, whole, then a wait for good.
+        sys.stdout.write("Half a title")
+        sys.stdout.flush()
+        open(base + ".title-pid.part", "w").write(str(os.getpid()))
+        os.rename(base + ".title-pid.part", base + ".title-pid")
+        import time
+        while True:
+            time.sleep(60)
     sys.stdout.write(open(base + ".title").read() if os.path.exists(base + ".title") else "")
     sys.exit(0)
 json.dump(sys.argv[1:], open(base + ".args", "w"))
@@ -137,17 +149,6 @@ for line in sys.stdin:
             out(o)
 `;
 
-/** `check()`'s value once it has one, looking every 20 ms for up to 15 s: for what's written and stays written. */
-async function until(what, check) {
-  const end = Date.now() + 15000;
-  for (;;) {
-    const value = check();
-    if (value) return value;
-    if (Date.now() > end) throw new Error(`timed out waiting for ${what}`);
-    await new Promise((r) => setTimeout(r, 20));
-  }
-}
-
 // The helpers these tests started that are still running (a test that
 // failed before stopping its own): ended when the tests are done.
 const running = new Set();
@@ -155,7 +156,7 @@ after(() => {
   for (const p of running) p.kill();
 });
 
-const readLines = (file) => (existsSync(file) ? readFileSync(file, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l)) : []);
+const readLines = (file) => (existsSync(file) ? jsonLines(readFileSync(file, "utf8")) : []);
 
 /**
  * The helper started on a stand-in `agent` that follows `plan`, in a
@@ -176,7 +177,7 @@ function chat(t, agent, plan, { args = [], home, cwd } = {}) {
   const folder = join(root, "agent");
   const p = spawn("python3", pythonArgs(HELPER, [folder, agent, cwd ?? root, program, ...args]), {
     stdio: "ignore",
-    env: { ...process.env, HOME: home, SHEEPY_SHELL_ENV: "0", PYTHONDONTWRITEBYTECODE: "1" },
+    env: { ...process.env, HOME: home, SHEEPY_SHELL_ENV: "0", PYTHONDONTWRITEBYTECODE: "1", ...PATIENCE_ENV },
   });
   running.add(p);
   const exited = new Promise((resolve) => p.on("exit", (code) => {
@@ -200,16 +201,20 @@ function chat(t, agent, plan, { args = [], home, cwd } = {}) {
   };
   const event = (what, match) => until(what, () => events().find(match));
   const request = (what, match) => until(what, () => requests().find(match));
-  /** Stops it as Sheepy does, and its exit code once it has ended. */
+  /** Stops it as Sheepy does, and its exit code once it has ended, within EXIT_LIMIT of the stop. */
   const stop = async () => {
+    const exit = within(exited, EXIT_LIMIT, "the helper's exit after stop");
     await command({ c: "stop" });
-    return within(exited, EXIT_LIMIT, "the helper's exit after stop");
+    return exit;
   };
   return { root, home, folder, program, events, state, requests, command, event, request, stop, exited };
 }
 
-// What the tests compare of a state: the fields a test is about.
-const pick = (state, keys) => Object.fromEntries(keys.map((k) => [k, state[k]]));
+// What the tests compare of a state: the fields a test is about; its
+// questions without when each was asked (asked below), which varies.
+const pick = (state, keys) => Object.fromEntries(keys.map((k) => [k, k === "asks" ? state.asks.map(({ at, ...q }) => q) : state[k]]));
+/** Whether each question in the state says when it was asked, from `from` (ms) on, oldest first. */
+const asked = (state, from) => state.asks.every((q, i) => Number.isFinite(q.at) && q.at >= from && (i === 0 || q.at >= state.asks[i - 1].at));
 
 // ---------------------------------------------------------------- Claude Code
 
@@ -269,8 +274,77 @@ test("Claude Code: a new session's id and log come from its init, and a quick mo
     { t: "mcp", servers: [] },
     { t: "session", session: SESSION, log, model: "claude-opus-5-5", mode: "default" },
   ]);
-  assert.deepEqual(pick(s.state(), ["state", "session", "log", "model", "effort", "mode", "title", "turns", "error"]),
-    { state: "exited", session: SESSION, log, model: "claude-opus-5-5", effort: "high", mode: "default", title: "Fix the checkout timeout", turns: 1, error: undefined });
+  assert.deepEqual(pick(s.state(), ["state", "session", "log", "model", "effort", "mode", "title", "named", "turns", "error"]),
+    { state: "exited", session: SESSION, log, model: "claude-opus-5-5", effort: "high", mode: "default", title: "Fix the checkout timeout", named: false, turns: 1, error: undefined },
+    "a model's title: not a name the person gave");
+});
+
+test("Claude Code: a title still being made when the session stops ends with the helper, so nothing it started runs on or is saved after", async (t) => {
+  const { home } = homeWith(t, firstMessages);
+  const s = chat(t, "claude", { answers: READY, reactions: [{ on: { type: "user" }, say: [init(), reply("Found it."), result()] }] }, { home });
+  writeFileSync(s.program + ".title-hang", "");
+  await s.event("the MCP servers", (e) => e.t === "mcp");
+  await s.command({ c: "send", text: FIRST });
+  const pid = Number(await until("the title run's pid", () => existsSync(s.program + ".title-pid") && readFileSync(s.program + ".title-pid", "utf8")));
+  t.after(() => { try { process.kill(pid, "SIGKILL"); } catch { /* ended, as it should be */ } });
+  const shortTitle = s.state().title;
+  assert.equal(await s.stop(), 0);
+  assert.throws(() => process.kill(pid, 0), { code: "ESRCH" }, "the title run was ended and waited for before the helper exited");
+  assert.deepEqual(pick(s.state(), ["state", "title"]), { state: "exited", title: shortTitle }, "what the ended run printed isn't taken as the title");
+});
+
+test("Claude Code: a title being made when the helper fails ends with it too", async (t) => {
+  const { home } = homeWith(t, firstMessages);
+  const s = chat(t, "claude", { answers: READY, reactions: [{ on: { type: "user" }, say: [init(), reply("Found it."), result()] }] }, { home });
+  writeFileSync(s.program + ".title-hang", "");
+  await s.event("the MCP servers", (e) => e.t === "mcp");
+  await s.command({ c: "send", text: FIRST });
+  const pid = Number(await until("the title run's pid", () => existsSync(s.program + ".title-pid") && readFileSync(s.program + ".title-pid", "utf8")));
+  t.after(() => { try { process.kill(pid, "SIGKILL"); } catch { /* ended, as it should be */ } });
+  // An image without its data: the helper itself fails, out of its loop.
+  const exit = within(s.exited, EXIT_LIMIT, "the helper's exit after it failed");
+  await s.command({ c: "send", text: "Look", images: [{ ext: "png" }] });
+  assert.equal(await exit, 1);
+  assert.match(s.state().error, /^the helper stopped: /);
+  assert.throws(() => process.kill(pid, 0), { code: "ESRCH" }, "the title run was ended and waited for before the helper exited");
+});
+
+// The title run's own rules, by calling the helper's functions: none starts
+// once the helper is ending; one past its limit (made short here, for a
+// stand-in that never answers) is ended and waited for, with no title;
+// ending waits for each; and nothing beside the agent is saved once it ends.
+test("title runs: not once ending, ended past their limit, waited for at the end, and saved only before it", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "sheepy-title-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const prog = join(dir, "claude");
+  writeFileSync(prog, "#!/usr/bin/env python3\nimport sys, time\nsys.stdout.write('Half a title')\nsys.stdout.flush()\nwhile True:\n    time.sleep(60)\n");
+  chmodSync(prog, 0o755);
+  const py = `import json, os, sys
+sys.path.insert(0, sys.argv[1])
+import sheepy_agent as a
+prog = sys.argv[2]
+def gone(pid):
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return True
+    return False
+ending = a.Beside()
+ending.end()
+late = a.make_title(prog, os.path.dirname(prog), "Fix it", ending)
+a.TITLE_SECONDS = 0.5
+slow = a.Beside()
+over = a.make_title(prog, os.path.dirname(prog), "Fix it", slow)
+b = a.Beside()
+p = b.start([prog], stdout=a.subprocess.DEVNULL)
+saved = []
+b.keep(lambda: saved.append("before"))
+b.end()
+b.keep(lambda: saved.append("after"))
+print(json.dumps({"late": [late, ending.running], "over": [over, gone(slow.running[0].pid)], "ended": gone(p.pid), "saved": saved}))`;
+  const out = spawnSync("python3", ["-c", py, HELPER.replace(/\/[^/]+$/, ""), prog], { encoding: "utf8", timeout: 30000, env: { ...process.env, PYTHONDONTWRITEBYTECODE: "1" } });
+  assert.equal(out.status, 0, out.stderr);
+  assert.deepEqual(JSON.parse(out.stdout), { late: [null, []], over: [null, true], ended: true, saved: ["before"] });
 });
 
 test("Claude Code from before session_state_changed: its turn ends at its result, counted, and named then", async (t) => {
@@ -296,6 +370,7 @@ test("Claude Code: without a title from the quick model, the first message cut s
   await until("the turn's end", () => s.state()?.turns === 1);
   assert.equal(await s.stop(), 0);
   assert.equal(s.state().title, "Fix the checkout timeout when the cart has more…");
+  assert.equal(s.state().named, false, "the first message: not a name the person gave");
 });
 
 test("Claude Code: the quick model's first line as the title, at most 60 characters; asked about at most 2000 of the first message", async (t) => {
@@ -382,6 +457,7 @@ test("Claude Code: Sheepy's commands become its control requests and messages; o
     { t: "error", text: "unreadable command 0011.json: Expecting property name enclosed in double quotes: line 1 column 2 (char 1)" },
   ]);
   assert.deepEqual(pick(s.state(), ["state", "model", "mode", "title", "stopped"]), { state: "exited", model: "claude-sonnet-4-5", mode: "plan", title: "Checkout fix", stopped: true });
+  assert.equal(s.state().named, true, "/rename: a name the person gave");
   assert.deepEqual(readdirSync(join(s.folder, "inbox")), ["notes.txt"], "only commands are taken");
 });
 
@@ -409,6 +485,7 @@ test("Claude Code: its questions answered as the window answers them: allowed wi
   await s.event("the MCP servers", (e) => e.t === "mcp");
   await s.command({ c: "send", text: "Ship it" });
   await until("the questions in the state", () => s.state()?.asks.length === 3);
+  assert.ok(asked(s.state(), s.state().input_at), JSON.stringify(s.state().asks));
   const open = { r2: { id: "r2", text: "Write: /srv/shop/CHANGELOG.md" }, r3: { id: "r3", text: "Which registry should it publish to?" } };
   // The helper writes the questions and "waiting" into the state together (and the send's
   // "working" before the message goes), so this is the state once they're listed.
@@ -521,6 +598,7 @@ test("Codex: a message sent during a turn waits for the next, and turns take the
   assert.deepEqual(pick(s.state(), ["state", "model", "effort", "title", "turns", "queued", "stopped"]),
     { state: "exited", model: "gpt-5.4", effort: "high", title: "Flaky checkout test", turns: 2, queued: 0, stopped: false },
     "the queued message's turn is new work, not stopped");
+  assert.equal(s.state().named, false, "Codex's own name for the thread: not one the person gave here");
 });
 
 test("Codex: a turn it ends as interrupted without Sheepy asking (stopped from another client) is marked stopped", async (t) => {
@@ -553,6 +631,7 @@ test("Codex: its questions answered in the shape each kind takes; one answered o
   await s.event("the MCP servers", (e) => e.t === "mcp");
   await s.command({ c: "send", text: "Ship it" });
   await until("four questions in the state", () => s.state()?.asks.length === 4);
+  assert.ok(asked(s.state(), s.state().input_at), JSON.stringify(s.state().asks));
   // Written into the state together with "waiting" (and the send's "working" before the turn is asked for).
   assert.deepEqual(pick(s.state(), ["state", "asks"]), { state: "waiting", asks: [
     { id: 90, text: "Edit: cart.js, README.md" },
