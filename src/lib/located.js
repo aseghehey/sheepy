@@ -59,6 +59,13 @@ export const MOST_KEPT = 4000;
  */
 export const MOST_FOLDER_SETS = 100;
 /**
+ * The most files remembered after their links are no longer drawn (the
+ * most recently drawn kept), so a line naming one while it's off screen
+ * has it checked when it's drawn again. Each batch of new lines is
+ * matched against the names of the links drawn and these.
+ */
+export const MOST_OFF_SCREEN = 400;
+/**
  * The most paths waiting for a search of one machine's folders. Past it, a
  * path isn't searched for (it stays a link, unchecked): however many paths
  * messages name, a machine has at most this many searches' worth queued.
@@ -179,14 +186,14 @@ export function locator(lookUp, { now = () => Date.now(), later = (f, ms) => set
   let generation = 0;
   // Per machine, how many paths wait for a search (gathered or queued).
   let searchesWaiting = new Map();
-  // The files links have watched (the most recent MOST_KEPT, and all those
-  // watched now), by fileOf: `name` as new lines would name it, the links
+  // The files links watch, and the last MOST_OFF_SCREEN no link watches
+  // now, by fileOf: `name` as new lines would name it, the links
   // `watching` it, when lines last named it (`since`, null: not since it
   // was first watched), and the one check waiting (`at`: when it's due, or
   // the answer being asked).
   let files = new Map();
-  // Those files by name, so new lines are looked through once per name.
-  let byName = new Map();
+  // Those no link watches now, the least recently watched first.
+  let offScreen = new Map();
 
   // Each set of folders searched (in any order), by a number: a key holds
   // that, not the folders, however long their names. A number is never
@@ -298,37 +305,28 @@ export function locator(lookUp, { now = () => Date.now(), later = (f, ms) => set
     return needsSearch(q, here) ? last(SEARCH, q.machine, q.places, q.written) : here;
   };
   const soon = async (answer) => (await within(CLICK_WAIT_MS, answer)) ?? { unknown: true };
-  // `file`'s entry (see `files`), made the most recent.
-  const remember = (file, name) => {
-    let entry = files.get(file);
-    if (entry) files.delete(file);
-    else {
-      entry = { name, watching: new Set(), since: null, at: null };
-      byName.set(name, (byName.get(name) ?? new Set()).add(file));
-    }
-    files.set(file, entry);
-    // Too many: the least recently watched that no link watches now goes.
-    if (files.size > MOST_KEPT) {
-      for (const [old, gone] of files) {
-        if (gone.watching.size) continue;
-        files.delete(old);
-        byName.get(gone.name).delete(old);
-        if (!byName.get(gone.name).size) byName.delete(gone.name);
-        break;
-      }
-    }
-    return entry;
-  };
   const watch = (question, f) => {
     const q = question();
     if (!q) return () => {};
     const file = fileOf(q);
-    const entry = remember(file, nameOf(q));
+    const entry = files.get(file) ?? { name: nameOf(q), watching: new Set(), since: null, at: null };
+    files.set(file, entry);
+    offScreen.delete(file);
     const watcher = { question, f };
     entry.watching.add(watcher);
     // Named while no link was watching (drawn off screen): as if one were.
     if (entry.since !== null) settle(file);
-    return () => { entry.watching.delete(watcher); };
+    return () => {
+      entry.watching.delete(watcher);
+      if (entry.watching.size || files.get(file) !== entry) return;
+      // Off screen: remembered, the least recently drawn forgotten first.
+      offScreen.set(file, entry);
+      if (offScreen.size > MOST_OFF_SCREEN) {
+        const [old] = offScreen.keys();
+        offScreen.delete(old);
+        files.delete(old);
+      }
+    };
   };
   // The links watching for `file` that haven't found it, with their questions.
   const lookingFor = (entry) => [...entry.watching].flatMap(({ question, f }) => {
@@ -365,22 +363,21 @@ export function locator(lookUp, { now = () => Date.now(), later = (f, ms) => set
     if (landing) landing.then(again);
     else later(again, ends - now());
   };
-  // New lines could have made a file not found if they name it: looked
-  // through once per name, and each file's own links asked.
+  // New lines could have made a file not found if they name it: each name
+  // looked for once, and each file's own links asked.
   const changed = (text) => {
-    for (const [name, same] of byName) {
-      if (!text.includes(name)) continue;
-      for (const file of same) {
-        const entry = files.get(file);
-        entry.since = now();
-        if (entry.watching.size) settle(file);
-      }
+    const named = new Map();
+    for (const [file, entry] of files) {
+      if (!named.has(entry.name)) named.set(entry.name, text.includes(entry.name));
+      if (!named.get(entry.name)) continue;
+      entry.since = now();
+      if (entry.watching.size) settle(file);
     }
   };
   /** Forgets everything, questions being asked included (tests start afresh). */
   const forget = () => {
     kept = new Map(); asking = new Map(); gathering = new Map(); lanes = new Map(); folderSets = new Map();
-    searchesWaiting = new Map(); files = new Map(); byName = new Map();
+    searchesWaiting = new Map(); files = new Map(); offScreen = new Map();
     generation += 1;
   };
   return { locate, known, soon, watch, changed, forget };

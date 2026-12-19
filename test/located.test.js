@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   locator, placeOf, questionOf, fileOf, GATHER_MS, FOUND_MS, MISSING_MS, HERE_MISSING_MS, MOST_MISSING_MS, FAILED_MS,
-  SEARCH_FAILED_MS, MOST_PATHS, MOST_KEPT, MOST_FOLDER_SETS, MOST_SEARCHES_WAITING, ASK_LIMIT_MS, CLICK_WAIT_MS,
+  SEARCH_FAILED_MS, MOST_PATHS, MOST_KEPT, MOST_FOLDER_SETS, MOST_OFF_SCREEN, MOST_SEARCHES_WAITING, ASK_LIMIT_MS, CLICK_WAIT_MS,
   MOST_CHECKED_PER_MESSAGE, markUnchecked,
 } from "../src/lib/located.js";
 
@@ -454,25 +454,41 @@ test("new lines cost a look per link watching a file they name, not one per link
   assert.equal(asked, 0);
 });
 
-test("what's remembered of files watched is bounded, never one watched now", async () => {
+test("files off screen are remembered up to a bound, the least recently drawn dropped first; every link drawn is", async () => {
   const r = rig((m, where, paths) => Object.fromEntries(paths.map((p) => [p, []])));
+  const f = (name) => here(`/srv/shop/${name}`);
   const watched = (q) => { r.l.locate(q); return r.l.watch(() => q, () => r.l.locate(q)); };
-  const kept = here("/srv/shop/KEPT.md");
-  watched(kept);
-  const first = here("/srv/shop/FIRST.md");
-  watched(first)();
-  for (let i = 0; i < MOST_KEPT; i++) watched(here(`/srv/shop/f${i}.rs`))();
+  watched(f("DRAWN.md"));
+  watched(f("FIRST.md"))();
+  for (let i = 0; i < MOST_OFF_SCREEN - 1; i++) watched(f(`off${i}.rs`))();
+  // off0 drawn again and gone again: now the most recently drawn.
+  watched(f("off0.rs"))();
+  // Two more off screen: FIRST and off1 are forgotten.
+  watched(f("LAST.md"))();
+  watched(f("LAST2.md"))();
+  // More links drawn at once than answers are kept: each is still told.
+  for (let i = 0; i <= MOST_KEPT; i++) watched(f(`drawn${i}.rs`));
   await r.pass(GATHER_MS);
   const before = r.calls.length;
-  // The first one dropped: named while off screen, it isn't checked when
-  // drawn again. The one watched all along still is.
-  r.l.changed("FIRST.md KEPT.md f1.rs");
+  r.l.changed(`FIRST.md off0.rs off1.rs DRAWN.md drawn${MOST_KEPT}.rs`);
   await r.pass(HERE_MISSING_MS / 4);
-  r.l.watch(() => here("/srv/shop/f1.rs"), () => r.l.locate(here("/srv/shop/f1.rs")));
-  r.l.watch(() => first, () => r.l.locate(first));
+  for (const name of ["FIRST.md", "off0.rs", "off1.rs"]) r.l.watch(() => f(name), () => r.l.locate(f(name)));
   await r.pass(HERE_MISSING_MS + GATHER_MS);
   const paths = r.calls.slice(before).flatMap((c) => c[2]).sort();
-  assert.deepEqual(paths, ["/srv/shop/KEPT.md", "/srv/shop/f1.rs"]);
+  assert.deepEqual(paths, ["/srv/shop/DRAWN.md", `/srv/shop/drawn${MOST_KEPT}.rs`, "/srv/shop/off0.rs"]);
+});
+
+test("a link with several files to choose from isn't asked again when its name comes", async () => {
+  const r = rig((m, where, paths) => Object.fromEntries(paths.map((p) => [p, where.length ? ["/srv/a/x.rs", "/srv/b/x.rs"] : []])));
+  const q = rel("/srv/shop/x.rs", "x.rs", ["/srv/a", "/srv/b"]);
+  let told = 0;
+  r.l.locate(q);
+  r.l.watch(() => q, () => { told += 1; r.l.locate(q); });
+  await r.pass(2 * GATHER_MS);
+  assert.deepEqual(r.l.known(q), { choices: ["/srv/a/x.rs", "/srv/b/x.rs"] });
+  r.l.changed("edited x.rs");
+  await r.pass(MISSING_MS);
+  assert.equal(told, 0);
 });
 
 test("a file named when its search has ended is searched for at once, and checked where it says when that ends", async () => {
