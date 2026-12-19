@@ -443,7 +443,7 @@ def run_claude(h, cwd, program, resume, model, effort, name=None, fork=False, fo
         """The questions it's waiting on into the state, with `fields`:
         waiting while there are any, working again once the last one goes.
         Under asks_lock."""
-        listed = [{"id": rid, "text": ask_text(r.get("tool_name"), r.get("input"), r.get("decision_reason"))}
+        listed = [{"id": rid, "text": ask_text(r.get("tool_name"), r.get("input"), r.get("decision_reason")), "at": r["asked_at"]}
                   for rid, r in asks.items()]
         if listed:
             fields.setdefault("state", "waiting")
@@ -598,7 +598,7 @@ def run_claude(h, cwd, program, resume, model, effort, name=None, fork=False, fo
                 r = m.get("request") or {}
                 if r.get("subtype") == "can_use_tool":
                     with asks_lock:
-                        asks[m["request_id"]] = r
+                        asks[m["request_id"]] = dict(r, asked_at=int(time.time() * 1000))  # when, for the window
                         h.emit("ask", id=m["request_id"], tool=r.get("tool_name"), input=r.get("input"),
                                suggestions=r.get("permission_suggestions") or [], reason=r.get("decision_reason"),
                                blocking=True)
@@ -831,7 +831,7 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
     first = [True]
     refused = [None]  # why Codex wouldn't start or resume the thread
     others = {}    # other threads' turns in progress (its sub-agents) -> since
-    texts = {}     # Codex's request id -> what it's asking, for the state (the ones it waits on)
+    texts = {}     # Codex's request id -> what it's asking and when, for the state (the ones it waits on)
     said_last = [None]  # its latest answer in this thread
     # asks and texts are used by the reader and by the person's answers, on
     # two threads: each use is under asks_lock, and so is writing them into
@@ -840,7 +840,7 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
 
     def asking(**fields):
         """The questions it's waiting on into the state, oldest first, with `fields`. Under asks_lock."""
-        h.set(asks=[{"id": rid, "text": texts[rid]} for rid in asks if rid in texts], **fields)
+        h.set(asks=[dict(texts[rid], id=rid) for rid in asks if rid in texts], **fields)
 
     def own_turn():
         """A turn of its own is starting (asked for, not yet answered) or running."""
@@ -961,7 +961,7 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
                         h.emit("ask", id=m["id"], tool=CODEX_ASKS[method], kind=method, input=par,
                                reason=par.get("reason"), blocking=blocking)
                         if blocking:
-                            texts[m["id"]] = ask_text(CODEX_ASKS[method], par, par.get("reason"))
+                            texts[m["id"]] = {"text": ask_text(CODEX_ASKS[method], par, par.get("reason")), "at": int(time.time() * 1000)}
                             asking(state="waiting")
                 else:
                     write({"jsonrpc": "2.0", "id": m["id"], "error": {"code": -32601, "message": "not supported by Sheepy"}})

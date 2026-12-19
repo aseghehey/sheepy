@@ -22,7 +22,7 @@
 - Questions that don't block (`isBlocking: false` on Codex). Claude Code 2.1.351 has no such flag: every `can_use_tool` blocks.
 - Quick exchanges under 30 seconds: a reply that fast is seen anyway. Whether the person is looking does the real filtering: Done never fires for the session that's open while the window has focus.
 - Anything about the session that's open while the window has focus.
-- Anything already shown: no replay when Sheepy starts, and nothing more from a session that is already unread. A machine reached later (a login, a reconnect) tells only what happened there since Sheepy started, by the helper's own times. A question the person read in Sheepy, or whose notice they dismissed, isn't sent again on leaving.
+- Anything already shown: no replay when Sheepy starts, and nothing more from a session that is already unread. A machine reached later (a login, a reconnect) tells only what happened there since Sheepy started, by the helper's own times. Each question goes by when it was asked (the helper writes its time, `at`): one from before Sheepy started is old, and one asked since that is already there when Sheepy first reads the session hasn't been seen, so it goes to the Mac when the person leaves Sheepy. A question the person read in Sheepy, or whose notice they dismissed, isn't sent again on leaving.
 
 ## Where the signals come from
 
@@ -50,7 +50,7 @@ Each signal goes to one place, picked by where the person is:
 
 Also:
 - **One per session**: a session's notifications are grouped under it in Notification Center, and a newer one stands in for older ones (by thread, one per session). Done and Stopped within 10 s of the last one are held and then sent as one ("3 sessions done"). Needs you is never held back.
-- **Withdrawn when stale**: opening the session, answering, or the agent resuming removes its notification. Questions answered and sessions opened are taken back from Notification Center.
+- **Withdrawn when stale**: opening the session, answering, or the agent resuming removes its notification. Questions answered and sessions opened are taken back from Notification Center, and a folded one ("2 sessions done") once every session it names has been opened.
 - **Once more on leaving**: if a Needs you was shown in-app and is still unanswered when the person switches away from Sheepy, it's sent once as a macOS notification.
 - **Sound**: the macOS notification sound, for Needs you only by default.
 - **No agent text on the Mac**: Notification Center keeps what it's shown, and a question's command, an error or an answer can hold a password, a key or a token. So a macOS notification says only the session's name and what happened: "Fix checkout needs you" with "It asks a question", "… is done" with "It finished and is waiting for you", "… stopped" with "Its turn failed"; a folded one names the sessions. The in-app notice shows the agent's words, as the chat already does. Hiding secrets by pattern was tried and dropped: there are too many shapes (a key's body, `curl -u user:pass`, `-pPASS`, a token as a URL's user) to catch them all.
@@ -82,7 +82,7 @@ Sessions not run by the helper (a plain `claude` in a terminal) get Needs you fr
 
    Older helpers keep working; their sessions get Needs you only, until they're moved to the new helper.
 
-   The helper also writes `reply` (the first line of a turn's answer) and `failed` (the latest turn's failure), still as version 7, so running sessions aren't restarted for it. A version 7 helper from before writes neither key: the window takes that as "not known", so such a session gets no Done (its turn may have failed) and no Stopped.
+   The helper also writes `reply` (the first line of a turn's answer), `failed` (the latest turn's failure) and each question's `at`, still as version 7, so running sessions aren't restarted for it. A version 7 helper from before writes none of them: the window takes that as "not known", so such a session gets no Done (its turn may have failed) and no Stopped, and its questions go by when its state last changed.
 2. **Window**:
    - `src/lib/notify.js`: one plain function from (previous states, new states, focus, open session, settings, mutes, clock) to the notifications to send. It holds every rule above.
    - A small hook sends the notifications (macOS or in-app), plays the sound, sets the badge and handles clicks.

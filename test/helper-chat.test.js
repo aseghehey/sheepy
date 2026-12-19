@@ -210,8 +210,11 @@ function chat(t, agent, plan, { args = [], home, cwd } = {}) {
   return { root, home, folder, program, events, state, requests, command, event, request, stop, exited };
 }
 
-// What the tests compare of a state: the fields a test is about.
-const pick = (state, keys) => Object.fromEntries(keys.map((k) => [k, state[k]]));
+// What the tests compare of a state: the fields a test is about; its
+// questions without when each was asked (asked below), which varies.
+const pick = (state, keys) => Object.fromEntries(keys.map((k) => [k, k === "asks" ? state.asks.map(({ at, ...q }) => q) : state[k]]));
+/** Whether each question in the state says when it was asked, from `from` (ms) on, oldest first. */
+const asked = (state, from) => state.asks.every((q, i) => Number.isFinite(q.at) && q.at >= from && (i === 0 || q.at >= state.asks[i - 1].at));
 
 // ---------------------------------------------------------------- Claude Code
 
@@ -479,6 +482,7 @@ test("Claude Code: its questions answered as the window answers them: allowed wi
   await s.event("the MCP servers", (e) => e.t === "mcp");
   await s.command({ c: "send", text: "Ship it" });
   await until("the questions in the state", () => s.state()?.asks.length === 3);
+  assert.ok(asked(s.state(), s.state().input_at), JSON.stringify(s.state().asks));
   const open = { r2: { id: "r2", text: "Write: /srv/shop/CHANGELOG.md" }, r3: { id: "r3", text: "Which registry should it publish to?" } };
   // The helper writes the questions and "waiting" into the state together (and the send's
   // "working" before the message goes), so this is the state once they're listed.
@@ -623,6 +627,7 @@ test("Codex: its questions answered in the shape each kind takes; one answered o
   await s.event("the MCP servers", (e) => e.t === "mcp");
   await s.command({ c: "send", text: "Ship it" });
   await until("four questions in the state", () => s.state()?.asks.length === 4);
+  assert.ok(asked(s.state(), s.state().input_at), JSON.stringify(s.state().asks));
   // Written into the state together with "waiting" (and the send's "working" before the turn is asked for).
   assert.deepEqual(pick(s.state(), ["state", "asks"]), { state: "waiting", asks: [
     { id: 90, text: "Edit: cart.js, README.md" },

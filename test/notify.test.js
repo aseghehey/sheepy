@@ -293,6 +293,24 @@ test("a machine reached late: what happened since Sheepy started is told, what c
   assert.deepEqual(decide(prime({}, since, { now: STARTED + STARTUP - 1, started: STARTED }), since, ctx()).out, []);
 });
 
+test("each question by when it was asked: one from before Sheepy started is old, one since is told", () => {
+  // A machine reached late: waiting since before Sheepy started, and a second question since.
+  const before = STARTED - 3 * 3600000;
+  const late = [s("q", { state: "waiting", stateAt: before, asks: [{ id: "r1", text: "Old one?", at: before }, { id: "r2", text: "New one?", at: STARTED + 1000 }] })];
+  assert.deepEqual(decide(prime({}, late, LATE), late, ctx()).out.map((n) => `${n.to}:${n.id}`), ["mac:q:ask:r2"]);
+  // At Sheepy's start: a question asked since, there at the first read and not seen, goes to the Mac when the person leaves.
+  const early = [s("e", { state: "waiting", stateAt: STARTED + 2000, asks: [{ id: "r1", text: "Deploy?", at: STARTED + 2000 }, { id: "r0", text: "Older?", at: STARTED - 1 }] })];
+  const memo = prime({}, early, { now: STARTED + 3000, started: STARTED });
+  const front = decide(memo, early, ctx({ focused: true }));
+  assert.deepEqual(front.out, [], "not shown while the person is in Sheepy: it was there as they came");
+  const away = decide(front.memo, early, ctx());
+  assert.deepEqual(away.out.map((n) => `${n.to}:${n.id}`), ["mac:e:ask:r1"], "the one from before Sheepy started isn't");
+  assert.deepEqual(decide(away.memo, early, ctx()).out, [], "once");
+  // Read there first (its session opened): not sent.
+  const read = decide(memo, early, ctx({ focused: true, open: "e" }));
+  assert.deepEqual(decide(read.memo, early, ctx()).out, []);
+});
+
 test("needs you: a question read in Sheepy, or its notice dismissed, isn't sent to the Mac on leaving", () => {
   const q = [{ id: "r1", text: "Deploy now?" }];
   const memo = prime({}, [s("a"), s("b")]);

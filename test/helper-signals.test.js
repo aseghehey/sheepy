@@ -316,7 +316,7 @@ const init = sys("init", { session_id: SESSION, model: "claude-test", permission
  * script's `until(name)` step goes on. `hold`: runs the helper
  * under HOLD, with that spec (and with a hold, waits for its outcome). Returns { states, events, requests (what the
  * stand-in was sent), stderr (the helper's), statuses and held (HOLD's), dir,
- * program }.
+ * program, askedAt (when each question was asked, by its id, as the state says) }.
  */
 async function run(agent, scripts, commands, { gap = 300, settle = 600, gates = {}, hold = null } = {}) {
   const dir = scratch(`sheepy-signals-${agent}-`);
@@ -337,11 +337,14 @@ async function run(agent, scripts, commands, { gap = 300, settle = 600, gates = 
   const p = spawn("python3", argv, { stdio: ["ignore", "ignore", err], env: { ...process.env, HOME: userHome, PYTHONDONTWRITEBYTECODE: "1", PYTHONUNBUFFERED: "1", SHEEPY_SHELL_ENV: "0" } });
   closeSync(err);
   const states = [];
+  const askedAt = {};
   let last = "";
   const look = () => {
     try {
       const s = JSON.parse(readFileSync(join(home, "state"), "utf8"));
-      const pick = { state: s.state, turns: s.turns, asks: s.asks, background: (s.background ?? []).map((b) => b.kind), queued: s.queued, stopped: s.stopped, title: s.title, input_at: s.input_at, state_at: s.state_at, reply: s.reply, failed: s.failed?.text ?? null };
+      // Each question's time is kept aside (askedAt), so the questions compare as asked.
+      for (const q of s.asks ?? []) if (!(q.id in askedAt)) askedAt[q.id] = q.at;
+      const pick = { state: s.state, turns: s.turns, asks: (s.asks ?? []).map(({ at, ...q }) => q), background: (s.background ?? []).map((b) => b.kind), queued: s.queued, stopped: s.stopped, title: s.title, input_at: s.input_at, state_at: s.state_at, reply: s.reply, failed: s.failed?.text ?? null };
       const key = JSON.stringify({ ...pick, input_at: Boolean(pick.input_at), state_at: undefined });
       if (key !== last) { last = key; states.push(pick); }
       for (const [name, seen] of Object.entries(gates)) {
@@ -383,7 +386,7 @@ async function run(agent, scripts, commands, { gap = 300, settle = 600, gates = 
   look();
   p.kill();
   const lines = (path) => readFileSync(path, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l));
-  return { states, events: lines(join(home, "events.jsonl")), requests: lines(program + ".requests"), stderr: readFileSync(join(dir, "helper.err"), "utf8"),
+  return { states, askedAt, events: lines(join(home, "events.jsonl")), requests: lines(program + ".requests"), stderr: readFileSync(join(dir, "helper.err"), "utf8"),
     statuses: existsSync(program + ".statuses") ? lines(program + ".statuses") : [], held: existsSync(program + ".held") ? readFileSync(program + ".held", "utf8") : null, dir, program };
 }
 // Waits until `done()`, or GATE_SECONDS; the test's assertions then say what was missing.
@@ -657,6 +660,21 @@ test("Codex: a retried error isn't an error; a final one is", async () => {
   const errors = events.filter((e) => e.t === "error").map((e) => e.text);
   assert.ok(!errors.some((t) => t.includes("retrying")), "retried: not one");
   assert.ok(errors.includes("usage limit reached"));
+});
+
+test("each question in the state says when it was asked: after the message, by the time it's waited on", async () => {
+  const [claude, codex] = await Promise.all([
+    run("claude", [[state("running"), bash("r1", "npm publish"), gate("waiting"), { type: "control_cancel_request", request_id: "r1" }, result(), state("idle")]],
+      [send()], { gates: { waiting: (st) => st.state === "waiting" } }),
+    run("codex", [[note("turn/started", { threadId: "main", turn: { id: "T1" } }), approval(90, "make deploy"), gate("waiting"),
+      note("serverRequest/resolved", { threadId: "main", requestId: 90 }), note("turn/completed", { threadId: "main", turn: { id: "T1", status: "completed" } })]],
+      [send()], { gates: { waiting: (st) => st.state === "waiting" } }),
+  ]);
+  for (const [agent, { states, askedAt }, id] of [["Claude Code", claude, "r1"], ["Codex", codex, 90]]) {
+    const waiting = states.find((st) => st.state === "waiting");
+    assert.ok(Number.isFinite(askedAt[id]), `${agent}: ${JSON.stringify(askedAt)}`);
+    assert.ok(waiting.input_at <= askedAt[id] && askedAt[id] <= waiting.state_at, `${agent}: ${waiting.input_at} <= ${askedAt[id]} <= ${waiting.state_at}`);
+  }
 });
 
 test("Codex: a withdrawn question goes, and a turn that ended stays idle", async () => {

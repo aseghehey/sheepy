@@ -86,6 +86,10 @@ export const stillAsks = (t, id) => asksOf(t).some((q) => askId(t.address, q.id)
  * within STARTUP of it, at `now`). The rest is news: a session on a
  * machine reached later tells what happened since Sheepy started. One
  * whose state isn't read yet waits.
+ *
+ * A question that says when it was asked (`at`) goes by that instead: from
+ * before Sheepy started, old; since, news, and one there as Sheepy started
+ * hasn't been seen, so it goes to the Mac when the person leaves ("app").
  */
 export function prime(memo, terms, { now = 0, started = 0 } = {}) {
   const out = { asks: { ...(memo?.asks ?? {}) }, done: { ...(memo?.done ?? {}) }, failed: { ...(memo?.failed ?? {}) }, lastDone: memo?.lastDone ?? 0 };
@@ -95,8 +99,10 @@ export function prime(memo, terms, { now = 0, started = 0 } = {}) {
     const a = t?.address;
     if (!known(t) || a in out.asks) continue;
     const h = t.helper;
-    // Its questions: since its state last changed (a helper's), or its status did (herdr-core's blocked).
-    out.asks[a] = isOld(h ? h.stateAt : t.status_ms) ? Object.fromEntries(asksOf(t).map((q) => [q.id, "old"])) : {};
+    // Its questions: each by when it was asked, else when its state last changed (a helper's), or its status did (herdr-core's blocked).
+    const sessionOld = isOld(h ? h.stateAt : t.status_ms);
+    const asked = (q) => (Number.isFinite(q.at) ? (q.at < started ? "old" : there ? "app" : null) : sessionOld ? "old" : null);
+    out.asks[a] = Object.fromEntries(asksOf(t).map((q) => [q.id, asked(q)]).filter(([, was]) => was));
     // Work that was over is told; work still going will be, when it ends.
     if (!(a in out.done)) out.done[a] = h?.state === "idle" && isOld(h.stateAt) ? h.inputAt : null;
     if (!(a in out.failed)) out.failed[a] = isOld(h?.failed?.at) ? (h?.failed?.at ?? 0) : 0;
