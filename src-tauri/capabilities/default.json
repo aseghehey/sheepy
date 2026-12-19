@@ -89,6 +89,7 @@
     "allow-agent-settings-write",
     "allow-read-file",
     "allow-find-written",
+    "allow-locate-files",
     "allow-comments-append",
     "allow-user-name",
     "allow-end-outside"

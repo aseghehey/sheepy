@@ -1353,6 +1353,20 @@ async fn find_written(
     files::find_written(machine.as_deref(), &places, &written).await
 }
 
+/// Whether the files the links in an agent's message name are on `machine`
+/// (None: this computer), so a path that isn't there is drawn as missing:
+/// each path checked, with the files it is (none: not there). Full paths
+/// where they are, relative ones in `places`, the folders the agent worked
+/// in (files::locate). A path that wasn't checked is left out.
+#[tauri::command]
+async fn locate_files(
+    machine: Option<String>,
+    places: Vec<String>,
+    paths: Vec<String>,
+) -> Result<std::collections::HashMap<String, Vec<String>>, String> {
+    files::locate(machine.as_deref(), &places, &paths).await
+}
+
 /// Adds the person's comments on a document to its comments file on
 /// `machine` (None: this computer), ~/.sheepy/comments/`name`: `records`
 /// as JSON lines, appended. Only a hashed name in that folder is written
@@ -4575,6 +4589,7 @@ pub fn run() {
             agent_settings_write,
             read_file,
             find_written,
+            locate_files,
             comments_append,
             user_name,
             models,
