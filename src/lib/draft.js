@@ -1,7 +1,6 @@
 // What's typed and not sent in a Claude Code terminal (its input box, read
-// from the screen), to keep the same as the chat's message box: a terminal
-// holds one draft, and a send from the chat waits while it's there. Plain
-// functions, tested in test/draft.test.js.
+// from the screen), to bring into the chat's message box. Plain functions,
+// tested in test/draft.test.js.
 
 // A rule across the screen; the box's top one may end with the session's
 // name ("──── Brie Otter ─").
@@ -9,9 +8,18 @@ const RULE = /^─{20,}(?:\s.*)?$/;
 const PROMPT = /^❯[ \u00a0]?/;
 // Columns of a box row Claude Code doesn't write in: its prompt and margin.
 const BOX_MARGIN = 4;
-// Characters a terminal draws two columns wide: CJK (Chinese, Japanese,
-// Korean), fullwidth forms, most emoji.
-const WIDE = /[\u1100-\u115f\u2e80-\u303e\u3041-\u33ff\u3400-\u4dbf\u4e00-\u9fff\ua000-\ua4cf\uac00-\ud7a3\uf900-\ufaff\ufe30-\ufe4f\uff00-\uff60\uffe0-\uffe6\u{1f300}-\u{1f64f}\u{1f900}-\u{1f9ff}\u{20000}-\u{3fffd}]/u;
+// Characters a terminal draws two columns wide (Unicode's East Asian Width
+// "W" and "F"): CJK (Chinese, Japanese, Korean), fullwidth forms, emoji, and
+// the symbols among U+2300-2BFF drawn as emoji (⌚, ⚡, ✅, ❌, ⭐).
+const WIDE = new RegExp("[" + [
+  "\u1100-\u115f", "\u231a\u231b\u2329\u232a\u23e9-\u23ec\u23f0\u23f3\u25fd\u25fe\u2614\u2615\u2648-\u2653\u267f\u2693",
+  "\u26a1\u26aa\u26ab\u26bd\u26be\u26c4\u26c5\u26ce\u26d4\u26ea\u26f2\u26f3\u26f5\u26fa\u26fd\u2705\u270a\u270b\u2728",
+  "\u274c\u274e\u2753-\u2755\u2757\u2795-\u2797\u27b0\u27bf\u2b1b\u2b1c\u2b50\u2b55",
+  "\u2e80-\u303e\u3041-\u33ff\u3400-\u4dbf\u4e00-\u9fff\ua000-\ua4cf\ua960-\ua97f\uac00-\ud7a3\uf900-\ufaff",
+  "\ufe10-\ufe19\ufe30-\ufe6f\uff00-\uff60\uffe0-\uffe6",
+  "\u{1f004}\u{1f0cf}\u{1f18e}\u{1f191}-\u{1f19a}\u{1f200}-\u{1f251}\u{1f300}-\u{1f64f}\u{1f680}-\u{1f6ff}",
+  "\u{1f7e0}-\u{1f7eb}\u{1f90c}-\u{1f9ff}\u{1fa70}-\u{1faff}\u{20000}-\u{3fffd}",
+].join("") + "]", "u");
 
 /** The columns `text` takes on a terminal's screen. */
 function columns(text) {
@@ -62,22 +70,6 @@ export function terminalDraft(screen) {
   return text.replace(/\n+$/, "");
 }
 
-// How many characters, at most, one row of a box takes: a guess on the
-// low side, so a long line gets keys enough for every row it wraps to.
-const ROW_GUESS = 60;
-
-/**
- * The keys that empty a draft of `text`, on each row it may take: to the
- * row's end (the cursor may be anywhere in it), then Ctrl+U for the row and
- * again for the break before it. More than enough, since one more in an
- * empty box does nothing; whether it worked is seen on the screen after.
- */
-export function clearKeys(text) {
-  const t = String(text ?? "");
-  const rows = t.split("\n").length + Math.ceil(t.length / ROW_GUESS);
-  return Array.from({ length: rows }, () => ["ctrl+e", "ctrl+u", "ctrl+u"]).flat();
-}
-
 // Keys that leave the text as it is: the cursor moved (Left, Right, Home,
 // End, by word), the mouse, the window's focus.
 const MOVES = /\x1b\[<[0-9;]*[Mm]|\x1b\[[0-9;]*[CDHFIO]|\x1b\[[145678](?:;[0-9]+)?~|\x1bO[CDHF]|\x1b[bf]|[\x01\x02\x05\x06]/g;
@@ -107,24 +99,22 @@ export function sameDraft(a, b) {
   return compact(a).join("") === compact(b).join("");
 }
 
+/** The characters typing `data` (as xterm sends it) puts in: its escape sequences and control keys left out. */
+export function typedText(data) {
+  return String(data ?? "").replace(/\x1b\[[0-9;<?]*[ -/]*[@-~]|\x1bO.|\x1b./g, "").replace(/[\x00-\x1f\x7f]/g, "");
+}
+
+/** Whether `message` holds all of `draft`, as one piece (spacing aside): it was sent, maybe with more added. */
+export function contains(message, draft) {
+  return compact(message).join("").includes(compact(draft).join(""));
+}
+
 /** Whether deleting from `from` could leave `text`: its characters, in order (spacing aside). */
 export function leftOf(text, from) {
   const want = compact(text);
   let found = 0;
   for (const ch of compact(from)) if (found < want.length && ch === want[found]) found++;
   return found === want.length;
-}
-
-const PASTE_START = "\x1b[200~";
-const PASTE_END = "\x1b[201~";
-
-/**
- * `text` as one paste, which Claude Code takes as text, line breaks and
- * all. Markers in the text are taken out: an end marker would end the paste
- * there, and the rest would arrive as keys.
- */
-export function bracketedPaste(text) {
-  return `${PASTE_START}${String(text).split(PASTE_END).join("").split(PASTE_START).join("")}${PASTE_END}`;
 }
 
 /** `step`'s answer, or the reason "took longer than N s" once `ms` have passed without one. */

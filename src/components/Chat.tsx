@@ -701,9 +701,10 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
   // A shell Sheepy left has no conversation of its own: only its screen.
   const leftShell = canTerminal && isLeftShell(terminal);
   const showTerminal = canTerminal && (termView || leftShell);
-  // A Claude Code session's draft, the same in its terminal and in the
-  // message box until it's sent from either (draftMirror.ts).
-  const mirror = useDraftMirror({ address: target.address, terminal, running: canTerminal && !ended && !leftShell, asking: status === "blocked", entries });
+  // What's typed in a Claude Code session's terminal, brought into the
+  // message box on going back to the chat (draftMirror.ts). An ended
+  // session or a left shell has no agent in front, so nothing is read.
+  const mirror = useDraftMirror({ address: target.address, terminal, entries, log: file && !loading ? file : null });
   // The message box floats over the conversation's bottom: its height (as
   // --dock-h on the chat) is the room left under the last message.
   const chatEl = useRef<HTMLDivElement>(null);
@@ -846,7 +847,7 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
         {canTerminal && !leftShell && (
           <div className="view-switch" role="group" aria-label="Show">
             <button className={termView ? "" : "on"} aria-pressed={!termView} onClick={() => { setTermView(false); mirror.onChatView(); }} title="The conversation, read from its log">Chat</button>
-            <button className={termView ? "on" : ""} aria-pressed={termView} onClick={() => { mirror.onTerminalView(); setTermView(true); }} title="The agent's own screen, live: type into it here">Terminal</button>
+            <button className={termView ? "on" : ""} aria-pressed={termView} onClick={() => { if (!termView) mirror.onTerminalView(); setTermView(true); }} title="The agent's own screen, live: type into it here">Terminal</button>
           </div>
         )}
         {moving && !helper && !ended && <span className="chat-sub" role="status">{moving}</span>}
@@ -1003,7 +1004,7 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
             onReconnect={(name) => tell({ c: "mcp_reconnect", name }).catch((e) => setRenameError(plainError(e)))}
             onClose={() => setMcpOpen(false)} />}
           <AnnotationTray {...notes} />
-          <Composer agent={agent} agentName={agentName} address={target.address} narrow={narrow} brought={mirror.brought} beforeSend={mirror.beforeSend}
+          <Composer agent={agent} agentName={agentName} address={target.address} narrow={narrow} brought={mirror.brought} note={mirror.note}
             sendVia={helper ? (text, images) => tell(images.length ? { c: "send", text, images } : { c: "send", text }) : undefined}
             stopVia={helper ? () => tell({ c: "interrupt" }) : undefined}
             commands={helper ? (helped.commands ? withMcp(helped.commands) : agent === "codex" ? CODEX_IN_CHAT : null) : null}

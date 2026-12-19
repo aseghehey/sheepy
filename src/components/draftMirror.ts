@@ -1,44 +1,46 @@
-// A Claude Code session's unsent draft, kept the same in its terminal and
-// in the chat's message box (docs/usage.md, "Chat and Terminal"). What's
-// typed in the terminal is brought to the message box on going back to the
-// chat; the message box's is put in the terminal's input on opening it, if
-// that input is empty. A send from the chat empties the terminal's copy
-// first: herdr-core holds a send while a draft is there, then adds to it.
+// What's typed in a Claude Code session's terminal, brought into the chat's
+// message box on going back to the chat (docs/usage.md, "Chat and
+// Terminal"). Only that way: Sheepy never types a draft into the terminal,
+// so every send goes as it would without this.
 //
-// Never a draft lost, and never typing into anything else:
-// - Sheepy types only while the session runs Claude Code, asked again of
-//   herdr-core right before each clear and paste.
-// - It empties only a copy it knows is the chat's (the "copy", kept per
-//   session), and checks the input is empty after, before a send.
-// - It never empties the message box from the terminal's screen: only once
-//   the conversation's log shows its draft was sent.
-// - Every read and key press has a time limit, and a read that comes back
-//   after the person typed (here or there) is dropped.
-// What it can't be sure of, it leaves as it is, or says so.
+// Never a draft lost:
+// - Read only while the session runs Claude Code and it isn't asking a
+//   question; a read has a time limit, and one that comes back late, or
+//   after the person typed in the chat, does nothing.
+// - The message box's own draft is never replaced: when the terminal has a
+//   different one, a note says so. Only a draft Sheepy brought itself, not
+//   changed since, makes way for the terminal's newer one.
+// - A brought draft is still in the terminal, and herdr-core holds a send
+//   from the chat behind it, then adds to it: a note says to empty it there
+//   first. (Emptying it is the person's to do: Sheepy never types there.)
+// - The message box is never emptied from the screen: only once the
+//   conversation's log shows the draft Sheepy brought was sent.
 import { useEffect, useRef, useState } from "react";
 import { core } from "../lib/core";
-import { agentOf } from "../lib/sessions.js";
-import { plainError } from "../lib/errors.js";
-import { terminalDraft, clearKeys, keyEffect, sameDraft, leftOf, bracketedPaste, inTime } from "../lib/draft.js";
+import { agentOf, statusOf } from "../lib/sessions.js";
+import { terminalDraft, keyEffect, typedText, sameDraft, leftOf, contains, inTime } from "../lib/draft.js";
 
-/** How long one step (a screen read, key presses, a paste) may take, over ssh too. */
-export const STEP_MS = 5000;
-/** Rounds of emptying the terminal's input before Sheepy stops trying. */
-const CLEAR_ROUNDS = 3;
+/** How long a read of the terminal's screen may take, over ssh too. */
+export const READ_MS = 5000;
 /** A long paste Claude Code shows folded: its text isn't on the screen. */
 const FOLDED = /\[Pasted text #\d+/;
-const LEFT_BEHIND = "This session's terminal input still holds part of an earlier copy of this message, and Sheepy couldn't empty it (its cursor may be mid-way, or vim mode on). Empty it in the terminal, then send again.";
+export const DIFFERENT_DRAFT = "The terminal has a different draft: it's still there, and this one stays.";
+export const STILL_THERE = "Brought from the terminal, where it's still typed: empty it there before you send it from here, or it's sent twice.";
+/** A note for the message box, shown while its text is `over`. */
+export type Note = { text: string; over: string };
 
 /**
- * The chat's draft that Sheepy knows is in the terminal's input too, kept
- * across restarts (the terminal keeps its input), and where the newest of
- * the person's messages started in the log when it was made.
+ * The draft Sheepy last brought from the terminal into the message box,
+ * kept across restarts; `log` and `after`: the log loaded then (null: none
+ * yet), and where the newest of the person's messages in it started. Only
+ * a newer message in that same log can show the draft was sent.
  */
-type Copy = { text: string; after: number };
+type Record = { text: string; log: string | null; after: number };
 /** The terminal's draft for the message box, put in only over the text it was read against (`over`). */
 export type Brought = { id: number; text: string; over: string };
-/** What happened in the terminal view since it opened. */
-type Visit = { n: number; keys: number; typed: "adds" | "edits" | null; spaced: boolean; base: string | null };
+/** The terminal view since it opened: what was there, what was typed. */
+type Visit = { n: number; typed: boolean; lastDeleted: boolean; added: string; spaced: boolean; base: string | null };
+const newVisit = (n: number): Visit => ({ n, typed: false, lastDeleted: false, added: "", spaced: false, base: null });
 
 type Said = { kind: string; text?: string; from?: number | null };
 /** The newest of the person's messages in the log. */
@@ -47,159 +49,98 @@ function lastSaid(entries: Said[]) {
   return null;
 }
 
-export function useDraftMirror({ address, terminal, running, asking, entries }: {
+export function useDraftMirror({ address, terminal, entries, log }: {
   address: string;
+  /** The session's terminal: read only while it runs Claude Code. */
   terminal: unknown;
-  /** The session runs in its terminal (not ended, not a shell left behind). */
-  running: boolean;
-  /** The agent waits on a question: a send answers it. */
-  asking: boolean;
   entries: Said[];
+  /** The session's log, once loaded; else null. */
+  log: string | null;
 }) {
-  const now = useRef({ terminal, running, asking, entries });
-  now.current = { terminal, running, asking, entries };
-  const visit = useRef<Visit>({ n: 0, keys: 0, typed: null, spaced: false, base: null });
+  const now = useRef({ terminal, entries, log });
+  now.current = { terminal, entries, log };
+  const visit = useRef<Visit>(newVisit(0));
   const [brought, setBrought] = useState<Brought | null>(null);
+  const [note, setNote] = useState<Note | null>(null);
   const nextId = useRef(0);
   const bring = (text: string, over: string) => setBrought({ id: ++nextId.current, text, over });
 
   const draft = () => localStorage.getItem(`draft:${address}`) ?? "";
-  const copyKey = `draft.copy:${address}`;
-  const readCopy = (): Copy | null => {
-    try { return JSON.parse(localStorage.getItem(copyKey) ?? "null"); } catch { return null; }
+  const recordKey = `draft.brought:${address}`;
+  const readRecord = (): Record | null => {
+    try { return JSON.parse(localStorage.getItem(recordKey) ?? "null"); } catch { return null; }
   };
-  const remember = (text: string) => localStorage.setItem(copyKey, JSON.stringify({ text, after: lastSaid(now.current.entries)?.from ?? -1 }));
-  const forget = () => localStorage.removeItem(copyKey);
+  const record = (text: string) => {
+    const { log: file, entries: seen } = now.current;
+    localStorage.setItem(recordKey, JSON.stringify({ text, log: file, after: lastSaid(seen)?.from ?? -1 }));
+  };
 
-  const mirrors = () => now.current.running && agentOf(now.current.terminal) === "claude";
-  const stillClaude = async () => mirrors() && agentOf(await inTime(core.terminal(address), STEP_MS)) === "claude";
-  const read = async (): Promise<string | null> => terminalDraft(await inTime(core.screen(address, 0), STEP_MS));
-  const press = (there: string) => inTime(core.keys(address, clearKeys(there)), STEP_MS);
+  const reads = () => {
+    const t = now.current.terminal;
+    return agentOf(t) === "claude" && statusOf(t) !== "blocked";
+  };
+  const read = async (): Promise<string | null> => terminalDraft(await inTime(core.screen(address, 0), READ_MS));
 
-  // Sent from the terminal: the message box's copy goes once the log shows
-  // it sent (Enter there may only have answered a question).
+  // Sent from the terminal, as brought or with more added there: the
+  // message box's copy goes once the log shows it (Enter there may only
+  // have answered a question).
   useEffect(() => {
-    const copy = readCopy();
+    const r = readRecord();
     const said = lastSaid(entries);
-    if (!copy || !said || !mirrors() || (said.from ?? -1) <= copy.after || !sameDraft(said.text, copy.text)) return;
-    forget();
+    if (!r || r.log !== log || !said || (said.from ?? -1) <= r.after || !contains(said.text, r.text)) return;
+    localStorage.removeItem(recordKey);
     const before = draft();
-    if (sameDraft(before, copy.text)) bring("", before);
+    if (sameDraft(before, r.text)) bring("", before);
   }, [entries]);
 
   const onTerminalView = () => {
-    visit.current = { n: visit.current.n + 1, keys: 0, typed: null, spaced: false, base: null };
+    visit.current = newVisit(visit.current.n + 1);
     setBrought(null);
+    setNote(null);
+  };
+
+  // The terminal opened and drew: what its input holds then, so that after
+  // only deleting there, what's left is known to be the person's.
+  const onTerminalStarted = async () => {
+    const v = visit.current;
+    if (!reads()) return;
+    try { v.base = await read(); } catch { /* not known: nothing brought after only deleting */ }
   };
 
   const onTyped = (data: string) => {
     const v = visit.current;
-    v.keys++;
     const effect = keyEffect(data);
-    if (effect === "adds") { v.typed = "adds"; v.spaced = / $/.test(data); }
-    else if (effect === "edits") { if (!v.typed) v.typed = "edits"; v.spaced = false; }
-  };
-
-  // The terminal opened and drew: the message box's draft into its input,
-  // when that's empty or holds an older copy of the chat's.
-  const onTerminalStarted = async (id: string) => {
-    const v = visit.current;
-    const { n, keys } = v;
-    // Left, or typed into: what's in the terminal is the person's now.
-    const moved = () => visit.current.n !== n || visit.current.keys !== keys;
-    if (!mirrors()) return;
-    try {
-      let there = await read();
-      v.base = there;
-      const text = draft();
-      if (there === null || !text.trim() || moved()) return;
-      if (there === text) { remember(text); return; }
-      // Only a space more (the screen doesn't show one at the end): just that.
-      const rest = text.slice(there.length);
-      if (there && text.startsWith(there) && /^ +$/.test(rest)) {
-        if (!(await stillClaude()) || moved()) return;
-        await inTime(core.terminalInput(id, rest), STEP_MS);
-        remember(text);
-        v.base = text;
-        return;
-      }
-      if (sameDraft(there, text)) { remember(text); return; }
-      const copy = readCopy();
-      // A draft of the person's own, a suggestion Claude Code greys in, or
-      // part of an older copy cut there: left as it is (and a send from the
-      // chat says so while it's that part).
-      if (there && !(copy && sameDraft(there, copy.text))) return;
-      for (let i = 0; there && copy && leftOf(there, copy.text) && i < CLEAR_ROUNDS; i++) {
-        if (!(await stillClaude()) || moved()) return;
-        await press(there);
-        there = await read();
-      }
-      if (there !== "" || !(await stillClaude()) || moved()) return;
-      await inTime(core.terminalInput(id, bracketedPaste(text)), STEP_MS);
-      remember(text);
-      v.base = text;
-    } catch { /* the terminal keeps its own, and the message box its own */ }
+    if (!effect) return;
+    v.typed = true;
+    v.lastDeleted = effect === "edits";
+    if (effect === "adds") v.added += typedText(data);
+    v.spaced = effect === "adds" && / $/.test(data);
   };
 
   // Back to the chat: what was typed in the terminal into the message box.
   const onChatView = async () => {
-    const { typed, spaced, base } = visit.current;
+    const { typed, lastDeleted, added, spaced, base } = visit.current;
     const n = ++visit.current.n;
-    if (!mirrors() || !typed) return;
+    if (!typed || !reads()) return;
     const before = draft();
     try {
       const there = await read();
-      // Back in the terminal, or typed in here, meanwhile: that stays.
-      if (visit.current.n !== n || draft() !== before) return;
+      // Back in the terminal, typed in here, or a question asked, meanwhile: nothing.
+      if (visit.current.n !== n || draft() !== before || !reads()) return;
       // No box, a folded paste, or emptied there (sent or deleted: the log
       // says which): the message box keeps its draft.
-      if (there === null || FOLDED.test(there) || !there.trim()) return;
-      // Only deleted there: anything but what's left of what was there (a
-      // suggestion Claude Code greys in) isn't the person's.
-      if (typed === "edits" && !(base !== null && leftOf(there, base))) return;
-      // The message box's own draft, which the terminal's isn't a copy of, stays.
-      const copy = readCopy();
-      if (before.trim() && !sameDraft(before, base) && !(copy && sameDraft(before, copy.text))) return;
-      remember(there);
-      bring(spaced ? `${there} ` : there, before);
+      if (there === null || FOLDED.test(there) || !there.trim() || sameDraft(there, before)) return;
+      // Last a deletion: what's left is what was there or typed, else it's a
+      // suggestion Claude Code greys into an empty box.
+      if (lastDeleted && !(base !== null && leftOf(there, base + added))) return;
+      const r = readRecord();
+      if (before.trim() && !(r && sameDraft(before, r.text))) { setNote({ text: DIFFERENT_DRAFT, over: before }); return; }
+      record(there);
+      const text = spaced ? `${there} ` : there;
+      bring(text, before);
+      setNote({ text: STILL_THERE, over: text });
     } catch { /* the message box keeps its own */ }
   };
 
-  // Before a send from the chat: the terminal's copy of the draft emptied,
-  // and seen empty. A reason not to send, else null.
-  const beforeSend = async (message: string): Promise<string | null> => {
-    const copy = readCopy();
-    if (!copy || !mirrors()) return null;
-    const ours = (there: string) => leftOf(there, copy.text) || leftOf(there, message);
-    // Told once; a second send goes as it would without a copy there.
-    const unsure = (why: string) => {
-      forget();
-      return `Sheepy couldn't make sure this session's terminal input is empty (${why}), and it may still hold an earlier copy of this message. Look in the terminal, then send again to send anyway.`;
-    };
-    const offScreen = "it isn't on its screen: a menu may be open there";
-    try {
-      let there = await read();
-      // A question in its place: the send answers it, and doesn't go in.
-      if (there === null) return now.current.asking ? null : unsure(offScreen);
-      // A draft of the person's own: held by herdr-core, as without Sheepy.
-      if (there && !sameDraft(there, copy.text) && !sameDraft(there, message)) {
-        if (ours(there)) return LEFT_BEHIND;
-        forget();
-        return null;
-      }
-      for (let i = 0; there && ours(there) && i < CLEAR_ROUNDS; i++) {
-        if (!(await stillClaude())) return unsure("Claude Code may not be what runs there now");
-        await press(there);
-        there = await read();
-        if (there === null) return unsure(offScreen);
-      }
-      if (there && ours(there)) return LEFT_BEHIND;
-      forget();
-      return null;
-    } catch (e) {
-      return unsure(plainError(e));
-    }
-  };
-
-  return { brought, onTerminalView, onChatView, onTerminalStarted, onTyped, beforeSend };
+  return { brought, note, onTerminalView, onChatView, onTerminalStarted, onTyped };
 }

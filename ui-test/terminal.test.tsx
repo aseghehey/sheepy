@@ -3,15 +3,13 @@ import { describe, expect, it, vi } from "vitest";
 import { render, screen, fireEvent, waitFor, within, act } from "@testing-library/react";
 import App from "../src/App";
 import { Composer } from "../src/components/Composer";
+import { READ_MS } from "../src/components/draftMirror";
 import { handlers, emit, callsOf, calls } from "./tauri";
 
 const CLAUDE = { address: "t1", state: "live", agent: "claude", title: "Tune cache", labels: {},
   foreground: { name: "claude", pid: 7, cwd: "/srv/api" }, status: { state: "idle" } };
-// `listed`: the session as herdr-core lists it; `now`: as it answers when
-// asked again (hc get), right before Sheepy types into it.
-function serve(listed: any = CLAUDE, now: any = listed) {
+function serve(listed: any = CLAUDE) {
   handlers.terminals = () => ({ terminals: [listed] });
-  handlers.terminal = () => now;
   handlers.machines = () => ({ machines: [] });
   handlers.ssh_hosts = () => [];
   handlers.models = () => [];
@@ -42,419 +40,409 @@ describe("a session's terminal", () => {
 });
 
 
-describe("a draft, the same in the terminal and the chat until it's sent", () => {
+describe("a draft typed in the terminal, brought to the chat", () => {
   // Claude Code's screen as herdr-core reads it: its input box (rules 73
   // columns wide) holding `text`, or a question in its place (null).
   const box = (text: string) => ["", "─".repeat(60) + " Tune cache ─",
     ...text.split("\n").map((l, i) => (i ? `  ${l}` : `❯\u00a0${l}`)), "─".repeat(73), "  ⏵⏵ auto mode on"].join("\n");
   const QUESTION = ["", " Do you want to run this command?", " ❯ 1. Yes", "   2. No", "", " Esc to cancel"].join("\n");
-  // A stand-in for that input box: Sheepy's paste goes in, and Ctrl+U
-  // (pressed by herdr-core) empties it. What the person types there, a
-  // test sets itself.
+  // A stand-in for that input box: what the person types there, a test sets.
   function claudeInput(text: string | null = "") {
     const input = { text };
     handlers.screen = () => (input.text === null ? QUESTION : box(input.text));
-    handlers.terminal_input = ({ data }: { data: string }) => {
-      if (input.text !== null && data.startsWith("\x1b[200~")) input.text += data.slice(6, -6);
-    };
-    handlers.keys = ({ keys }: { keys: string[] }) => { if (keys.includes("ctrl+u")) input.text = ""; };
     return input;
   }
-  async function open(listed: any = CLAUDE, now: any = listed) {
-    serve(listed, now);
+  async function open(listed: any = CLAUDE) {
+    serve(listed);
     render(<App />);
     fireEvent.click(await side().findByText("Tune cache"));
     return (await screen.findByPlaceholderText(/Message (Claude|Codex)/)) as HTMLTextAreaElement;
   }
   const type = (input: HTMLTextAreaElement, value: string) => fireEvent.change(input, { target: { value } });
-  // The terminal opened (the n-th time) and drawn: Sheepy starts on its draft then.
+  // The terminal opened (the n-th time) and drawn.
   const toTerminal = async (n = 1) => {
     fireEvent.click(screen.getByText("Terminal"));
     await waitFor(() => expect(callsOf("terminal_open").length).toBe(n));
     const id = callsOf("terminal_open")[n - 1].id;
     emit("pty", { id, data: btoa("screen") });
+    await settled();
     return { term: (globalThis as any).__term, id };
   };
   const toChat = async () => {
     fireEvent.click(screen.getByText("Chat"));
-    return (await screen.findByPlaceholderText("Message Claude")) as HTMLTextAreaElement;
+    return (await screen.findByPlaceholderText(/^(Message Claude|Answer the question above)/)) as HTMLTextAreaElement;
   };
-  // The chat's draft put in the terminal's empty input by Sheepy, then back to the chat.
-  async function copied(text: string) {
-    const input = await open();
-    const there = claudeInput("");
-    type(input, text);
-    const { term } = await toTerminal();
-    await waitFor(() => expect(there.text).toBe(text));
-    return { there, term, input: await toChat() };
-  }
+  // Typed in the terminal: the screen shows `shown`, the keys went as `keys`.
+  const typeThere = (term: any, input: { text: string | null }, shown: string, ...keys: string[]) => {
+    for (const k of keys) term.typed(k);
+    input.text = shown;
+  };
   // Every promise already settled has run what follows it, and React has drawn the result.
   const settled = () => act(() => new Promise((r) => setTimeout(r, 0)));
-  const reads = () => callsOf("screen").length;
-  const pastes = () => callsOf("terminal_input").filter((c) => c.data.startsWith("\x1b[200~"));
-  const at = (cmd: string, from = 0) => calls.findIndex((c, i) => i >= from && c.cmd === cmd);
+  // Reads of the whole screen, as for its draft (a question card reads its last 60 lines).
+  const reads = () => callsOf("screen").filter((c) => c.lines === 0).length;
+  const note = () => document.querySelector(".composer-wrap .banner.info")?.textContent ?? null;
+  const said = (text: string) => JSON.stringify({ type: "user", message: { role: "user", content: text } });
+  const reply = (text: string) => JSON.stringify({ type: "assistant", message: { role: "assistant", model: "m", content: [{ type: "text", text }] } });
+  const loaded = async (...lines: string[]) => {
+    await waitFor(() => expect(callsOf("follow").some((c: any) => c.id === "session:t1")).toBe(true));
+    emit("log", { id: "session:t1", first: true, from: 0, to: lines.length * 100, lines: lines.map((line, i) => ({ at: i * 100, line })) });
+    await settled();
+  };
   const deferred = <T,>() => {
     let resolve!: (v: T) => void;
     const promise = new Promise<T>((r) => { resolve = r; });
     return { promise, resolve };
   };
-  const banner = () => document.querySelector(".composer-wrap .banner")?.textContent ?? null;
 
   it("typed in the terminal: in the message box too, focused, and still in the terminal", async () => {
     await open();
     const input = claudeInput("");
     const { term } = await toTerminal();
-    await settled();
-    input.text = "fix the cache\nand its tests";
-    term.typed("f");
+    typeThere(term, input, "fix the cache\nand its tests", "f");
     const back = await toChat();
     await waitFor(() => expect(back.value).toBe("fix the cache\nand its tests"));
     expect(document.activeElement).toBe(back);
-    expect(callsOf("keys")).toEqual([]);
-    expect(pastes()).toEqual([]);
     expect(input.text).toBe("fix the cache\nand its tests");
+    // Still in the terminal, where herdr-core would hold a send from here behind it: said, until it's changed here.
+    expect(note()).toBe("Brought from the terminal, where it's still typed: empty it there before you send it from here, or it's sent twice.");
+    type(back, "fix the cache\nand its tests, now");
+    expect(note()).toBeNull();
   });
 
-  it("typed in the chat: put in the terminal's empty input once it draws, as one paste", async () => {
+  it("Sheepy never types into the terminal: a chat draft isn't put there, and a send from the chat goes as it is", async () => {
     const input = await open();
     claudeInput("");
-    type(input, "from the chat\nline two");
-    fireEvent.click(screen.getByText("Terminal"));
-    await waitFor(() => expect(callsOf("terminal_open").length).toBe(1));
-    const drawn = calls.length;
-    emit("pty", { id: callsOf("terminal_open")[0].id, data: btoa("screen") });
-    await waitFor(() => expect(pastes().length).toBe(1));
-    expect(at("screen")).toBeGreaterThanOrEqual(drawn);
-    expect(callsOf("terminal_input")).toEqual([{ id: callsOf("terminal_open")[0].id, data: "\x1b[200~from the chat\nline two\x1b[201~" }]);
+    // herdr-core says Claude Code is in front, if asked: nothing stops a paste but Sheepy itself.
+    handlers.terminal = () => CLAUDE;
+    type(input, "from the chat");
+    const { id, term } = await toTerminal();
+    term.typed("x");
+    const back = await toChat();
+    await settled();
+    expect(back.value).toBe("from the chat");
+    expect(callsOf("terminal_input")).toEqual([{ id, data: "x" }]);
+    const from = calls.length;
+    fireEvent.keyDown(back, { key: "Enter" });
+    await waitFor(() => expect(callsOf("send").length).toBe(1));
+    expect(callsOf("send")[0]).toEqual({ address: "t1", text: "from the chat", force: false });
+    expect(calls.slice(from).map((c) => c.cmd).filter((c) => c === "screen" || c === "keys" || c === "terminal")).toEqual([]);
     expect(callsOf("keys")).toEqual([]);
   });
 
-  it("the terminal already holds the chat's draft (wrapped or spaced its own way): nothing typed", async () => {
+  it("a different draft in each: the message box keeps its own, and says the terminal has another", async () => {
     const input = await open();
-    claudeInput("fix the\ncache");
-    type(input, "fix the cache");
-    await toTerminal();
-    await waitFor(() => expect(reads()).toBe(1));
-    await settled();
-    expect(callsOf("keys")).toEqual([]);
-    expect(callsOf("terminal_input")).toEqual([]);
-    // Sheepy's own copy, shown wrapped: not emptied and put in again.
-    await toChat();
-    await toTerminal(2);
-    await waitFor(() => expect(reads()).toBe(2));
-    await settled();
-    expect(callsOf("keys")).toEqual([]);
-    expect(callsOf("terminal_input")).toEqual([]);
-  });
-
-  it("part of an older copy in the terminal, cut there unseen: left as it is, and a send from the chat says so", async () => {
-    const { there } = await copied("fix the cache");
-    there.text = "fix";
-    type(screen.getByPlaceholderText("Message Claude") as HTMLTextAreaElement, "fix the cache now");
-    await toTerminal(2);
-    await waitFor(() => expect(reads()).toBe(2));
-    await settled();
-    expect(callsOf("keys")).toEqual([]);
-    expect(pastes().length).toBe(1);
-    const input = await toChat();
-    fireEvent.keyDown(input, { key: "Enter" });
-    await waitFor(() => expect(banner()).toMatch(/still holds part of an earlier copy of this message/));
-    expect(callsOf("send")).toEqual([]);
-    expect(there.text).toBe("fix");
-  });
-
-  it("a draft of the person's own in the terminal (or a greyed suggestion): left as it is on opening it", async () => {
-    const input = await open();
-    const there = claudeInput("typed in the terminal");
+    const there = claudeInput("");
     type(input, "typed in the chat");
-    await toTerminal();
-    await waitFor(() => expect(reads()).toBe(1));
-    await settled();
-    expect(callsOf("keys")).toEqual([]);
-    expect(callsOf("terminal_input")).toEqual([]);
-    expect(there.text).toBe("typed in the terminal");
-    there.text = "typed in the terminal, more";
-    (globalThis as any).__term.typed(", more");
+    const { term } = await toTerminal();
+    typeThere(term, there, "typed in the terminal", "t");
     const back = await toChat();
-    await waitFor(() => expect(reads()).toBe(2));
-    await settled();
+    await waitFor(() => expect(note()).toBe("The terminal has a different draft: it's still there, and this one stays."));
     expect(back.value).toBe("typed in the chat");
-  });
-
-  it("an older copy Sheepy put in the terminal: replaced by the chat's newer draft, once seen emptied", async () => {
-    const input = await open();
-    const there = claudeInput("");
-    type(input, "fix");
-    await toTerminal(1);
-    await waitFor(() => expect(there.text).toBe("fix"));
-    const back = await toChat();
-    type(back, "fix the cache");
-    const from = calls.length;
+    // Gone once the draft here changes, or the terminal opens again.
+    type(back, "typed in the chat, more");
+    expect(note()).toBeNull();
+    type(back, "typed in the chat");
+    expect(note()).not.toBeNull();
     await toTerminal(2);
-    await waitFor(() => expect(there.text).toBe("fix the cache"));
-    expect(calls.slice(from).map((c) => c.cmd).filter((c) => ["screen", "keys", "terminal_input"].includes(c)))
-      .toEqual(["screen", "keys", "screen", "terminal_input"]);
+    await toChat();
+    expect(note()).toBeNull();
   });
 
-  it("a long paste the terminal shows folded: never brought into the chat, and never emptied by Sheepy", async () => {
+  it("the same draft in both (wrapped its own way there): left as it is, no note", async () => {
     const input = await open();
     const there = claudeInput("");
-    type(input, "hi");
-    const { term } = await toTerminal(1);
-    await waitFor(() => expect(there.text).toBe("hi"));
-    term.typed("\x1b[200~a long log\x1b[201~");
-    there.text = "hi[Pasted text #1 +40 lines]";
+    type(input, "fix the cache");
+    const { term } = await toTerminal();
+    typeThere(term, there, "fix the\ncache", "x");
     const back = await toChat();
     await waitFor(() => expect(reads()).toBe(2));
     await settled();
-    expect(back.value).toBe("hi");
-    await toTerminal(2);
-    await waitFor(() => expect(reads()).toBe(3));
+    expect(back.value).toBe("fix the cache");
+    expect(note()).toBeNull();
+  });
+
+  it("a draft brought from the terminal, not changed in the chat: the terminal's newer one takes its place", async () => {
+    await open();
+    const there = claudeInput("");
+    const first = await toTerminal(1);
+    typeThere(first.term, there, "fix", "fix");
+    let back = await toChat();
+    await waitFor(() => expect(back.value).toBe("fix"));
+    const second = await toTerminal(2);
+    typeThere(second.term, there, "fix the cache", " the cache");
+    back = await toChat();
+    await waitFor(() => expect(back.value).toBe("fix the cache"));
+    // Changed in the chat since: it's the chat's own now, and stays.
+    type(back, "fix the cache, mine");
+    const third = await toTerminal(3);
+    typeThere(third.term, there, "fix the cache now", " now");
+    back = await toChat();
+    await waitFor(() => expect(note()).not.toBeNull());
+    expect(back.value).toBe("fix the cache, mine");
+  });
+
+  it("a long paste the terminal shows folded: not brought into the chat", async () => {
+    await open();
+    const there = claudeInput("");
+    const { term } = await toTerminal();
+    typeThere(term, there, "hi[Pasted text #1 +40 lines]", "\x1b[200~a long log\x1b[201~");
+    const back = await toChat();
+    await waitFor(() => expect(reads()).toBe(2));
     await settled();
-    const chat = await toChat();
-    fireEvent.keyDown(chat, { key: "Enter" });
-    await waitFor(() => expect(callsOf("send").length).toBe(1));
-    expect(callsOf("keys")).toEqual([]);
-    expect(there.text).toBe("hi[Pasted text #1 +40 lines]");
+    expect(back.value).toBe("");
+    expect(note()).toBeNull();
   });
 
-  it("a send from the chat: the terminal's copy goes first, seen gone before the send", async () => {
-    const { there, input } = await copied("fix the cache");
-    const from = calls.length;
-    fireEvent.keyDown(input, { key: "Enter" });
-    await waitFor(() => expect(callsOf("send").length).toBe(1));
-    expect(calls.slice(from).map((c) => c.cmd).filter((c) => c !== "save_image")).toEqual(["screen", "terminal", "keys", "screen", "send"]);
-    expect(callsOf("keys")).toEqual([{ address: "t1", keys: ["ctrl+e", "ctrl+u", "ctrl+u", "ctrl+e", "ctrl+u", "ctrl+u"] }]);
-    expect(callsOf("send")[0]).toMatchObject({ address: "t1", text: "fix the cache" });
-    expect(there.text).toBe("");
-  });
-
-  it("the terminal's copy not seen emptied (the cursor mid-way, or vim mode): the send is refused, and says why", async () => {
-    const { there, input } = await copied("fix the cache");
-    handlers.keys = () => { there.text = "cache"; };
-    fireEvent.keyDown(input, { key: "Enter" });
-    await waitFor(() => expect(banner()).toMatch(/still holds part of an earlier copy of this message/));
-    expect(callsOf("send")).toEqual([]);
-    expect(input.value).toBe("fix the cache");
-    // Still there on a second try: refused again.
-    const tried = reads();
-    fireEvent.keyDown(input, { key: "Enter" });
-    await waitFor(() => expect(reads()).toBe(tried + 1));
+  it.each(["\r", "1"])("answering a question in the terminal (%j), or emptying its draft: the chat keeps its own", async (key) => {
+    const input = await open();
+    const there = claudeInput(null);
+    type(input, "a long draft");
+    const { term } = await toTerminal();
+    typeThere(term, there, "", key);
+    const back = await toChat();
+    await waitFor(() => expect(reads()).toBe(2));
     await settled();
-    expect(banner()).toMatch(/still holds part of an earlier copy of this message/);
-    expect(callsOf("send")).toEqual([]);
-    expect(callsOf("keys").length).toBe(3);
+    expect(back.value).toBe("a long draft");
+    expect(localStorage.getItem("draft:t1")).toBe("a long draft");
+    expect(note()).toBeNull();
   });
 
-  it("the terminal's input can't be read before a send: refused once, and sent when asked again", async () => {
-    const { input } = await copied("fix the cache");
-    handlers.screen = () => { throw "herdr-core isn't answering"; };
-    fireEvent.keyDown(input, { key: "Enter" });
-    await waitFor(() => expect(banner()).toMatch(/couldn't make sure this session's terminal input is empty \(herdr-core isn't answering\)/));
-    expect(callsOf("send")).toEqual([]);
-    expect(callsOf("keys")).toEqual([]);
-    fireEvent.keyDown(input, { key: "Enter" });
-    await waitFor(() => expect(callsOf("send")).toEqual([{ address: "t1", text: "fix the cache", force: false }]));
+  it("a brought draft sent from the terminal, as it was or with more added: the message box empties once the log shows it", async () => {
+    await open();
+    await loaded(said("send me"));
+    const there = claudeInput("");
+    const first = await toTerminal(1);
+    typeThere(first.term, there, "send me", "send me");
+    let back = await toChat();
+    await waitFor(() => expect(back.value).toBe("send me"));
+    const second = await toTerminal(2);
+    typeThere(second.term, there, "", " please", "\r");
+    back = await toChat();
+    await settled();
+    expect(back.value).toBe("send me");
+    // The log grows with something else first: the older "send me" in it isn't this one.
+    emit("log", { id: "session:t1", from: 100, to: 150, lines: [{ at: 100, line: reply("Done.") }] });
+    expect(await screen.findByText("Done.")).toBeTruthy();
+    await settled();
+    expect(back.value).toBe("send me");
+    emit("log", { id: "session:t1", from: 150, to: 200, lines: [{ at: 150, line: said("send me please") }] });
+    await waitFor(() => expect(back.value).toBe(""));
+    expect(localStorage.getItem("draft:t1")).toBeNull();
+    expect(localStorage.getItem("draft.brought:t1")).toBeNull();
   });
 
-  it("a read of the terminal that never answers: the send gives up within its time limit", async () => {
+  it("a brought draft changed in the chat, then something like it sent: the chat's stays", async () => {
+    await open();
+    await loaded();
+    const there = claudeInput("");
+    const { term } = await toTerminal();
+    typeThere(term, there, "send me", "send me");
+    const back = await toChat();
+    await waitFor(() => expect(back.value).toBe("send me"));
+    type(back, "send me, edited here");
+    emit("log", { id: "session:t1", from: 0, to: 100, lines: [{ at: 0, line: said("send me") }] });
+    expect(await screen.findAllByText("send me")).toBeTruthy();
+    await settled();
+    expect(back.value).toBe("send me, edited here");
+    expect(localStorage.getItem("draft.brought:t1")).toBeNull();
+  });
+
+  it("brought before the log loaded: an older message the same as it doesn't empty the message box", async () => {
+    localStorage.setItem("view.term:t1", "1");
+    serve();
+    const there = claudeInput("");
+    render(<App />);
+    fireEvent.click(await side().findByText("Tune cache"));
+    await waitFor(() => expect(callsOf("terminal_open").length).toBe(1));
+    emit("pty", { id: callsOf("terminal_open")[0].id, data: btoa("screen") });
+    await settled();
+    typeThere((globalThis as any).__term, there, "continue", "continue");
+    const back = await toChat();
+    await waitFor(() => expect(back.value).toBe("continue"));
+    await loaded(reply("Ready."), said("continue"), reply("Done."));
+    expect(await screen.findByText("Done.")).toBeTruthy();
+    emit("log", { id: "session:t1", from: 300, to: 400, lines: [{ at: 300, line: reply("Still here.") }] });
+    expect(await screen.findByText("Still here.")).toBeTruthy();
+    await settled();
+    expect(back.value).toBe("continue");
+  });
+
+  it.each([["\x0b", "fix"], ["\x1b[3~", "fix"], ["\t", "fix the cache and its tests"], ["\x1b[A", "fix the cache and its tests"]])(
+    "an edit in the terminal (%j: Ctrl+K, Delete, Tab, Up): the message box gets the result", async (key, result) => {
+      await open();
+      const there = claudeInput("fix the cache");
+      const { term } = await toTerminal();
+      typeThere(term, there, result, key);
+      const back = await toChat();
+      await waitFor(() => expect(back.value).toBe(result));
+    });
+
+  it.each([[[] as string[]], [["x", " it"]]])("deleting in the terminal (after typing %j), then a greyed suggestion shows: not taken for a draft", async (typedFirst) => {
+    await open();
+    const there = claudeInput("fix");
+    const { term } = await toTerminal();
+    typeThere(term, there, 'Try "refactor <filepath>"', ...typedFirst, "\x15");
+    const back = await toChat();
+    await waitFor(() => expect(reads()).toBe(2));
+    await settled();
+    expect(back.value).toBe("");
+  });
+
+  it("deleting a little of what was typed in the terminal: what's left is brought", async () => {
+    await open();
+    const there = claudeInput("");
+    const { term } = await toTerminal();
+    typeThere(term, there, "hello worl", "hello", " world", "\x7f");
+    const back = await toChat();
+    await waitFor(() => expect(back.value).toBe("hello worl"));
+  });
+
+  it("a slow read of the terminal: what's typed in the chat meanwhile stays", async () => {
+    await open();
+    const there = claudeInput("");
+    const { term } = await toTerminal();
+    const slow = deferred<string>();
+    handlers.screen = () => slow.promise;
+    typeThere(term, there, "from the terminal", "x");
+    const back = await toChat();
+    await waitFor(() => expect(reads()).toBe(2));
+    type(back, "typed meanwhile");
+    await act(async () => { slow.resolve(box("from the terminal")); await slow.promise; });
+    await settled();
+    expect(back.value).toBe("typed meanwhile");
+    expect(note()).toBeNull();
+    expect(localStorage.getItem("draft.brought:t1")).toBeNull();
+  });
+
+  it("back in the terminal before the read answered: nothing brought, nothing recorded", async () => {
+    await open();
+    const there = claudeInput("");
+    const { term } = await toTerminal();
+    const slow = deferred<string>();
+    handlers.screen = () => slow.promise;
+    typeThere(term, there, "from the terminal", "x");
+    fireEvent.click(screen.getByText("Chat"));
+    await waitFor(() => expect(reads()).toBe(2));
+    fireEvent.click(screen.getByText("Terminal"));
+    await act(async () => { slow.resolve(box("from the terminal")); await slow.promise; });
+    await settled();
+    expect(localStorage.getItem("draft.brought:t1")).toBeNull();
+    expect(localStorage.getItem("draft:t1")).toBeNull();
+  });
+
+  it("the session's log changed (a new one started) after a draft was brought: a message in the new one doesn't empty it", async () => {
+    await open();
+    await loaded(said("earlier"));
+    const there = claudeInput("");
+    const { term } = await toTerminal();
+    typeThere(term, there, "fix the cache", "fix the cache");
+    const back = await toChat();
+    await waitFor(() => expect(back.value).toBe("fix the cache"));
+    const NEW_LOG = "/h/.claude/projects/-srv-api/9a12402d-2239-43de-b2a4-2e360538da88.jsonl";
+    handlers.locate = () => NEW_LOG;
+    const moved = { ...CLAUDE, foreground: { ...CLAUDE.foreground, pid: 9 } };
+    handlers.terminals = () => ({ terminals: [moved] });
+    emit("terminals", { terminals: [moved] });
+    await waitFor(() => expect(callsOf("follow").some((c: any) => c.file === NEW_LOG)).toBe(true));
+    emit("log", { id: "session:t1", first: true, from: 0, to: 200, lines: [{ at: 0, line: reply("New start.") }, { at: 100, line: said("fix the cache please") }] });
+    expect(await screen.findByText("New start.")).toBeTruthy();
+    await settled();
+    expect(back.value).toBe("fix the cache");
+  });
+
+  it("a read of the terminal past its time limit does nothing, even when it answers after", async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true, toFake: ["setTimeout"] });
     try {
-      const { input } = await copied("fix the cache");
-      handlers.screen = () => new Promise(() => {});
-      const before = reads();
-      fireEvent.keyDown(input, { key: "Enter" });
-      await waitFor(() => expect(reads()).toBe(before + 1));
-      expect(banner()).toBeNull();
-      await act(async () => { await vi.advanceTimersByTimeAsync(10_000); });
-      await waitFor(() => expect(banner()).toMatch(/couldn't make sure .* \(took longer than \d+ s\)/));
-      expect(callsOf("send")).toEqual([]);
+      await open();
+      claudeInput("");
+      const { term } = await toTerminal();
+      const slow = deferred<string>();
+      handlers.screen = () => slow.promise;
+      term.typed("x");
+      const back = await toChat();
+      await waitFor(() => expect(reads()).toBe(2));
+      await act(async () => { await vi.advanceTimersByTimeAsync(READ_MS - 1); });
+      await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+      await act(async () => { slow.resolve(box("too late")); await slow.promise; });
+      await settled();
+      expect(back.value).toBe("");
+      expect(localStorage.getItem("draft.brought:t1")).toBeNull();
     } finally {
       vi.useRealTimers();
     }
   });
 
-  it("a draft of the person's own in the terminal, never Sheepy's: a send from the chat leaves it, without reading the screen first", async () => {
-    const input = await open();
-    claudeInput("typed earlier");
-    type(input, "from the chat");
-    fireEvent.keyDown(input, { key: "Enter" });
-    await waitFor(() => expect(callsOf("send").length).toBe(1));
-    expect(callsOf("send")[0]).toMatchObject({ address: "t1", text: "from the chat" });
-    expect(callsOf("keys")).toEqual([]);
-    expect(callsOf("screen")).toEqual([]);
-  });
-
-  it.each(["\r", "1"])("answering a question in the terminal (%j): the chat keeps its draft", async (key) => {
-    {
-      const input = await open();
-      const there = claudeInput(null);
-      type(input, "a long draft");
+  it("in time, a read just under the limit still brings the draft", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true, toFake: ["setTimeout"] });
+    try {
+      await open();
+      claudeInput("");
       const { term } = await toTerminal();
-      await waitFor(() => expect(reads()).toBe(1));
-      await settled();
-      expect(callsOf("terminal_input")).toEqual([]);
-      term.typed(key);
-      there.text = "";
+      const slow = deferred<string>();
+      handlers.screen = () => slow.promise;
+      term.typed("x");
       const back = await toChat();
-      await settled();
-      expect(back.value).toBe("a long draft");
-      expect(localStorage.getItem("draft:t1")).toBe("a long draft");
+      await waitFor(() => expect(reads()).toBe(2));
+      await act(async () => { await vi.advanceTimersByTimeAsync(READ_MS / 2); });
+      await act(async () => { slow.resolve(box("just in time")); await slow.promise; });
+      await waitFor(() => expect(back.value).toBe("just in time"));
+    } finally {
+      vi.useRealTimers();
     }
   });
 
-  it("sent from the terminal: the message box empties once the conversation shows it sent, and not before", async () => {
-    const input = await open();
-    await waitFor(() => expect(callsOf("follow").some((c: any) => c.id === "session:t1")).toBe(true));
-    const said = (text: string) => JSON.stringify({ type: "user", message: { role: "user", content: text } });
-    emit("log", { id: "session:t1", first: true, from: 0, to: 100, lines: [{ at: 0, line: said("send me") }] });
+  it("a space at the end of what was typed there comes too (the screen doesn't show one)", async () => {
+    await open();
     const there = claudeInput("");
-    type(input, "send me");
     const { term } = await toTerminal();
-    await waitFor(() => expect(there.text).toBe("send me"));
-    term.typed("\r");
-    there.text = "";
-    const back = await toChat();
-    await settled();
-    expect(back.value).toBe("send me");
-    // The log grows with something else: the older "send me" in it isn't this one.
-    const reply = JSON.stringify({ type: "assistant", message: { role: "assistant", model: "m", content: [{ type: "text", text: "Done." }] } });
-    emit("log", { id: "session:t1", from: 100, to: 150, lines: [{ at: 100, line: reply }] });
-    expect(await screen.findByText("Done.")).toBeTruthy();
-    await settled();
-    expect(back.value).toBe("send me");
-    emit("log", { id: "session:t1", from: 150, to: 200, lines: [{ at: 150, line: said("send me") }] });
-    await waitFor(() => expect(back.value).toBe(""));
-    expect(localStorage.getItem("draft:t1")).toBeNull();
-  });
-
-  it.each(["\x0b", "\x1b[3~", "\t", "\x1b[A"])("an edit in the terminal Sheepy didn't use to count (%j: Ctrl+K, Delete, Tab, Up): the message box gets the result", async (key) => {
-    {
-      const input = await open();
-      const there = claudeInput("");
-      type(input, "fix the cache");
-      const { term } = await toTerminal();
-      await waitFor(() => expect(there.text).toBe("fix the cache"));
-      there.text = key === "\t" || key === "\x1b[A" ? "fix the cache and its tests" : "fix";
-      term.typed(key);
-      const back = await toChat();
-      await waitFor(() => expect(back.value).toBe(there.text));
-    }
-  });
-
-  it("only deleted in the terminal, and a greyed suggestion shows: not taken for a draft", async () => {
-    const input = await open();
-    const there = claudeInput("");
-    type(input, "fix");
-    const { term } = await toTerminal();
-    await waitFor(() => expect(there.text).toBe("fix"));
-    there.text = 'Try "refactor <filepath>"';
-    for (let i = 0; i < 3; i++) term.typed("\x7f");
-    const back = await toChat();
-    await waitFor(() => expect(reads()).toBe(2));
-    await settled();
-    expect(back.value).toBe("fix");
-  });
-
-  it("a slow read of the terminal: what's typed in the chat meanwhile stays", async () => {
-    const input = await open();
-    const there = claudeInput("");
-    type(input, "fix");
-    const { term } = await toTerminal();
-    await waitFor(() => expect(there.text).toBe("fix"));
-    const slow = deferred<string>();
-    handlers.screen = () => slow.promise;
-    const before = reads();
-    term.typed("x");
-    const back = await toChat();
-    await waitFor(() => expect(reads()).toBe(before + 1));
-    type(back, "typed meanwhile");
-    there.text = "fix the terminal's";
-    await act(async () => { slow.resolve(box(there.text!)); await slow.promise; });
-    await settled();
-    expect(back.value).toBe("typed meanwhile");
-    expect(localStorage.getItem("draft:t1")).toBe("typed meanwhile");
-    // The terminal's draft isn't taken for the chat's copy: a send leaves it.
-    claudeInput(there.text);
-    fireEvent.keyDown(back, { key: "Enter" });
-    await waitFor(() => expect(callsOf("send").length).toBe(1));
-    expect(callsOf("keys")).toEqual([]);
-  });
-
-  it("typing in the terminal while the chat's draft is on its way there: Sheepy types nothing", async () => {
-    const input = await open();
-    claudeInput("");
-    type(input, "from the chat");
-    const slow = deferred<string>();
-    handlers.screen = () => slow.promise;
-    const { term, id } = await toTerminal();
-    await waitFor(() => expect(reads()).toBe(1));
-    term.typed("a");
-    // Read before that key reached it.
-    await act(async () => { slow.resolve(box("")); await slow.promise; });
-    await settled();
-    expect(callsOf("keys")).toEqual([]);
-    expect(callsOf("terminal_input")).toEqual([{ id, data: "a" }]);
-  });
-
-  it("no input box on screen when sending (a question or a menu): sent as an answer while the agent asks, else refused once", async () => {
-    const { there, input } = await copied("fix the cache");
-    there.text = null;
-    fireEvent.keyDown(input, { key: "Enter" });
-    await waitFor(() => expect(banner()).toMatch(/couldn't make sure this session's terminal input is empty \(it isn't on its screen: a menu may be open there\)/));
-    expect(callsOf("send")).toEqual([]);
-    fireEvent.keyDown(input, { key: "Enter" });
-    await waitFor(() => expect(callsOf("send")).toEqual([{ address: "t1", text: "fix the cache", force: false }]));
-    expect(callsOf("keys")).toEqual([]);
-  });
-
-  it("no input box on screen because the agent asks a question: a send from the chat answers it, nothing pressed", async () => {
-    const { there, input } = await copied("yes, the second");
-    there.text = null;
-    const asking = { ...CLAUDE, status: { state: "blocked" } };
-    handlers.terminals = () => ({ terminals: [asking] });
-    handlers.terminal = () => asking;
-    emit("terminals", { terminals: [asking] });
-    await settled();
-    fireEvent.keyDown(input, { key: "Enter" });
-    await waitFor(() => expect(callsOf("send").length).toBe(1));
-    expect(callsOf("send")[0]).toMatchObject({ address: "t1", text: "yes, the second" });
-    expect(callsOf("keys")).toEqual([]);
-    expect(banner()).toBeNull();
-  });
-
-  it("a paste's end marker in the draft is taken out, so the paste can't end early", async () => {
-    const input = await open();
-    claudeInput("");
-    type(input, "log: \x1b[201~\x1b[A after");
-    await toTerminal();
-    await waitFor(() => expect(pastes().length).toBe(1));
-    expect(pastes()[0].data).toBe("\x1b[200~log: \x1b[A after\x1b[201~");
-  });
-
-  it("a space at the end goes both ways (the screen doesn't show one), and only a space is typed raw", async () => {
-    const input = await open();
-    const there = claudeInput("Chat");
-    type(input, "Chat ");
-    const { term, id } = await toTerminal();
-    await waitFor(() => expect(callsOf("terminal_input").length).toBe(1));
-    expect(callsOf("terminal_input")[0]).toEqual({ id, data: " " });
-    expect(callsOf("keys")).toEqual([]);
-    there.text = "Chat terminal";
-    term.typed("terminal");
-    term.typed(" ");
+    typeThere(term, there, "Chat terminal", "Chat terminal", " ");
     const back = await toChat();
     await waitFor(() => expect(back.value).toBe("Chat terminal "));
   });
 
-  it("a tab or a line break at the end of the chat's draft: not typed raw (a Tab would take a suggestion)", async () => {
-    const input = await open();
-    claudeInput("Chat");
-    type(input, "Chat\t");
-    await toTerminal();
+  it("clicking Terminal again while it's shown: what was typed there still comes to the chat", async () => {
+    await open();
+    const there = claudeInput("");
+    const { term } = await toTerminal();
+    typeThere(term, there, "keep me", "k");
+    fireEvent.click(screen.getByText("Terminal"));
+    const back = await toChat();
+    await waitFor(() => expect(back.value).toBe("keep me"));
+  });
+
+  it("the agent asks a question: nothing read on going back to the chat", async () => {
+    await open();
+    const there = claudeInput("");
+    const { term } = await toTerminal();
+    const asking = { ...CLAUDE, status: { state: "blocked" } };
+    handlers.terminals = () => ({ terminals: [asking] });
+    emit("terminals", { terminals: [asking] });
     await settled();
-    expect(callsOf("terminal_input")).toEqual([]);
-    expect(callsOf("keys")).toEqual([]);
+    typeThere(term, there, "1", "1");
+    const before = reads();
+    const back = await toChat();
+    await settled();
+    expect(reads()).toBe(before);
+    expect(back.value).toBe("");
+  });
+
+  it("asked a question while the read was on its way: nothing brought", async () => {
+    await open();
+    const there = claudeInput("");
+    const { term } = await toTerminal();
+    const slow = deferred<string>();
+    handlers.screen = () => slow.promise;
+    typeThere(term, there, "fix it", "x");
+    const back = await toChat();
+    await waitFor(() => expect(reads()).toBe(2));
+    const asking = { ...CLAUDE, status: { state: "blocked" } };
+    handlers.terminals = () => ({ terminals: [asking] });
+    emit("terminals", { terminals: [asking] });
+    await settled();
+    await act(async () => { slow.resolve(box("fix it")); await slow.promise; });
+    await settled();
+    expect(back.value).toBe("");
   });
 
   it("the message box takes the terminal's draft only over the text it was read against, and is focused", () => {
@@ -468,53 +456,29 @@ describe("a draft, the same in the terminal and the chat until it's sent", () =>
     expect(document.activeElement).toBe(input);
   });
 
-  // Sheepy types only into Claude Code's own input: never into a shell the
-  // session left behind, Kiro or Codex, nor once Claude Code is gone from it.
+  // Read only while Claude Code is in front: never a shell the session left
+  // behind, Kiro or Codex.
   const shell = { ...CLAUDE, agent: null, foreground: { name: "zsh", pid: 8, cwd: "/srv/api" }, status: null };
   const kiro = { ...CLAUDE, agent: "kiro", foreground: { name: "kiro-cli", pid: 8, cwd: "/srv/api" } };
-  it.each([
-    ["its agent ended, and a shell is in front now", shell, shell],
-    ["Kiro in front now", kiro, kiro],
-    ["listed as Claude Code, but a shell in front when asked again", CLAUDE, shell],
-  ])("a terminal that isn't Claude Code's (%s): nothing typed into it", async (_name, listed, now) => {
-    const input = await open();
-    handlers.terminals = () => ({ terminals: [listed] });
-    handlers.terminal = () => now;
-    emit("terminals", { terminals: [listed] });
-    await settled();
-    const there = claudeInput("");
-    type(input, "rm -rf build\nmake deploy");
-    await toTerminal();
-    await settled();
-    expect(callsOf("terminal_input")).toEqual([]);
-    expect(callsOf("keys")).toEqual([]);
-    expect(there.text).toBe("");
-    // Read only while it's listed as Claude Code, and asked again before typing.
-    expect(callsOf("screen").length).toBe(listed === CLAUDE ? 1 : 0);
-    expect(callsOf("terminal").length).toBe(listed === CLAUDE ? 1 : 0);
-  });
+  const codex = { ...CLAUDE, agent: "codex", foreground: { name: "codex", pid: 8, cwd: "/srv/api" } };
+  it.each([["its agent ended, and a shell is in front now", shell], ["Kiro in front now", kiro], ["Codex", codex]])(
+    "a terminal that isn't Claude Code's (%s): its screen isn't read, nothing brought", async (_name, now) => {
+      await open(now === codex ? codex : CLAUDE);
+      handlers.terminals = () => ({ terminals: [now] });
+      emit("terminals", { terminals: [now] });
+      await settled();
+      const there = claudeInput("");
+      const { term } = await toTerminal();
+      typeThere(term, there, "rm -rf build", "r");
+      fireEvent.click(screen.getByText("Chat"));
+      await settled();
+      expect(callsOf("screen").filter((c) => c.lines === 0 && now !== codex)).toEqual([]);
+      expect(callsOf("keys")).toEqual([]);
+      expect((screen.getByPlaceholderText(/Message (Claude|Codex)/) as HTMLTextAreaElement).value).toBe("");
+    });
 
-  it("Codex: its draft not read, and nothing typed into its terminal", async () => {
-    const input = await open({ ...CLAUDE, agent: "codex", foreground: { name: "codex", pid: 8, cwd: "/srv/api" } });
-    claudeInput("");
-    type(input, "from the chat");
-    await toTerminal();
-    await settled();
-    expect(callsOf("screen")).toEqual([]);
-    expect(callsOf("terminal_input")).toEqual([]);
-    fireEvent.click(screen.getByText("Chat"));
-    const back = (await screen.findByPlaceholderText("Message Codex")) as HTMLTextAreaElement;
-    fireEvent.keyDown(back, { key: "Enter" });
-    await waitFor(() => expect(callsOf("send").length).toBe(1));
-    // (Its screen is read after a send, but to see if another app holds it: Chat.tsx.)
-    expect(callsOf("terminal")).toEqual([]);
-    expect(callsOf("keys")).toEqual([]);
-    expect(callsOf("terminal_input")).toEqual([]);
-  });
-
-  it("a shell Sheepy left behind: shown as its terminal, and nothing typed into it", async () => {
+  it("a shell Sheepy left behind: shown as its terminal, and its screen isn't read", async () => {
     const left = { ...shell, labels: { "sheepy.left": "t1" } };
-    localStorage.setItem("draft:t1", "rm -rf build\nmake deploy");
     serve(left);
     claudeInput("");
     render(<App />);
@@ -523,7 +487,5 @@ describe("a draft, the same in the terminal and the chat until it's sent", () =>
     emit("pty", { id: callsOf("terminal_open")[0].id, data: btoa("$ ") });
     await settled();
     expect(callsOf("screen")).toEqual([]);
-    expect(callsOf("terminal_input")).toEqual([]);
-    expect(callsOf("keys")).toEqual([]);
   });
 });

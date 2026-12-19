@@ -4,7 +4,7 @@ import { core, machineOf } from "../lib/core";
 import { annotationMessage } from "../lib/anno.js";
 import { parsePrompt, freeTextOption, toFreeText } from "../lib/prompt.js";
 import type { Anno } from "./Annotations";
-import type { Brought } from "./draftMirror";
+import type { Brought, Note } from "./draftMirror";
 import { slashMatches, unfinishedSlash } from "../lib/slash.js";
 import { plainError } from "../lib/errors.js";
 import { continueList, indentList, toggleMark, pasteLink, applyEdit } from "../lib/editing.js";
@@ -34,12 +34,12 @@ export type PastedImage = { ext: string; data: string };
 // interruptions through it; `commands`: that agent's own slash commands.
 // `local`: commands Sheepy answers itself (in its chat, /status and the
 // like): true when it took the text.
-export function Composer({ agent = "claude", agentName = "Claude", address, working, blocked = false, annos = [], onSentAnnos, onSent, sendVia, stopVia, commands = null, local, narrow = false, brought, beforeSend }: {
+export function Composer({ agent = "claude", agentName = "Claude", address, working, blocked = false, annos = [], onSentAnnos, onSent, sendVia, stopVia, commands = null, local, narrow = false, brought, note }: {
   agent?: "claude" | "codex"; agentName?: string; address: string; working: boolean; blocked?: boolean; annos?: Anno[];
   onSentAnnos?: () => void; onSent?: (text: string, working: boolean) => void;
   sendVia?: (text: string, images: PastedImage[]) => Promise<void>; stopVia?: () => Promise<void>; commands?: { name: string; help: string; args?: string }[] | null;
   local?: (text: string) => boolean; narrow?: boolean;
-  brought?: Brought | null; beforeSend?: (message: string) => Promise<string | null>;
+  brought?: Brought | null; note?: Note | null;
 }) {
   const key = `draft:${address}`;
   const [text, setText] = useState(() => localStorage.getItem(key) ?? "");
@@ -57,8 +57,8 @@ export function Composer({ agent = "claude", agentName = "Claude", address, work
     }
   };
   useEffect(() => { setImages([]); }, [address]);
-  // The draft in this session's terminal, which this one mirrors ("" once
-  // it was sent there): only over the text it was read against, so what's
+  // The draft typed in this session's terminal, brought here ("" once it
+  // was sent there): only over the text it was read against, so what's
   // typed here meanwhile stays.
   useEffect(() => {
     if (!brought || text.trim() !== brought.over.trim()) return;
@@ -127,8 +127,6 @@ export function Composer({ agent = "claude", agentName = "Claude", address, work
     try {
       if (sendVia) await sendVia(message, pics);
       else {
-        const refused = await beforeSend?.(message);
-        if (refused) { setError(refused); return; }
         const paths = await Promise.all(pics.map((p) => core.saveImage(machineOf(address), p.ext, p.data)));
         const said = withImagePaths(message, paths);
         try {
@@ -190,6 +188,7 @@ export function Composer({ agent = "claude", agentName = "Claude", address, work
         box.current?.focus();
       }}>
       {error && <div className="banner">{error}</div>}
+      {note && text.trim() === note.over.trim() && <div className="banner info" role="status">{note.text}</div>}
       {suggestions.length > 0 && (
         <div className="slash-list" role="listbox" aria-label="Slash commands">
           {suggestions.map((c, i) => (

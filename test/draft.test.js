@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { terminalDraft, clearKeys, keyEffect, sameDraft, leftOf, bracketedPaste, inTime } from "../src/lib/draft.js";
+import { terminalDraft, keyEffect, typedText, sameDraft, leftOf, contains, inTime } from "../src/lib/draft.js";
 
 // A Claude Code screen 80 columns wide, its input box holding `rows`.
 // Claude Code wraps a row at 76 columns: the box less its prompt and margin.
@@ -57,18 +57,18 @@ test("wide characters take two columns: in the draft, and in a session's name in
   const named = (...rows) => ["", "─".repeat(60) + " 缓存猫 ─", ...rows, "─".repeat(69), "  ⏵⏵ auto mode on"].join("\n");
   const row = "ab ".repeat(20); // 60 columns
   assert.equal(terminalDraft(named(`❯ ${row.trimEnd()}`, "  abc")), `${row.trimEnd()}\nabc`, "60 + a space + 3 fits in 65");
+  // Emoji, and the symbols drawn as emoji: two columns each.
+  for (const ch of ["🚀", "✅", "⚡", "❌", "⭐", "🛠", "🥳"]) {
+    const full = ch.repeat(38); // 76 columns
+    assert.equal(terminalDraft(screen(`❯ ${full}`, `  ${ch}`)), `${full}${ch}`, ch);
+  }
+  // A symbol drawn one column wide (✓, ☐) isn't counted as two.
+  const narrow = `${"✓ ".repeat(35)}ok`; // 72 columns
+  assert.equal(terminalDraft(screen(`❯ ${narrow}`, "  ab")), `${narrow}\nab`, "72 + a space + 2 fits in 76");
 });
 
 test("a line of rules typed in the draft stays in it: the box's edges are at the screen's left", () => {
   assert.equal(terminalDraft(screen("❯ above", `  ${"─".repeat(30)}`, "  below")), `above\n${"─".repeat(30)}\nbelow`);
-});
-
-test("the keys that empty a draft: to each row's end, then Ctrl+U for it and the break before it", () => {
-  assert.deepEqual(clearKeys("one"), ["ctrl+e", "ctrl+u", "ctrl+u", "ctrl+e", "ctrl+u", "ctrl+u"]);
-  assert.ok(clearKeys("a\nb\nc").length >= 9);
-  assert.ok(clearKeys("x ".repeat(150)).length > clearKeys("x").length, "a long line wraps over several rows");
-  const keys = clearKeys("a\nb");
-  for (let i = 0; i < keys.length; i += 3) assert.deepEqual(keys.slice(i, i + 3), ["ctrl+e", "ctrl+u", "ctrl+u"]);
 });
 
 test("a key in the terminal: adds text, only edits it, or moves", () => {
@@ -103,9 +103,19 @@ test("what deleting from a draft can leave: its characters in order, whatever th
   assert.equal(leftOf("存", "缓存"), true);
 });
 
-test("a paste: the draft between the markers, with any end marker in it taken out", () => {
-  assert.equal(bracketedPaste("hi\nthere"), "\x1b[200~hi\nthere\x1b[201~");
-  assert.equal(bracketedPaste("log \x1b[201~ \x1b[200~rest"), "\x1b[200~log  rest\x1b[201~");
+test("the characters typing puts in: escape sequences and control keys left out", () => {
+  assert.equal(typedText("hello"), "hello");
+  assert.equal(typedText("\x1b[200~a log\x1b[201~"), "a log");
+  assert.equal(typedText("a\x1b[Ab\x1bOAc\x1b[1;5Cd\x1bbe\r\t\x7f"), "abcde");
+  assert.equal(typedText("\x1b[<64;10;5M"), "");
+});
+
+test("a message holds a draft: all of it, as one piece, whatever the spacing", () => {
+  assert.equal(contains("fix the cache please", "fix the cache"), true);
+  assert.equal(contains("please fix the\ncache", "fix the cache"), true);
+  assert.equal(contains("fix the big cache", "fix the cache"), false);
+  assert.equal(contains("fix", "fix the cache"), false);
+  assert.equal(contains(undefined, "fix"), false);
 });
 
 test("a step in time: its answer, or its own error", async () => {
