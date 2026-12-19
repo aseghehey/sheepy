@@ -884,6 +884,9 @@ html, body, .app { background: var(--sidebar); }
 .md a.file-link { text-decoration: underline; text-decoration-color: color-mix(in srgb, var(--accent) 35%, transparent); text-underline-offset: 2px; }
 .md a.file-link:hover { text-decoration-color: currentColor; }
 .md a.file-link code { color: var(--accent); }
+/* One Sheepy checked and didn't find: drawn as text (its title says so; a click looks again). */
+.md a.file-missing, .md a.file-missing code { color: inherit; text-decoration: none; cursor: default; }
+.md a.looking { cursor: progress; opacity: 0.7; }
 
 /* The viewer: files an agent pointed to, on a panel of their own beside the
    conversation, as the conversation's own (a raised, rounded panel; the

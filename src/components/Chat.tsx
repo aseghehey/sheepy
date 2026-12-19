@@ -9,7 +9,7 @@ import { outlineOf, readingOf, jumpKind } from "../lib/outline.js";
 import { core, machineOf, type Terminal, type SubAgent } from "../lib/core";
 import { Transcript } from "../lib/parse.js";
 import { statusOf, activityOf, subagentRow, agentOf, lockedElsewhere, sessionOfLog, isLeftShell } from "../lib/sessions.js";
-import { Markdown, copyToClipboard, FilePlace } from "./Markdown";
+import { Markdown, copyToClipboard, FilePlace, filesMayHaveChanged } from "./Markdown";
 import { Composer } from "./Composer";
 import { QuestionCard } from "./QuestionCard";
 import { isSlash, CODEX_IN_CHAT, withMcp } from "../lib/slash.js";
@@ -111,6 +111,9 @@ function useTranscript(id: string, machine: string | null, file: string | null, 
       if (e.error) return setState((s) => ({ ...s, loading: false, error: plainError(e.error) }));
       if (e.reset || e.first) { t.current = new Transcript(kind, { sidechain }); raw.current = []; }
       for (const l of e.lines ?? []) { t.current.feed(l.line, l.at); raw.current.push(l); }
+      // New lines (not a log read anew): the agent may have written a file
+      // a link drawn as missing names.
+      if (!e.first && !e.reset && e.lines?.length) filesMayHaveChanged(e.lines.map((l: { line: string }) => l.line).join("\n"));
       if (e.first) {
         fromRef.current = e.from ?? 0;
         setState({ loading: false, error: null, truncated: Boolean(e.truncated) || more(fromRef.current), from: e.from ?? 0, earlier: false });
