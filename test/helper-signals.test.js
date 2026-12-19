@@ -9,7 +9,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { writeFileSync, readFileSync, chmodSync, existsSync, openSync, closeSync, mkdirSync } from "node:fs";
+import { writeFileSync, readFileSync, renameSync, chmodSync, existsSync, openSync, closeSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { scratch } from "./scratch.js";
 
@@ -27,10 +27,17 @@ def gate(step):
         time.sleep(0.005)
 `;
 
+// What a stand-in asks once it has played its last script: something the
+// helper refuses. The helper reads its agent's lines in order, so its refusal
+// says it has read and acted on every line before it; the stand-in then
+// writes <program>.drained, which run waits for. The refusal isn't kept
+// with what the stand-in was sent.
+const DRAINED = "drained";
+
 // Claude Code: answers initialize, then for each message plays the next
-// script: lines out, a wait (ms), a gate, "answer" (until Sheepy answers
-// a question), "interrupt" (until Sheepy asks it to stop, answered as
-// recorded) or "exit" (it quits at once).
+// script: lines out, a gate, "answer" (until Sheepy answers a question),
+// "interrupt" (until Sheepy asks it to stop, answered as recorded) or "exit"
+// (it quits at once). After the last script, its DRAINED request.
 const CLAUDE = `#!/usr/bin/env python3
 import json, os, sys, time
 base = sys.argv[0]${GATE}
@@ -46,15 +53,16 @@ def until(wanted):
         if wanted(got):
             return got
 for line in lines:
-    seen.write(line); seen.flush()
     m = json.loads(line)
+    if m.get("type") == "control_response" and m["response"].get("request_id") == "${DRAINED}":
+        open(base + ".${DRAINED}", "w").close()
+        continue
+    seen.write(line); seen.flush()
     if m.get("type") == "control_request" and m["request"].get("subtype") == "initialize":
         out({"type": "control_response", "response": {"subtype": "success", "request_id": m["request_id"], "response": {}}})
     elif m.get("type") == "user" and scripts:
         for step in scripts.pop(0):
-            if isinstance(step, (int, float)):
-                time.sleep(step / 1000)
-            elif isinstance(step, str) and step.startswith("until:"):
+            if isinstance(step, str) and step.startswith("until:"):
                 gate(step)
             elif step == "answer":
                 until(lambda got: got.get("type") == "control_response")
@@ -65,13 +73,16 @@ for line in lines:
                 os._exit(1)
             else:
                 out(step)
+        if not scripts:
+            out({"type": "control_request", "request_id": "${DRAINED}", "request": {"subtype": "${DRAINED}"}})
 `;
 
 // Codex's app-server: answers initialize and the thread, then plays a
-// script for each turn/start (or /compact, a turn of its own): lines out, a wait (ms), a gate, "answer"
+// script for each turn/start (or /compact, a turn of its own): lines out, a gate, "answer"
 // (until Sheepy answers one of its requests), "interrupt" (until Sheepy asks
 // it to stop the turn), "exit", "reply" (its answer to the turn/start, there
 // rather than first) or "refuse" (an error answer instead; its words are REFUSED).
+// After the last script, its DRAINED request.
 const REFUSED = "refused by the stand-in";
 const CODEX = `#!/usr/bin/env python3
 import json, os, sys, time
@@ -81,21 +92,23 @@ seen = open(base + ".requests", "a")
 def out(o): print(json.dumps(o), flush=True)
 lines = iter(sys.stdin)
 for line in lines:
-    seen.write(line); seen.flush()
     m = json.loads(line)
+    if m.get("id") == "${DRAINED}" and "method" not in m:
+        open(base + ".${DRAINED}", "w").close()
+        continue
+    seen.write(line); seen.flush()
     if "id" not in m or "method" not in m:
         continue
     if m["method"] == "thread/start":
         out({"jsonrpc": "2.0", "id": m["id"], "result": {"thread": {"id": "main", "path": "/tmp/rollout.jsonl"}, "model": "gpt"}})
     elif m["method"] in ("turn/start", "thread/compact/start"):
         reply = {"jsonrpc": "2.0", "id": m["id"], "result": {"turn": {"id": "T1"}} if m["method"] == "turn/start" else {}}
+        last = len(scripts) == 1
         script = scripts.pop(0) if scripts else []
         if "reply" not in script and "refuse" not in script:
             out(reply)
         for step in script:
-            if isinstance(step, (int, float)):
-                time.sleep(step / 1000)
-            elif isinstance(step, str) and step.startswith("until:"):
+            if isinstance(step, str) and step.startswith("until:"):
                 gate(step)
             elif step == "reply":
                 out(reply)
@@ -118,6 +131,8 @@ for line in lines:
                 os._exit(1)
             else:
                 out(step)
+        if last:
+            out({"jsonrpc": "2.0", "id": "${DRAINED}", "method": "${DRAINED}"})
     else:
         out({"jsonrpc": "2.0", "id": m["id"], "result": {}})
 `;
@@ -291,8 +306,10 @@ const init = sys("init", { session_id: SESSION, model: "claude-test", permission
  * Runs the helper on a stand-in playing `scripts` (one per message), sends
  * `commands` (each after `gap` ms, and once the state matches its `when`,
  * if it has one), and records every change of the state's notification
- * fields. `gates` names states to wait for: once one is seen, its gate
- * opens and a script's `until(name)` step goes on. `hold`: runs the helper
+ * fields until the helper has acted on every line of the last script (the
+ * stand-in's DRAINED), or its agent has quit, and then for `settle` ms.
+ * `gates` names states to wait for: once one is seen, its gate opens and a
+ * script's `until(name)` step goes on. `hold`: runs the helper
  * under HOLD, with that spec (and with a hold, waits for its outcome). Returns { states, events, requests (what the
  * stand-in was sent), stderr (the helper's), statuses and held (HOLD's), dir,
  * program }.
@@ -334,9 +351,13 @@ async function run(agent, scripts, commands, { gap = 300, settle = 600, gates = 
   let n = 0;
   for (const c of commands) {
     if (c.when) await until(() => states.some(c.when));
-    writeFileSync(join(home, "inbox", `${String(++n).padStart(4, "0")}.json`), JSON.stringify(c));
+    // Whole before it's named .json, as Sheepy writes it (agentd.rs SEND): the helper never reads half a command.
+    const file = join(home, "inbox", `${String(++n).padStart(4, "0")}.json`);
+    writeFileSync(`${file}.part`, JSON.stringify(c));
+    renameSync(`${file}.part`, file);
     await new Promise((r) => setTimeout(r, gap));
   }
+  if (scripts.length) await until(() => existsSync(`${program}.${DRAINED}`) || states.at(-1)?.state === "exited");
   if (hold?.hold) await until(() => existsSync(program + ".held"));
   await new Promise((r) => setTimeout(r, settle));
   clearInterval(poll);
@@ -419,8 +440,8 @@ test("Claude Code: a turn ending while a sub-agent runs isn't idle; idle is when
 test("Claude Code: idle while a background command still runs, then a turn of its own when it ends", async () => {
   // As recorded: idle at once with the command running; it wakes when it's done.
   const { states, events } = await run("claude", [[
-    state("running"), tasks("local_bash"), said("started"), 80, result(), state("idle"), gate("pause"),
-    tasks(), state("running"), said("all done"), 80, result(), state("idle"),
+    state("running"), tasks("local_bash"), said("started"), result(), state("idle"), gate("pause"),
+    tasks(), state("running"), said("all done"), result(), state("idle"),
   ]], [send()], { gates: { pause: (s) => s.state === "idle" && s.turns === 1 } });
   assert.deepEqual(words(events), ["idle", "working", "idle", "working", "idle"]);
   const pause = states.find((s) => s.state === "idle" && s.turns === 1);
@@ -430,7 +451,7 @@ test("Claude Code: idle while a background command still runs, then a turn of it
 });
 
 test("Claude Code without session state (an older one): a turn's end is idle, as before", async () => {
-  const { states, events } = await run("claude", [[said("hi"), 100, result()]], [send()]);
+  const { states, events } = await run("claude", [[said("hi"), result()]], [send()]);
   assert.deepEqual(words(events), ["idle", "working", "idle"]);
   assert.equal(states.at(-1).turns, 1);
 });
@@ -622,8 +643,8 @@ test("Codex: a withdrawn question goes, and a turn that ended stays idle", async
   const { states, events } = await run("codex", [[
     note("turn/started", { threadId: "main", turn: { id: "T1" } }),
     approval(90, "make deploy"), gate("waiting"),
-    note("serverRequest/resolved", { threadId: "main", requestId: 90 }), 80,
-    ask(91, "item/tool/requestUserInput", { threadId: "main", turnId: "T1", itemId: "i2", isBlocking: false, questions: [{ id: "q", header: "h", question: "Any notes?" }] }), 80,
+    note("serverRequest/resolved", { threadId: "main", requestId: 90 }),
+    ask(91, "item/tool/requestUserInput", { threadId: "main", turnId: "T1", itemId: "i2", isBlocking: false, questions: [{ id: "q", header: "h", question: "Any notes?" }] }),
     ask(0, "item/fileChange/requestApproval", { threadId: "main", turnId: "T1", itemId: "i3" }), gate("second"),
     note("turn/completed", { threadId: "main", turn: { id: "T1", status: "completed" } }),
     note("serverRequest/resolved", { threadId: "main", requestId: 0 }),
