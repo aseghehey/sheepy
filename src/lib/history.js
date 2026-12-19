@@ -52,10 +52,3 @@ export function moved(h, from, to) {
   return { back: h.back.map(at), forward: h.forward.map(at) };
 }
 
-/** ⌘[ (-1) or ⌘] (+1), as in Safari and Finder; 0 for any other key. */
-export function historyKey(e) {
-  if (!e?.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return 0;
-  if (e.key === "[" || e.code === "BracketLeft") return -1;
-  if (e.key === "]" || e.code === "BracketRight") return 1;
-  return 0;
-}

@@ -23,7 +23,8 @@ export function McpCard({ agent, servers, error, refreshing = false, onRefresh, 
   const setBusy = (name: string | null) => setAsked(name ? { name, servers, error } : null);
   const reconnect = (name: string | null) => { setBusy(name ?? "*"); onReconnect(name); };
   return (
-    <div className="question status-card mcp-card" role="dialog" aria-label="MCP servers">
+    <div className="question status-card mcp-card" role="dialog" aria-label="MCP servers"
+      onKeyDown={(e) => { if (e.key === "Escape") { e.preventDefault(); onClose(); } }}>
       <div className="question-head"><span>MCP servers</span>{refreshing && servers !== null && <span className="mcp-refreshing" role="status">Refreshing…</span>}</div>
       {servers === null && !error && <div className="hint">Asking {agent === "codex" ? "Codex" : "Claude Code"}…</div>}
       {servers && servers.length === 0 && <div className="hint">No MCP servers.</div>}

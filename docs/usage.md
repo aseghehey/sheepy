@@ -53,7 +53,7 @@ Everything Sheepy does, part by part. For a first look, see the [README](../READ
 - **Sessions outside Sheepy**: Claude Code and Codex sessions running outside Sheepy (a
   terminal app, an editor, tmux) are listed under their host. Read one, or
   *Continue in Sheepy*: it ends there and resumes here, same conversation.
-- **Search** (⌘⇧F): what was said in every session on every machine, and
+- **Search** (⇧⌘F): what was said in every session on every machine, and
   *Archived* to resume a finished one.
 - **Back and forward** (⌘[ and ⌘], the ‹ › at the top left of the
   conversation, or a mouse's side buttons): between the sessions and
@@ -70,4 +70,32 @@ Everything Sheepy does, part by part. For a first look, see the [README](../READ
   forking, restarting and opening sessions took: the typical time, the
   slow one in ten, the slowest, and each step's typical time. Each one is
   also in the log as a `timing:` line, with its steps.
+- **Keyboard shortcuts** (⌘/, or ⌘K): every action and its shortcuts.
+  The defaults follow other Mac apps: ⌃Tab and ⌃⇧Tab (or ⇧⌘] and ⇧⌘[) go
+  to the next and previous session in the sidebar, ⌘1 to ⌘8 to that one
+  and ⌘9 to the last, ⌥⌘A to the next unread one, ⌘N starts a session,
+  ⌘, opens agent settings, ⌘. stops the agent (in a dialog or a menu
+  it's Cancel, as on every Mac), ⇧⌘U marks the session unread and ⇧⌘A
+  marks every session read. Choose *Change* or *Set* on any action and
+  press the keys you want; any command in ⌘K (a theme, a font) can take
+  one too. A shortcut another action had moves to the new one, and the
+  list says so, also when your keyboard reads the same keys as another
+  shortcut (⌘& is ⌘1 on a French keyboard). The Mac's own (⌘Q, ⌘W, ⌘C,
+  ⌃⌘Space…) and the keys for editing text (⌘←, ⌃A, ⌘B…) are refused. A
+  key a dialog uses for itself (⌘S in agent settings, ⌘↩ in a new
+  session) is pressed twice to take it. *Show commands* and *Keyboard
+  shortcuts…* always keep at least one shortcut with ⌘ or ⌃, as nothing
+  else opens them and those work while you type. *Reset* puts an
+  action's back, *Reset all* every one. Shortcuts with ⌘ or ⌃ work while
+  you type; others only outside text fields, menus and dialogs, and in a
+  terminal only ⌘ ones and ⌃\`. On any keyboard, a shortcut works by the
+  sign the keys type: ⌘/ is ⇧⌘7 on a German keyboard, ⌘] is ⌥⌘6 there
+  and ⌥⇧⌘) on a French one, and ⇧⌘[ is ⌥⌘8 or ⌥⌘( (they type {). A digit
+  key is its digit too (⌘& is ⌘1 on a French keyboard), a key that
+  types a letter no US key has is that letter (⌘ü, ⌘ù), and a dead key
+  is the key a US keyboard has there; a key that wouldn't run the action
+  once set (a dead key, for *Stop the agent*) is refused. While the list
+  waits for a key, Esc or ⌘. cancels.
+  ⌃\` is the key left of 1 on every keyboard. The number pad's + zooms
+  in too.
 

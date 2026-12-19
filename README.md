@@ -89,12 +89,16 @@ for search. Both go in `~/.local/bin`.
 | | |
 |---|---|
 | <kbd>⌘</kbd> <kbd>K</kbd> | Every action and every session |
-| <kbd>⌘</kbd> <kbd>⇧</kbd> <kbd>F</kbd> | Search all sessions |
+| <kbd>⇧</kbd> <kbd>⌘</kbd> <kbd>F</kbd> | Search all sessions |
 | <kbd>⌘</kbd> <kbd>F</kbd> | Find in this conversation |
 | <kbd>Esc</kbd> | Stop the agent |
 | <kbd>⌘</kbd> <kbd>[</kbd> / <kbd>⌘</kbd> <kbd>]</kbd> | Back and forward between sessions |
 | <kbd>⌃</kbd> <kbd>`</kbd> | Show or hide the terminal |
 | <kbd>⌃</kbd> <kbd>⌘</kbd> <kbd>S</kbd> | Show or hide the sidebar |
+| <kbd>⌃</kbd> <kbd>Tab</kbd> / <kbd>⌃</kbd> <kbd>⇧</kbd> <kbd>Tab</kbd> | Next and previous session |
+| <kbd>⌘</kbd> <kbd>1</kbd>…<kbd>9</kbd> | A session in the sidebar (⌘9: the last) |
+| <kbd>⌘</kbd> <kbd>N</kbd> | New session |
+| <kbd>⌘</kbd> <kbd>/</kbd> | Every shortcut, and changing them |
 
 The [guide](docs/usage.md) covers the rest: groups, unread, forks,
 comments, sub-agents and timings.

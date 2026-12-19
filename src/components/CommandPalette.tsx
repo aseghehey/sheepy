@@ -6,35 +6,40 @@ import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import { StatusDot, type Target } from "./Sidebar";
 import type { View } from "./ViewMenu";
 
+/** Carrying out a command's `run` (lib/commands.js), from the palette or a shortcut. */
+export function runCommand(r: any, { onOpen, onSearch, setView }: {
+  onOpen: (t: Target) => void; onSearch: (tab: "search" | "archived") => void; setView: (c: Partial<View>) => void;
+}) {
+  if (r.kind === "open") onOpen(r.target);
+  else if (r.kind === "search") onSearch(r.tab);
+  else if (r.kind === "view") setView(r.change);
+  else if (r.kind === "new-session") window.dispatchEvent(new Event("sheepy:new-session"));
+  else if (r.kind === "event") window.dispatchEvent(new Event(r.name));
+  else if (r.kind === "session-command") window.dispatchEvent(new CustomEvent("sheepy:session-command", { detail: r.text }));
+  else if (r.kind === "reload") window.location.reload();
+  else if (r.kind === "restart") core.restart();
+  else if (r.kind === "logs") core.logDir().then((d) => revealItemInDir(`${d}/Sheepy.log`)).catch(() => {});
+}
+
 // ⌘K: every action, and every session to go to. Type to filter; ↑↓ to choose;
 // Enter runs it; Escape closes.
-export function CommandPalette({ open, onClose, hosts, view, setView, onOpen, onSearch }: {
-  open: boolean; onClose: () => void; hosts: any[]; view: View; setView: (c: Partial<View>) => void;
+export function CommandPalette({ open, onClose, hosts, view, setView, onOpen, onSearch, keys = {} }: {
+  open: boolean; onClose: () => void; hosts: any[]; view: View; setView: (c: Partial<View>) => void; keys?: Record<string, string[]>;
   onOpen: (t: Target) => void; onSearch: (tab: "search" | "archived") => void;
 }) {
   const [q, setQ] = useState("");
   const [sel, setSel] = useState(0);
   const box = useRef<HTMLInputElement>(null);
   const list = useRef<HTMLDivElement>(null);
-  const items = useMemo(() => filterCommands(commandList(hosts, view), q), [hosts, view, q]);
+  const items = useMemo(() => filterCommands(commandList(hosts, view, keys), q), [hosts, view, keys, q]);
   useEffect(() => { if (open) { setQ(""); setSel(0); setTimeout(() => box.current?.focus(), 0); } }, [open]);
   useReturnFocus(open);
   useEffect(() => { setSel(0); }, [q]);
   useEffect(() => { list.current?.querySelector(".cmd.on")?.scrollIntoView({ block: "nearest" }); }, [sel]);
 
   const run = (c: any) => {
-    const r = c.run;
     onClose();
-    if (r.kind === "open") onOpen(r.target);
-    else if (r.kind === "search") onSearch(r.tab);
-    else if (r.kind === "view") setView(r.change);
-    else if (r.kind === "find") setTimeout(() => window.dispatchEvent(new KeyboardEvent("keydown", { key: "f", metaKey: true })), 0);
-    else if (r.kind === "new-session") window.dispatchEvent(new Event("sheepy:new-session"));
-    else if (r.kind === "event") window.dispatchEvent(new Event(r.name));
-    else if (r.kind === "session-command") window.dispatchEvent(new CustomEvent("sheepy:session-command", { detail: r.text }));
-    else if (r.kind === "reload") window.location.reload();
-    else if (r.kind === "restart") core.restart();
-    else if (r.kind === "logs") core.logDir().then((d) => revealItemInDir(`${d}/Sheepy.log`)).catch(() => {});
+    runCommand(c.run, { onOpen, onSearch, setView });
   };
 
   if (!open) return null;

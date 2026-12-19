@@ -1,3 +1,4 @@
+import { useShortcutHint } from "./Shortcuts";
 import { useEffect, useRef, useState } from "react";
 import { core } from "../lib/core";
 import { clampShell } from "../lib/view.js";
@@ -42,6 +43,8 @@ export function ShellPanel({ open, machine, cwd, onClose, height, onResize }: {
     return () => { window.removeEventListener("mousemove", move); window.removeEventListener("mouseup", up); };
   }, [dragging]);
 
+  const hideHint = useShortcutHint("shell");
+
   if (!shells.length) return null;
   return (
     <section className={`shell-panel ${dragging ? "resizing" : ""}`} hidden={!open} style={{ height }} aria-label="Terminal panel">
@@ -59,7 +62,7 @@ export function ShellPanel({ open, machine, cwd, onClose, height, onResize }: {
         <button className="head-btn text" title="End this shell and start a new one" onClick={() => current && change(current.key, { again: current.again + 1, ended: false })}>
           {current?.ended ? "Start again" : "New shell"}
         </button>
-        <button className="head-btn" title="Hide the terminal (⌃`); its shells keep running" aria-label="Hide the terminal" onClick={onClose}>
+        <button className="head-btn" title={`Hide the terminal${hideHint}; its shells keep running`} aria-label="Hide the terminal" onClick={onClose}>
           <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round"><path d="M6 6l12 12M18 6 6 18" /></svg>
         </button>
       </header>

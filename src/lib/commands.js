@@ -2,17 +2,19 @@
 // the person types. Plain functions, tested in test/commands.test.js.
 import { FONTS, WIDTHS, THEMES, GROUPINGS, stepZoom } from "./view.js";
 import { OUTPUT_STYLES } from "./models.js";
+import { formatChord } from "./keys.js";
 
 /**
  * Every command: { id, title, group, keys?, run: { kind, ... } }. `run` says
- * what to do; the window carries it out.
+ * what to do; the window carries it out. `keys`: each action's shortcuts
+ * (lib/keys.js keysOf), the first shown beside it.
  */
-export function commandList(hosts, view) {
+export function commandList(hosts, view, keys = {}) {
   const out = [
-    { id: "new", title: "New session…", group: "Sessions", keys: "", run: { kind: "new-session" } },
-    { id: "search", title: "Search conversations…", group: "Search", keys: "⌘⇧F", run: { kind: "search", tab: "search" } },
+    { id: "new", title: "New session…", group: "Sessions", run: { kind: "new-session" } },
+    { id: "search", title: "Search conversations…", group: "Search", run: { kind: "search", tab: "search" } },
     { id: "archived", title: "Archived sessions…", group: "Sessions", run: { kind: "search", tab: "archived" } },
-    { id: "find", title: "Find in this conversation", group: "Search", keys: "⌘F", run: { kind: "find" } },
+    { id: "find", title: "Find in this conversation", group: "Search", run: { kind: "event", name: "sheepy:find" } },
     { id: "mark-unread", title: "Mark this session as unread", group: "Sessions", run: { kind: "event", name: "sheepy:mark-unread" } },
     { id: "mark-all-read", title: "Mark all sessions as read", group: "Sessions", run: { kind: "event", name: "sheepy:mark-all-read" } },
     { id: "restart-session", title: "Restart this session", group: "Sessions", run: { kind: "event", name: "sheepy:restart-session" } },
@@ -21,19 +23,21 @@ export function commandList(hosts, view) {
     { id: "fork-session", title: "Fork this session", detail: "a new session with the conversation so far", group: "Sessions", run: { kind: "event", name: "sheepy:fork-session" } },
     { id: "close-session", title: "Close this session…", group: "Sessions", run: { kind: "event", name: "sheepy:close-session" } },
     { id: "close-group", title: "Close this session's group…", group: "Sessions", run: { kind: "event", name: "sheepy:close-group" } },
-    { id: "back", title: "Back", detail: "the conversation looked at before", group: "View", keys: "⌘[", run: { kind: "event", name: "sheepy:back" } },
-    { id: "forward", title: "Forward", group: "View", keys: "⌘]", run: { kind: "event", name: "sheepy:forward" } },
-    { id: "shell", title: "Show or hide the terminal", detail: "a shell where the session runs", group: "View", keys: "⌃`", run: { kind: "event", name: "sheepy:toggle-shell" } },
+    { id: "back", title: "Back", detail: "the conversation looked at before", group: "View", run: { kind: "event", name: "sheepy:back" } },
+    { id: "forward", title: "Forward", group: "View", run: { kind: "event", name: "sheepy:forward" } },
+    { id: "shell", title: "Show or hide the terminal", detail: "a shell where the session runs", group: "View", run: { kind: "event", name: "sheepy:toggle-shell" } },
+    { id: "stop", title: "Stop the agent", detail: "what it's doing now", group: "Sessions", run: { kind: "event", name: "sheepy:stop" } },
+    { id: "shortcuts", title: "Keyboard shortcuts…", detail: "see and change them", group: "Help", run: { kind: "event", name: "sheepy:shortcuts" } },
     { id: "logs", title: "Show logs", group: "Help", run: { kind: "logs" } },
     { id: "timings", title: "How long things take…", detail: "starting, resuming, forking, opening", group: "Help", run: { kind: "event", name: "sheepy:timings" } },
     { id: "setup", title: "Check setup…", group: "Help", run: { kind: "event", name: "sheepy:setup" } },
     { id: "agent-settings", title: "Agent settings…", group: "Sessions", run: { kind: "event", name: "sheepy:agent-settings" } },
-    { id: "reload", title: "Reload window", group: "Help", keys: "⌘R", run: { kind: "reload" } },
+    { id: "reload", title: "Reload window", group: "Help", run: { kind: "reload" } },
     { id: "restart", title: "Restart Sheepy", group: "Help", run: { kind: "restart" } },
-    { id: "sidebar", title: view?.sidebar === false ? "Show sidebar" : "Hide sidebar", group: "View", keys: "⌃⌘S", run: { kind: "view", change: { sidebar: view?.sidebar === false } } },
-    { id: "zoom-in", title: "Zoom in", group: "View", keys: "⌘+", run: { kind: "view", change: { zoom: stepZoom(view?.zoom ?? 1, 1) } } },
-    { id: "zoom-out", title: "Zoom out", group: "View", keys: "⌘−", run: { kind: "view", change: { zoom: stepZoom(view?.zoom ?? 1, -1) } } },
-    { id: "zoom-reset", title: "Actual size", group: "View", keys: "⌘0", run: { kind: "view", change: { zoom: 1 } } },
+    { id: "sidebar", title: view?.sidebar === false ? "Show sidebar" : "Hide sidebar", group: "View", run: { kind: "view", change: { sidebar: view?.sidebar === false } } },
+    { id: "zoom-in", title: "Zoom in", group: "View", run: { kind: "view", change: { zoom: stepZoom(view?.zoom ?? 1, 1) } } },
+    { id: "zoom-out", title: "Zoom out", group: "View", run: { kind: "view", change: { zoom: stepZoom(view?.zoom ?? 1, -1) } } },
+    { id: "zoom-reset", title: "Actual size", group: "View", run: { kind: "view", change: { zoom: 1 } } },
     // Claude Code's /output-style, for the open session.
     ...OUTPUT_STYLES.map((o) => ({ id: `style-${o}`, title: `Output style: ${o}`, group: "Sessions", run: { kind: "session-command", text: `/output-style ${o}` } })),
     { id: "themes", title: "Appearance: Theme gallery…", detail: "browse all the themes, each drawn as the window", group: "View", run: { kind: "event", name: "sheepy:themes" } },
@@ -42,6 +46,10 @@ export function commandList(hosts, view) {
     ...WIDTHS.map((w) => ({ id: `width-${w.id}`, title: `Width: ${w.label}`, group: "View", run: { kind: "view", change: { width: w.id } }, on: view?.width === w.id })),
     ...FONTS.map((f) => ({ id: `font-${f.id}`, title: `Font: ${f.label}`, group: "View", run: { kind: "view", change: { font: f.id } }, on: view?.font === f.id })),
   ];
+  for (const c of out) {
+    const k = keys[c.id]?.[0];
+    if (k) c.keys = formatChord(k);
+  }
   for (const h of hosts ?? []) {
     for (const g of h.groups ?? []) {
       for (const s of g.sessions ?? []) {

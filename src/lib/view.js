@@ -90,11 +90,6 @@ export function clampShell(px) {
   return Math.round(Math.min(SHELL_MAX, Math.max(SHELL_MIN, n)));
 }
 
-/** ⌃`, as in VS Code: whether a key press shows or hides the terminal panel. */
-export function isShellKey(e) {
-  return Boolean(e?.ctrlKey && !e?.metaKey && !e?.altKey && (e?.key === "`" || e?.code === "Backquote"));
-}
-
 /** A view from whatever was stored. */
 export function parseView(stored) {
   let v = null;
@@ -113,11 +108,6 @@ export function parseView(stored) {
     viewerWidth: v.viewerWidth == null ? DEFAULT_VIEW.viewerWidth : clampViewer(v.viewerWidth),
     shellHeight: v.shellHeight == null ? DEFAULT_VIEW.shellHeight : clampShell(v.shellHeight),
   };
-}
-
-/** ⌃⌘S, the Mac's Show/Hide Sidebar: whether a key press is it. */
-export function isSidebarKey(e) {
-  return Boolean(e?.metaKey && e?.ctrlKey && !e?.altKey && !e?.shiftKey && String(e?.key ?? "").toLowerCase() === "s");
 }
 
 /** The CSS variables a view sets on the conversation. */

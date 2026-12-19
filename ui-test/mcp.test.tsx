@@ -44,6 +44,19 @@ async function slashMcp(agentName: string) {
 }
 
 describe("/mcp in the chat", () => {
+  it("closes on ⌘. from its buttons, as on Esc, without stopping the agent", async () => {
+    serve("claude");
+    let stops = 0;
+    window.addEventListener("sheepy:stop", () => stops++);
+    const card = await slashMcp("Claude");
+    events({ t: "ready" }, { t: "mcp", servers: SERVERS });
+    const reconnect = await within(card).findByRole("button", { name: "Reconnect github" });
+    reconnect.focus();
+    fireEvent.keyDown(reconnect, { key: ".", code: "Period", metaKey: true });
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "MCP servers" })).toBeNull());
+    expect(stops).toBe(0);
+  });
+
   it("lists Claude Code's servers with their state, and reconnects one", async () => {
     serve("claude");
     const card = await slashMcp("Claude");

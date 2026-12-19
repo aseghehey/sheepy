@@ -154,6 +154,18 @@ export function Composer({ agent = "claude", agentName = "Claude", address, work
   };
 
   const stop = () => (stopVia ? stopVia() : core.interrupt(address)).catch((e) => setError(plainError(e)));
+  // Shortcuts (lib/keys.js): to the message box; stop the agent from anywhere.
+  const workingNow = useRef(working);
+  workingNow.current = working;
+  const stopNow = useRef(stop);
+  stopNow.current = stop;
+  useEffect(() => {
+    const focus = () => box.current?.focus();
+    const halt = () => { if (workingNow.current) stopNow.current(); };
+    window.addEventListener("sheepy:focus-message", focus);
+    window.addEventListener("sheepy:stop", halt);
+    return () => { window.removeEventListener("sheepy:focus-message", focus); window.removeEventListener("sheepy:stop", halt); };
+  }, []);
 
   return (
     <div className="composer-wrap"
