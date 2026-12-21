@@ -97,7 +97,8 @@ jobs:
   # The app, built on a Mac and published. macos-15, not macos-latest: a
   # newer image's runners have been slow to come, or not come at all. When
   # its build doesn't succeed (cancelled for want of a runner, or failed),
-  # it's built again on macos-14.
+  # it's built again on macos-26 (macos-14 is retired: GitHub no longer
+  # runs it, "The configuration 'macos-14-arm64-us-default' is not supported").
   app:
     needs: [version, checks]
     if: needs.version.outputs.release == 'true'
@@ -112,7 +113,7 @@ jobs:
     if: always() && needs.version.outputs.release == 'true' && needs.checks.result == 'success' && needs.app.result != 'success'
     uses: ./.github/workflows/app.yml
     with:
-      runner: macos-14
+      runner: macos-26
       tag: ${{ needs.version.outputs.tag }}
       version: ${{ needs.version.outputs.version }}
       previous: ${{ needs.version.outputs.previous }}
