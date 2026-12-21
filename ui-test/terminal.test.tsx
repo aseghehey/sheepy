@@ -449,6 +449,18 @@ describe("a draft typed in the terminal, shown in the chat as a note", () => {
       expect(note()).toBeNull();
     });
 
+  it("Claude Code no longer in front (it quit, and its draft with it): the note goes", async () => {
+    await open();
+    const there = claudeInput("");
+    const { term } = await toTerminal();
+    typeThere(term, there, "fix it", "x");
+    await toChat();
+    await waitFor(() => expect(note()).toBe(unsent("fix it")));
+    handlers.terminals = () => ({ terminals: [shell] });
+    emit("terminals", { terminals: [shell] });
+    await waitFor(() => expect(note()).toBeNull());
+  });
+
   it("a shell Sheepy left behind: shown as its terminal, and its screen isn't read", async () => {
     const left = { ...shell, labels: { "sheepy.left": "t1" } };
     serve(left);

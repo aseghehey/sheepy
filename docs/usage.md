@@ -36,7 +36,7 @@ Everything Sheepy does, part by part. For a first look, see the [README](../READ
   box: a message sent from the chat is added to what's waiting in the
   terminal, so a copy in both would go twice. Send or clear it in the
   terminal first. The note goes once the terminal's input is empty when you
-  come back, or once the conversation shows it sent. Sheepy never types into
+  come back, once the conversation shows it sent, or once Claude Code quits. Sheepy never types into
   the terminal or changes the message box for this, so a send from the chat
   goes as it always does. It reads the terminal's screen to know, so it
   notes nothing it can't be sure of: a long paste Claude Code shows folded,

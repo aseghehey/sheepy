@@ -10,8 +10,8 @@
 //   question; a read has a time limit, and one that comes back late, or
 //   after going back to the terminal, does nothing.
 // - The note shows what the last read found. It goes once a read finds the
-//   terminal's input empty, or the conversation's log shows the draft sent
-//   (from the terminal, or from the chat, added to it).
+//   terminal's input empty, the conversation's log shows the draft sent
+//   (from the terminal, or from the chat, added to it), or Claude Code quits.
 import { useEffect, useRef, useState } from "react";
 import { core } from "../lib/core";
 import { agentOf, statusOf } from "../lib/sessions.js";
@@ -66,6 +66,9 @@ export function useDraftMirror({ address, terminal, entries, log }: {
     const said = lastSaid(entries);
     if (unsent && unsent.log === log && said && (said.from ?? -1) > unsent.after && contains(said.text, unsent.text)) setUnsent(null);
   }, [entries]);
+
+  // Claude Code quit (something else, or nothing, in front now): its draft went with it.
+  useEffect(() => { if (agentOf(terminal) !== "claude") setUnsent(null); }, [terminal]);
 
   const onTerminalView = () => { visit.current = newVisit(visit.current.n + 1); };
 
