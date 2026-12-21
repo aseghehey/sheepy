@@ -87,7 +87,7 @@ for line in lines:
 // for each turn/start (or /compact, a turn of its own): lines out, a gate,
 // "answer" (until Sheepy answers one of its requests),
 // "interrupt" (until Sheepy has asked it to stop the turn, or GATE_SECONDS), "nosteer",
-// "steer", "found", "inject", "idcheck", "direct" and "dropped" (see
+// "steer", "found", "inject", "idcheck", "direct", "dropped" and "taken" (see
 // below), "exit", "reply" (its answer to the request, there
 // rather than first), "subreply" (the same, naming a turn of the request's
 // own id that never starts, as Codex 0.120 to 0.147 answer a message steered
@@ -165,9 +165,13 @@ for line in lines:
 // thread reads so already (app-server/src/thread_status.rs:145-180,
 // :405-416). The message is lost: its turn never plays. A "dropped" step
 // sets that status (bespoke_event_handling.rs:918-921, :942-944 at 0.140),
-// as a failed turn does before its error. The tests of 0.133 to 0.147 add
-// "idcheck": they check a Stop's turn id as 0.130 do (turn_interrupt_inner,
-// turn_processor.rs:1246-1280 at 0.140).
+// as a failed turn does before its error. A "taken" step waits until it has
+// answered a turn/start so (here or with "inject"), as a gate waits. It
+// places a message the helper sends during the compaction before the
+// compaction's end, as on a real Codex, whose compaction ends only after a
+// call to the model (core/src/tasks/compact.rs:32-63 at 0.140). The tests
+// of 0.133 to 0.147 add "idcheck": they check a Stop's turn id as 0.130 do
+// (turn_interrupt_inner, turn_processor.rs:1246-1280 at 0.140).
 //
 // In any mode, "own:<X>" is a turn X that Codex starts on its own (0.140
 // and 0.147 do on mail for an idle thread, core/src/tasks/mod.rs:452-470 at
@@ -226,7 +230,7 @@ def turn_of(script):
 # the turn/starts refused but not yet answered ("lateRefuse"), how many it
 # has refused as not steerable, and the "steer" steps still to play.
 now = threading.Condition()
-thread = {"answered": set(), "compaction": None, "turn": None, "core": False, "probe": None, "steers": [], "interrupts": 0, "refused": [], "refusals": 0, "stops": [], "stops_read": 0,
+thread = {"answered": set(), "compaction": None, "turn": None, "core": False, "probe": None, "steers": [], "interrupts": 0, "refused": [], "refusals": 0, "stops": [], "stops_read": 0, "taken": 0,
           "steer_left": sum(1 for s in scripts for step in s if isinstance(step, str) and (step == "steer" or step.startswith("steer:")))}
 answers = queue.Queue()
 requests = queue.Queue()
@@ -308,6 +312,8 @@ def dispatching():
                     steer_answer(m)
             elif method == "turn/start" and c is not None and c["real"] and not c["over"] and not c["stopped"] and (direct or inject):
                 answer({"jsonrpc": "2.0", "id": rid, "result": {"turn": {"id": "sub-%d" % rid}}})
+                thread["taken"] += 1
+                now.notify_all()
                 if inject and not c["named"]:
                     out({"jsonrpc": "2.0", "method": "turn/started", "params": {"threadId": "main", "turn": {"id": "sub-%d" % rid}}})
             elif method == "turn/start" and c is not None and c["real"] and not c["over"] and not c["stopped"]:
@@ -370,6 +376,9 @@ def play(m, script):
         elif isinstance(step, str) and step.startswith("stops:"):
             with now:
                 now.wait_for(lambda: thread["stops_read"] >= int(step[len("stops:"):]), timeout=${GATE_SECONDS})
+        elif step == "taken":
+            with now:
+                now.wait_for(lambda: thread["taken"] > 0, timeout=${GATE_SECONDS})
         elif step == "refused":
             with now:
                 now.wait_for(lambda: thread["refusals"] > 0, timeout=${GATE_SECONDS})
@@ -1778,7 +1787,8 @@ test("Codex: a compaction that ends interrupted with no Stop from here keeps the
 // compaction's turn runs (then it has gone there already, once). Read after
 // the compaction's end, the answer stops nothing. On 0.133 to 0.147 the
 // probe has said "none" already, so the Stop goes with the error, and the
-// message behind it goes at once (a known limit: Codex drops it).
+// message behind it goes at once (a known limit: Codex drops it). Codex
+// takes it before the compaction's end ("taken").
 test("Codex: a Stop pressed for a /compact that an error releases stops the compaction once Codex names it", async () => {
   const oops = note("error", { threadId: "main", turnId: null, willRetry: false, error: { message: "oops" } });
   const C1 = turn("main", "C1");
@@ -1792,9 +1802,9 @@ test("Codex: a Stop pressed for a /compact that an error releases stops the comp
       { gates: { stopped: (s) => s.stopped }, done: (s) => s.turns === 1 }), [COMPACT_SENT], ["C1"], idle(1, { stopped: true })],
     ["pressed after the error", run("codex", [[oops, gate("stopped"), C1, ...C1stopped]], [send("/compact"), { c: "interrupt", when: erred }],
       { gates: { stopped: (s) => s.stopped }, done: (s) => s.turns === 1 }), [COMPACT_SENT], ["C1"], idle(1, { stopped: true })],
-    ["0.133-0.147: the Stop goes with the error", run("codex", [["direct", "idcheck", gate("stopped"), oops, gate("sent"), C1, turn("main", "C1", "completed")]],
+    ["0.133-0.147: the Stop goes with the error", run("codex", [["direct", "idcheck", gate("stopped"), oops, C1, "taken", turn("main", "C1", "completed")]],
       [...behindCompact, { c: "interrupt", when: (s) => s.queued === 1 }],
-      { gates: { stopped: (s) => s.stopped && s.queued === 1, sent: (s, events) => events.filter((e) => e.t === "queue").length >= 2 }, done: (s) => s.turns === 1 }),
+      { gates: { stopped: (s) => s.stopped && s.queued === 1 }, done: (s) => s.turns === 1 }),
       [COMPACT_SENT, "hello"], [], idle(1)],
     ["the compaction's end read before the probe's answer", run("codex", [[gate("stopped"), oops, C1, turn("main", "C1", "completed"), "steer:C1"]],
       [send("/compact"), { c: "interrupt", when: worked(1) }], { gates: { stopped: (s) => s.stopped }, done: (s) => s.turns === 1 }),
