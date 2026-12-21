@@ -19,8 +19,17 @@ vi.mock("@tauri-apps/api/event", async () => {
 });
 vi.mock("@tauri-apps/plugin-log", () => ({ error: async () => {}, warn: async () => {}, info: async () => {} }));
 vi.mock("@tauri-apps/plugin-opener", () => ({ openUrl: async () => {}, revealItemInDir: async () => {} }));
+// Notifications and the window's own calls (the dock's badge, a bounce, focus),
+// kept in globalThis.__notify for tests to look at; onAction's listener in __notify.click.
+const notifyLog = () => ((globalThis as any).__notify ??= { sent: [], window: [], click: null, granted: true });
 vi.mock("@tauri-apps/plugin-notification", () => ({
-  isPermissionGranted: async () => false, requestPermission: async () => "denied", sendNotification: () => {},
+  isPermissionGranted: async () => notifyLog().granted, requestPermission: async () => (notifyLog().granted ? "granted" : "denied"),
+  sendNotification: (n: any) => { notifyLog().sent.push(n); },
+  onAction: async (fn: any) => { notifyLog().click = fn; return { unregister: async () => {} }; },
+}));
+vi.mock("@tauri-apps/api/window", () => ({
+  UserAttentionType: { Critical: 1, Informational: 2 },
+  getCurrentWindow: () => new Proxy({}, { get: (_t, name: string) => async (...args: any[]) => { notifyLog().window.push([name, ...args]); } }),
 }));
 
 // The message list is virtualized, and jsdom has no layout to measure: a
@@ -47,10 +56,13 @@ class NoResize { observe() {} unobserve() {} disconnect() {} }
 (globalThis as any).ResizeObserver ??= NoResize;
 (globalThis as any).matchMedia ??= () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
 
-afterEach(() => {
+afterEach(async () => {
   cleanup();
   reset();
+  // Where files were found is kept a while; each test looks afresh.
+  (await import("../src/components/Markdown")).forgetFiles?.();
   (globalThis as any).__scrolledTo = [];
+  (globalThis as any).__notify = { sent: [], window: [], click: null, granted: true };
   localStorage.clear();
 });
 

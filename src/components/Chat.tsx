@@ -9,7 +9,7 @@ import { outlineOf, readingOf, jumpKind } from "../lib/outline.js";
 import { core, machineOf, type Terminal, type SubAgent } from "../lib/core";
 import { Transcript } from "../lib/parse.js";
 import { statusOf, activityOf, subagentRow, agentOf, lockedElsewhere, sessionOfLog, isLeftShell } from "../lib/sessions.js";
-import { Markdown, copyToClipboard, FilePlace } from "./Markdown";
+import { Markdown, copyToClipboard, FilePlace, filesMayHaveChanged } from "./Markdown";
 import { Composer } from "./Composer";
 import { QuestionCard } from "./QuestionCard";
 import { isSlash, CODEX_IN_CHAT, withMcp } from "../lib/slash.js";
@@ -36,6 +36,11 @@ import { TerminalView } from "./TerminalView";
 import { useDraftMirror } from "./draftMirror";
 
 type Entry = any;
+
+/** What a queued bubble says: a command (/compact) runs, a message is sent. */
+function queuedTag(text: string, agentName: string) {
+  return `◷ Queued · ${isSlash(text) ? "runs" : "sends"} when ${agentName} is ready`;
+}
 
 /** Follows a log: its transcript, re-read when the log is rewritten. */
 /**
@@ -107,6 +112,9 @@ function useTranscript(id: string, machine: string | null, file: string | null, 
       if (e.error) return setState((s) => ({ ...s, loading: false, error: plainError(e.error) }));
       if (e.reset || e.first) { t.current = new Transcript(kind, { sidechain }); raw.current = []; }
       for (const l of e.lines ?? []) { t.current.feed(l.line, l.at); raw.current.push(l); }
+      // New lines (not a log read anew): the agent may have written a file
+      // a link drawn as missing names.
+      if (!e.first && !e.reset && e.lines?.length) filesMayHaveChanged(e.lines.map((l: { line: string }) => l.line).join("\n"));
       if (e.first) {
         fromRef.current = e.from ?? 0;
         setState({ loading: false, error: null, truncated: Boolean(e.truncated) || more(fromRef.current), from: e.from ?? 0, earlier: false });
@@ -951,7 +959,7 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
             footer: (
               <div className="queued-list">
                 {forkedAt != null && forkedAt > 0 && forkedAt >= entries.length && forkedFrom}
-                {queuedView(pending, entries, transcript?.queue ?? [], busy).map((m: any) => (
+                {queuedView(pending, entries, transcript?.queue ?? [], busy, helper ? helped.queue : []).map((m: any) => (
                   <div key={m.id} className="entry">
                     <div className="msg-row mine">
                       <div className={`bubble queued ${m.state}`}>
@@ -960,7 +968,7 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
                           return <>{text && <Markdown text={text} typed />}{paths.map((p: string) => <SavedImage key={p} machine={machine} path={p} />)}</>;
                         })()}
                         <div className="queued-tag">
-                          {m.state === "queued" ? <>◷ Queued · sends when {agentName} is ready</> : <>Sending…</>}
+                          {m.state === "queued" ? queuedTag(m.text, agentName) : "Sending…"}
                         </div>
                       </div>
                     </div>

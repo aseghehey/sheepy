@@ -386,7 +386,7 @@ mod tests {
             r#"case "$2 $4" in
   "--json "*) {cant} ;;
   "-i first") ls -d {tmp}/sheepy-encontra-* > "$HERDR_STAND_IN/seen"; {sent} ;;
-  "-i slow") : > "$HERDR_STAND_IN/reached"; exec sleep 30 ;;
+  "-i slow") : > "$HERDR_STAND_IN/reached"; exec sleep 3600 ;;
   *) {sent} ;;
 esac"#,
             cant = Exec::exited(6, "couldn't download encontra\n", "")
@@ -898,7 +898,7 @@ pub async fn latest_release() -> Result<(String, Option<String>), String> {
             ])
             .stdin(std::process::Stdio::null()),
     );
-    let out = tokio::time::timeout(Duration::from_secs(20), run)
+    let out = tokio::time::timeout(hc::patience(Duration::from_secs(20)), run)
         .await
         .map_err(|_| "GitHub didn't answer".to_string())?
         .map_err(|e| e.to_string())?;

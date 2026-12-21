@@ -884,6 +884,9 @@ html, body, .app { background: var(--sidebar); }
 .md a.file-link { text-decoration: underline; text-decoration-color: color-mix(in srgb, var(--accent) 35%, transparent); text-underline-offset: 2px; }
 .md a.file-link:hover { text-decoration-color: currentColor; }
 .md a.file-link code { color: var(--accent); }
+/* One Sheepy checked and didn't find: drawn as text (its title says so; a click looks again). */
+.md a.file-missing, .md a.file-missing code { color: inherit; text-decoration: none; cursor: default; }
+.md a.looking { cursor: progress; opacity: 0.7; }
 
 /* The viewer: files an agent pointed to, on a panel of their own beside the
    conversation, as the conversation's own (a raised, rounded panel; the
@@ -1174,6 +1177,41 @@ html, body, .app { background: var(--sidebar); }
 .mcp-row button:disabled { opacity: 0.5; }
 .mcp-error { grid-column: 2 / -1; color: var(--blocked); font-size: 12px; overflow-wrap: anywhere; }
 .mcp-refreshing { margin-left: 8px; font-weight: 400; color: var(--dim); }
+/* Notifications in the window, and their settings. */
+/* A solid card, so the notice reads clearly over whatever is under it. */
+.banner.notify { display: flex; align-items: center; gap: 10px; margin: 0; padding: 9px 10px 9px 12px; border: 1px solid var(--border); border-left: 3px solid var(--mine); border-radius: 10px; background: var(--card); color: var(--fg); box-shadow: var(--shadow); }
+.banner.notify.stopped { border-left-color: var(--blocked); }
+.banner.notify.offer { border-left-color: var(--waiting, #ff9f0a); }
+.notify-allow { display: flex; align-items: center; gap: 10px; margin: 4px 16px 0; padding: 8px 10px; border-radius: 8px; background: var(--hover); font-size: 12.5px; }
+.notify-allow span { flex: 1; min-width: 0; }
+.notify-allow button { flex: none; padding: 4px 12px; border-radius: 7px; background: var(--mine); color: var(--mine-fg); font-size: 12px; font-weight: 500; }
+.banner.notify strong { font-weight: 600; }
+.banner.notify button:not(.link) { flex: none; padding: 4px 12px; border-radius: 7px; background: var(--mine); color: var(--mine-fg); font-size: 12px; font-weight: 500; }
+.banner.notify button.link { flex: none; color: var(--muted); font-size: 12px; }
+.notify-text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.notify-body { color: var(--muted); overflow: hidden; text-overflow: ellipsis; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
+.notify-settings { width: min(540px, 92vw); }
+.notify-list { display: flex; flex-direction: column; padding: 6px 16px 10px; overflow-y: auto; }
+.notify-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 8px 16px; padding: 11px 0; border-top: 1px solid var(--border); }
+.notify-row:first-child { border-top: 0; }
+.notify-what { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.notify-name { font-size: 13px; font-weight: 600; }
+.notify-help { font-size: 11.5px; color: var(--dim); }
+.notify-row.off .notify-name, .notify-row.off .notify-help { opacity: 0.55; }
+.notify-how { display: flex; align-items: center; gap: 6px; }
+.notify-settings .seg.small { flex-wrap: nowrap; gap: 0; padding: 2px; border-radius: 8px; background: var(--hover); }
+.notify-settings .seg.small button { flex: none; min-width: 0; padding: 3px 10px; border-radius: 6px; background: transparent; color: var(--muted); font-size: 12px; }
+.notify-settings .seg.small button.on { background: var(--card); color: var(--fg); box-shadow: 0 1px 2px rgba(0, 0, 0, 0.14); }
+.notify-settings .seg.small button:not(.on):hover { color: var(--fg); }
+.notify-bell { width: 28px; height: 27px; display: inline-flex; align-items: center; justify-content: center; border-radius: 7px; background: var(--hover); color: var(--dim); }
+.notify-bell.on { background: var(--selected); color: var(--fg); }
+.notify-bell:disabled { opacity: 0.4; }
+.notify-wait { grid-column: 1 / -1; display: flex; align-items: center; justify-content: space-between; gap: 12px; font-size: 12px; color: var(--muted); }
+.notify-muted { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px; }
+.notify-chip { display: inline-flex; align-items: center; gap: 4px; padding: 2px 4px 2px 9px; border-radius: 999px; background: var(--hover); font-size: 12px; }
+.notify-chip button { display: inline-flex; padding: 3px; border-radius: 999px; color: var(--dim); }
+.notify-chip button:hover { color: var(--fg); background: var(--selected); }
+.notify-foot { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 10px 16px 12px; border-top: 1px solid var(--border); font-size: 11.5px; color: var(--dim); }
 
 /* Theme gallery (⌘K "Theme gallery…", or Aa → Appearance → All themes):
    each card is the window drawn in that theme's own colours. */

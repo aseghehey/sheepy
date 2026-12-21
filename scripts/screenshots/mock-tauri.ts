@@ -1,6 +1,6 @@
 // Tauri stood in for the screenshots: commands answer from `handlers`, and
-// events go to whoever listens, as in ui-test/tauri.ts. The plugins' calls
-// do nothing.
+// events go to whoever listens, as in ui-test/tauri.ts. The plugins' and
+// the window's calls do nothing.
 type Handler = (args: any) => any;
 export const handlers: Record<string, Handler> = {};
 const listeners = new Map<string, Set<(e: { payload: any }) => void>>();
@@ -26,3 +26,9 @@ export const openUrl = error, revealItemInDir = error;
 export const isPermissionGranted = async () => false;
 export const requestPermission = async () => "denied";
 export const sendNotification = () => {};
+export const onAction = async (_: any) => ({ unregister: error });
+
+// @tauri-apps/api/window: the window's own calls (the dock's badge, a
+// bounce, focus), each answered at once with nothing.
+export const UserAttentionType = { Critical: 1, Informational: 2 };
+export const getCurrentWindow = () => new Proxy({}, { get: () => error });

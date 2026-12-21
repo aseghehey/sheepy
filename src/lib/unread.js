@@ -49,7 +49,18 @@ export function noticeNew(seen, terminals, now = Date.now(), keep = 500) {
   let out = seen ?? {};
   let changed = false;
   for (const t of terminals ?? []) {
-    if (!t?.address || out[t.address]) continue;
+    if (!t?.address) continue;
+    // Seen before its turns were known (a helper's state is read a moment
+    // after its terminal): its turns as they are now are the ones seen, so
+    // a later turn makes it unread.
+    const had = out[t.address];
+    if (had) {
+      if (!Number.isFinite(had.turn) && !had.unread && Number.isFinite(t.turn)) {
+        if (!changed) { out = { ...out }; changed = true; }
+        out[t.address] = { ...had, turn: t.turn };
+      }
+      continue;
+    }
     if (!changed) { out = { ...out }; changed = true; }
     const at = Math.max(Number(t.status_ms ?? 0), 0) || now;
     const fresh = statusOf(t) === "done";

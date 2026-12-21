@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { core } from "../lib/core";
 import { PlusIcon } from "./icons";
 import { parseStats, level, duration, gb, alertsFor } from "../lib/stats.js";
-import { sendNotification, isPermissionGranted, requestPermission } from "@tauri-apps/plugin-notification";
+import { toMac } from "./Notifications";
 
 const EVERY = 60000;
 
@@ -23,9 +23,7 @@ export function useHealth(names: (string | null)[]) {
           setStats((s) => ({ ...s, [key]: d }));
           const alerts = alertsFor(m ?? "This computer", d, (seen.current[key] ??= {}), Date.now());
           localStorage.setItem("alerted", JSON.stringify(seen.current));
-          if (alerts.length && (await isPermissionGranted() || (await requestPermission()) === "granted")) {
-            for (const a of alerts) sendNotification({ title: a.title, body: a.body });
-          }
+          for (const a of alerts) await toMac({ kind: "health", to: "mac", address: null, title: a.title, body: a.body, sound: false, id: `health:${key}:${a.title}` });
         } catch (e) {
           if (alive) setStats((s) => ({ ...s, [key]: { error: String(e), at: Date.now() } }));
         }

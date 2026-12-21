@@ -87,7 +87,7 @@ pub async fn locate(address: &str, pid: u64) -> Result<Option<String>, String> {
     if let Some(log) = first_line(&out) {
         return Ok(Some(log));
     }
-    // Not Claude Code: a Codex session, found by codex.py.
+    // Resolve a resumed Claude session without a PID record, or a Codex session.
     let out = hc::sh(on, PYTHON, &[AGENTS_PY, "locate", &pid], 30).await?;
     Ok(first_line(&out))
 }
@@ -1216,10 +1216,14 @@ cat "$f"; cat "$f.err" >&2; exit "$(cat "$f.code")""#
     async fn the_live_pace_waits_as_long_as_its_told() {
         let three = std::time::Duration::from_secs(3);
         let before = tokio::time::Instant::now();
-        let waited = (Pace::LIVE.rest)(three).deadline() - before;
+        let deadline = (Pace::LIVE.rest)(three).deadline();
+        let after = tokio::time::Instant::now();
+        // Three seconds from when it was asked: between the two clocks
+        // read around it, however long the computer took in between.
         assert!(
-            (three..three + std::time::Duration::from_secs(1)).contains(&waited),
-            "{waited:?}"
+            before + three <= deadline && deadline <= after + three,
+            "{:?} after asking",
+            deadline - before
         );
         assert_eq!(Pace::LIVE.poll, std::time::Duration::from_secs(2));
         assert_eq!(Pace::LIVE.retry, 3);

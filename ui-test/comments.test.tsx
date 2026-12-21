@@ -64,10 +64,15 @@ async function openPlan({ address = "t1", wide = true } = {}) {
   fireEvent.click(await within(document.querySelector("aside.sidebar") as HTMLElement).findByText("Fix checkout"));
   await waitFor(() => expect(callsOf("follow").some((f: any) => f.id === `session:${address}`)).toBe(true));
   emit("log", { id: `session:${address}`, first: true, from: 0, to: 100, lines: [{ at: 0, line: line(`Wrote ${DOC} for review.`) }] });
-  fireEvent.click(await screen.findByText(DOC));
+  await openLink(await screen.findByText(DOC));
   await viewer().findByRole("heading", { name: "Shop plan" });
 }
 const viewer = () => within(document.querySelector("aside.viewer") as HTMLElement);
+// A file link opens once Sheepy has looked it up (lib/located.js).
+async function openLink(link: HTMLElement) {
+  fireEvent.click(link);
+  await waitFor(() => expect(document.querySelector("aside.viewer")).toBeTruthy());
+}
 const thread = (id: string) => document.querySelector(`aside.viewer .c-card[data-id="${id}"]`) as HTMLElement | null;
 
 // Selects `text` in the drawn document, as dragging over it would.
@@ -142,7 +147,7 @@ describe("commenting on a file in the viewer", () => {
     await openPlan();
     await comment("Back up first.", "How?");
     fireEvent.click(viewer().getByLabelText("Close the viewer"));
-    fireEvent.click(screen.getByText(DOC));
+    await openLink(screen.getByText(DOC));
     await viewer().findByRole("heading", { name: "Shop plan" });
     expect((await viewer().findByLabelText("Comment") as HTMLTextAreaElement).value).toBe("How?");
     fireEvent.click(viewer().getByRole("button", { name: "Discard" }));

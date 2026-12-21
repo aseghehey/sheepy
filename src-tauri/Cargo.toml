@@ -32,6 +32,13 @@ portable-pty = "0.8"
 libc = "0.2"
 rusqlite = { version = "0.44.0", features = ["bundled"] }
 
+# Notifications through macOS's own notification center (src/notify.rs).
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+block2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString", "NSArray", "NSBundle", "NSError", "NSSet", "NSObject"] }
+objc2-user-notifications = { version = "0.3", default-features = false, features = ["std", "bitflags", "block2", "UNUserNotificationCenter", "UNNotification", "UNNotificationRequest", "UNNotificationContent", "UNNotificationSound", "UNNotificationResponse", "UNNotificationTrigger", "UNNotificationSettings", "UNError"] }
+
 [dev-dependencies]
 # Tauri's mock app, for testing the commands that take the app or its state.
 tauri = { version = "2", features = ["test"] }
