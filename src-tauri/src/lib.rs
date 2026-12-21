@@ -12660,3 +12660,65 @@ echo '{"models": [{"slug": "fake-1", "display_name": "Fake", "visibility": "list
         assert_eq!(started(&o, None, None).unwrap_err(), "last line");
     }
 }
+
+/// Against a real herdr-core with a machine (scripts/real-machine.sh sets
+/// them up, each in a home of its own): whether `open_in` tells a
+/// conversation open on the machine, one not open there, and a machine
+/// that doesn't answer. Ignored: run by that script.
+#[cfg(test)]
+mod real_machine {
+    use crate::hc::fake::Herdr;
+
+    fn said(r: &Result<super::Found, super::NotKnown>) -> String {
+        match r {
+            Ok(f) => format!("open: {:?}", f.open),
+            Err(super::NotKnown::Unanswered(e)) => format!("unanswered: {e}"),
+            Err(super::NotKnown::Unreadable(e)) => format!("unreadable: {e}"),
+            Err(super::NotKnown::Unlisted(e)) => format!("unlisted: {e}"),
+            Err(super::NotKnown::NoXargs(e)) => format!("no xargs: {e}"),
+            Err(super::NotKnown::FilesUnread(e)) => format!("files unread: {e}"),
+        }
+    }
+
+    fn real() -> Option<(Herdr, String, String)> {
+        let hc = std::env::var("SHEEPY_REAL_HC").ok()?;
+        let id = std::env::var("SHEEPY_REAL_ID").ok()?;
+        let at = std::env::var("SHEEPY_REAL_AT").ok()?;
+        Some((Herdr::new(&format!("exec '{hc}' \"$@\"")), id, at))
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn real_machine_open_and_not_open() {
+        let (_herdr, id, at) = real().expect("SHEEPY_REAL_HC, SHEEPY_REAL_ID, SHEEPY_REAL_AT");
+        let open = super::open_in(Some("vps"), &id, &[]).await;
+        println!("open one: {}", said(&open));
+        assert_eq!(
+            open.as_ref().ok().and_then(|f| f.open.clone()),
+            Some(format!("in {at}")),
+            "{}",
+            said(&open)
+        );
+        let other = super::open_in(Some("vps"), "99999999-2222-4333-8444-555555555555", &[]).await;
+        println!("other one: {}", said(&other));
+        assert_eq!(
+            other.as_ref().ok().map(|f| f.open.clone()),
+            Some(None),
+            "{}",
+            said(&other)
+        );
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn real_machine_not_answering() {
+        let (_herdr, id, _) = real().expect("SHEEPY_REAL_HC, SHEEPY_REAL_ID, SHEEPY_REAL_AT");
+        let r = super::open_in(Some("vps"), &id, &[]).await;
+        println!("not answering: {}", said(&r));
+        assert!(
+            matches!(r, Err(super::NotKnown::Unanswered(_))),
+            "{}",
+            said(&r)
+        );
+    }
+}

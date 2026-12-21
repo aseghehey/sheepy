@@ -54,6 +54,14 @@ test("CI runs every suite and holds what they cover to a floor: types, logic, wi
   assert.ok(rust.indexOf("rust-coverage.mjs") > rust.indexOf("cargo llvm-cov"));
   assert.doesNotMatch(rust, /run: cargo test/, "no second, unmeasured run of the tests");
   assert.doesNotMatch(rust, /--fail-under/, "llvm-cov's own floor counts the tests' lines");
+  // Sheepy's questions to a machine, against the real latest herdr-core with a machine, after the measured run:
+  // only the ignored `real_machine` tests, which the stand-in can't stand in for.
+  assert.ok(rust.includes("run: sh scripts/real-machine.sh\n"), "the real herdr-core check");
+  assert.ok(rust.indexOf("scripts/real-machine.sh") > rust.indexOf("rust-coverage.mjs"));
+  const realMachine = readFileSync(new URL("../scripts/real-machine.sh", import.meta.url), "utf8");
+  assert.match(realMachine, /cargo test --locked real_machine_open_and_not_open -- --ignored/);
+  assert.match(realMachine, /cargo test --locked real_machine_not_answering -- --ignored/);
+  assert.match(realMachine, /env -i HOME=/, "a home of its own, none of the caller's HC_ variables");
   // `npm run check` (before every commit) runs the same.
   assert.equal(scripts.test, `${scripts["test:logic"]} && ${scripts["test:ui"]}`);
   for (const part of ["npm run typecheck", "npm test", "cargo fmt --check", "cargo clippy --all-targets --locked -- -D warnings", "cargo test --locked"]) assert.ok(scripts.check.includes(part), part);

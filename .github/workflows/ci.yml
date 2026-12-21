@@ -81,3 +81,8 @@ jobs:
       - working-directory: src-tauri
         run: cargo llvm-cov --locked --no-default-ignore-filename-regex --lcov --output-path target/rust.lcov
       - run: node scripts/rust-coverage.mjs src-tauri/target/rust.lcov
+      # Sheepy's questions to a machine, asked of a real herdr-core (the
+      # latest release) with a machine of its own: the stand-in can't say
+      # what a release refuses (an `ls --on` only herdr-core's main had).
+      - name: Check against a real herdr-core and machine
+        run: sh scripts/real-machine.sh
