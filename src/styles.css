@@ -690,6 +690,8 @@ kbd { display: inline-block; min-width: 18px; padding: 0 4px; margin-right: 2px;
 .question-keys button.primary { border-color: transparent; }
 .chat > .banner, .chat .banner.ended-bar, .chat .banner.info { max-width: calc(var(--col) - 40px); width: calc(100% - 40px); margin: 8px auto 0; padding: 8px 12px; border-radius: 10px; }
 .banner.info { background: var(--hover); color: var(--fg); }
+.banner.terminal-note { display: flex; align-items: flex-start; gap: 8px; }
+.banner.terminal-note > span { flex: 1; }
 .chat-head { gap: 12px; }
 .chat-sub { font-size: 12px; }
 

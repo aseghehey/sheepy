@@ -61,6 +61,8 @@ afterEach(async () => {
   reset();
   // Where files were found is kept a while; each test looks afresh.
   (await import("../src/components/Markdown")).forgetFiles?.();
+  // Each session's note about a draft in its terminal is kept while Sheepy runs: each test starts with none.
+  ((await import("../src/components/draftMirror")) as { forgetNotes?: () => void }).forgetNotes?.();
   (globalThis as any).__scrolledTo = [];
   (globalThis as any).__notify = { sent: [], window: [], click: null, granted: true };
   localStorage.clear();

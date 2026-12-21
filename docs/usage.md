@@ -28,6 +28,29 @@ Everything Sheepy does, part by part. For a first look, see the [README](../READ
   model and effort, and for Claude Code changes them (`/model`, `/effort`). In
   the chat, `/mcp` lists the session's MCP servers (state, tools, errors)
   and reconnects them, on any machine, without switching to its terminal.
+- **Chat and Terminal**: a session Sheepy runs in a terminal shows as a
+  chat or as the agent's own screen (the header's *Chat* and *Terminal*).
+  For Claude Code, when you go back to *Chat* after typing in the terminal
+  and not sending it, a note over the message box shows its first line
+  ("Unsent in the terminal: …"). It isn't put in the message box: a message
+  sent from the chat is added to what's waiting in the terminal, so a copy
+  in both would go twice. Send or clear it in the terminal first.
+  - The note stays while you type in the chat, when you look at another
+    session and come back, and when you open the terminal and leave it
+    without typing.
+  - It goes when you come back from typing in the terminal and its input is
+    empty, when the conversation shows a newer message from you (sent from
+    either place), when a message you send from the chat goes through, when
+    Claude Code quits or starts again, or when you close it (×).
+  - Sheepy can't see the screen's colours, so it shows no note when it can't
+    tell your text from a greyed suggestion: text already in the box when
+    you opened the terminal and left as it was, or what's left after
+    deleting from text Sheepy didn't see you type. It also shows none for a
+    long paste Claude Code shows folded, Claude Code's `!` (shell) and `#`
+    (memory) modes, while Claude Code asks a question, or for any terminal
+    that isn't Claude Code's (Codex, Kiro, a shell).
+  - Sheepy never types into the terminal or changes the message box for
+    this, so a send from the chat goes as it always does.
 - **Outline**: hover the conversation, then the ticks at its right edge,
   for a list of your prompts; the one in view is marked, and clicking one
   goes to it.

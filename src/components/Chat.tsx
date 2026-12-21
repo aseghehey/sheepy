@@ -33,6 +33,7 @@ import { savedImages } from "../lib/images.js";
 import { AskCard } from "./AskCard";
 import { StatusCard, contextText } from "./StatusCard";
 import { TerminalView } from "./TerminalView";
+import { useDraftMirror } from "./draftMirror";
 
 type Entry = any;
 
@@ -708,6 +709,10 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
   // A shell Sheepy left has no conversation of its own: only its screen.
   const leftShell = canTerminal && isLeftShell(terminal);
   const showTerminal = canTerminal && (termView || leftShell);
+  // What's typed and not sent in a Claude Code session's terminal, noted
+  // over the message box on going back to the chat (draftMirror.ts). An
+  // ended session or a left shell has no agent in front, so nothing is read.
+  const mirror = useDraftMirror({ address: target.address, terminal, entries, own: !isSub && !ext });
   // The message box floats over the conversation's bottom: its height (as
   // --dock-h on the chat) is the room left under the last message.
   const chatEl = useRef<HTMLDivElement>(null);
@@ -849,8 +854,8 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
         )}
         {canTerminal && !leftShell && (
           <div className="view-switch" role="group" aria-label="Show">
-            <button className={termView ? "" : "on"} aria-pressed={!termView} onClick={() => setTermView(false)} title="The conversation, read from its log">Chat</button>
-            <button className={termView ? "on" : ""} aria-pressed={termView} onClick={() => setTermView(true)} title="The agent's own screen, live: type into it here">Terminal</button>
+            <button className={termView ? "" : "on"} aria-pressed={!termView} onClick={() => { if (termView) mirror.onChatView(); setTermView(false); }} title="The conversation, read from its log">Chat</button>
+            <button className={termView ? "on" : ""} aria-pressed={termView} onClick={() => { if (!termView) mirror.onTerminalView(); setTermView(true); }} title="The agent's own screen, live: type into it here">Terminal</button>
           </div>
         )}
         {moving && !helper && !ended && <span className="chat-sub" role="status">{moving}</span>}
@@ -912,7 +917,7 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
           {truncated && <span className="find-note">Searches what's loaded</span>}
         </div>
       )}
-      {showTerminal ? <TerminalView address={target.address} /> : (<div className={`conversation ${fading ? "fading" : ""}`} ref={conv}>
+      {showTerminal ? <TerminalView address={target.address} onStarted={mirror.onTerminalStarted} onTyped={mirror.onTyped} /> : (<div className={`conversation ${fading ? "fading" : ""}`} ref={conv}>
         {!isSub && !ext && <QuoteLayer root={conv} onAdd={notes.add} />}
         {(locateError || error || renameError) && <div className="banner">{error ?? locateError ?? renameError}</div>}
         {loading && file && <div className="hint center">Loading…</div>}
@@ -1007,12 +1012,14 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
             onReconnect={(name) => tell({ c: "mcp_reconnect", name }).catch((e) => setRenameError(plainError(e)))}
             onClose={() => setMcpOpen(false)} />}
           <AnnotationTray {...notes} />
-          <Composer agent={agent} agentName={agentName} address={target.address} narrow={narrow}
+          <Composer agent={agent} agentName={agentName} address={target.address} narrow={narrow} note={mirror.note} onDismissNote={mirror.dismiss}
             sendVia={helper ? (text, images) => tell(images.length ? { c: "send", text, images } : { c: "send", text }) : undefined}
             stopVia={helper ? () => tell({ c: "interrupt" }) : undefined}
             commands={helper ? (helped.commands ? withMcp(helped.commands) : agent === "codex" ? CODEX_IN_CHAT : null) : null}
             local={helper ? localCommand : undefined} working={status === "working"} blocked={status === "blocked"} annos={notes.annos} onSentAnnos={notes.clear}
             onSent={(text, busy) => {
+              // Sent through the terminal's input, with whatever was unsent there.
+              mirror.onSent();
               // A slash command opens the agent's own menu or runs its command:
               // the menu is shown here, and it isn't a message to queue.
               if (isSlash(text)) { if (!helper) setMenuOpen(true); return; }
