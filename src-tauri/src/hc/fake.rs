@@ -1004,6 +1004,11 @@ impl Herdr {
                 .into()
         };
         let machine_home = dir.join("home");
+        // The machine's own herdr-core, as Sheepy finds it there
+        // (`~/.local/bin/hc`, where its installer puts it): its `ls`.
+        let bin = machine_home.join(".local").join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        write_program(&bin.join("hc"), MACHINE_HC);
         let envs = serde_json::json!({"here": env_of(&home()), "machine": env_of(&machine_home)});
         std::fs::write(dir.join("terminal-env.json"), envs.to_string()).unwrap();
         // In the stand-in's own environment, as its calls are.
@@ -1052,6 +1057,7 @@ if [ -f "$d/drop-on-argument" ] && [ ! -f "$d/drop-at" ]; then drop_text=$(cat "
     case $1 in --) shift; break ;; --json) json=1 ;; --on) on=$2; shift ;; --timeout|--cwd|--env) shift ;; esac
     shift
   done
+  [ -z "$on" ] || printf '%s' "$on" > "$d/exec-on"
   if [ -n "$on" ] && [ -f "$d/drop-at" ] && [ "$n" -ge "$(cat "$d/drop-at")" ] && {{ [ ! -f "$d/drop-for" ] || [ "$n" -lt $(( $(cat "$d/drop-at") + $(cat "$d/drop-for") )) ]; }}; then {unreachable}; fi
   cd "$HOME" || exit 1
   if [ $# = 1 ]; then case $1 in *[[:space:]\;\|\&\<\>\$\`\*\?\(\)\{{\}}~\'\"]*) set -- sh -c "$1" ;; esac; fi
@@ -1120,6 +1126,13 @@ fi
     /// answers.
     pub fn slow_list(&self) {
         std::fs::write(self.dir().join("slow-list"), "").unwrap();
+    }
+
+    /// From now on, `ls` takes `--on`, as herdr-core does after 0.1.23
+    /// (`ls --on m`: m's list alone, or its error). Without it, as 0.1.23:
+    /// clap's usage error "unexpected argument '--on' found", exit 2.
+    pub fn ls_on(&self) {
+        std::fs::write(self.dir().join("ls-on"), "").unwrap();
     }
 
     /// From now on, terminal `address`'s record (`get`) answers a second
@@ -1318,6 +1331,16 @@ pub fn unreachable_answer() -> answer::Answer {
 /// number: the signal that ended it) once it ended, and its screen (what
 /// it wrote). `hold` is the holder, which the
 /// stand-in starts itself: it starts each program and waits for it.
+/// The hc on a stand-in machine of `Herdr::with_terminals`, in its home's
+/// `.local/bin`: `ls` answers that machine's own list (the machine the
+/// last `exec --on` went to), as its herdr-core would; anything else is
+/// its usage error.
+const MACHINE_HC: &str = r#"#!/bin/sh
+[ "$1" = ls ] || { echo '{"error":{"hint":"","kind":"usage","message":"the stand-in machine hc only lists"}}' >&2; exit 2; }
+shift
+exec python3 -I "$HERDR_STAND_IN/terminals.py" ls --as "$(cat "$HERDR_STAND_IN/exec-on")" "$@"
+"#;
+
 const TERMINALS: &str = r#"
 import json, os, signal, subprocess, sys, threading, time
 d = os.environ["HERDR_STAND_IN"]
@@ -1530,15 +1553,24 @@ def ls():
     # that dropped listed as unreachable, without its terminals (api.rs:331-382,
     # cli.rs:480-494). Machines are those with a terminal, by name and state.
     # With --on m: only m's, asked of it alone, or its error, and no
-    # machines (api.rs:356, remote/route.rs:357-372).
-    on, want = None, {}
+    # machines: herdr-core after 0.1.23 (`ls_on`); 0.1.23's ls has no --on,
+    # clap's usage error (exit 2) before anything is asked. With --as m (the
+    # stand-in's own, for the hc on a machine, `machine_hc`): m's own list,
+    # as its herdr-core answers it, its addresses without "m/".
+    on, own, want = None, None, {}
     for i, a in enumerate(args):
         if a == "--on":
             on = args[i + 1]
+        elif a == "--as":
+            own = args[i + 1]
         elif a == "--label":
             k, _, v = args[i + 1].partition("=")
             want[k] = v
-    dropped(on)
+    if on is not None and not os.path.exists(os.path.join(d, "ls-on")):
+        fail("usage", "unexpected argument '--on' found", "see `hc --help`", 2)
+    if own is not None:
+        on = own
+    dropped(None if own is not None else on)
     listed, hidden, machines = [], 0, {}
     for name in sorted(os.listdir(os.path.join(d, "terminals")), key=int):
         t = os.path.join(d, "terminals", name)
@@ -1559,6 +1591,8 @@ def ls():
             continue
         if r["state"] == "live" or "--all" in args:
             listed.append(short(r))
+            if own is not None:
+                listed[-1]["address"] = address.rpartition("/")[2]
         else:
             hidden += 1
     listed.sort(key=lambda r: "/" in r["address"])
@@ -2959,6 +2993,31 @@ mod tests {
                 .collect()
         };
         assert_eq!(addresses(&labelled), ["t1", "t2"]);
+        // herdr-core 0.1.23's ls has no --on: clap's usage error, exit 2.
+        let no_on = run(&["ls", "--json", "--on", "vps"]).await.unwrap();
+        assert_eq!(
+            (no_on.code, no_on.stdout.as_str(), no_on.stderr.as_str()),
+            (
+                2,
+                "",
+                "{\"error\":{\"hint\":\"see `hc --help`\",\"kind\":\"usage\",\"message\":\"unexpected argument '--on' found\"}}\n"
+            )
+        );
+        // The machine's own herdr-core lists its own, without "vps/".
+        let own = crate::hc::sh(
+            Some("vps"),
+            r#"exec "$(command -v hc || echo "$HOME/.local/bin/hc")" ls --json"#,
+            &[],
+            20,
+        )
+        .await
+        .unwrap();
+        assert_eq!(own.code, 0, "{own:?}");
+        let own: serde_json::Value = serde_json::from_str(&own.stdout).unwrap();
+        assert_eq!(addresses(&own), ["t3"]);
+        assert_eq!(own.get("machines"), None, "it has none of its own");
+        // From after 0.1.23, it asks the machine alone.
+        herdr.ls_on();
         let there = ok(run(&["ls", "--json", "--on", "vps"]).await.unwrap());
         assert_eq!(addresses(&there), ["vps/t3"]);
         assert_eq!(there.get("machines"), None, "only that machine's");

@@ -466,30 +466,37 @@ pub async fn exec(on: Option<&str>, argv: &[String], timeout: u64) -> Result<Out
             ];
             args.extend(argv.iter().map(String::as_str));
             let out = run(&args).await?;
-            if !out.ok() && out.stdout.trim().is_empty() {
-                return Err(CoreError::parse(&out.stderr)
-                    .map(|e| e.words())
-                    .unwrap_or_else(|| out.stderr.trim().to_string()));
-            }
-            let v: serde_json::Value = serde_json::from_str(out.stdout.trim())
-                .map_err(|e| format!("herdr-core exec answered something unexpected: {e}"))?;
-            let b64 = |k: &str| {
-                let s = v.get(k).and_then(|x| x.as_str()).unwrap_or("");
-                base64::engine::general_purpose::STANDARD
-                    .decode(s)
-                    .map(|b| String::from_utf8_lossy(&b).into_owned())
-                    .unwrap_or_default()
-            };
-            if v.get("timed_out").and_then(|x| x.as_bool()) == Some(true) {
-                return Err(format!("took longer than {timeout}s on {machine}"));
-            }
-            Ok(Out {
-                code: v.get("code").and_then(|x| x.as_i64()).unwrap_or(-1) as i32,
-                stdout: b64("stdout"),
-                stderr: b64("stderr"),
-            })
+            exec_answer(machine, timeout, &out)
         }
     }
+}
+
+/// What the program `exec --json --on machine` ran printed and its code,
+/// from herdr-core's answer `out`; herdr-core's own failure (the machine
+/// unreachable, the time up) as an error.
+pub fn exec_answer(machine: &str, timeout: u64, out: &Out) -> Result<Out, String> {
+    if !out.ok() && out.stdout.trim().is_empty() {
+        return Err(CoreError::parse(&out.stderr)
+            .map(|e| e.words())
+            .unwrap_or_else(|| out.stderr.trim().to_string()));
+    }
+    let v: serde_json::Value = serde_json::from_str(out.stdout.trim())
+        .map_err(|e| format!("herdr-core exec answered something unexpected: {e}"))?;
+    let b64 = |k: &str| {
+        let s = v.get(k).and_then(|x| x.as_str()).unwrap_or("");
+        base64::engine::general_purpose::STANDARD
+            .decode(s)
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+            .unwrap_or_default()
+    };
+    if v.get("timed_out").and_then(|x| x.as_bool()) == Some(true) {
+        return Err(format!("took longer than {timeout}s on {machine}"));
+    }
+    Ok(Out {
+        code: v.get("code").and_then(|x| x.as_i64()).unwrap_or(-1) as i32,
+        stdout: b64("stdout"),
+        stderr: b64("stderr"),
+    })
 }
 
 /// Runs `argv` on `machine` with `input` fed to its stdin (herdr-core
