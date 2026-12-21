@@ -24,13 +24,13 @@ function load(name) {
 const release = load("release.yml");
 const app = load("app.yml");
 
-test("the app is built on macos-15, then again on macos-14 when that doesn't succeed", () => {
+test("the app is built on macos-15, then again on macos-26 when that doesn't succeed", () => {
   const { app: first, "app-again": again } = release.jobs;
   assert.equal(first.uses, "./.github/workflows/app.yml");
   assert.equal(first.with.runner, "macos-15");
   assert.deepEqual(first.needs, ["version", "checks"]);
   assert.equal(again.uses, "./.github/workflows/app.yml");
-  assert.equal(again.with.runner, "macos-14");
+  assert.equal(again.with.runner, "macos-26");
   assert.ok(again.needs.includes("app"), "after the first build");
   // Even when the first was cancelled or failed; never when the checks failed, or there's nothing to release.
   assert.match(again.if, /always\(\)/);
