@@ -23,6 +23,10 @@ echo "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' || { echo "not a herdr-cor
 top=$(mktemp -d /tmp/sheepy-rm.XXXXXX)
 a="$top/A" b="$top/B"
 mkdir -p "$a/.tmp" "$b/.tmp" "$b/.local/bin" "$b/work"
+# A test build reads a Linux machine's processes from ~/.harness/proc, not
+# /proc (proc_root in lib.rs): none there, so only herdr-core's own records
+# tell where the conversation is open.
+mkdir -p "$b/.harness/proc"
 # Only this home: no HC_ variables of a terminal this runs in, a socket of its own.
 in_home() { home=$1; shift; env -i HOME="$home" PATH="$home/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin" \
   TMPDIR="$home/.tmp" HC_SOCKET="$home/core.sock" SHELL=/bin/sh LANG=C.UTF-8 "$@"; }
