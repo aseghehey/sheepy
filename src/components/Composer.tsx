@@ -33,13 +33,13 @@ export type PastedImage = { ext: string; data: string };
 // interruptions through it; `commands`: that agent's own slash commands.
 // `local`: commands Sheepy answers itself (in its chat, /status and the
 // like): true when it took the text.
-export function Composer({ agent = "claude", agentName = "Claude", address, working, blocked = false, annos = [], onSentAnnos, onSent, sendVia, stopVia, commands = null, local, narrow = false, note }: {
+export function Composer({ agent = "claude", agentName = "Claude", address, working, blocked = false, annos = [], onSentAnnos, onSent, sendVia, stopVia, commands = null, local, narrow = false, note, onDismissNote }: {
   agent?: "claude" | "codex"; agentName?: string; address: string; working: boolean; blocked?: boolean; annos?: Anno[];
   onSentAnnos?: () => void; onSent?: (text: string, working: boolean) => void;
   sendVia?: (text: string, images: PastedImage[]) => Promise<void>; stopVia?: () => Promise<void>; commands?: { name: string; help: string; args?: string }[] | null;
   local?: (text: string) => boolean; narrow?: boolean;
-  /** A note shown over the box (draftMirror.ts: a draft unsent in the terminal). */
-  note?: string | null;
+  /** A note shown over the box (draftMirror.ts: a draft unsent in the terminal), with a button to close it. */
+  note?: string | null; onDismissNote?: () => void;
 }) {
   const key = `draft:${address}`;
   const [text, setText] = useState(() => localStorage.getItem(key) ?? "");
@@ -180,7 +180,12 @@ export function Composer({ agent = "claude", agentName = "Claude", address, work
         box.current?.focus();
       }}>
       {error && <div className="banner">{error}</div>}
-      {note && <div className="banner info" role="status">{note}</div>}
+      {note && (
+        <div className="banner info terminal-note" role="status">
+          <span>{note}</span>
+          <button type="button" className="c-x" aria-label="Dismiss" onClick={onDismissNote}>×</button>
+        </div>
+      )}
       {suggestions.length > 0 && (
         <div className="slash-list" role="listbox" aria-label="Slash commands">
           {suggestions.map((c, i) => (

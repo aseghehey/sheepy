@@ -6,16 +6,24 @@
 // twice. Sheepy never types into the terminal or the message box, so every
 // send goes as it would without this.
 //
-// - Read only while the session runs Claude Code and it isn't asking a
-//   question; a read has a time limit, and one that comes back late, or
-//   after going back to the terminal, does nothing.
-// - The note shows what the last read found. It goes once a read finds the
-//   terminal's input empty, the conversation's log shows the draft sent
-//   (from the terminal, or from the chat, added to it), or Claude Code quits.
+// When Sheepy can't tell for sure, it shows no note: that's how it was
+// without this, and a wrong note is worse than none.
+// - Read only on leaving a visit to the terminal where keys that put in or
+//   took away text were pressed, while the session runs Claude Code and it
+//   isn't asking a question; a read has a time limit, and one that comes
+//   back late, or after going back to the terminal, does nothing.
+// - Noted only what can be told apart from a greyed suggestion (draft.js
+//   doesn't see the screen's colours): text the box didn't have when the
+//   terminal opened, after a key that puts text in; or, after deleting,
+//   what's left of that text or of the draft noted before.
+// - The note goes once the terminal's input is read empty, the person has a
+//   newer message in the log (a send from either place takes the terminal's
+//   input), a send from the chat lands, Claude Code quits or starts again,
+//   or the person closes it.
 import { useEffect, useRef, useState } from "react";
 import { core } from "../lib/core";
 import { agentOf, statusOf } from "../lib/sessions.js";
-import { terminalDraft, keyEffect, typedText, leftOf, contains, inTime, draftPreview } from "../lib/draft.js";
+import { terminalDraft, keyEffect, typedText, leftOf, inTime, draftPreview, isPlaceholder } from "../lib/draft.js";
 
 /** How long a read of the terminal's screen may take, over ssh too. */
 export const READ_MS = 5000;
@@ -25,34 +33,47 @@ const unsentNote = (draft: string) =>
   `Unsent in the terminal: “${draftPreview(draft)}”. Send or clear it there first: a message sent from here is added to it.`;
 
 /**
- * The terminal's draft, as last read; `log` and `after`: the log loaded
- * then (null: none yet), and where the newest of the person's messages in
- * it started. Only a newer message in that same log can show it was sent.
+ * The terminal's draft, as last read; `after`: where the newest of the
+ * person's messages in the log started when the read began (-1: none, or
+ * the log not loaded yet); `pid`: Claude Code's process then. Another log
+ * comes only with another process.
  */
-type Unsent = { text: string; log: string | null; after: number };
+type Unsent = { text: string; after: number; pid: number | null };
+/** Each session's note, by address: kept while Sheepy runs, as the chat view is made anew for each session it shows. */
+const notes = new Map<string, Unsent>();
+/** No session has a note (for tests). */
+export const forgetNotes = () => notes.clear();
+
 /** The terminal view since it opened: what was there, what was typed. */
 type Visit = { n: number; typed: boolean; lastDeleted: boolean; added: string; base: string | null };
 const newVisit = (n: number): Visit => ({ n, typed: false, lastDeleted: false, added: "", base: null });
 
-type Said = { kind: string; text?: string; from?: number | null };
+type Said = { kind: string; from?: number | null };
 /** The newest of the person's messages in the log. */
 function lastSaid(entries: Said[]) {
   for (let i = entries.length - 1; i >= 0; i--) if (entries[i].kind === "user") return entries[i];
   return null;
 }
+const pidOf = (t: any): number | null => t?.foreground?.pid ?? null;
 
-export function useDraftMirror({ address, terminal, entries, log }: {
+export function useDraftMirror({ address, terminal, entries, own }: {
   address: string;
-  /** The session's terminal: read only while it runs Claude Code. */
+  /** The session's terminal, as last listed (null: not in the listing). */
   terminal: unknown;
+  /** The session's log, as loaded so far. */
   entries: Said[];
-  /** The session's log, once loaded; else null. */
-  log: string | null;
+  /** Whether this view is the session's own conversation: not a sub-agent's, whose log isn't the session's. */
+  own: boolean;
 }) {
-  const now = useRef({ terminal, entries, log });
-  now.current = { terminal, entries, log };
+  const now = useRef({ terminal, entries });
+  now.current = { terminal, entries };
   const visit = useRef<Visit>(newVisit(0));
-  const [unsent, setUnsent] = useState<Unsent | null>(null);
+  const [unsent, setShown] = useState<Unsent | null>(() => (own ? notes.get(address) ?? null : null));
+  const setUnsent = (u: Unsent | null) => {
+    if (u) notes.set(address, u);
+    else notes.delete(address);
+    setShown(u);
+  };
 
   const reads = () => {
     const t = now.current.terminal;
@@ -60,20 +81,22 @@ export function useDraftMirror({ address, terminal, entries, log }: {
   };
   const read = async (): Promise<string | null> => terminalDraft(await inTime(core.screen(address, 0), READ_MS));
 
-  // Sent, from the terminal as it was or with more added, or from the chat
-  // (added to it): the note goes once the log shows it.
+  // A newer message from the person: sent, from the terminal or from the
+  // chat (added to it).
   useEffect(() => {
     const said = lastSaid(entries);
-    if (unsent && unsent.log === log && said && (said.from ?? -1) > unsent.after && contains(said.text, unsent.text)) setUnsent(null);
-  }, [entries]);
+    if (unsent && said && (said.from ?? -1) > unsent.after) setUnsent(null);
+  }, [entries, unsent]);
 
-  // Claude Code quit (something else, or nothing, in front now): its draft went with it.
-  useEffect(() => { if (agentOf(terminal) !== "claude") setUnsent(null); }, [terminal]);
+  // Listed with something else in front, or Claude Code started again: its draft went with it.
+  useEffect(() => {
+    if (unsent && terminal && (agentOf(terminal) !== "claude" || pidOf(terminal) !== unsent.pid)) setUnsent(null);
+  }, [terminal, unsent]);
 
   const onTerminalView = () => { visit.current = newVisit(visit.current.n + 1); };
 
-  // The terminal opened and drew: what its input holds then, so that after
-  // only deleting there, what's left is known to be the person's.
+  // The terminal opened and drew: what its input holds then, so that what
+  // the visit changed is known.
   const onTerminalStarted = async () => {
     const v = visit.current;
     if (!reads()) return;
@@ -94,19 +117,31 @@ export function useDraftMirror({ address, terminal, entries, log }: {
     const { typed, lastDeleted, added, base } = visit.current;
     const n = ++visit.current.n;
     if (!typed || !reads()) return;
+    const { entries: seen, terminal: t } = now.current;
+    const before = { after: lastSaid(seen)?.from ?? -1, pid: pidOf(t) };
     try {
       const there = await read();
       // Back in the terminal, or a question asked, meanwhile: nothing.
       if (visit.current.n !== n || !reads()) return;
-      // Last a deletion: what's left is what was there or typed, else it's a
-      // suggestion Claude Code greys into an empty box.
-      const suggestion = lastDeleted && !(base !== null && leftOf(there ?? "", base + added));
-      // No box, a folded paste, emptied there (sent or deleted), or a suggestion: no note.
-      const shown = there !== null && !FOLDED.test(there) && there.trim() !== "" && !suggestion;
-      const { log: file, entries: seen } = now.current;
-      setUnsent(shown ? { text: there, log: file, after: lastSaid(seen)?.from ?? -1 } : null);
+      // No box, a folded paste, or empty (as a note would show it): no note.
+      if (there === null || FOLDED.test(there) || !draftPreview(there) || isPlaceholder(there)) return setUnsent(null);
+      // The box as it was when the terminal opened: nothing to tell it from a suggestion by.
+      if (there === base) return;
+      if (lastDeleted) {
+        // Not known what was there: the note stays as it was.
+        if (base === null) return;
+        // What's left of the draft noted before, or of what was typed, else a suggestion.
+        const mine = unsent?.text === base ? base : "";
+        if (!leftOf(there, mine + added)) return setUnsent(null);
+      }
+      setUnsent({ text: there, ...before });
     } catch { /* not known: the note stays as it was */ }
   };
 
-  return { note: unsent && unsentNote(unsent.text), onTerminalView, onChatView, onTerminalStarted, onTyped };
+  return {
+    note: unsent && unsentNote(unsent.text),
+    dismiss: () => setUnsent(null),
+    onSent: () => setUnsent(null),
+    onTerminalView, onChatView, onTerminalStarted, onTyped,
+  };
 }

@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { terminalDraft, keyEffect, typedText, leftOf, contains, inTime, draftPreview } from "../src/lib/draft.js";
+import { terminalDraft, keyEffect, typedText, leftOf, inTime, draftPreview, isPlaceholder } from "../src/lib/draft.js";
 
 // A Claude Code screen 80 columns wide, its input box holding `rows`.
 // Claude Code wraps a row at 76 columns: the box less its prompt and margin.
@@ -81,7 +81,11 @@ test("a key in the terminal: adds text, only edits it, or moves", () => {
     ["\x1b[D", null], ["\x1b[C", null], ["\x1b[1;5C", null], ["\x1bOD", null], ["\x1b[H", null], ["\x1b[F", null],
     ["\x1b[1~", null], ["\x1b[4~", null], ["\x1b[5~", null], ["\x01", null], ["\x05", null], ["\x1bb", null], ["\x1bf", null],
     ["\x1b[<64;10;5M", null], ["\x1b[<0;3;4m", null], ["\x1b[I", null], ["\x1b[O", null], ["", null],
-    ["\x1b[D\x7f", "edits"], ["\x1b[Dx", "adds"],
+    ["\x1b[D\x7f", "edits"], ["\x1b[Dx", "adds"], ["\x16", "adds"], ["\x1bOB", "adds"],
+    // Keys that put no text in (Shift+Tab, Ctrl+O, T, R, L, G, Z, Insert, F1, F5), and terminal replies xterm passes on.
+    ["\x1b[Z", null], ["\x0f", null], ["\x14", null], ["\x12", null], ["\x0c", null], ["\x07", null], ["\x1a", null],
+    ["\x1b[2~", null], ["\x1bOP", null], ["\x1b[15~", null], ["\x1b[0n", null], ["\x1b[12;5R", null], ["\x1b[?1;2c", null],
+    ["\x1b]11;rgb:0000/0000/0000\x1b\\", null], ["\x1b]10;rgb:ffff/ffff/ffff\x07", null], ["\x1bP1$r0m\x1b\\", null],
   ]) assert.equal(keyEffect(key), what, JSON.stringify(key));
 });
 
@@ -101,14 +105,15 @@ test("the characters typing puts in: escape sequences and control keys left out"
   assert.equal(typedText("\x1b[200~a log\x1b[201~"), "a log");
   assert.equal(typedText("a\x1b[Ab\x1bOAc\x1b[1;5Cd\x1bbe\r\t\x7f"), "abcde");
   assert.equal(typedText("\x1b[<64;10;5M"), "");
+  assert.equal(typedText("a\x1b]11;rgb:0000/0000/0000\x1b\\b\x1b]8;;https://x\x07c\x1bP1$r0m\x1b\\d"), "abcd", "OSC and DCS strings left out");
 });
 
-test("a message holds a draft: all of it, as one piece, whatever the spacing", () => {
-  assert.equal(contains("fix the cache please", "fix the cache"), true);
-  assert.equal(contains("please fix the\ncache", "fix the cache"), true);
-  assert.equal(contains("fix the big cache", "fix the cache"), false);
-  assert.equal(contains("fix", "fix the cache"), false);
-  assert.equal(contains(undefined, "fix"), false);
+test("Claude Code's placeholder in an empty box is no draft", () => {
+  assert.equal(isPlaceholder('Try "refactor <filepath>"'), true);
+  assert.equal(isPlaceholder('  Try "write a test for <filepath>"  '), true);
+  assert.equal(isPlaceholder('Try "fix it" now'), false);
+  assert.equal(isPlaceholder("fix the cache"), false);
+  assert.equal(isPlaceholder('Try "a"\nand more'), false);
 });
 
 test("a draft shown in a note: its first line, as plain text, cleaned and cut short", () => {
@@ -123,6 +128,23 @@ test("a draft shown in a note: its first line, as plain text, cleaned and cut sh
   assert.equal(draftPreview(`${"a ".repeat(40)}b`), `${"a ".repeat(40).trimEnd()}…`);
   assert.equal(draftPreview(""), "");
   assert.equal(draftPreview(null), "");
+});
+
+test("a draft shown in a note: no invisible characters, no stacked marks, never cut inside a character", () => {
+  const C1 = ["\x80", "\x85", "\x9b", "\x9f"];
+  assert.equal(draftPreview(`a${C1.join("")}b`), "ab", "C1 controls");
+  // Format characters: zero-width space, non-joiner, joiner, word joiner, byte-order mark, soft hyphen, the bidi
+  // marks, embeddings, overrides and isolates, the interlinear annotation marks, and the invisible tag characters.
+  const invisible = ["\u200b", "\u200c", "\u200d", "\u2060", "\ufeff", "\u00ad", "\u061c", "\u200e", "\u200f",
+    "\u202a", "\u202b", "\u202c", "\u202d", "\u202e", "\u2066", "\u2067", "\u2068", "\u2069", "\ufff9", "\ufffa", "\ufffb",
+    "\u{e0001}", "\u{e0020}", "\u{e0069}", "\u{e007f}"];
+  for (const ch of invisible) assert.equal(draftPreview(`a${ch}b`), "ab", JSON.stringify(ch));
+  assert.equal(draftPreview("\u200b\u2060\nrm -rf ~/work"), "rm -rf ~/work", "an invisible line isn't the first with text");
+  assert.equal(draftPreview(`a${"\u0301".repeat(200)}b`), `a${"\u0301".repeat(3)}b`, "at most 3 marks on a character");
+  assert.equal(draftPreview("cafe\u0301 vie\u0302\u0323t"), "cafe\u0301 vie\u0302\u0323t", "a character's own marks kept");
+  assert.equal(draftPreview(`${"x".repeat(79)}🇫🇷🇫🇷`), `${"x".repeat(79)}🇫🇷…`, "a flag is one character");
+  assert.equal(draftPreview(`${"x".repeat(79)}👍🏽👍🏽`), `${"x".repeat(79)}👍🏽…`, "a skin tone stays with its hand");
+  assert.equal(draftPreview(`${"x".repeat(79)}e\u0301e`), `${"x".repeat(79)}e\u0301…`, "a mark stays with its letter");
 });
 
 test("a step in time: its answer, or its own error", async () => {

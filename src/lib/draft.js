@@ -70,54 +70,60 @@ export function terminalDraft(screen) {
   return text.replace(/\n+$/, "");
 }
 
-// Keys that leave the text as it is: the cursor moved (Left, Right, Home,
-// End, by word), the mouse, the window's focus.
-const MOVES = /\x1b\[<[0-9;]*[Mm]|\x1b\[[0-9;]*[CDHFIO]|\x1b\[[145678](?:;[0-9]+)?~|\x1bO[CDHF]|\x1b[bf]|[\x01\x02\x05\x06]/g;
+// Keys that may put text in without typing it: Tab (a suggestion), Ctrl+Y
+// (what Ctrl+K took), Ctrl+V (a picture), Up and Down (from history).
+const ADDS = /\t|\x19|\x16|\x1b\[[AB]|\x1bO[AB]/;
 // Keys that take text away, send it (Enter) or only break a line: Delete,
 // Option+Backspace, Shift+Enter, Esc, Backspace, Ctrl+C, D, H, K, U, W.
-const EDITS = /\x1b\[3(?:;[0-9]+)?~|\x1b[\x7f\b\r]|[\r\x03\x04\b\x0b\x15\x17\x7f\x1b]/g;
+const EDITS = /\x1b\[3(?:;[0-9]+)?~|\x1b[\x7f\b\r]|^\x1b+$|[\r\x03\x04\b\x0b\x15\x17\x7f]/;
 
 /**
  * What typing `data` into a terminal (as xterm sends it) does to its
- * draft: "adds" when it may put text in (typing, a paste, Tab taking a
- * suggestion, Up or Down taking one from history, Ctrl+Y), "edits" when it
- * only takes text away or sends it, null when it only moves the cursor.
+ * draft: "adds" when it may put text in (typing, a paste, or a key in
+ * ADDS), "edits" when it only takes text away or sends it, null for
+ * anything else: the cursor moved, a key that puts in no text (Shift+Tab,
+ * Ctrl+O), the mouse, or the terminal's own replies.
  */
 export function keyEffect(data) {
-  const rest = String(data ?? "").replace(MOVES, "");
-  if (!rest) return null;
-  return rest.replace(EDITS, "") ? "adds" : "edits";
+  const keys = String(data ?? "");
+  if (typedText(keys) || ADDS.test(keys)) return "adds";
+  return EDITS.test(keys) ? "edits" : null;
 }
 
 const compact = (text) => [...String(text ?? "").replace(/\s+/g, "")];
 
 /** The characters typing `data` (as xterm sends it) puts in: its escape sequences and control keys left out. */
 export function typedText(data) {
-  return String(data ?? "").replace(/\x1b\[[0-9;<?]*[ -/]*[@-~]|\x1bO.|\x1b./g, "").replace(/[\x00-\x1f\x7f]/g, "");
+  return String(data ?? "")
+    .replace(/\x1b[\]P_^X][^\x07\x1b]*(?:\x07|\x1b\\)?|\x1b\[[0-9;<?]*[ -/]*[@-~]|\x1bO.|\x1b./g, "")
+    .replace(/[\x00-\x1f\x7f]/g, "");
 }
 
 /** How many characters of a draft a note shows. */
 const PREVIEW_CHARS = 80;
-// Characters that would reorder the text around them (bidirectional controls).
-const REORDERING = /[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g;
+/** How many combining marks a character keeps: more only stack up. */
+const MAX_MARKS = 3;
+const TOO_MANY_MARKS = new RegExp(`(\\p{M}{${MAX_MARKS}})\\p{M}+`, "gu");
+const characters = new Intl.Segmenter(undefined, { granularity: "grapheme" });
+
+/** Whether `text` is Claude Code's placeholder in an empty input box ('Try "refactor <filepath>"'). */
+export function isPlaceholder(text) {
+  return /^Try "[^"\n]*"$/.test(String(text ?? "").trim());
+}
 
 /**
  * `draft` as a note shows it: its first line with text, as plain text (no
- * control characters, escape sequences or reordering marks), at most
- * PREVIEW_CHARS characters, and "…" when there's more.
+ * control or format characters, which are invisible or reorder the text,
+ * no escape sequences, at most MAX_MARKS marks on a character), at most
+ * PREVIEW_CHARS characters as a person sees them, and "…" when there's more.
  */
 export function draftPreview(draft) {
   const lines = String(draft ?? "").split("\n")
-    .map((line) => typedText(line.replace(/\s+/g, " ")).replace(/[\x80-\x9f]/g, "").replace(REORDERING, "").trim())
+    .map((line) => typedText(line.replace(/\p{Cf}/gu, "").replace(/\s+/g, " ")).replace(/[\x80-\x9f]/g, "").replace(TOO_MANY_MARKS, "$1").trim())
     .filter(Boolean);
-  const first = [...(lines[0] ?? "")];
+  const first = [...characters.segment(lines[0] ?? "")].map((c) => c.segment);
   const cut = first.length > PREVIEW_CHARS || lines.length > 1;
   return first.slice(0, PREVIEW_CHARS).join("").trimEnd() + (cut ? "…" : "");
-}
-
-/** Whether `message` holds all of `draft`, as one piece (spacing aside): it was sent, maybe with more added. */
-export function contains(message, draft) {
-  return compact(message).join("").includes(compact(draft).join(""));
 }
 
 /** Whether deleting from `from` could leave `text`: its characters, in order (spacing aside). */

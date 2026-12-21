@@ -7,8 +7,10 @@ import { handlers, emit, callsOf, calls } from "./tauri";
 
 const CLAUDE = { address: "t1", state: "live", agent: "claude", title: "Tune cache", labels: {},
   foreground: { name: "claude", pid: 7, cwd: "/srv/api" }, status: { state: "idle" } };
+const OTHER = { ...CLAUDE, address: "t2", title: "Other one", foreground: { ...CLAUDE.foreground, pid: 17 } };
 function serve(listed: any = CLAUDE) {
-  handlers.terminals = () => ({ terminals: [listed] });
+  const all = Array.isArray(listed) ? listed : [listed];
+  handlers.terminals = () => ({ terminals: all });
   handlers.machines = () => ({ machines: [] });
   handlers.ssh_hosts = () => [];
   handlers.models = () => [];
@@ -81,10 +83,22 @@ describe("a draft typed in the terminal, shown in the chat as a note", () => {
   // Reads of the whole screen, as for its draft (a question card reads its last 60 lines).
   const reads = () => callsOf("screen").filter((c) => c.lines === 0).length;
   const noteEl = () => document.querySelector(".composer-wrap .banner.info");
-  const note = () => noteEl()?.textContent ?? null;
+  // The note's text (without its close button).
+  const note = () => { const el = noteEl(); return el ? (el.querySelector("span") ?? el).textContent : null; };
   // The note for a terminal draft that starts with `shown`.
   const unsent = (shown: string) => `Unsent in the terminal: “${shown}”. Send or clear it there first: a message sent from here is added to it.`;
   const said = (text: string) => JSON.stringify({ type: "user", message: { role: "user", content: text } });
+  const saidWithImage = (text: string) => JSON.stringify({ type: "user", message: { role: "user", content: [
+    { type: "text", text }, { type: "image", source: { type: "base64", media_type: "image/png", data: "iVBORw0KGgo=" } }] } });
+  // Typed in the terminal, then back to the chat: the note for `text` shows.
+  const noted = async (text: string, n = 1) => {
+    const there = claudeInput("");
+    const { term } = await toTerminal(n);
+    typeThere(term, there, text, "x");
+    await toChat();
+    await waitFor(() => expect(note()).toBe(unsent(text)));
+    return there;
+  };
   const reply = (text: string) => JSON.stringify({ type: "assistant", message: { role: "assistant", model: "m", content: [{ type: "text", text }] } });
   const loaded = async (...lines: string[]) => {
     await waitFor(() => expect(callsOf("follow").some((c: any) => c.id === "session:t1")).toBe(true));
@@ -168,7 +182,19 @@ describe("a draft typed in the terminal, shown in the chat as a note", () => {
     typeThere(term, there, `<b>bold</b> **not bold**\x1b[31m red\x07\u202e${" word".repeat(20)}\nsecond line`, "x");
     await toChat();
     await waitFor(() => expect(note()).toBe(unsent(`<b>bold</b> **not bold** red${" word".repeat(10)} w…`)));
-    expect(noteEl()!.children.length).toBe(0);
+    expect((noteEl()!.querySelector("span") ?? noteEl()!).children.length).toBe(0);
+    expect(screen.getAllByRole("status")).toContain(noteEl());
+  });
+
+  it("a draft of only invisible characters: no note", async () => {
+    await open();
+    const there = claudeInput("");
+    const { term } = await toTerminal();
+    typeThere(term, there, "\u200b\u2060", "x");
+    await toChat();
+    await waitFor(() => expect(reads()).toBe(2));
+    await settled();
+    expect(note()).toBeNull();
   });
 
   it("a long paste the terminal shows folded: no note", async () => {
@@ -197,7 +223,7 @@ describe("a draft typed in the terminal, shown in the chat as a note", () => {
     expect(note()).toBeNull();
   });
 
-  it("the note goes once the log shows the terminal's draft sent, as it was or with more added", async () => {
+  it("the note goes once the log shows a newer message from the person, whatever it says: a send takes the terminal's input", async () => {
     const input = await open();
     await loaded(said("send me"));
     const there = claudeInput("");
@@ -211,18 +237,23 @@ describe("a draft typed in the terminal, shown in the chat as a note", () => {
     expect(await screen.findByText("Done.")).toBeTruthy();
     await settled();
     expect(note()).toBe(unsent("send me"));
-    // A newer message without the draft in it: not this one either.
+    // A newer message, even one without the draft's text in it (the log leaves out a pasted image's "[Image #1]").
     emit("log", { id: "session:t1", from: 150, to: 200, lines: [{ at: 150, line: said("something else") }] });
-    expect(await screen.findAllByText("something else")).not.toEqual([]);
-    await settled();
-    expect(note()).toBe(unsent("send me"));
-    // Sent from the chat, which herdr-core adds to the terminal's draft.
-    emit("log", { id: "session:t1", from: 200, to: 250, lines: [{ at: 200, line: said("send me please") }] });
     await waitFor(() => expect(note()).toBeNull());
     expect(back.value).toBe("mine");
+    expect(there.text).toBe("send me");
   });
 
-  it("noted before the log loaded: an older message the same as it doesn't clear the note", async () => {
+  it("a draft with a pasted image, sent: the note goes", async () => {
+    await open();
+    await loaded(said("earlier"));
+    await noted("[Image #1] what is this");
+    emit("log", { id: "session:t1", from: 100, to: 200, lines: [{ at: 100, line: saidWithImage("[Image #1] what is this please") }] });
+    expect(await screen.findAllByText("what is this please")).not.toEqual([]);
+    await waitFor(() => expect(note()).toBeNull());
+  });
+
+  it("noted before the log loaded: once it loads, a message from the person in it clears the note (it can't be told older)", async () => {
     localStorage.setItem("view.term:t1", "1");
     serve();
     const there = claudeInput("");
@@ -234,36 +265,114 @@ describe("a draft typed in the terminal, shown in the chat as a note", () => {
     typeThere((globalThis as any).__term, there, "continue", "continue");
     await toChat();
     await waitFor(() => expect(note()).toBe(unsent("continue")));
-    await loaded(reply("Ready."), said("continue"), reply("Done."));
-    expect(await screen.findByText("Done.")).toBeTruthy();
-    emit("log", { id: "session:t1", from: 300, to: 400, lines: [{ at: 300, line: reply("Still here.") }] });
-    expect(await screen.findByText("Still here.")).toBeTruthy();
+    await loaded(reply("Ready."));
+    expect(await screen.findByText("Ready.")).toBeTruthy();
     await settled();
     expect(note()).toBe(unsent("continue"));
+    emit("log", { id: "session:t1", from: 100, to: 200, lines: [{ at: 100, line: said("continue") }] });
+    await waitFor(() => expect(note()).toBeNull());
   });
 
-  it("the session's log changed (a new one started) after the note: a message in the new one doesn't clear it", async () => {
+  it("a new session (no log yet): the first message in the log that then starts clears the note", async () => {
+    let file: string | null = null;
+    serve();
+    handlers.locate = () => file;
+    render(<App />);
+    fireEvent.click(await side().findByText("Tune cache"));
+    await screen.findByPlaceholderText(/Message Claude/);
+    await noted("fix the cache");
+    // The chat sends "please"; herdr-core adds it to the draft; Claude Code writes its log's first line.
+    file = "/h/.claude/projects/-srv-api/0412402d-2239-43de-b2a4-2e360538da88.jsonl";
+    await waitFor(() => expect(callsOf("follow").some((c: any) => c.id === "session:t1" && c.file === file)).toBe(true), { timeout: 4000 });
+    emit("log", { id: "session:t1", first: true, from: 0, to: 100, lines: [{ at: 0, line: said("fix the cache please") }] });
+    await waitFor(() => expect(note()).toBeNull());
+  }, 10000);
+
+  it("a send from the chat while the read was on its way: no note after", async () => {
     await open();
     await loaded(said("earlier"));
-    const there = claudeInput("");
+    claudeInput("");
     const { term } = await toTerminal();
-    typeThere(term, there, "fix the cache", "fix the cache");
+    const slow = deferred<string>();
+    handlers.screen = () => slow.promise;
+    term.typed("f");
     await toChat();
-    await waitFor(() => expect(note()).toBe(unsent("fix the cache")));
-    const NEW_LOG = "/h/.claude/projects/-srv-api/9a12402d-2239-43de-b2a4-2e360538da88.jsonl";
-    handlers.locate = () => NEW_LOG;
-    const moved = { ...CLAUDE, foreground: { ...CLAUDE.foreground, pid: 9 } };
-    handlers.terminals = () => ({ terminals: [moved] });
-    emit("terminals", { terminals: [moved] });
-    await waitFor(() => expect(callsOf("follow").some((c: any) => c.file === NEW_LOG)).toBe(true));
-    emit("log", { id: "session:t1", first: true, from: 0, to: 200, lines: [{ at: 0, line: reply("New start.") }, { at: 100, line: said("fix the cache please") }] });
-    expect(await screen.findByText("New start.")).toBeTruthy();
+    await waitFor(() => expect(reads()).toBe(2));
+    emit("log", { id: "session:t1", from: 100, to: 200, lines: [{ at: 100, line: said("fix it please") }] });
+    expect(await screen.findAllByText("fix it please")).not.toEqual([]);
+    await act(async () => { slow.resolve(box("fix it")); await slow.promise; });
+    await settled();
+    expect(note()).toBeNull();
+  });
+
+  it("a send from the chat lands: the note goes; one that fails leaves it", async () => {
+    await open();
+    await noted("fix the cache");
+    const input = screen.getByPlaceholderText("Message Claude") as HTMLTextAreaElement;
+    handlers.send = () => { throw new Error("herdr-core isn't answering"); };
+    type(input, "please");
+    fireEvent.keyDown(input, { key: "Enter" });
+    await waitFor(() => expect(callsOf("send").length).toBe(1));
+    await settled();
+    expect(note()).toBe(unsent("fix the cache"));
+    handlers.send = () => null;
+    fireEvent.keyDown(input, { key: "Enter" });
+    await waitFor(() => expect(callsOf("send").length).toBe(2));
+    expect(callsOf("send")[1]).toEqual({ address: "t1", text: "please", force: false });
+    await waitFor(() => expect(note()).toBeNull());
+  });
+
+  it("the note can be dismissed, and stays dismissed", async () => {
+    await open([CLAUDE, OTHER]);
+    await noted("fix the cache");
+    fireEvent.click(within(noteEl() as HTMLElement).getByRole("button", { name: "Dismiss" }));
+    expect(note()).toBeNull();
+    fireEvent.click(side().getByText("Other one"));
+    await waitFor(() => expect(document.querySelector(".chat-title")?.textContent).toBe("Other one"));
+    fireEvent.click(side().getByText("Tune cache"));
+    await screen.findByPlaceholderText(/Message Claude/);
+    await settled();
+    expect(note()).toBeNull();
+  });
+
+  it("another session, then back: the note is still there, and the terminal isn't read again", async () => {
+    await open([CLAUDE, OTHER]);
+    const there = await noted("fix the cache");
+    const before = reads();
+    fireEvent.click(side().getByText("Other one"));
+    await waitFor(() => expect(document.querySelector(".chat-title")?.textContent).toBe("Other one"));
+    expect(note()).toBeNull();
+    fireEvent.click(side().getByText("Tune cache"));
+    await screen.findByPlaceholderText(/Message Claude/);
+    await settled();
+    expect(note()).toBe(unsent("fix the cache"));
+    expect(there.text).toBe("fix the cache");
+    expect(reads()).toBe(before);
+  });
+
+  it("a sub-agent's view, then back: the note is still there", async () => {
+    localStorage.setItem("feature:sidebarSubagents", "on");
+    serve();
+    handlers.subagents = () => [{ id: "a1", file: "/h/.claude/projects/-srv-api/s1/subagents/agent-a1.jsonl", size: 10, mtime: 999,
+      meta: { description: "Task 1", agentType: "general-purpose", finished: false } }];
+    render(<App />);
+    fireEvent.click(await side().findByText("Tune cache"));
+    await screen.findByPlaceholderText(/Message Claude/);
+    await noted("fix the cache");
+    fireEvent.click(await side().findByText(/^1 sub-agent$/));
+    fireEvent.click(side().getByText("Task 1"));
+    await screen.findByText("A sub-agent's conversation, read-only.");
+    // The sub-agent's own log has the person's (the parent's) prompt in it: not a send from this session.
+    emit("log", { id: callsOf("follow").slice(-1)[0].id, first: true, from: 0, to: 100, lines: [{ at: 0, line: said("look into the cache") }] });
+    await settled();
+    fireEvent.click(side().getByText("Tune cache"));
+    await screen.findByPlaceholderText(/Message Claude/);
     await settled();
     expect(note()).toBe(unsent("fix the cache"));
   });
 
-  it.each([["\x0b", "fix"], ["\x1b[3~", "fix"], ["\t", "fix the cache and its tests"], ["\x1b[A", "fix the cache and its tests"]])(
-    "an edit in the terminal (%j: Ctrl+K, Delete, Tab, Up): the note shows the result", async (key, result) => {
+  it.each([["\t", "fix the cache and its tests"], ["\x1b[A", "fix the cache and its tests"]])(
+    "a key that puts text in, in the terminal (%j: Tab, Up): the note shows the result", async (key, result) => {
       await open();
       const there = claudeInput("fix the cache");
       const { term } = await toTerminal();
@@ -271,6 +380,26 @@ describe("a draft typed in the terminal, shown in the chat as a note", () => {
       await toChat();
       await waitFor(() => expect(note()).toBe(unsent(result)));
     });
+
+  it.each([["\x0b"], ["\x1b[3~"]])("deleting in the terminal (%j: Ctrl+K, Delete) from a draft noted before: the note shows what's left", async (key) => {
+    await open();
+    const there = await noted("fix the cache");
+    const { term } = await toTerminal(2);
+    typeThere(term, there, "fix", key);
+    await toChat();
+    await waitFor(() => expect(note()).toBe(unsent("fix")));
+  });
+
+  it("deleting in the terminal from text Sheepy didn't see typed: no note (it can't be told from a suggestion)", async () => {
+    await open();
+    const there = claudeInput("fix the cache");
+    const { term } = await toTerminal();
+    typeThere(term, there, "fix", "\x0b");
+    await toChat();
+    await waitFor(() => expect(reads()).toBe(2));
+    await settled();
+    expect(note()).toBeNull();
+  });
 
   it.each([[[] as string[]], [["x", " it"]]])("deleting in the terminal (after typing %j), then a greyed suggestion shows: no note", async (typedFirst) => {
     await open();
@@ -443,22 +572,143 @@ describe("a draft typed in the terminal, shown in the chat as a note", () => {
       typeThere(term, there, "rm -rf build", "r");
       fireEvent.click(screen.getByText("Chat"));
       await settled();
-      expect(callsOf("screen").filter((c) => c.lines === 0 && now !== codex)).toEqual([]);
+      expect(reads()).toBe(0);
       expect(callsOf("keys")).toEqual([]);
       expect((screen.getByPlaceholderText(/Message (Claude|Codex)/) as HTMLTextAreaElement).value).toBe("");
       expect(note()).toBeNull();
     });
 
-  it("Claude Code no longer in front (it quit, and its draft with it): the note goes", async () => {
+  // In front of the same process as Claude Code was: only the agent tells them apart.
+  const samePid = (t: any) => ({ ...t, foreground: { ...t.foreground, pid: CLAUDE.foreground.pid } });
+  it.each([["a shell", samePid(shell)], ["Kiro", samePid(kiro)], ["Codex", samePid(codex)], ["the session ended (not live)", { ...CLAUDE, state: "exited" }],
+    ["Claude Code started again (another process)", { ...CLAUDE, foreground: { ...CLAUDE.foreground, pid: 9 } }]])(
+    "listed with %s in front now: the note goes", async (_name, now) => {
+      await open();
+      await noted("fix it");
+      handlers.terminals = () => ({ terminals: [now] });
+      emit("terminals", { terminals: [now] });
+      await waitFor(() => expect(note()).toBeNull());
+    });
+
+  it("the session missing from one listing: the note stays", async () => {
+    await open();
+    await noted("fix the cache");
+    emit("terminals", { terminals: [] });
+    await settled();
+    emit("terminals", { terminals: [CLAUDE] });
+    await settled();
+    expect(note()).toBe(unsent("fix the cache"));
+  });
+
+  it.each(["\x1b[Z", "\x0f", "\x14", "\x12", "\x0c", "\x1b[2~", "\x1bOP", "\x1b[15~", "\x1b[0n", "\x1b[12;5R", "\x1b]11;rgb:0000/0000/0000\x1b\\"])(
+    "a key or terminal reply that puts no text in (%j), over a greyed suggestion: no note, and no read on leaving", async (key) => {
+      await open();
+      claudeInput('Try "refactor <filepath>"');
+      const { term } = await toTerminal();
+      term.typed(key);
+      await toChat();
+      await settled();
+      expect(reads()).toBe(1);
+      expect(note()).toBeNull();
+    });
+
+  it.each([['Try "refactor <filepath>"'], ["run the tests"]])("a greyed suggestion (%j) there on opening, then Backspace: no note", async (suggestion) => {
+    await open();
+    claudeInput(suggestion);
+    const { term } = await toTerminal();
+    term.typed("\x7f");
+    await toChat();
+    await waitFor(() => expect(reads()).toBe(2));
+    await settled();
+    expect(note()).toBeNull();
+  });
+
+  it.each([['Try "refactor <filepath>"'], ["run the tests"]])("typed, then deleted it all in the terminal (a suggestion, %j, shows): the note goes", async (suggestion) => {
+    await open();
+    const there = await noted("fix");
+    const { term } = await toTerminal(2);
+    typeThere(term, there, suggestion, " it", "\x15");
+    await toChat();
+    await waitFor(() => expect(reads()).toBe(4));
+    await waitFor(() => expect(note()).toBeNull());
+  });
+
+  it("typed, then deleted what was typed: the draft before is still there, and noted", async () => {
+    await open();
+    const there = await noted("fix");
+    const { term } = await toTerminal(2);
+    typeThere(term, there, "fix", " it", "\x7f", "\x7f", "\x7f");
+    await toChat();
+    await waitFor(() => expect(reads()).toBe(4));
+    await settled();
+    expect(note()).toBe(unsent("fix"));
+  });
+
+  it("the opening read failed, then one Backspace: the note for a draft still there stays", async () => {
+    await open();
+    const there = await noted("fix the cache");
+    handlers.screen = () => { throw new Error("ssh hiccup"); };
+    const { term } = await toTerminal(2);
+    claudeInput("fix the cach");
+    term.typed("\x7f");
+    await toChat();
+    await waitFor(() => expect(reads()).toBe(4));
+    await settled();
+    expect(there.text).toBe("fix the cache");
+    expect(note()).toBe(unsent("fix the cache"));
+  });
+
+  it("the opening read failed, then deleted it all, and Claude Code's placeholder shows: the note goes", async () => {
+    await open();
+    await noted("fix the cache");
+    handlers.screen = () => { throw new Error("ssh hiccup"); };
+    const { term } = await toTerminal(2);
+    claudeInput('Try "refactor <filepath>"');
+    term.typed("\x15");
+    await toChat();
+    await waitFor(() => expect(reads()).toBe(4));
+    await waitFor(() => expect(note()).toBeNull());
+  });
+
+  it("deleting, then taking a prompt from history (Up): the note shows it", async () => {
     await open();
     const there = claudeInput("");
     const { term } = await toTerminal();
-    typeThere(term, there, "fix it", "x");
+    typeThere(term, there, "an older prompt", "\x7f", "\x1b[A");
     await toChat();
-    await waitFor(() => expect(note()).toBe(unsent("fix it")));
-    handlers.terminals = () => ({ terminals: [shell] });
-    emit("terminals", { terminals: [shell] });
-    await waitFor(() => expect(note()).toBeNull());
+    await waitFor(() => expect(note()).toBe(unsent("an older prompt")));
+  });
+
+  it("keys that put text in, the box then as it was on opening (a suggestion, Up then Down): no note", async () => {
+    await open();
+    claudeInput("run the tests");
+    const { term } = await toTerminal();
+    term.typed("\x1b[A");
+    term.typed("\x1b[B");
+    await toChat();
+    await waitFor(() => expect(reads()).toBe(2));
+    await settled();
+    expect(note()).toBeNull();
+  });
+
+  it("clicking Chat while the chat is shown: the terminal isn't read again", async () => {
+    await open();
+    const there = await noted("x");
+    there.text = 'Try "run the tests"';
+    const before = reads();
+    fireEvent.click(screen.getByText("Chat"));
+    await settled();
+    expect(reads()).toBe(before);
+    expect(note()).toBe(unsent("x"));
+  });
+
+  it("the terminal drawing many times: read once on opening", async () => {
+    await open();
+    claudeInput("");
+    const { id } = await toTerminal();
+    for (const part of ["more", "and more", "redrawn"]) emit("pty", { id, data: btoa(part) });
+    await settled();
+    expect(reads()).toBe(1);
   });
 
   it("a shell Sheepy left behind: shown as its terminal, and its screen isn't read", async () => {
