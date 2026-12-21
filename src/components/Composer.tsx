@@ -4,7 +4,6 @@ import { core, machineOf } from "../lib/core";
 import { annotationMessage } from "../lib/anno.js";
 import { parsePrompt, freeTextOption, toFreeText } from "../lib/prompt.js";
 import type { Anno } from "./Annotations";
-import type { Brought, Note } from "./draftMirror";
 import { slashMatches, unfinishedSlash } from "../lib/slash.js";
 import { plainError } from "../lib/errors.js";
 import { continueList, indentList, toggleMark, pasteLink, applyEdit } from "../lib/editing.js";
@@ -34,12 +33,13 @@ export type PastedImage = { ext: string; data: string };
 // interruptions through it; `commands`: that agent's own slash commands.
 // `local`: commands Sheepy answers itself (in its chat, /status and the
 // like): true when it took the text.
-export function Composer({ agent = "claude", agentName = "Claude", address, working, blocked = false, annos = [], onSentAnnos, onSent, sendVia, stopVia, commands = null, local, narrow = false, brought, note }: {
+export function Composer({ agent = "claude", agentName = "Claude", address, working, blocked = false, annos = [], onSentAnnos, onSent, sendVia, stopVia, commands = null, local, narrow = false, note }: {
   agent?: "claude" | "codex"; agentName?: string; address: string; working: boolean; blocked?: boolean; annos?: Anno[];
   onSentAnnos?: () => void; onSent?: (text: string, working: boolean) => void;
   sendVia?: (text: string, images: PastedImage[]) => Promise<void>; stopVia?: () => Promise<void>; commands?: { name: string; help: string; args?: string }[] | null;
   local?: (text: string) => boolean; narrow?: boolean;
-  brought?: Brought | null; note?: Note | null;
+  /** A note shown over the box (draftMirror.ts: a draft unsent in the terminal). */
+  note?: string | null;
 }) {
   const key = `draft:${address}`;
   const [text, setText] = useState(() => localStorage.getItem(key) ?? "");
@@ -57,14 +57,6 @@ export function Composer({ agent = "claude", agentName = "Claude", address, work
     }
   };
   useEffect(() => { setImages([]); }, [address]);
-  // The draft typed in this session's terminal, brought here ("" once it
-  // was sent there): only over the text it was read against, so what's
-  // typed here meanwhile stays.
-  useEffect(() => {
-    if (!brought || text.trim() !== brought.over.trim()) return;
-    setText(brought.text);
-    box.current?.focus();
-  }, [brought?.id]);
   useEffect(() => { setPick(0); setHidden(false); }, [text]);
   const suggestions = hidden || annos.length ? [] : slashMatches(agent, text, commands);
 
@@ -188,7 +180,7 @@ export function Composer({ agent = "claude", agentName = "Claude", address, work
         box.current?.focus();
       }}>
       {error && <div className="banner">{error}</div>}
-      {note && text.trim() === note.over.trim() && <div className="banner info" role="status">{note.text}</div>}
+      {note && <div className="banner info" role="status">{note}</div>}
       {suggestions.length > 0 && (
         <div className="slash-list" role="listbox" aria-label="Slash commands">
           {suggestions.map((c, i) => (

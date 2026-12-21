@@ -8,8 +8,8 @@ import { core } from "../lib/core";
 // over herdr-core (src-tauri/src/pty.rs). Typing goes to it; it fits the
 // pane; closing it only detaches. Its colours follow the window's theme.
 // `onTyped`: each key typed into it, as xterm sends it; `onStarted`: once
-// it's attached, with its id (for core.terminalInput).
-export function TerminalView({ address, onTyped, onStarted }: { address: string; onTyped?: (data: string) => void; onStarted?: (id: string) => void }) {
+// it has drawn.
+export function TerminalView({ address, onTyped, onStarted }: { address: string; onTyped?: (data: string) => void; onStarted?: () => void }) {
   const [ended, setEnded] = useState(false);
   return (
     <div className="terminal-view">
@@ -33,7 +33,7 @@ export function Screen({ name, start, shown = true, again = 0, onEnded, onTyped,
   again?: number;
   onEnded?: (ended: boolean) => void;
   onTyped?: (data: string) => void;
-  onStarted?: (id: string) => void;
+  onStarted?: () => void;
 }) {
   const box = useRef<HTMLDivElement>(null);
   const termRef = useRef<Terminal | null>(null);
@@ -67,15 +67,14 @@ export function Screen({ name, start, shown = true, again = 0, onEnded, onTyped,
     try { fit.fit(); } catch { /* not laid out yet */ }
     const id = `${name}:${Date.now()}`;
     let alive = true;
-    // Started once it draws: before that the attach hasn't taken the
-    // terminal raw, and keys sent then (Ctrl+U) the terminal itself eats.
+    // Started once it draws: before that its screen has nothing to read.
     let drawn = false;
     const off = core.onPty((e) => {
       if (!alive || e.id !== id) return;
       if (e.data) {
         const bytes = Uint8Array.from(atob(e.data), (c) => c.charCodeAt(0));
         term.write(bytes);
-        if (!drawn) { drawn = true; startedRef.current?.(id); }
+        if (!drawn) { drawn = true; startedRef.current?.(); }
       }
       if (e.exit) endedRef.current?.(true);
     });

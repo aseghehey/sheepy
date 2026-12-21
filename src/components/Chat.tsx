@@ -709,9 +709,9 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
   // A shell Sheepy left has no conversation of its own: only its screen.
   const leftShell = canTerminal && isLeftShell(terminal);
   const showTerminal = canTerminal && (termView || leftShell);
-  // What's typed in a Claude Code session's terminal, brought into the
-  // message box on going back to the chat (draftMirror.ts). An ended
-  // session or a left shell has no agent in front, so nothing is read.
+  // What's typed and not sent in a Claude Code session's terminal, noted
+  // over the message box on going back to the chat (draftMirror.ts). An
+  // ended session or a left shell has no agent in front, so nothing is read.
   const mirror = useDraftMirror({ address: target.address, terminal, entries, log: file && !loading ? file : null });
   // The message box floats over the conversation's bottom: its height (as
   // --dock-h on the chat) is the room left under the last message.
@@ -1012,7 +1012,7 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
             onReconnect={(name) => tell({ c: "mcp_reconnect", name }).catch((e) => setRenameError(plainError(e)))}
             onClose={() => setMcpOpen(false)} />}
           <AnnotationTray {...notes} />
-          <Composer agent={agent} agentName={agentName} address={target.address} narrow={narrow} brought={mirror.brought} note={mirror.note}
+          <Composer agent={agent} agentName={agentName} address={target.address} narrow={narrow} note={mirror.note}
             sendVia={helper ? (text, images) => tell(images.length ? { c: "send", text, images } : { c: "send", text }) : undefined}
             stopVia={helper ? () => tell({ c: "interrupt" }) : undefined}
             commands={helper ? (helped.commands ? withMcp(helped.commands) : agent === "codex" ? CODEX_IN_CHAT : null) : null}

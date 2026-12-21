@@ -30,22 +30,18 @@ Everything Sheepy does, part by part. For a first look, see the [README](../READ
   and reconnects them, on any machine, without switching to its terminal.
 - **Chat and Terminal**: a session Sheepy runs in a terminal shows as a
   chat or as the agent's own screen (the header's *Chat* and *Terminal*).
-  For Claude Code, what you type in the terminal and don't send comes with
-  you: going back to *Chat* puts it in the chat's message box (the terminal
-  keeps it too). Only that way: Sheepy never types into the terminal, so a
-  draft in the message box stays there, and a send from the chat goes as it
-  always does. Since the draft is still in the terminal, and a send from
-  the chat waits behind it there and is then added to it, a note says to
-  empty it in the terminal before sending it from the chat. When the message box already has a draft of its own and the
-  terminal has a different one, the message box keeps its own and a note
-  says the terminal has another. A draft brought this way is emptied from
-  the message box once the conversation shows you sent it from the
-  terminal. Sheepy reads the terminal's screen for this, so it brings
-  nothing it can't be sure of: a long paste Claude Code shows folded, a
-  greyed suggestion, a draft while Claude Code asks a question, or any
-  terminal that isn't Claude Code's (Codex, Kiro, a shell). A line break
-  you type where the next word wouldn't have fit anyway comes back as a
-  space.
+  For Claude Code, when you go back to *Chat* with something typed and not
+  sent in the terminal, a note over the message box says so and shows its
+  first line ("Unsent in the terminal: …"). It isn't put in the message
+  box: a message sent from the chat is added to what's waiting in the
+  terminal, so a copy in both would go twice. Send or clear it in the
+  terminal first. The note goes once the terminal's input is empty when you
+  come back, or once the conversation shows it sent. Sheepy never types into
+  the terminal or changes the message box for this, so a send from the chat
+  goes as it always does. It reads the terminal's screen to know, so it
+  notes nothing it can't be sure of: a long paste Claude Code shows folded,
+  a greyed suggestion, a draft while Claude Code asks a question, or any
+  terminal that isn't Claude Code's (Codex, Kiro, a shell).
 - **Outline**: hover the conversation, then the ticks at its right edge,
   for a list of your prompts; the one in view is marked, and clicking one
   goes to it.

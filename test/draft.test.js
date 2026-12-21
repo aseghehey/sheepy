@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { terminalDraft, keyEffect, typedText, sameDraft, leftOf, contains, inTime } from "../src/lib/draft.js";
+import { terminalDraft, keyEffect, typedText, leftOf, contains, inTime, draftPreview } from "../src/lib/draft.js";
 
 // A Claude Code screen 80 columns wide, its input box holding `rows`.
 // Claude Code wraps a row at 76 columns: the box less its prompt and margin.
@@ -85,13 +85,6 @@ test("a key in the terminal: adds text, only edits it, or moves", () => {
   ]) assert.equal(keyEffect(key), what, JSON.stringify(key));
 });
 
-test("the same draft, whatever its spacing: a screen can't show where a line wrapped or a space ended it", () => {
-  assert.equal(sameDraft("fix the cache", "fix the\ncache "), true);
-  assert.equal(sameDraft("", "  \n"), true);
-  assert.equal(sameDraft("fix the cache", "fix the cash"), false);
-  assert.equal(sameDraft(null, ""), true);
-});
-
 test("what deleting from a draft can leave: its characters in order, whatever the spacing", () => {
   assert.equal(leftOf("fix", "fix the cache"), true);
   assert.equal(leftOf("the cache", "fix the cache"), true);
@@ -116,6 +109,20 @@ test("a message holds a draft: all of it, as one piece, whatever the spacing", (
   assert.equal(contains("fix the big cache", "fix the cache"), false);
   assert.equal(contains("fix", "fix the cache"), false);
   assert.equal(contains(undefined, "fix"), false);
+});
+
+test("a draft shown in a note: its first line, as plain text, cleaned and cut short", () => {
+  assert.equal(draftPreview("fix the cache"), "fix the cache");
+  assert.equal(draftPreview("fix the cache\nand its tests"), "fix the cache…", "more lines: marked as cut");
+  assert.equal(draftPreview("\n\n  fix it  \n"), "fix it", "blank lines and edge spaces aren't text");
+  assert.equal(draftPreview("a\tb\x1b[31mc\x07d\u0085e\u202ef\u2066g\x7fh"), "a bcdefgh", "control characters and escape sequences gone");
+  assert.equal(draftPreview("<b>x</b> **y**"), "<b>x</b> **y**", "markup kept as text");
+  assert.equal(draftPreview("x".repeat(80)), "x".repeat(80));
+  assert.equal(draftPreview("x".repeat(81)), `${"x".repeat(80)}…`);
+  assert.equal(draftPreview("🚀".repeat(81)), `${"🚀".repeat(80)}…`, "cut between characters, not inside one");
+  assert.equal(draftPreview(`${"a ".repeat(40)}b`), `${"a ".repeat(40).trimEnd()}…`);
+  assert.equal(draftPreview(""), "");
+  assert.equal(draftPreview(null), "");
 });
 
 test("a step in time: its answer, or its own error", async () => {

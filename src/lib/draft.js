@@ -1,6 +1,6 @@
 // What's typed and not sent in a Claude Code terminal (its input box, read
-// from the screen), to bring into the chat's message box. Plain functions,
-// tested in test/draft.test.js.
+// from the screen), to show in a note over the chat's message box. Plain
+// functions, tested in test/draft.test.js.
 
 // A rule across the screen; the box's top one may end with the session's
 // name ("──── Brie Otter ─").
@@ -91,17 +91,28 @@ export function keyEffect(data) {
 
 const compact = (text) => [...String(text ?? "").replace(/\s+/g, "")];
 
-/**
- * Whether two drafts are the same text, whatever their spacing: a screen
- * can't show where a line wrapped, or a space that ends one.
- */
-export function sameDraft(a, b) {
-  return compact(a).join("") === compact(b).join("");
-}
-
 /** The characters typing `data` (as xterm sends it) puts in: its escape sequences and control keys left out. */
 export function typedText(data) {
   return String(data ?? "").replace(/\x1b\[[0-9;<?]*[ -/]*[@-~]|\x1bO.|\x1b./g, "").replace(/[\x00-\x1f\x7f]/g, "");
+}
+
+/** How many characters of a draft a note shows. */
+const PREVIEW_CHARS = 80;
+// Characters that would reorder the text around them (bidirectional controls).
+const REORDERING = /[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g;
+
+/**
+ * `draft` as a note shows it: its first line with text, as plain text (no
+ * control characters, escape sequences or reordering marks), at most
+ * PREVIEW_CHARS characters, and "…" when there's more.
+ */
+export function draftPreview(draft) {
+  const lines = String(draft ?? "").split("\n")
+    .map((line) => typedText(line.replace(/\s+/g, " ")).replace(/[\x80-\x9f]/g, "").replace(REORDERING, "").trim())
+    .filter(Boolean);
+  const first = [...(lines[0] ?? "")];
+  const cut = first.length > PREVIEW_CHARS || lines.length > 1;
+  return first.slice(0, PREVIEW_CHARS).join("").trimEnd() + (cut ? "…" : "");
 }
 
 /** Whether `message` holds all of `draft`, as one piece (spacing aside): it was sent, maybe with more added. */
