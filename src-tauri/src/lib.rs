@@ -2146,26 +2146,20 @@ struct Found {
 /// machine's list, a terminal's record, its helpers' states or its
 /// processes didn't come or can't be read.
 ///
-/// A machine is asked alone (`ls --on`), which answers its own list or an
-/// error; the list of every machine leaves out one that's slow to answer
-/// (api.rs:359-368). `ls` sums each terminal up without its labels or argv
-/// (cli/output.rs:147-160), so each live one's record is read (`get`).
+/// A machine is asked alone (`list_alone`), which answers its own list or
+/// an error; the list of every machine leaves out one that's slow to answer
+/// (api.rs terminal_list: 3 s each). `ls` sums each terminal up without its
+/// labels or argv (cli/output.rs:147-160), so each live one's record is
+/// read (`get`).
 async fn open_in(machine: Option<&str>, session: &str, except: &[u64]) -> Result<Found, NotKnown> {
-    let mut ls = vec!["ls", "--json"];
-    if let Some(m) = machine {
-        ls.extend(["--on", m]);
-    }
     let (helper, list, elsewhere) = tokio::join!(
         agentd::running_with(machine, session),
-        hc::run(&ls),
+        list_alone(machine),
         look_for_copies(machine, session, except)
     );
     // herdr-core's own answers first: a machine whose herdr-core needs an
     // update fails every call there, and says so only to these.
-    let list = list.map_err(NotKnown::Unanswered)?;
-    if !list.ok() {
-        return Err(not_known(&list));
-    }
+    let list = list?;
     let unreadable =
         || NotKnown::Unreadable("herdr-core's list of terminals couldn't be read".into());
     let list: Value = serde_json::from_str(list.stdout.trim()).map_err(|_| unreadable())?;
@@ -2221,6 +2215,97 @@ async fn open_in(machine: Option<&str>, session: &str, except: &[u64]) -> Result
         leftovers: leftovers.into_iter().map(|i| live[i].clone()).collect(),
         copies,
     })
+}
+
+/// The live terminals of `machine` alone (None: this computer), as `ls
+/// --json` lists them (`{"terminals": [...]}`, addresses `machine/t<n>`),
+/// or why they can't be told. herdr-core lists a machine alone with `ls
+/// --on`, from after 0.1.23; 0.1.23's `ls` has no `--on` (a `usage` error,
+/// exit 2, before anything is asked), so then the machine's own herdr-core
+/// is asked through `exec` (`OWN_LIST`): its terminals (not those of the
+/// machines it has itself), each address with `machine/` before it.
+async fn list_alone(machine: Option<&str>) -> Result<hc::Out, NotKnown> {
+    let Some(m) = machine else {
+        let out = hc::run(&["ls", "--json"])
+            .await
+            .map_err(NotKnown::Unanswered)?;
+        return if out.ok() {
+            Ok(out)
+        } else {
+            Err(not_known(&out))
+        };
+    };
+    let out = hc::run(&["ls", "--json", "--on", m])
+        .await
+        .map_err(NotKnown::Unanswered)?;
+    if out.ok() {
+        return Ok(out);
+    }
+    if !no_ls_on(&out) {
+        return Err(not_known(&out));
+    }
+    let own = hc::run(&[
+        "exec",
+        "--json",
+        "--on",
+        m,
+        "--timeout",
+        "20",
+        "--",
+        "sh",
+        "-c",
+        OWN_LIST,
+        "sh",
+    ])
+    .await
+    .map_err(NotKnown::Unanswered)?;
+    // herdr-core's own error: the machine didn't answer, or needs an update.
+    if !own.ok() && own.stdout.trim().is_empty() {
+        return Err(not_known(&own));
+    }
+    let own = hc::exec_answer(m, 20, &own).map_err(NotKnown::Unanswered)?;
+    if own.code == 127 {
+        return Err(NotKnown::Unreadable(format!(
+            "herdr-core's hc isn't on {m}'s PATH or in ~/.local/bin there"
+        )));
+    }
+    if !own.ok() {
+        return Err(not_known(&own));
+    }
+    let unreadable = || NotKnown::Unreadable(format!("{m}'s list of terminals couldn't be read"));
+    let mut list: Value = serde_json::from_str(own.stdout.trim()).map_err(|_| unreadable())?;
+    let terminals = list["terminals"].as_array().ok_or_else(unreadable)?;
+    let ours: Vec<Value> = terminals
+        .iter()
+        .filter_map(|t| {
+            let address = t["address"].as_str()?;
+            // Its own machines' terminals (`x/t<n>`) are theirs, not its.
+            if address.contains('/') {
+                return None;
+            }
+            let mut t = t.clone();
+            t["address"] = Value::String(format!("{m}/{address}"));
+            Some(t)
+        })
+        .collect();
+    list["terminals"] = Value::Array(ours);
+    if let Some(o) = list.as_object_mut() {
+        o.remove("machines");
+    }
+    Ok(hc::Out {
+        code: 0,
+        stdout: list.to_string(),
+        stderr: String::new(),
+    })
+}
+
+/// A machine's own herdr-core's list, run there (`list_alone`).
+const OWN_LIST: &str = r#"exec "$(command -v hc || echo "$HOME/.local/bin/hc")" ls --json"#;
+
+/// Whether herdr-core answered that its `ls` takes no `--on` (0.1.23: clap's
+/// usage error, before anything is asked).
+fn no_ls_on(out: &hc::Out) -> bool {
+    error_kind(out).as_deref() == Some("usage") && core_error(out).contains("'--on'")
 }
 
 /// Why herdr-core's answer `out` (an error) says nothing of what runs: it
@@ -5267,6 +5352,179 @@ mod tests {
             ]
         };
         assert_eq!(herdr.calls(), calls(&[&on("vps"), &on("bare")]));
+    }
+
+    /// What `list_alone` answered, in words a test compares.
+    fn listed(r: Result<crate::hc::Out, super::NotKnown>) -> Result<Vec<String>, String> {
+        match r {
+            Ok(out) => {
+                let v: serde_json::Value = serde_json::from_str(&out.stdout).unwrap();
+                assert_eq!(v.get("machines"), None, "only that machine's: {v}");
+                Ok(v["terminals"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|t| t["address"].as_str().unwrap().to_string())
+                    .collect())
+            }
+            Err(super::NotKnown::Unanswered(e)) => Err(format!("unanswered: {e}")),
+            Err(super::NotKnown::Unreadable(e)) => Err(format!("unreadable: {e}")),
+            Err(_) => Err("something else".into()),
+        }
+    }
+
+    /// herdr-core 0.1.23's answer to `ls --on`: its `ls` has none.
+    fn no_ls_on() -> Answer {
+        Answer::error(
+            Kind::Usage,
+            "unexpected argument '--on' found",
+            "see `hc --help`",
+        )
+    }
+
+    /// The call that asks machine `m`'s own herdr-core for its list.
+    fn own_list(m: &str) -> Vec<String> {
+        [
+            "exec",
+            "--json",
+            "--on",
+            m,
+            "--timeout",
+            "20",
+            "--",
+            "sh",
+            "-c",
+            super::OWN_LIST,
+            "sh",
+        ]
+        .iter()
+        .map(|a| a.to_string())
+        .collect()
+    }
+
+    #[tokio::test]
+    async fn a_machine_is_listed_alone_by_its_own_herdr_core_when_ls_has_no_on() {
+        // As herdr-core 0.1.23 answers on the machine: its own terminals,
+        // and those of a machine it has itself, which aren't its.
+        let own = json!({
+            "hidden_finished": 2,
+            "machines": [{"name": "far", "state": "connected"}],
+            "terminals": [
+                {"address": "t1", "agent": "claude", "cwd": "/srv/shop", "state": "live", "turn": 3},
+                {"address": "t4", "agent": "sh", "cwd": "/srv/shop", "state": "live", "turn": 0},
+                {"address": "far/t2", "agent": "claude", "cwd": "/srv", "state": "live", "turn": 1},
+            ],
+        });
+        let herdr = Herdr::new(&format!(
+            r#"case "$1" in ls) {} ;; exec) {} ;; esac"#,
+            no_ls_on().script(),
+            Exec::exited(0, &format!("{own}\n"), "").answer().script()
+        ));
+        assert_eq!(
+            listed(super::list_alone(Some("vps")).await),
+            Ok(vec!["vps/t1".to_string(), "vps/t4".to_string()])
+        );
+        let mut want = calls(&[&["ls", "--json", "--on", "vps"]]);
+        want.push(own_list("vps"));
+        assert_eq!(herdr.calls(), want);
+    }
+
+    #[tokio::test]
+    async fn a_herdr_core_whose_ls_takes_on_is_asked_with_it_alone() {
+        let there = json!({"hidden_finished": 0, "terminals": [
+            {"address": "vps/t1", "agent": "claude", "cwd": "/srv/shop", "state": "live", "turn": 3},
+        ]});
+        let herdr = Herdr::answering(&Answer::ok(&there));
+        assert_eq!(
+            listed(super::list_alone(Some("vps")).await),
+            Ok(vec!["vps/t1".to_string()])
+        );
+        assert_eq!(herdr.calls(), calls(&[&["ls", "--json", "--on", "vps"]]));
+        // This computer: the plain list.
+        assert_eq!(
+            listed(super::list_alone(None).await),
+            Ok(vec!["vps/t1".to_string()])
+        );
+        assert_eq!(herdr.calls()[1], ["ls", "--json"]);
+    }
+
+    #[tokio::test]
+    async fn a_machine_that_cant_be_listed_alone_says_why() {
+        let ask = |exec: String| {
+            Herdr::new(&format!(
+                r#"case "$1" in ls) {} ;; exec) {exec} ;; esac"#,
+                no_ls_on().script()
+            ))
+        };
+        // The machine didn't answer: once it does, try again.
+        let gone = ask(fake::unreachable_answer()
+            .script()
+            .replace("MACHINE", "vps"));
+        assert_eq!(
+            listed(super::list_alone(Some("vps")).await),
+            Err("unanswered: vps is unreachable: cannot reach vps: ssh: connect to host vps port 22: Connection refused".into())
+        );
+        drop(gone);
+        // Its herdr-core speaks another generation: an update mends it.
+        let old = ask(Answer::error(
+            Kind::NeedsUpdate,
+            "vps runs herdr-core 0.1.9",
+            "hc machine update vps",
+        )
+        .script());
+        assert_eq!(
+            listed(super::list_alone(Some("vps")).await),
+            Err("unreadable: vps runs herdr-core 0.1.9".into())
+        );
+        drop(old);
+        // No hc there to ask.
+        let bare = ask(
+            Exec::exited(127, "", "sh: 1: exec: /home/me/.local/bin/hc: not found\n")
+                .answer()
+                .script(),
+        );
+        assert_eq!(
+            listed(super::list_alone(Some("vps")).await),
+            Err("unreadable: herdr-core's hc isn't on vps's PATH or in ~/.local/bin there".into())
+        );
+        drop(bare);
+        // It answered, but not a list.
+        for odd in ["not json\n", "{\"terminals\": 3}\n"] {
+            let _odd = ask(Exec::exited(0, odd, "").answer().script());
+            assert_eq!(
+                listed(super::list_alone(Some("vps")).await),
+                Err("unreadable: vps's list of terminals couldn't be read".into()),
+                "{odd}"
+            );
+        }
+        // Its hc failed with an error of its own.
+        let _failed = ask(
+            Exec::exited(5, "", "{\"error\":{\"hint\":\"\",\"kind\":\"unavailable\",\"message\":\"the core is starting\"}}\n")
+                .answer()
+                .script(),
+        );
+        assert_eq!(
+            listed(super::list_alone(Some("vps")).await),
+            Err("unanswered: the core is starting".into())
+        );
+    }
+
+    #[tokio::test]
+    async fn only_ls_saying_it_has_no_on_falls_back() {
+        // Any other error of `ls --on` is the machine's: no exec.
+        let mut gone = fake::unreachable_answer();
+        gone.stderr = gone.stderr.replace("MACHINE", "vps");
+        let herdr = Herdr::answering(&gone);
+        assert!(matches!(
+            super::list_alone(Some("vps")).await,
+            Err(super::NotKnown::Unanswered(_))
+        ));
+        assert_eq!(herdr.calls(), calls(&[&["ls", "--json", "--on", "vps"]]));
+        // Another usage error isn't that one.
+        assert!(!super::no_ls_on(
+            &Answer::error(Kind::Usage, "unexpected argument '--all' found", "").out()
+        ));
+        assert!(super::no_ls_on(&no_ls_on().out()));
     }
 
     /// The first line `events --json` sends: its snapshot, the
@@ -12400,5 +12658,74 @@ echo '{"models": [{"slug": "fake-1", "display_name": "Fake", "visibility": "list
             stderr: "boom\nlast line".into(),
         };
         assert_eq!(started(&o, None, None).unwrap_err(), "last line");
+    }
+}
+
+/// Against a real herdr-core with a machine (scripts/real-machine.sh sets
+/// them up, each in a home of its own): whether `open_in` tells a
+/// conversation open on the machine, one not open there, and a machine
+/// that doesn't answer. Ignored: run by that script.
+#[cfg(test)]
+mod real_machine {
+    use crate::hc::fake::Herdr;
+
+    fn said(r: &Result<super::Found, super::NotKnown>) -> String {
+        match r {
+            Ok(f) => format!("open: {:?}", f.open),
+            Err(super::NotKnown::Unanswered(e)) => format!("unanswered: {e}"),
+            Err(super::NotKnown::Unreadable(e)) => format!("unreadable: {e}"),
+            Err(super::NotKnown::Unlisted(e)) => format!("unlisted: {e}"),
+            Err(super::NotKnown::NoXargs(e)) => format!("no xargs: {e}"),
+            Err(super::NotKnown::FilesUnread(e)) => format!("files unread: {e}"),
+        }
+    }
+
+    fn real() -> Option<(Herdr, String, String)> {
+        let hc = std::env::var("SHEEPY_REAL_HC").ok()?;
+        let id = std::env::var("SHEEPY_REAL_ID").ok()?;
+        let at = std::env::var("SHEEPY_REAL_AT").ok()?;
+        // A test build reads a Linux machine's processes from the
+        // stand-in's /proc in its home (proc_root): only its init, so herdr-
+        // core's own records alone tell where the conversation is open.
+        let machine = std::env::var("SHEEPY_REAL_MACHINE_HOME").ok()?;
+        crate::hc::fake::processes(std::path::Path::new(&machine), &[]);
+        Some((Herdr::new(&format!("exec '{hc}' \"$@\"")), id, at))
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn real_machine_open_and_not_open() {
+        let (_herdr, id, at) = real()
+            .expect("SHEEPY_REAL_HC, SHEEPY_REAL_ID, SHEEPY_REAL_AT, SHEEPY_REAL_MACHINE_HOME");
+        let open = super::open_in(Some("vps"), &id, &[]).await;
+        println!("open one: {}", said(&open));
+        assert_eq!(
+            open.as_ref().ok().and_then(|f| f.open.clone()),
+            Some(format!("in {at}")),
+            "{}",
+            said(&open)
+        );
+        let other = super::open_in(Some("vps"), "99999999-2222-4333-8444-555555555555", &[]).await;
+        println!("other one: {}", said(&other));
+        assert_eq!(
+            other.as_ref().ok().map(|f| f.open.clone()),
+            Some(None),
+            "{}",
+            said(&other)
+        );
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn real_machine_not_answering() {
+        let (_herdr, id, _) = real()
+            .expect("SHEEPY_REAL_HC, SHEEPY_REAL_ID, SHEEPY_REAL_AT, SHEEPY_REAL_MACHINE_HOME");
+        let r = super::open_in(Some("vps"), &id, &[]).await;
+        println!("not answering: {}", said(&r));
+        assert!(
+            matches!(r, Err(super::NotKnown::Unanswered(_))),
+            "{}",
+            said(&r)
+        );
     }
 }

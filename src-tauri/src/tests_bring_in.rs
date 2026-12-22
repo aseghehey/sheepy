@@ -1628,13 +1628,28 @@ async fn resume_in_terminal_of(herdr: &Herdr, machine: Option<&str>, w: &Path) -
 }
 
 /// A machine too slow for herdr-core's list of every machine (3 s each,
-/// api.rs:359-368) has its terminals left out of it: Sheepy asks that
+/// api.rs terminal_list) has its terminals left out of it: Sheepy asks that
 /// machine alone, so a conversation running there is still found. And a
-/// machine that can't answer is "can't tell", never "nothing runs".
+/// machine that can't answer is "can't tell", never "nothing runs". With
+/// herdr-core 0.1.23, whose `ls` has no `--on`, the machine's own herdr-core
+/// is asked, through `exec`.
 #[tokio::test]
 async fn a_machine_slow_to_list_still_has_the_conversation_open() {
+    slow_to_list(false).await;
+}
+
+/// The same with a herdr-core whose `ls` takes `--on` (after 0.1.23).
+#[tokio::test]
+async fn a_machine_slow_to_list_is_asked_alone_when_ls_takes_on() {
+    slow_to_list(true).await;
+}
+
+async fn slow_to_list(ls_on: bool) {
     let _home = Home::new();
     let herdr = Herdr::with_terminals("");
+    if ls_on {
+        herdr.ls_on();
+    }
     let m = herdr.home();
     agents_in(&m);
     let (t, _) = resume_in_terminal_of(&herdr, Some("vps"), &m.join("w")).await;
@@ -1660,6 +1675,14 @@ async fn a_machine_slow_to_list_still_has_the_conversation_open() {
         Err("It's open in Sheepy already (in vps/t1).".into())
     );
     assert!(herdr.calls().contains(&LS_VPS.map(String::from).to_vec()));
+    let asked_there = herdr
+        .calls()
+        .iter()
+        .any(|c| c[0] == "exec" && c.iter().any(|a| a == crate::OWN_LIST));
+    assert_eq!(
+        asked_there, !ls_on,
+        "its own herdr-core asked only without ls --on"
+    );
     herdr.drop_at(herdr.calls().len());
     assert_eq!(
         resume().await,
