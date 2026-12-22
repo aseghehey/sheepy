@@ -692,6 +692,19 @@ impl Record {
         })
     }
 
+    /// Machine `name` (every machine: None) settles again from now:
+    /// herdr-core is being updated there, so nothing is decided from its
+    /// facts until it has been back a while.
+    pub fn unsettle(&mut self, name: Option<&str>, now: i64) -> Result<()> {
+        self.tx(|tx, _| {
+            tx.execute(
+                "UPDATE machines SET settled = ?1 WHERE (?2 IS NULL OR name = ?2) AND settled IS NOT NULL",
+                params![now, name],
+            )?;
+            Ok(())
+        })
+    }
+
     /// An event of its own: what the reconciler would do, a violation, an
     /// adoption…
     pub fn note(
@@ -704,6 +717,123 @@ impl Record {
         now: i64,
     ) -> Result<()> {
         self.tx(|tx, app| event_in(tx, app, now, session, machine, what, detail, by))
+    }
+
+    /// Writes down action `kind` on `machine` (for `session`, if it's one
+    /// session's) before it runs: its id, or None when the session has an
+    /// unfinished action already (one thing at a time per session).
+    pub fn action_begin(
+        &mut self,
+        session: Option<&str>,
+        machine: &str,
+        kind: &str,
+        detail: &Value,
+        by: By,
+        now: i64,
+    ) -> Result<Option<i64>> {
+        self.tx(|tx, app| {
+            let taken = match session {
+                Some(s) => tx
+                    .query_row("SELECT 1 FROM actions WHERE session_id = ?1", [s], |_| {
+                        Ok(())
+                    })
+                    .optional()?
+                    .is_some(),
+                None => false,
+            };
+            if taken {
+                return Ok(None);
+            }
+            tx.execute(
+                "INSERT INTO actions (session_id, machine, kind, state, attempts, started) VALUES (?1, ?2, ?3, 'running', 0, ?4)",
+                params![session, machine, kind, now],
+            )?;
+            let id = tx.last_insert_rowid();
+            let mut d = detail.clone();
+            if let Some(o) = d.as_object_mut() {
+                o.insert("action".into(), json!(id));
+                o.insert("kind".into(), json!(kind));
+            }
+            event_in(tx, app, now, session, machine, "acting", &d, by)?;
+            Ok(Some(id))
+        })
+    }
+
+    /// Action `id` is being tried again, now.
+    pub fn action_again(&mut self, id: i64) -> Result<()> {
+        self.tx(|tx, _| {
+            let n = tx.execute(
+                "UPDATE actions SET state = 'running', retry_at = NULL WHERE id = ?1",
+                [id],
+            )?;
+            if n == 1 { Ok(()) } else { Err(Error::Missing) }
+        })
+    }
+
+    /// Action `id` failed with `error`: it waits until `retry_at`.
+    /// `counts`: a failure of its own (not the machine being busy or out of
+    /// reach, which only waits), an event and one more attempt.
+    pub fn action_failed(
+        &mut self,
+        id: i64,
+        error: &str,
+        retry_at: i64,
+        counts: bool,
+        now: i64,
+    ) -> Result<()> {
+        self.tx(|tx, app| {
+            let a = action_in(tx, id)?.ok_or(Error::Missing)?;
+            let attempts = a.attempts + i64::from(counts);
+            tx.execute(
+                "UPDATE actions SET state = 'waiting', attempts = ?1, retry_at = ?2, error = ?3 WHERE id = ?4",
+                params![attempts, retry_at, error, id],
+            )?;
+            if counts {
+                event_in(
+                    tx,
+                    app,
+                    now,
+                    a.session_id.as_deref(),
+                    &a.machine,
+                    "action_failed",
+                    &json!({"action": id, "kind": a.kind, "attempts": attempts, "error": error, "retry_at": retry_at}),
+                    By::Reconciler,
+                )?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Action `id` is finished (`what`: "acted", done; "dropped", no longer
+    /// needed or given up): deleted, and recorded in `events`.
+    pub fn action_finished(
+        &mut self,
+        id: i64,
+        what: &str,
+        detail: &Value,
+        by: By,
+        now: i64,
+    ) -> Result<()> {
+        self.tx(|tx, app| {
+            let a = action_in(tx, id)?.ok_or(Error::Missing)?;
+            tx.execute("DELETE FROM actions WHERE id = ?1", [id])?;
+            let mut d = detail.clone();
+            if let Some(o) = d.as_object_mut() {
+                o.insert("action".into(), json!(id));
+                o.insert("kind".into(), json!(a.kind));
+                o.insert("attempts".into(), json!(a.attempts));
+            }
+            event_in(
+                tx,
+                app,
+                now,
+                a.session_id.as_deref(),
+                &a.machine,
+                what,
+                &d,
+                by,
+            )
+        })
     }
 
     /// The reconciler's heartbeat: this process (`pid`), there since `since`.
@@ -789,22 +919,10 @@ impl Record {
     }
 
     pub fn actions(&self) -> Result<Vec<Action>> {
-        let mut st = self.conn.prepare(
-            "SELECT id, session_id, machine, kind, state, attempts, retry_at, error, started FROM actions ORDER BY id",
-        )?;
-        let rows = st.query_map([], |r| {
-            Ok(Action {
-                id: r.get(0)?,
-                session_id: r.get(1)?,
-                machine: r.get(2)?,
-                kind: r.get(3)?,
-                state: r.get(4)?,
-                attempts: r.get(5)?,
-                retry_at: r.get(6)?,
-                error: r.get(7)?,
-                started: r.get(8)?,
-            })
-        })?;
+        let mut st = self
+            .conn
+            .prepare(&format!("SELECT {ACTION_COLS} FROM actions ORDER BY id"))?;
+        let rows = st.query_map([], action_row)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
@@ -1123,6 +1241,33 @@ fn run_row(r: &rusqlite::Row) -> rusqlite::Result<Run> {
         status: r.get(11)?,
         seen: r.get(12)?,
     })
+}
+
+const ACTION_COLS: &str =
+    "id, session_id, machine, kind, state, attempts, retry_at, error, started";
+
+fn action_row(r: &rusqlite::Row) -> rusqlite::Result<Action> {
+    Ok(Action {
+        id: r.get(0)?,
+        session_id: r.get(1)?,
+        machine: r.get(2)?,
+        kind: r.get(3)?,
+        state: r.get(4)?,
+        attempts: r.get(5)?,
+        retry_at: r.get(6)?,
+        error: r.get(7)?,
+        started: r.get(8)?,
+    })
+}
+
+fn action_in(tx: &Transaction, id: i64) -> Result<Option<Action>> {
+    Ok(tx
+        .query_row(
+            &format!("SELECT {ACTION_COLS} FROM actions WHERE id = ?1"),
+            [id],
+            action_row,
+        )
+        .optional()?)
 }
 
 fn run_by_id(tx: &Transaction, id: i64) -> Result<Option<Run>> {

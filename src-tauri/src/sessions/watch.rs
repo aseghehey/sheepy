@@ -1,15 +1,17 @@
-//! Phase 1, "Watching" (docs/design/sessions.md, "Rolling out"): the one
-//! Sheepy holding `~/.sheepy/reconciler.lock` keeps `~/.sheepy/sessions.db`
-//! from today's files and from what runs, and writes down what it would do
-//! ("would") and what's off ("violation"). It never acts: nothing is
-//! started, stopped, sent, labelled or removed.
+//! The reconciler's loop. Phase 1, "Watching" (docs/design/sessions.md,
+//! "Rolling out"): the one Sheepy holding `~/.sheepy/reconciler.lock`
+//! keeps `~/.sheepy/sessions.db` from today's files and from what runs, and
+//! writes down what it would do ("would") and what's off ("violation").
+//! Phase 2, "Acting" (act.rs), only with `SHEEPY_RECONCILE=1`: it then
+//! carries out what it decided, and keeps herdr-core up to date
+//! (core_update.rs) as an action of its own.
 //!
 //! A pass every `EVERY`, and sooner when herdr-core says something changed
 //! (`poke`), at most one each `AT_LEAST`. Dev builds watch only with
 //! `SHEEPY_RECONCILE=1`, so a dev build and the app never both do.
 
 use super::record::{By, Record, Result};
-use super::{check, decide, migrate, observe};
+use super::{act, check, decide, migrate, observe};
 use serde_json::json;
 use std::collections::HashSet;
 use std::fs::File;
@@ -161,12 +163,13 @@ pub async fn pass(record: &mut Record, old: &[PathBuf], said: &mut Said) -> Resu
 }
 
 /// Watches for as long as Sheepy runs (in the background, from its setup),
-/// if this build watches and once it holds the lock.
-pub fn start(dev: bool) {
+/// if this build watches and once it holds the lock; acts too, when asked
+/// (`act::acting`), telling the window (`handle`) what it did.
+pub fn start<R: tauri::Runtime>(dev: bool, handle: tauri::AppHandle<R>) {
     if !enabled(dev, std::env::var("SHEEPY_RECONCILE").ok().as_deref()) {
         return;
     }
-    let Some(dir) = crate::hc::home().map(|h| h.join(".sheepy")) else {
+    let Some(dir) = crate::hc::sheepy_dir() else {
         return;
     };
     let app = format!(
@@ -175,13 +178,189 @@ pub fn start(dev: bool) {
         env!("CARGO_PKG_VERSION")
     );
     tauri::async_runtime::spawn(async move {
-        if let Err(e) = watch(&dir, &app).await {
+        use tauri::Emitter;
+        let tell = move |n: act::Notice| {
+            log::info!("the reconciler: {}", n.text);
+            let _ = handle.emit("reconciler", &n);
+        };
+        if let Err(e) = watch(&dir, &app, tell).await {
             log::error!("the session record stopped: {e}");
         }
     });
 }
 
-async fn watch(dir: &Path, app: &str) -> std::result::Result<(), String> {
+/// herdr-core updates, as the reconciler's action (core_update.rs): asked
+/// for (`SHEEPY_CORE_UPDATE=ask`: when the file `update-herdr-core` appears
+/// in Sheepy's folder), else at start and every hour; a machine still to
+/// be updated is looked at again every two minutes.
+struct Updates {
+    ask: bool,
+    queue: Option<crate::core_update::Queue>,
+    running:
+        Option<tokio::task::JoinHandle<(Vec<crate::core_update::Step>, crate::core_update::Queue)>>,
+    next: tokio::time::Instant,
+    action: Option<i64>,
+}
+
+/// How often herdr-core is looked at when nothing's waiting for an update.
+const UPDATE_EVERY: Duration = Duration::from_secs(3600);
+
+/// The file that asks for a herdr-core update, in Sheepy's folder.
+pub const UPDATE_ASKED: &str = "update-herdr-core";
+
+impl Updates {
+    fn new(ask: bool) -> Updates {
+        Updates {
+            ask,
+            queue: Some(Default::default()),
+            running: None,
+            next: tokio::time::Instant::now(),
+            action: None,
+        }
+    }
+
+    /// Machines being updated now (every one while this computer's is: they
+    /// all go through it).
+    fn updating(&self, record: &Record) -> HashSet<String> {
+        if self.running.is_none() {
+            return HashSet::new();
+        }
+        let mut all: HashSet<String> = record
+            .machines()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|m| m.name)
+            .collect();
+        all.insert(String::new());
+        all
+    }
+
+    /// Starts an update when one is due, or takes in one that finished.
+    async fn step(
+        &mut self,
+        dir: &Path,
+        record: &mut Record,
+        tell: &mut (dyn FnMut(act::Notice) + Send),
+    ) {
+        let now = super::record::now_ms();
+        if let Some(task) = &self.running {
+            if !task.is_finished() {
+                // Nothing is decided about a machine while it updates.
+                let _ = record.unsettle(None, now);
+                return;
+            }
+            let Some(task) = self.running.take() else {
+                return;
+            };
+            let (steps, queue) = match task.await {
+                Ok(done) => done,
+                Err(e) => (vec![], {
+                    log::warn!("the herdr-core update stopped: {e}");
+                    Default::default()
+                }),
+            };
+            let mut queue = queue;
+            // Each machine updated settles again from now; this computer's
+            // takes every machine with it.
+            for s in &steps {
+                let _ = record.unsettle(s.on.as_deref(), now);
+                let detail = json!({"step": s});
+                let _ = record.note(
+                    None,
+                    s.on.as_deref().unwrap_or(""),
+                    "herdr_core",
+                    &detail,
+                    By::Reconciler,
+                    now,
+                );
+            }
+            for n in crate::core_update::notices(&queue.untold(&steps)) {
+                tell(n);
+            }
+            let pending = queue.pending();
+            let error = steps.iter().rev().find_map(|s| s.error.clone());
+            if let Some(id) = self.action {
+                let r = if pending {
+                    let retry = now + crate::core_update::LOOK_AGAIN.as_millis() as i64;
+                    let words = error
+                        .unwrap_or_else(|| format!("waiting for {}", queue.waiting().join(", ")));
+                    record.action_failed(id, &words, retry, true, now)
+                } else {
+                    self.action = None;
+                    record.action_finished(
+                        id,
+                        "acted",
+                        &json!({"steps": steps}),
+                        By::Reconciler,
+                        now,
+                    )
+                };
+                if let Err(e) = r {
+                    log::warn!("the session record: {e}");
+                }
+            }
+            self.next = tokio::time::Instant::now()
+                + if pending {
+                    crate::core_update::LOOK_AGAIN
+                } else {
+                    UPDATE_EVERY
+                };
+            self.queue = Some(queue);
+            return;
+        }
+        let asked = dir.join(UPDATE_ASKED);
+        let due = if self.ask {
+            let wanted = asked.exists();
+            let retrying = self.queue.as_ref().is_some_and(|q| q.pending())
+                && tokio::time::Instant::now() >= self.next;
+            wanted || retrying
+        } else {
+            tokio::time::Instant::now() >= self.next
+        };
+        if !due {
+            return;
+        }
+        let _ = std::fs::remove_file(&asked);
+        if self.action.is_none() {
+            self.action = record
+                .actions()
+                .ok()
+                .and_then(|a| {
+                    a.into_iter()
+                        .find(|a| a.kind == act::CORE_UPDATE)
+                        .map(|a| a.id)
+                })
+                .or_else(|| {
+                    record
+                        .action_begin(
+                            None,
+                            "",
+                            act::CORE_UPDATE,
+                            &json!({"to": crate::core_update::wanted()}),
+                            By::Reconciler,
+                            now,
+                        )
+                        .ok()
+                        .flatten()
+                });
+        } else if let Some(id) = self.action {
+            let _ = record.action_again(id);
+        }
+        let _ = record.unsettle(None, now);
+        let mut queue = self.queue.take().unwrap_or_default();
+        self.running = Some(tokio::spawn(async move {
+            let steps =
+                crate::core_update::bring_up(&crate::core_update::wanted(), &mut queue).await;
+            (steps, queue)
+        }));
+    }
+}
+
+async fn watch(
+    dir: &Path,
+    app: &str,
+    mut tell: impl FnMut(act::Notice) + Send,
+) -> std::result::Result<(), String> {
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let _lock = loop {
         match try_lock(&dir.join("reconciler.lock")) {
@@ -197,13 +376,45 @@ async fn watch(dir: &Path, app: &str) -> std::result::Result<(), String> {
     let since = super::record::now_ms();
     let old = migrate::old_files(dir);
     let mut said = Said::default();
+    let acting = act::acting();
+    let mut state = act::Acting::new(since);
+    let mut updates = Updates::new(std::env::var("SHEEPY_CORE_UPDATE").as_deref() == Ok("ask"));
+    if acting {
+        log::info!("the reconciler acts (SHEEPY_RECONCILE=1)");
+    }
     loop {
         let started = tokio::time::Instant::now();
         if let Err(e) = record.beat(std::process::id(), since, super::record::now_ms()) {
             log::warn!("the session record's heartbeat: {e}");
         }
-        if let Err(e) = pass(&mut record, &old, &mut said).await {
-            log::warn!("a pass of the session record: {e}");
+        if acting {
+            updates.step(dir, &mut record, &mut tell).await;
+        }
+        let updating = updates.updating(&record);
+        if !updating.is_empty() {
+            let _ = record.unsettle(None, super::record::now_ms());
+        }
+        match pass(&mut record, &old, &mut said).await {
+            Ok(p) if acting => {
+                let r = act::act(
+                    &mut record,
+                    &p.plans,
+                    &crate::Hands,
+                    &mut state,
+                    &updating,
+                    helper_version(),
+                    &super::record::now_ms,
+                    &mut tell,
+                )
+                .await;
+                match r {
+                    Ok(d) if d.acted + d.dropped > 0 => poke(),
+                    Ok(_) => {}
+                    Err(e) => log::warn!("the reconciler's actions: {e}"),
+                }
+            }
+            Ok(_) => {}
+            Err(e) => log::warn!("a pass of the session record: {e}"),
         }
         let _ = tokio::time::timeout(EVERY, POKE.notified()).await;
         tokio::time::sleep_until(started + AT_LEAST).await;

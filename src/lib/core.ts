@@ -115,6 +115,11 @@ export const core = {
     invoke<{ state: "dir" | "missing" | "file" | "denied"; path: string; dirs: string[] }>("list_dirs", { machine, folder }),
   sshHosts: () => invoke<string[]>("ssh_hosts"),
   closeSession: (address: string) => invoke<void>("close_session", { address }),
+  // Whether the session reconciler acts (src-tauri/src/sessions/act.rs): the
+  // window then decides nothing about sessions on its own.
+  sessionsActing: () => invoke<boolean | null>("sessions_acting").then((x) => x === true),
+  // The reconciler as the window shows it (src/lib/reconciler.js).
+  sessionsState: () => invoke<any>("sessions_state"),
   // Each session's record and state, kept in SQLite (src-tauri/src/store.rs).
   storeSessions: () => invoke<any[]>("store_sessions"),
   storeApply: (changes: { record: any; from: string | null }[]) => invoke<void>("store_apply", { changes }),

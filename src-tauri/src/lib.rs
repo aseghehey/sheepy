@@ -3,10 +3,12 @@
 mod agentd;
 mod asks;
 mod comments;
+pub(crate) mod core_update;
 mod files;
 mod hc;
 mod logs;
 mod notify;
+mod person;
 mod pty;
 pub mod sessions;
 mod settings;
@@ -19,6 +21,8 @@ mod tests_bring_in;
 mod timing;
 
 use serde_json::Value;
+use sessions::act;
+use sessions::record::Intent;
 use std::sync::Mutex;
 use tauri::{AppHandle, Emitter, Manager, Runtime, State};
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -256,13 +260,44 @@ fn is_new_send_failure(address: &str, failure: &str) -> bool {
 /// `force`: the window chose the answer to type into on purpose. A refusal
 /// comes back as "blocked: …"; a chat that ended says why, from the end of
 /// its screen.
+///
+/// When the reconciler acts (sessions/act.rs), a terminal blocked by a
+/// sign-in error (`blocked (auth)`: the agent is at its prompt, showing
+/// the error) is sent to anyway, with `--force`: typing is what retries.
+/// Never one blocked by a question or a permission dialog.
 #[tauri::command]
 async fn send(address: String, text: String, force: Option<bool>) -> Result<(), String> {
+    send_as(address, text, force, act::acting()).await
+}
+
+/// Whether herdr-core refused a send for a sign-in error on the screen
+/// (its words: "t73 is blocked (auth)"), not a question or a dialog.
+fn blocked_by_auth(error: &hc::CoreError) -> bool {
+    error.kind == "blocked" && error.message.trim_end().ends_with("is blocked (auth)")
+}
+
+/// `send`; `past_auth`: a send refused for a sign-in error goes again
+/// with `--force`.
+async fn send_as(
+    address: String,
+    text: String,
+    force: Option<bool>,
+    past_auth: bool,
+) -> Result<(), String> {
     let mut args = vec!["send", address.as_str(), text.as_str()];
     if force == Some(true) {
         args.push("--force");
     }
-    let out = hc::run(&args).await?;
+    let mut out = hc::run(&args).await?;
+    if !out.ok()
+        && past_auth
+        && force != Some(true)
+        && hc::CoreError::parse(&out.stderr).is_some_and(|e| blocked_by_auth(&e))
+    {
+        log::info!("{address} is blocked by a sign-in error: sending anyway");
+        args.push("--force");
+        out = hc::run(&args).await?;
+    }
     if out.ok() {
         LAST_SEND_FAILURES
             .lock()
@@ -789,8 +824,21 @@ fn started(out: &hc::Out, machine: Option<&str>, folder: Option<&str>) -> Result
 
 /// Ends a session: its program (Claude Code), then its terminal. Its log
 /// stays, so it can be resumed later (Archived).
+///
+/// When the reconciler acts (sessions/act.rs), the session is wanted
+/// closed in the record first, and the close is written down while it
+/// runs: a run still there after is the reconciler's to stop.
 #[tauri::command]
 async fn close_session(address: String) -> Result<(), String> {
+    let doing = person::at(&address, Intent::Closed, "closed in Sheepy", act::CLOSE);
+    let r = close_terminal(address).await;
+    person::end(doing, &r, false);
+    r
+}
+
+/// Ends terminal `address` and its program (`remove_terminal`), in words
+/// for the person when it can't.
+async fn close_terminal(address: String) -> Result<(), String> {
     remove_terminal(&address).await.map_err(|e| {
         log::warn!("closing {address} failed: {e}");
         format!("Couldn't close it: {e}")
@@ -956,6 +1004,33 @@ async fn restart_timed(
     };
     let got = hc::run(&["get", &address, "--json"]).await?;
     let t: Value = serde_json::from_str(got.stdout.trim()).map_err(|_| core_error(&got))?;
+    // A session in Sheepy's chat starts again in its chat, through its
+    // helper, when the reconciler acts (Dec 2026: restarted in a plain
+    // terminal, its chat's messages were typed into it).
+    if act::acting()
+        && let Some(key) = t
+            .pointer(&format!("/labels/{}", agentd::KEY_LABEL))
+            .and_then(Value::as_str)
+    {
+        let doing = person::at(
+            &address,
+            Intent::Open,
+            "restarted in Sheepy",
+            act::MOVE_HELPER,
+        );
+        let r = restart_in_helper(
+            clock,
+            &address,
+            key,
+            agent,
+            &session,
+            &t,
+            (model.as_deref(), effort.as_deref()),
+        )
+        .await;
+        person::end(doing, &r, ended_there(&r));
+        return r;
+    }
     // Closing the terminal ends all that runs there: only when that's the
     // agent alone.
     if !runs_as_its_program(&t, agent) {
@@ -998,7 +1073,7 @@ async fn restart_timed(
     )
     .await?;
     clock.step("look");
-    close_session(address.clone()).await?;
+    close_terminal(address.clone()).await?;
     clock.step("close");
     let mut args: Vec<String> = vec![
         "run".into(),
@@ -1030,6 +1105,65 @@ async fn restart_timed(
     )?;
     clock.step("start");
     log::info!("restarted {address} as {new} (session {session})");
+    Ok(new)
+}
+
+/// Restarts a session in Sheepy's chat (terminal `t`, at `address`, its
+/// helper `key`) in a new helper on the same conversation, folder, group
+/// and name, with `flags` (a model, an effort): its new address. As a move
+/// to a new helper does (`agent_restart`); a start that fails once the old
+/// one ended says so ("It ended…"), and the reconciler starts it again.
+async fn restart_in_helper(
+    clock: &mut timing::Clock,
+    address: &str,
+    key: &str,
+    agent: Agent,
+    session: &str,
+    t: &Value,
+    flags: (Option<&str>, Option<&str>),
+) -> Result<String, String> {
+    let machine = hc::machine_of(address);
+    let cwd = t
+        .pointer("/foreground/cwd")
+        .or(t.get("cwd"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let label = |k: &str| t.pointer(&format!("/labels/{k}")).and_then(Value::as_str);
+    let group = label("sheepy.group").map(String::from);
+    let title = label("sheepy.title")
+        .map(String::from)
+        .or_else(|| t["title"].as_str().map(String::from));
+    // Nothing else runs the conversation on its machine: checked before
+    // anything ends.
+    before_ending(machine, session, address).await?;
+    agentd::stop(machine, key).await?;
+    remove_terminal(address)
+        .await
+        .map_err(|e| not_closed(address, &e))?;
+    clock.step("close");
+    let (new, new_key) = start_helper(
+        machine,
+        &cwd,
+        group.as_deref(),
+        agent,
+        session,
+        title.as_deref(),
+        None,
+        flags,
+    )
+    .await
+    .map_err(|e| after_it_ended(NotStarted::Failed(e)))?;
+    clock.step("start");
+    if let Err(e) = ready(clock, machine, &new_key, &new).await {
+        // Gone, so the reconciler's start again finds nothing running.
+        log::warn!("{new}: {e}");
+        if let Err(x) = remove_terminal(&new).await {
+            log::warn!("{new} may still run: {x}");
+        }
+        return Err(after_it_ended(NotStarted::Failed(e)));
+    }
+    log::info!("restarted {address} in a new helper: {new}");
     Ok(new)
 }
 
@@ -1087,6 +1221,7 @@ async fn fork_timed(
         &session,
         name.as_deref(),
         Some(at.as_deref().unwrap_or("")),
+        (None, None),
     )
     .await?;
     clock.step("start");
@@ -1404,7 +1539,7 @@ async fn agent_settings_write(
 #[tauri::command]
 async fn update_check<R: Runtime>(app: AppHandle<R>) -> Result<Value, String> {
     let current = app.package_info().version.to_string();
-    if cfg!(debug_assertions) {
+    if cfg!(debug_assertions) || hc::test_setup() {
         return Ok(serde_json::json!({ "current": current, "latest": null, "newer": false }));
     }
     let (latest, notes) = setup::latest_release().await?;
@@ -1415,6 +1550,9 @@ async fn update_check<R: Runtime>(app: AppHandle<R>) -> Result<Value, String> {
 /// Installs the latest release over this Sheepy, then restarts into it.
 #[tauri::command]
 async fn update_install(app: AppHandle) -> Result<(), String> {
+    if hc::test_setup() {
+        return Err("a test setup doesn't update itself".into());
+    }
     setup::install_update().await?;
     app.restart();
 }
@@ -1538,6 +1676,11 @@ fn stop_said(out: &hc::Out, pid: u64, kind: Agent, quit_it: &str) -> Result<(), 
 /// the ones Sheepy didn't start.
 #[tauri::command]
 async fn discover(machine: Option<String>) -> Result<Value, String> {
+    if hc::own_core_only() {
+        // The test setup: only its own herdr-core's sessions, which its
+        // terminals show; none started elsewhere is offered to take over.
+        return Ok(serde_json::json!({ "sessions": [] }));
+    }
     logs::discover(machine.as_deref()).await
 }
 
@@ -1565,9 +1708,26 @@ async fn take_over<R: Runtime>(
 ) -> Result<String, String> {
     let mut clock = timing::Clock::new();
     let on = machine.clone();
+    let doing = person::conversation(
+        machine.as_deref(),
+        &agent,
+        &session,
+        &cwd,
+        title.as_deref(),
+        "brought into Sheepy",
+        act::TAKE_OVER,
+    );
     let r = take_over_timed(&mut clock, machine, pid, agent, session, cwd, title).await;
+    person::end(doing, &r, ended_there(&r));
     timing::timed(&app, "resume", on.as_deref(), &r, &clock);
     r
+}
+
+/// Whether a move that failed (`r`) had ended the copy it moved from
+/// (`after_it_ended`, `not_closed`): the session is then stopped, and the
+/// reconciler starts it again.
+fn ended_there<T>(r: &Result<T, String>) -> bool {
+    r.as_ref().err().is_some_and(|e| e.starts_with("It ended"))
 }
 
 async fn take_over_timed(
@@ -3407,7 +3567,17 @@ async fn resume<R: Runtime>(
 ) -> Result<String, String> {
     let mut clock = timing::Clock::new();
     let on = machine.clone();
+    let doing = person::conversation(
+        machine.as_deref(),
+        agent.as_deref().unwrap_or("claude"),
+        &session,
+        &project,
+        title.as_deref(),
+        "reopened in Sheepy",
+        act::REOPEN,
+    );
     let r = resume_timed(&mut clock, machine, project, session, title, agent).await;
+    person::end(doing, &r, false);
     timing::timed(&app, "resume", on.as_deref(), &r, &clock);
     r
 }
@@ -3419,6 +3589,19 @@ async fn resume_timed(
     session: String,
     title: Option<String>,
     agent: Option<String>,
+) -> Result<String, String> {
+    resume_grouped(clock, machine, project, session, title, agent, None).await
+}
+
+/// `resume_timed`, in `group`: as the reconciler starts a lost session again.
+async fn resume_grouped(
+    clock: &mut timing::Clock,
+    machine: Option<String>,
+    project: String,
+    session: String,
+    title: Option<String>,
+    agent: Option<String>,
+    group: Option<&str>,
 ) -> Result<String, String> {
     let kind = Agent::parse(agent.as_deref())?;
     if !valid_session_id(&session) {
@@ -3441,7 +3624,7 @@ async fn resume_timed(
         clock,
         machine.as_deref(),
         &project,
-        None,
+        group,
         kind,
         &session,
         Chat::Unnamed,
@@ -3502,7 +3685,18 @@ async fn chat_else_terminal(
 ) -> Result<String, NotStarted> {
     if valid_session_id(session) {
         let label = title.as_deref().filter(|_| chat == Chat::Named);
-        match start_helper(machine, cwd, group, agent, session, label, None).await {
+        match start_helper(
+            machine,
+            cwd,
+            group,
+            agent,
+            session,
+            label,
+            None,
+            (None, None),
+        )
+        .await
+        {
             Ok((address, key)) => {
                 clock.step("start");
                 match ready(clock, machine, &key, &address).await {
@@ -3978,6 +4172,7 @@ mod ready_watch {
 
 /// Starts a helper resuming `session` in `cwd` on `machine` (in `group`
 /// when given): a conversation from a terminal, carried on in Sheepy's chat.
+#[allow(clippy::too_many_arguments)] // what places and starts it, each one
 async fn start_helper(
     machine: Option<&str>,
     cwd: &str,
@@ -3987,6 +4182,8 @@ async fn start_helper(
     title: Option<&str>,
     // A fork (Some): of the whole conversation (""), or through a point in it.
     fork: Option<&str>,
+    // The model and effort it starts with (None: the agent's own).
+    (model, effort): (Option<&str>, Option<&str>),
 ) -> Result<(String, String), String> {
     let program = agent_argv(machine, agent).await;
     let key = agentd::new_key();
@@ -4025,8 +4222,8 @@ async fn start_helper(
         agent.program(),
         &program[0],
         Some(session),
-        None,
-        None,
+        model,
+        effort,
         // A resumed conversation keeps the name in its log; a fork has its own.
         if fork.is_some() { title } else { None },
     ));
@@ -4074,7 +4271,7 @@ async fn save_image(machine: Option<String>, ext: String, data: String) -> Resul
     match machine.as_deref() {
         None => {
             let home = hc::home().ok_or("no home folder")?;
-            let dir = home.join(".sheepy").join("images");
+            let dir = home.join(hc::dir_name()).join("images");
             std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
             let path = dir.join(&name);
             std::fs::write(&path, &bytes).map_err(|e| e.to_string())?;
@@ -4086,7 +4283,7 @@ async fn save_image(machine: Option<String>, ext: String, data: String) -> Resul
             if code != 0 {
                 return Err(format!("couldn't save the image on {m}"));
             }
-            Ok(format!("~/.sheepy/images/{name}"))
+            Ok(format!("~/{}/images/{name}", hc::dir_name()))
         }
     }
 }
@@ -4151,6 +4348,111 @@ async fn agent_restart(
     Ok(new)
 }
 
+/// What the reconciler acts with (sessions/act.rs): the window's own
+/// commands, with their checks that a conversation runs nowhere else on its
+/// machine (`open_in`, the look for copies, which looks at every process
+/// there, whichever herdr-core started it).
+pub(crate) struct Hands;
+
+fn machine_opt(machine: &str) -> Option<String> {
+    (!machine.is_empty()).then(|| machine.to_string())
+}
+
+impl act::Hands for Hands {
+    async fn resume(&self, s: &sessions::record::Session) -> Result<String, String> {
+        let asid = s
+            .agent_session_id
+            .clone()
+            .ok_or("it has no conversation to resume")?;
+        resume_grouped(
+            &mut timing::Clock::new(),
+            machine_opt(&s.machine),
+            s.cwd.clone(),
+            asid,
+            s.title.clone(),
+            Some(s.agent.clone()),
+            s.grp.as_deref(),
+        )
+        .await
+    }
+
+    async fn stop(
+        &self,
+        _s: &sessions::record::Session,
+        r: &sessions::record::Run,
+    ) -> Result<(), String> {
+        let address = act::address_of(r).ok_or("its terminal isn't known")?;
+        if let Some(key) = &r.helper_key {
+            // Its helper first, so the agent ends as it does when asked.
+            if let Err(e) = agentd::stop(hc::machine_of(&address), key).await {
+                log::info!("{address}'s helper didn't stop ({e}): its terminal is ended");
+            }
+        }
+        remove_terminal(&address).await
+    }
+
+    async fn move_helper(
+        &self,
+        s: &sessions::record::Session,
+        r: &sessions::record::Run,
+    ) -> Result<String, String> {
+        let address = act::address_of(r).ok_or("its terminal isn't known")?;
+        agent_restart(
+            address,
+            r.helper_key.clone().ok_or("it has no helper")?,
+            s.agent.clone(),
+            s.agent_session_id.clone().ok_or("it has no conversation")?,
+            s.cwd.clone(),
+            s.title.clone(),
+            s.grp.clone(),
+        )
+        .await
+    }
+}
+
+/// Whether the reconciler acts (sessions/act.rs): the window then decides
+/// nothing on its own (no reopening, no moving to a new helper).
+#[tauri::command]
+fn sessions_acting() -> bool {
+    act::acting()
+}
+
+/// The reconciler as the window shows it: whether it acts, its heartbeat
+/// (which Sheepy, since when, its last pass) and its unfinished actions,
+/// each with its session's name.
+#[tauri::command]
+fn sessions_state() -> Result<Value, String> {
+    let Some(dir) = hc::sheepy_dir() else {
+        return Ok(serde_json::json!({ "acting": act::acting() }));
+    };
+    let path = dir.join("sessions.db");
+    if !path.exists() {
+        return Ok(serde_json::json!({ "acting": act::acting() }));
+    }
+    let r = sessions::record::Record::open(&path, "sheepy").map_err(|e| e.to_string())?;
+    let actions: Vec<Value> = r
+        .actions()
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .map(|a| {
+            let s = a
+                .session_id
+                .as_deref()
+                .and_then(|id| r.session(id).ok().flatten());
+            serde_json::json!({
+                "kind": a.kind, "state": a.state, "machine": a.machine,
+                "attempts": a.attempts, "retry_at": a.retry_at, "error": a.error,
+                "started": a.started, "session": s.as_ref().map(act::name_of),
+            })
+        })
+        .collect();
+    Ok(serde_json::json!({
+        "acting": act::acting(),
+        "beat": r.heartbeat().map_err(|e| e.to_string())?,
+        "actions": actions,
+    }))
+}
+
 /// Where a helper writes its events, on its machine: followed like a log.
 #[tauri::command]
 async fn agent_events(machine: Option<String>, key: String) -> Result<String, String> {
@@ -4197,6 +4499,29 @@ async fn agent_to_terminal(
 /// confirmed closed and nothing else runs the conversation there.
 #[tauri::command]
 async fn agent_from_terminal(
+    address: String,
+    pid: u64,
+    agent: String,
+    session: String,
+    cwd: String,
+    title: Option<String>,
+    group: Option<String>,
+) -> Result<String, String> {
+    let doing = person::conversation(
+        hc::machine_of(&address),
+        &agent,
+        &session,
+        &cwd,
+        title.as_deref(),
+        "moved to Sheepy's chat",
+        act::TAKE_OVER,
+    );
+    let r = from_terminal(address, pid, agent, session, cwd, title, group).await;
+    person::end(doing, &r, ended_there(&r));
+    r
+}
+
+async fn from_terminal(
     address: String,
     pid: u64,
     agent: String,
@@ -4581,7 +4906,42 @@ fn save_snapshot(data: String) -> Result<(), String> {
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
+/// The settings a test build (Sheepy Test: built with SHEEPY_TEST_BUILD=1,
+/// scripts/sheepy-test.sh) runs with, however it's opened: its own folder
+/// (`~/.sheepy-test`), its own herdr-core (installed there, a bare binary:
+/// a bundled one updates only beside its own home) and core
+/// (`HC_SESSION=sheepy-test`), and the reconciler acting, herdr-core
+/// updated only when asked. Set whatever the environment says (one opened
+/// from a terminal of the real core has its HC_SESSION), so it never
+/// reaches the real core or folder. None for any other build.
+fn test_build_settings(
+    test_build: bool,
+    home: Option<&std::path::Path>,
+) -> Vec<(&'static str, String)> {
+    let Some(home) = home.filter(|_| test_build) else {
+        return vec![];
+    };
+    let hc = home.join(".sheepy-test/bin/herdr-core");
+    [
+        ("SHEEPY_DIR", ".sheepy-test".to_string()),
+        ("SHEEPY_HC", hc.to_string_lossy().into_owned()),
+        ("HC_SESSION", "sheepy-test".into()),
+        ("SHEEPY_RECONCILE", "1".into()),
+        ("SHEEPY_CORE_UPDATE", "ask".into()),
+    ]
+    .into()
+}
+
 pub fn run() {
+    for (k, v) in test_build_settings(
+        option_env!("SHEEPY_TEST_BUILD") == Some("1"),
+        hc::home().as_deref(),
+    ) {
+        // SAFETY: the first thing it does, before any other thread starts.
+        unsafe { std::env::set_var(k, v) };
+        // A socket named outright would take it to that core instead.
+        unsafe { std::env::remove_var("HC_SOCKET") };
+    }
     let _ = STARTED.set(std::time::SystemTime::now());
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
@@ -4609,7 +4969,7 @@ pub fn run() {
             notify::init(app.handle());
             watch_terminals(app.handle().clone());
             refresh_terminals(app.handle().clone());
-            sessions::watch::start(cfg!(debug_assertions));
+            sessions::watch::start(cfg!(debug_assertions), app.handle().clone());
             #[cfg(debug_assertions)]
             watch_snapshot_requests(app.handle().clone());
             let _ = app.get_webview_window("main");
@@ -4686,6 +5046,8 @@ pub fn run() {
             new_session,
             ssh_hosts,
             close_session,
+            sessions_acting,
+            sessions_state,
             log_dir,
             restart,
             newer_installed,
@@ -4841,6 +5203,55 @@ mod tests {
             Err("blocked: t14 is blocked (question)".to_string())
         );
         assert_eq!(herdr.calls(), calls(&[&["send", "t14", "yes please"]]));
+    }
+
+    /// A sign-in error on the screen (t73, Dec 2026): the agent is at its
+    /// prompt, and typing is what retries. Sent again with --force when the
+    /// reconciler acts; a question never is; and as before when it doesn't.
+    #[tokio::test]
+    async fn a_send_blocked_by_a_sign_in_error_goes_again_with_force_when_acting() {
+        let script = r#"for a in "$@"; do [ "$a" = --force ] && exit 0; done
+echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --force"}}' >&2; exit 9"#;
+        let herdr = Herdr::new(script);
+        assert_eq!(
+            send_as("t73".into(), "go on".into(), None, true).await,
+            Ok(())
+        );
+        assert_eq!(
+            herdr.calls(),
+            calls(&[
+                &["send", "t73", "go on"],
+                &["send", "t73", "go on", "--force"]
+            ])
+        );
+        drop(herdr);
+        let herdr = Herdr::new(script);
+        assert_eq!(
+            send_as("t73".into(), "go on".into(), None, false).await,
+            Err("blocked: t73 is blocked (auth)".to_string()),
+            "not acting: as before"
+        );
+        assert_eq!(herdr.calls(), calls(&[&["send", "t73", "go on"]]));
+        drop(herdr);
+        let herdr = Herdr::answering(&Answer::error(
+            Kind::Blocked,
+            "t14 is blocked (question)",
+            "or --force",
+        ));
+        assert_eq!(
+            send_as("t14".into(), "yes".into(), None, true).await,
+            Err("blocked: t14 is blocked (question)".to_string()),
+            "a question is never typed into"
+        );
+        assert_eq!(herdr.calls(), calls(&[&["send", "t14", "yes"]]));
+        drop(herdr);
+        let herdr = Herdr::answering(&Answer::error(
+            Kind::Blocked,
+            "t15 is blocked (permission)",
+            "or --force",
+        ));
+        assert!(send_as("t15".into(), "y".into(), None, true).await.is_err());
+        assert_eq!(herdr.calls(), calls(&[&["send", "t15", "y"]]));
     }
 
     /// A chat's stand-in: its screen is `screen` (what `read` prints), and
@@ -11844,6 +12255,29 @@ esac
         assert_eq!((r.code, r.stdout.trim()), (0, "gone"), "{}", r.stderr);
     }
 
+    /// Sheepy Test keeps to its own folder, herdr-core and core however
+    /// it's opened (from the Finder, with no environment of its own, or
+    /// from a terminal of the real core, with its HC_SESSION); any other
+    /// build sets nothing.
+    #[test]
+    fn a_test_build_keeps_to_its_own_folder_and_core() {
+        let home = std::path::Path::new("/Users/someone");
+        assert!(test_build_settings(false, Some(home)).is_empty());
+        assert!(test_build_settings(true, None).is_empty());
+        let all = test_build_settings(true, Some(home));
+        let get = |k: &str| all.iter().find(|(x, _)| *x == k).map(|(_, v)| v.as_str());
+        assert_eq!(get("SHEEPY_DIR"), Some(".sheepy-test"));
+        assert_eq!(
+            get("SHEEPY_HC"),
+            Some("/Users/someone/.sheepy-test/bin/herdr-core")
+        );
+        assert_eq!(get("HC_SESSION"), Some("sheepy-test"));
+        assert_eq!(get("SHEEPY_RECONCILE"), Some("1"));
+        assert_eq!(get("SHEEPY_CORE_UPDATE"), Some("ask"));
+        assert_eq!(hc::dir_name_from(get("SHEEPY_DIR")), ".sheepy-test");
+        assert!(hc::own_core_from(get("HC_SESSION")));
+    }
+
     #[test]
     fn every_command_is_declared_and_allowed() {
         // What generate_handler! registers, what build.rs declares, and what
@@ -12771,5 +13205,165 @@ mod real_machine {
             "{}",
             said(&r)
         );
+    }
+}
+
+/// The reconciler's actions against a real herdr-core and machine
+/// (scripts/real-update.sh sets them up, after updating both): taking over
+/// a conversation running outside Sheepy on the machine, and the
+/// reconciler starting a lost session again with the window's own code
+/// (`Hands`), each with its real checks that the conversation runs nowhere
+/// else. The stand-in agent doesn't speak the helper's protocol, so each
+/// chat gives up and the conversation goes on in a terminal, as Sheepy
+/// does when a chat can't start. Ignored: run by that script.
+#[cfg(test)]
+mod real_acting {
+    use crate::hc::fake::Herdr;
+    use crate::sessions::act::{self, Acting};
+    use crate::sessions::record::{By, EndKind, Intent, NewRun, NewSession, Record, StartedBy};
+
+    fn var(k: &str) -> String {
+        std::env::var(k).unwrap_or_else(|_| panic!("{k}: run by scripts/real-update.sh"))
+    }
+
+    /// Whether a terminal on vps runs the conversation `id`.
+    async fn running(id: &str) -> Option<String> {
+        let out = crate::hc::run(&["ls", "--json"]).await.ok()?;
+        let v: serde_json::Value = serde_json::from_str(out.stdout.trim()).ok()?;
+        for t in v["terminals"].as_array()? {
+            let at = t["address"].as_str()?;
+            if !at.starts_with("vps/") || t["state"] != "live" {
+                continue;
+            }
+            let got = crate::hc::run(&["get", at, "--json"]).await.ok()?;
+            if got.stdout.contains(id) {
+                return Some(at.to_string());
+            }
+        }
+        None
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn real_take_over_then_the_reconciler_starts_a_lost_session() {
+        let hc = var("SHEEPY_REAL_HC");
+        let pid: u64 = var("SHEEPY_REAL_OUTSIDE_PID").parse().unwrap();
+        let outside = var("SHEEPY_REAL_OUTSIDE_ID");
+        let lost = var("SHEEPY_REAL_LOST_ID");
+        let work = format!("{}/work", var("SHEEPY_REAL_MACHINE_HOME"));
+        let _herdr = Herdr::new(&format!("exec '{hc}' \"$@\""));
+        super::ready_watch::SECS.with(|s| s.set(10));
+
+        // Taking over: it isn't open in Sheepy, the copy outside ends, and
+        // the conversation goes on in herdr-core there.
+        assert_eq!(running(&outside).await, None);
+        let r = super::take_over_timed(
+            &mut crate::timing::Clock::new(),
+            Some("vps".into()),
+            pid,
+            "claude".into(),
+            outside.clone(),
+            work.clone(),
+            Some("Taken over".into()),
+        )
+        .await;
+        println!("take over: {r:?}");
+        let at = r.expect("taken over");
+        assert!(at.starts_with("vps/"), "{at}");
+        assert_eq!(running(&outside).await.as_deref(), Some(at.as_str()));
+        let gone = crate::hc::fake::command("kill")
+            .args(["-0", &pid.to_string()])
+            .status()
+            .unwrap();
+        assert!(!gone.success(), "the copy outside ended");
+        // Taken over again: refused, it's open in Sheepy now.
+        let again = super::take_over_timed(
+            &mut crate::timing::Clock::new(),
+            Some("vps".into()),
+            pid,
+            "claude".into(),
+            outside.clone(),
+            work.clone(),
+            None,
+        )
+        .await;
+        assert!(again.is_err(), "{again:?}");
+
+        // A session lost on vps: the reconciler starts it again, once.
+        let mut rec = Record::in_memory("t").unwrap();
+        let t0 = crate::sessions::record::now_ms() - 40_000;
+        rec.machine_seen("vps", "connected", Some(&["h0".into()]), true, t0)
+            .unwrap();
+        let s = rec
+            .create(
+                &NewSession {
+                    agent: "claude".into(),
+                    machine: "vps".into(),
+                    cwd: work.clone(),
+                    agent_session_id: Some(lost.clone()),
+                    title: Some("Lost one".into()),
+                    grp: Some("Tests".into()),
+                    ..Default::default()
+                },
+                By::Person,
+                t0,
+            )
+            .unwrap();
+        rec.run_started(
+            &NewRun {
+                session_id: s.clone(),
+                machine: "vps".into(),
+                terminal_id: Some("t99".into()),
+                holder_id: Some("h-gone".into()),
+                helper_key: None,
+                helper_version: None,
+                started_by: StartedBy::Sheepy,
+                started: t0,
+                status: None,
+                ended: Some((t0, EndKind::Lost)),
+            },
+            By::Migration,
+            t0,
+        )
+        .unwrap();
+        let now = crate::sessions::record::now_ms();
+        rec.machine_seen("vps", "connected", Some(&["h0".into()]), true, now)
+            .unwrap();
+        let plans = crate::sessions::decide::decide(
+            &rec.sessions().unwrap(),
+            &rec.runs().unwrap(),
+            &rec.machines().unwrap(),
+            &rec.actions().unwrap(),
+            7,
+            now,
+        );
+        assert_eq!(plans.len(), 1, "{plans:?}");
+        let mut state = Acting::new(now);
+        let mut told = vec![];
+        let done = act::act(
+            &mut rec,
+            &plans,
+            &super::Hands,
+            &mut state,
+            &Default::default(),
+            7,
+            &crate::sessions::record::now_ms,
+            &mut |n| told.push(n),
+        )
+        .await
+        .unwrap();
+        println!(
+            "{done:?} {told:?} {:?}",
+            rec.events(Some(&s), None, 20).unwrap()
+        );
+        assert_eq!(done.acted, 1, "{told:?}");
+        assert!(rec.actions().unwrap().is_empty());
+        let started = running(&lost).await.expect("it runs on vps");
+        println!("started in {started}");
+        // It isn't there twice: starting it again is refused by the check.
+        let mut s2 = rec.session(&s).unwrap().unwrap();
+        s2.intent = Intent::Open;
+        let twice = <super::Hands as act::Hands>::resume(&super::Hands, &s2).await;
+        assert!(twice.is_err(), "{twice:?}");
     }
 }

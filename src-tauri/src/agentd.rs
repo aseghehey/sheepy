@@ -115,7 +115,7 @@ pub async fn command(machine: Option<&str>, key: &str, cmd: &Value) -> Result<()
             use tokio::io::AsyncWriteExt;
             let mut child = hc::spawn_local(
                 hc::local_command("sh")
-                    .args(["-c", SEND, "sh", key, &name])
+                    .args(["-c", &hc::in_dir(SEND), "sh", key, &name])
                     .stdin(std::process::Stdio::piped())
                     .stdout(std::process::Stdio::null())
                     .stderr(std::process::Stdio::null()),

@@ -448,3 +448,107 @@ async fn real_machine_observed() {
     let s = r.find("claude", "vps", &id).unwrap().expect("adopted");
     assert_eq!(r.runs().unwrap()[0].session_id, s.id);
 }
+
+/// Against a real herdr-core and machine (scripts/real-update.sh sets them
+/// up, both at SHEEPY_REAL_FROM, a stand-in agent running on each): the
+/// reconciler's update (core_update.rs) brings this computer, then the
+/// machine, to SHEEPY_REAL_TO; both agents keep running in their terminals,
+/// as the same processes; and the record's observer, once each machine has
+/// settled, ends no run and would start nothing again.
+#[tokio::test]
+#[ignore]
+async fn real_update_here_then_the_machine_its_agents_kept() {
+    let var =
+        |k: &str| std::env::var(k).unwrap_or_else(|_| panic!("{k}: run by scripts/real-update.sh"));
+    let (hc, from, to) = (
+        var("SHEEPY_REAL_HC"),
+        var("SHEEPY_REAL_FROM"),
+        var("SHEEPY_REAL_TO"),
+    );
+    let (here_at, there_at) = (var("SHEEPY_REAL_HERE"), var("SHEEPY_REAL_THERE"));
+    let (here_id, there_id) = (var("SHEEPY_REAL_HERE_ID"), var("SHEEPY_REAL_THERE_ID"));
+    let _home = fake::Home::new();
+    let _herdr = Herdr::new(&format!("exec '{hc}' \"$@\""));
+    assert_eq!(crate::core_update::wanted(), to, "herdr-core.json");
+    let front = async |at: &str| {
+        let got = crate::hc::run(&["get", at, "--json"]).await.unwrap();
+        let t: serde_json::Value = serde_json::from_str(got.stdout.trim()).unwrap();
+        (
+            t["state"].as_str().map(String::from),
+            t["foreground"]["pid"].as_u64(),
+        )
+    };
+    let before = (front(&here_at).await, front(&there_at).await);
+    println!("before: {before:?}");
+    assert!(before.0.1.is_some() && before.1.1.is_some(), "{before:?}");
+    // The record before: both sessions, each with a live run.
+    let mut r = Record::in_memory("t").unwrap();
+    let t0 = super::record::now_ms();
+    observe::apply(&mut r, &observe::gather_all().await, t0).unwrap();
+    let live = |r: &Record| {
+        let mut l: Vec<(String, String)> = r
+            .runs()
+            .unwrap()
+            .into_iter()
+            .filter(|x| x.ended.is_none())
+            .map(|x| (x.machine, x.terminal_id.unwrap_or_default()))
+            .collect();
+        l.sort();
+        l
+    };
+    let local = |at: &str| at.rsplit('/').next().unwrap().to_string();
+    let want_live = vec![
+        ("".to_string(), local(&here_at)),
+        ("vps".to_string(), local(&there_at)),
+    ];
+    assert_eq!(live(&r), want_live);
+    assert!(r.find("claude", "", &here_id).unwrap().is_some());
+    assert!(r.find("claude", "vps", &there_id).unwrap().is_some());
+
+    let mut queue = crate::core_update::Queue::default();
+    let steps = crate::core_update::bring_up(&to, &mut queue).await;
+    println!("{steps:#?}");
+    let step = |on: Option<&str>| crate::core_update::Step {
+        on: on.map(String::from),
+        from: from.clone(),
+        to: Some(to.clone()),
+        error: None,
+    };
+    assert_eq!(steps, [step(None), step(Some("vps"))]);
+    assert!(!queue.pending());
+    // Up to date: a second look does nothing.
+    assert_eq!(crate::core_update::bring_up(&to, &mut queue).await, []);
+
+    // The agents: the same processes, still running in their terminals.
+    let after = (front(&here_at).await, front(&there_at).await);
+    println!("after: {after:?}");
+    assert_eq!(after, before, "the agents kept running");
+
+    // The observer: nothing ended while the machines settle, nor after.
+    // (The reconciler unsettles every machine as the update starts.)
+    r.unsettle(None, super::record::now_ms()).unwrap();
+    for wait in [0, 31_000] {
+        let now = super::record::now_ms() + wait;
+        let facts = observe::gather_all().await;
+        for m in &facts {
+            assert!(m.listed && m.errors.is_empty(), "{m:?}");
+        }
+        observe::apply(&mut r, &facts, now).unwrap();
+        assert_eq!(live(&r), want_live, "{:?}", r.runs().unwrap());
+        let plans = super::decide::decide(
+            &r.sessions().unwrap(),
+            &r.runs().unwrap(),
+            &r.machines().unwrap(),
+            &r.actions().unwrap(),
+            7,
+            now,
+        );
+        assert!(plans.is_empty(), "{plans:?}");
+    }
+    let machines = crate::hc::run(&["machine", "ls", "--json"]).await.unwrap();
+    assert!(
+        machines.stdout.contains(&format!("\"version\":\"{to}\"")),
+        "{}",
+        machines.stdout
+    );
+}

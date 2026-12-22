@@ -27,6 +27,7 @@ import { ShellPanel } from "./components/ShellPanel";
 import { EMPTY_HISTORY, navigate, goBack, goForward, forget, moved } from "./lib/history.js";
 import { newLinks, forkOf, forkedAddresses, forkParents, parentAddress, sessionOf } from "./lib/forks.js";
 import { checkDue, UPDATE_EVERY } from "./lib/update.js";
+import { reconcilerLines } from "./lib/reconciler.js";
 import type { Machine } from "./lib/core";
 
 export default function App() {
@@ -185,6 +186,14 @@ export default function App() {
     return () => { alive = false; clearInterval(t); };
   }, [helperHosts]);
   const terms = useMemo(() => withHelperStates(facts?.terminals ?? [], helperStates), [facts, helperStates]);
+  // Whether the session reconciler acts (src-tauri/src/sessions/act.rs):
+  // then it reopens, stops and moves sessions, and the window decides
+  // nothing on its own (`decides`), only writing what the person does.
+  // Until it's known, nothing is decided.
+  const actingNow = useMemo(() => core.sessionsActing().catch(() => false), []);
+  const [acting, setActing] = useState<boolean | null>(null);
+  useEffect(() => { actingNow.then(setActing); }, []);
+  const decides = acting === false;
   // Once per machine: the folders of helpers that ended are cleared.
   const cleaned = useRef(new Set<string>());
   useEffect(() => {
@@ -201,6 +210,7 @@ export default function App() {
   // conversation, folder, group and name.
   const updating = useRef(new Set<string>());
   useEffect(() => {
+    if (!decides) return;
     for (const t of outdatedHelpers(terms)) {
       const h = (t as any).helper;
       if (updating.current.has(h.key)) continue;
@@ -213,7 +223,7 @@ export default function App() {
         })
         .catch((e) => console.warn("couldn't update", t.address, e));
     }
-  }, [terms]);
+  }, [terms, decides]);
   const list = useMemo(() => hosts(withMoves(terms, moves), machines, { byFolder: view.groupBy !== "none" }), [terms, moves, machines, view.groupBy]);
   // Each session's model and effort, from its log (and changes made here).
   const models = useModels(facts?.terminals ?? []);
@@ -319,13 +329,13 @@ export default function App() {
     core.storeApply(changes).catch((e) => console.warn("couldn't keep the sessions' states", e));
   };
   useEffect(() => {
-    core.storeSessions().then((list) => {
+    Promise.all([core.storeSessions(), actingNow]).then(([list, isActing]) => {
       recordsNow.current = Object.fromEntries((list ?? []).map((r: any) => [r.session, r]));
       setRecords(recordsNow.current);
       // What Sheepy remembered before it kept records.
       let old = null;
       try { old = JSON.parse(localStorage.getItem("open.sessions") ?? "null"); } catch { /* unreadable: nothing */ }
-      if (old) { commit(fromMemory(old).filter((c) => !recordsNow.current[c.record.session])); localStorage.removeItem("open.sessions"); }
+      if (old && !isActing) { commit(fromMemory(old).filter((c) => !recordsNow.current[c.record.session])); localStorage.removeItem("open.sessions"); }
     }).catch((e) => { console.warn("couldn't read the sessions' states", e); setRecords({}); });
   }, []);
   // Each machine's herdr-core holder id ({ id, at }: read when), every 30 s
@@ -382,7 +392,7 @@ export default function App() {
     core.refreshNow().catch(() => {});
     go({ kind: "session", address, title });
   };
-  useEffect(() => { if (facts && records) commit(observe(recordsNow.current, openNow, holders)); }, [openNow, holders, records !== null]);
+  useEffect(() => { if (decides && facts && records) commit(observe(recordsNow.current, openNow, holders)); }, [openNow, holders, records !== null, decides]);
   // A machine's sessions are known once discovery and its helpers' states are.
   const known = (m: string | null) => {
     const key = m ?? "";
@@ -394,7 +404,7 @@ export default function App() {
   const since = useRef<Record<string, Record<string, number>>>({});
   const [tick, setTick] = useState(0);
   useEffect(() => {
-    if (!facts || !records) return;
+    if (!decides || !facts || !records) return;
     for (const k of Object.keys(since.current)) if (!reachable.includes(k || null)) delete since.current[k];
     const liveAgents = (terms as any[]).filter((t) => t.state === "live" && (agentOf(t) === "claude" || agentOf(t) === "codex")).map((t) => t.address as string);
     let waiting = false;
@@ -411,12 +421,12 @@ export default function App() {
     if (!waiting) return;
     const t = setTimeout(() => setTick((n) => n + 1), 2000);
     return () => clearTimeout(t);
-  }, [facts, openNow, found, helperStates, holders, records, tick, reachable.join(",")]);
+  }, [facts, openNow, found, helperStates, holders, records, tick, reachable.join(","), decides]);
   // The lost ones are reopened, in the chat, in their folder and group (each
   // tried once a run; one that won't is in Archived).
   const reopenTried = useRef(new Set<string>());
   useEffect(() => {
-    if (!facts || !records) return;
+    if (!decides || !facts || !records) return;
     for (const m of reachable) {
       if (!known(m)) continue;
       const list = toReopen(recordsNow.current, m, { tried: [...reopenTried.current], elsewhere: sessionsOf(found[m ?? ""]) });
@@ -444,7 +454,28 @@ export default function App() {
         if (done === n) setTimeout(() => setNotices((x) => x.filter((y) => y.id !== id)), 8000);
       })();
     }
-  }, [records, found, helperStates, reachable.join(",")]);
+  }, [records, found, helperStates, reachable.join(","), decides]);
+  // What the reconciler did (each once: sessions/act.rs), and what it's
+  // doing now, when it acts.
+  useEffect(() => {
+    const off = import("@tauri-apps/api/event").then((ev) => ev.listen<any>("reconciler", (e) => {
+      const n = e.payload;
+      if (!n || !n.text) return;
+      const id = `rc:${n.key}:${Date.now()}`;
+      setNotices((x) => [...x.filter((y) => !y.id.startsWith(`rc:${n.key}:`)), { id, text: n.text, failed: Boolean(n.failed) }]);
+      if (!n.failed) setTimeout(() => setNotices((x) => x.filter((y) => y.id !== id)), 8000);
+    }));
+    return () => { off.then((f) => f()); };
+  }, []);
+  const [reconciler, setReconciler] = useState<{ id: string; text: string; failed: boolean }[]>([]);
+  useEffect(() => {
+    if (!acting) return;
+    let alive = true;
+    const look = () => core.sessionsState().then((st) => { if (alive) setReconciler(reconcilerLines(st)); }).catch(() => {});
+    look();
+    const t = setInterval(look, 5000);
+    return () => { alive = false; clearInterval(t); };
+  }, [acting]);
   const outside = useMemo(() => {
     const out: Record<string, any[]> = {};
     for (const [m, list] of Object.entries(found)) out[m] = elsewhere(list, m || null, terms);
@@ -559,10 +590,13 @@ export default function App() {
       {(setup === "first" || setup === "asked") && (
         <Setup onReady={() => (setup === "first" ? window.location.reload() : setSetup("hidden"))} onClose={setup === "asked" ? () => setSetup("hidden") : undefined} />
       )}
-      {(notices.length > 0 || notify.notices.length > 0 || notify.offer) && (
+      {(notices.length > 0 || reconciler.length > 0 || notify.notices.length > 0 || notify.offer) && (
         <div className="notices" role="status">
           <NotifyOffer offer={notify.offer} onTurnOn={notify.turnOn} onNotNow={notify.notNow} />
           <NotifyNotices notices={notify.notices} onOpen={openSession} onDismiss={notify.dismiss} onExpire={notify.expire} />
+          {reconciler.map((n) => (
+            <div key={n.id} className={`banner ${n.failed ? "" : "info"}`}>{n.text}</div>
+          ))}
           {notices.map((n) => (
             <div key={n.id} className={`banner ${n.failed ? "" : "info"}`}>
               {n.text}

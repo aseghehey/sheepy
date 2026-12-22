@@ -1270,6 +1270,7 @@ async fn a_terminal_that_cant_be_closed_starts_nothing_else() {
             SID,
             None,
             None,
+            (None, None),
         )
         .await
         .unwrap();
@@ -1380,6 +1381,7 @@ async fn a_helper_restarted_whose_chat_cant_start_goes_on_in_a_terminal() {
         SID,
         None,
         None,
+        (None, None),
     )
     .await
     .unwrap();
@@ -1497,6 +1499,7 @@ async fn moved_once(moved: &str) {
         SID,
         None,
         None,
+        (None, None),
     )
     .await
     .unwrap();
@@ -2420,6 +2423,7 @@ async fn a_restart_whose_fallback_cant_untie_a_leftover_says_what_to_do() {
         SID,
         None,
         None,
+        (None, None),
     )
     .await
     .unwrap();

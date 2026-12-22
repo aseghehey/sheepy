@@ -72,6 +72,8 @@
     "allow-new-session",
     "allow-ssh-hosts",
     "allow-close-session",
+    "allow-sessions-acting",
+    "allow-sessions-state",
     "allow-log-dir",
     "allow-restart",
     "allow-newer-installed",
