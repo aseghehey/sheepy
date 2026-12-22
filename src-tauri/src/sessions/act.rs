@@ -394,10 +394,10 @@ async fn carry_out<H: Hands>(
     let name = name_of(&s);
     let at = place(&s.machine);
     let (verb, did) = match a.kind.as_str() {
-        STOP => (
-            "stop",
-            format!("Stopped a copy of “{name}” on {at} that shouldn't run"),
-        ),
+        STOP if s.intent == Intent::Closed => {
+            ("stop", format!("Stopped “{name}” on {at}: it's closed"))
+        }
+        STOP => ("stop", format!("Stopped a second copy of “{name}” on {at}")),
         CLOSE => ("close", format!("Closed “{name}” on {at}")),
         MOVE_HELPER => (
             "move",

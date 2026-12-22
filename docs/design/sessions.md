@@ -360,6 +360,8 @@ The reconciler takes over from the window in three releases, not one:
 2. **Acting, with a switch.** The reconciler acts; the window stops deciding. Settings has "Sheepy restarts and stops sessions on its own", on by default. Off, the reconciler only shows what it would do, with a button for each.
 3. **Only.** The window's deciding code (`src/lib/revive.js` and the effects that act) is removed.
 
+Phase 2 is built behind `SHEEPY_RECONCILE=1` (`src-tauri/src/sessions/act.rs`; the person's actions in `src-tauri/src/person.rs`), without the Settings switch yet, and is tried by hand in Sheepy Test, a copy of Sheepy with its own folder, herdr-core and core (`scripts/sheepy-test.sh`, [docs/testing-sessions.md](../testing-sessions.md)). `scripts/real-update.sh` checks its herdr-core update, a take-over and a resume against a real herdr-core and machine.
+
 ## Testing
 
 - The rules as one pure function, `decide(intent, facts) -> actions`, tested for every row of the table and the invariants (property tests over random intents and facts).

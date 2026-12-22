@@ -3,8 +3,11 @@
 //! only the record it's given; it never starts, stops or sends anything.
 //!
 //! ```text
-//! sheepy-sessions [--db FILE] [--old DIR] migrate | observe | show | would | check | events [SESSION]
+//! sheepy-sessions [--db FILE] [--old DIR] migrate | observe | show | would | check | events [SESSION] | close SESSION
 //! ```
+//!
+//! `close`: wants a session closed, as closing it in Sheepy does (its id,
+//! or the start of it); a reconciler that acts then stops it.
 //!
 //! `--db`: the record (`~/.sheepy/sessions.db`); `--old`: where today's
 //! files are (`~/.sheepy`).
@@ -14,7 +17,7 @@ use super::{check, decide, migrate, observe, watch};
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-const USAGE: &str = "usage: sheepy-sessions [--db FILE] [--old DIR] migrate | observe | show | would | check | events [SESSION]";
+const USAGE: &str = "usage: sheepy-sessions [--db FILE] [--old DIR] migrate | observe | show | would | check | events [SESSION] | close SESSION";
 
 #[derive(Debug)]
 struct Args {
@@ -39,7 +42,11 @@ fn parse(args: &[String], home: Option<PathBuf>) -> Result<Args, String> {
     }
     let mut words = words.into_iter();
     let command = words.next().ok_or(USAGE)?;
-    if !["migrate", "observe", "show", "would", "check", "events"].contains(&command.as_str()) {
+    if ![
+        "migrate", "observe", "show", "would", "check", "events", "close",
+    ]
+    .contains(&command.as_str())
+    {
         return Err(format!("no command {command}\n{USAGE}"));
     }
     Ok(Args {
@@ -108,6 +115,21 @@ fn run(args: &[String]) -> Result<String, String> {
             Ok(out)
         }
         "show" => show(&record, now),
+        "close" => {
+            let want = a.rest.first().ok_or("close needs a session's id")?;
+            let s = one_session(&record, want)?;
+            record
+                .set_intent(
+                    &s.id,
+                    s.rev,
+                    super::record::Intent::Closed,
+                    "closed from sheepy-sessions",
+                    super::record::By::Person,
+                    now,
+                )
+                .map_err(|e| e.to_string())?;
+            Ok(format!("{} wanted closed\n", s.id))
+        }
         "would" => {
             let plans = decide::decide(
                 &record.sessions().map_err(|e| e.to_string())?,
@@ -144,6 +166,24 @@ fn run(args: &[String]) -> Result<String, String> {
 }
 
 /// Every session, its forks under it, and its runs.
+/// The one session whose id is `want` or begins with it.
+fn one_session(record: &Record, want: &str) -> Result<Session, String> {
+    let all: Vec<Session> = record
+        .sessions()
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .filter(|s| !want.is_empty() && s.id.starts_with(want))
+        .collect();
+    match all.as_slice() {
+        [one] => Ok(one.clone()),
+        [] => Err(format!("no session {want}")),
+        _ => Err(format!(
+            "{} sessions begin {want}: say more of it",
+            all.len()
+        )),
+    }
+}
+
 fn show(record: &Record, now: i64) -> Result<String, String> {
     let sessions = record.sessions().map_err(|e| e.to_string())?;
     let runs = record.runs().map_err(|e| e.to_string())?;
@@ -234,6 +274,49 @@ mod tests {
 
     fn words(s: &str) -> Vec<String> {
         s.split_whitespace().map(String::from).collect()
+    }
+
+    #[test]
+    fn close_wants_one_session_closed() {
+        let dir = super::super::record::tests::tempdir();
+        let db = dir.join("sessions.db");
+        let mut r = Record::open(&db, "t").unwrap();
+        let id = r
+            .create(
+                &super::super::record::NewSession {
+                    agent: "claude".into(),
+                    machine: "vps".into(),
+                    cwd: "/srv/shop".into(),
+                    agent_session_id: Some("a1".into()),
+                    ..Default::default()
+                },
+                super::super::record::By::Person,
+                1,
+            )
+            .unwrap();
+        drop(r);
+        let args = |w: &[&str]| {
+            let mut v = vec!["--db".to_string(), db.to_string_lossy().into_owned()];
+            v.extend(w.iter().map(|x| x.to_string()));
+            v
+        };
+        assert!(
+            run(&args(&["close", "zzz"]))
+                .unwrap_err()
+                .starts_with("no session")
+        );
+        assert!(run(&args(&["close"])).is_err());
+        assert_eq!(
+            run(&args(&["close", &id[..8]])).unwrap(),
+            format!("{id} wanted closed\n")
+        );
+        let r = Record::open(&db, "t").unwrap();
+        let s = r.session(&id).unwrap().unwrap();
+        assert_eq!(s.intent, super::super::record::Intent::Closed);
+        assert_eq!(
+            r.events(Some(&id), Some("intent"), 5).unwrap()[0].by,
+            "person"
+        );
     }
 
     #[test]

@@ -1583,6 +1583,11 @@ async fn setup_status() -> Value {
 #[tauri::command]
 async fn setup_install(item: String, machine: Option<String>) -> Result<String, String> {
     match item.as_str() {
+        // A test setup's herdr-core is its own (scripts/sheepy-test.sh);
+        // the installer would put one in ~/.local/bin.
+        "herdr-core" if hc::test_setup() => {
+            Err("a test setup's herdr-core is installed by its setup script".into())
+        }
         "herdr-core" => setup::install_herdr_core().await,
         "encontra" => setup::install_encontra(machine.as_deref()).await,
         other => Err(format!("Sheepy doesn't install {other}")),
@@ -4933,14 +4938,23 @@ fn test_build_settings(
 }
 
 pub fn run() {
-    for (k, v) in test_build_settings(
+    let settings = test_build_settings(
         option_env!("SHEEPY_TEST_BUILD") == Some("1"),
         hc::home().as_deref(),
-    ) {
-        // SAFETY: the first thing it does, before any other thread starts.
+    );
+    if !settings.is_empty() {
+        // A socket or terminal of another core, from the terminal it was
+        // opened in, would take it there instead.
+        for (k, _) in std::env::vars_os() {
+            if k.to_string_lossy().starts_with("HC_") {
+                // SAFETY: the first thing it does, before any other thread starts.
+                unsafe { std::env::remove_var(&k) };
+            }
+        }
+    }
+    for (k, v) in settings {
+        // SAFETY: as above.
         unsafe { std::env::set_var(k, v) };
-        // A socket named outright would take it to that core instead.
-        unsafe { std::env::remove_var("HC_SOCKET") };
     }
     let _ = STARTED.set(std::time::SystemTime::now());
     tauri::Builder::default()

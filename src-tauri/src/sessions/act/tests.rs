@@ -310,6 +310,7 @@ async fn a_closed_session_that_runs_is_stopped() {
     w.pass(&hands, NOW).await;
     assert_eq!(hands.calls(), ["stop t1"]);
     assert!(w.actions().is_empty());
+    assert_eq!(w.told[0].text, "Stopped “a1 title” on vps: it's closed.");
 }
 
 /// Two copies (Dec 18's blind overwrite): the later one Sheepy started is
@@ -324,6 +325,10 @@ async fn of_two_copies_the_later_is_stopped_one_from_outside_only_shown() {
     let hands = Fake::default();
     w.pass(&hands, NOW).await;
     assert_eq!(hands.calls(), ["stop t2"]);
+    assert_eq!(
+        w.told[0].text,
+        "Stopped a second copy of “a1 title” on vps."
+    );
 
     let mut w = World::new();
     let s = w.session("a1", Intent::Open);

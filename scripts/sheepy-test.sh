@@ -22,7 +22,9 @@
 #   sh scripts/sheepy-test.sh status     its cores, machine, binaries, record
 #   sh scripts/sheepy-test.sh check      the record's check (sheepy-sessions)
 #   sh scripts/sheepy-test.sh sessions   the record's sessions and actions
+#   sh scripts/sheepy-test.sh close ID   want a session closed (the reconciler stops it)
 #   sh scripts/sheepy-test.sh update-herdr  ask Sheepy Test to update herdr-core
+#   sh scripts/sheepy-test.sh hc ARGS...  the test core's hc (hc ls, hc run …)
 #   sh scripts/sheepy-test.sh teardown   quit it, stop its cores, remove it
 #
 # The machine is $SHEEPY_TEST_MACHINE (ssh's name for it; default
@@ -40,12 +42,17 @@ NODE=${SHEEPY_TEST_NODE:-/opt/homebrew/opt/node@22/bin}
 
 say() { printf '%s\n' "$*"; }
 fail() { say "sheepy-test: $*" >&2; exit 1; }
-# The test core, never another: no socket a terminal of another core gave.
-hc() { env -u HC_SOCKET HC_SESSION=$SESSION "$HC" "$@"; }
+# None of the HC_ variables of the terminal this runs in (its core's
+# socket, scope and terminal): the test core, never another.
+clean() {
+  set -- $(env | sed -n 's/^\(HC_[A-Za-z0-9_]*\)=.*/-u \1/p')
+  printf '%s ' "$@"
+}
+hc() { env $(clean) HC_SESSION=$SESSION "$HC" "$@"; }
 sha() { shasum -a 256 "$1" | cut -d' ' -f1; }
 on_machine() { ssh -o BatchMode=yes "$MACHINE" "$@"; }
 sessions() {
-  env -u HC_SOCKET HC_SESSION=$SESSION SHEEPY_HC="$HC" SHEEPY_DIR=.sheepy-test \
+  env $(clean) HC_SESSION=$SESSION SHEEPY_HC="$HC" SHEEPY_DIR=.sheepy-test \
     "$T/bin/sheepy-sessions" --db "$T/sessions.db" --old "$T" "$@"
 }
 
@@ -180,12 +187,17 @@ case "${1:-}" in
     seed
     say "ready: sh scripts/sheepy-test.sh open"
     ;;
+  here) mkdir -p "$T/bin"; install_here; start_here ;;
+  machine) install_machine ;;
+  seed) seed ;;
   build) build ;;
   open) open_app ;;
   status) status ;;
   check) sessions check ;;
   sessions) sessions show ;;
   events) shift; sessions events "$@" ;;
+  close) shift; sessions close "$@" ;;
+  hc) shift; hc "$@" ;;
   update-herdr) touch "$T/update-herdr-core"; say "asked: Sheepy Test updates herdr-core at its next pass" ;;
   teardown) teardown ;;
   *) sed -n '2,32p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
