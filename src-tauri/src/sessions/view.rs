@@ -62,7 +62,11 @@ pub enum Change {
 impl Picture {
     /// Applies one line of `events --json`.
     pub fn apply(&mut self, v: &Value) -> Change {
-        let snapshot = if v["method"] == "missed" { &v["params"] } else { v };
+        let snapshot = if v["method"] == "missed" {
+            &v["params"]
+        } else {
+            v
+        };
         if let Some(list) = snapshot.get("terminals").and_then(Value::as_array) {
             self.terminals = list
                 .iter()
@@ -78,7 +82,13 @@ impl Picture {
         let p = &v["params"];
         let kind = p["type"].as_str().unwrap_or("").to_string();
         if let Some(seq) = p["seq"].as_i64() {
-            self.seq = self.seq.max(seq);
+            // herdr-core counts every change once, for every subscriber: one
+            // a snapshot taken since has in it already (the window's fresh
+            // picture, lib.rs) isn't applied again.
+            if self.whole && seq <= self.seq {
+                return Change::Nothing;
+            }
+            self.seq = seq;
         }
         if kind.starts_with("machine") {
             return Change::Machine;
@@ -229,23 +239,13 @@ impl Session {
         self.title
             .clone()
             .filter(|t| !t.trim().is_empty())
-            .or_else(|| self.cwd.rsplit('/').find(|p| !p.is_empty()).map(String::from))
+            .or_else(|| {
+                self.cwd
+                    .rsplit('/')
+                    .find(|p| !p.is_empty())
+                    .map(String::from)
+            })
             .unwrap_or_else(|| "a session".into())
-    }
-    /// The archive row it becomes once it has no terminal (`closed` by the
-    /// person, else ended, as `why` says, at `at`).
-    pub fn archived(&self, closed: bool, why: &str, at: i64) -> Option<Archived> {
-        Some(Archived {
-            machine: self.machine.clone(),
-            agent: self.agent.clone(),
-            agent_session_id: self.agent_session_id.clone()?,
-            cwd: self.cwd.clone(),
-            title: self.title.clone(),
-            grp: self.grp.clone(),
-            closed,
-            why: why.into(),
-            ended: at,
-        })
     }
 }
 
@@ -298,7 +298,12 @@ pub fn session_of(t: &Value, helpers: &Helpers) -> Option<Session> {
     let address = t["address"].as_str()?.to_string();
     let machine = machine_of(&address).to_string();
     let labels = &t["labels"];
-    let label = |k: &str| labels[k].as_str().filter(|s| !s.is_empty()).map(String::from);
+    let label = |k: &str| {
+        labels[k]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+    };
     let sheepys = labels
         .as_object()
         .is_some_and(|m| m.keys().any(|k| k.starts_with("sheepy.")));
@@ -321,7 +326,11 @@ pub fn session_of(t: &Value, helpers: &Helpers) -> Option<Session> {
     // A terminal that isn't Sheepy's and runs no agent isn't a session.
     let agent = match agent {
         Some(a) => a,
-        None if sheepys && label(CONVERSATION_LABEL).or(label(OLD_CONVERSATION_LABEL)).is_some() => {
+        None if sheepys
+            && label(CONVERSATION_LABEL)
+                .or(label(OLD_CONVERSATION_LABEL))
+                .is_some() =>
+        {
             "claude".into()
         }
         None => return None,
@@ -369,7 +378,10 @@ pub fn session_of(t: &Value, helpers: &Helpers) -> Option<Session> {
             let st = &t["status"];
             Now::Running {
                 status: st["state"].as_str().map(String::from),
-                kind: st["kind"].as_str().filter(|k| !k.is_empty()).map(String::from),
+                kind: st["kind"]
+                    .as_str()
+                    .filter(|k| !k.is_empty())
+                    .map(String::from),
             }
         }
     } else {
@@ -415,12 +427,25 @@ pub fn sessions(
     let mut out = sessions_alone(picture, helpers, archive);
     let by: HashMap<(&str, &str, &str), &Fork> = forks
         .iter()
-        .map(|f| ((f.machine.as_str(), f.agent.as_str(), f.agent_session_id.as_str()), f))
+        .map(|f| {
+            (
+                (
+                    f.machine.as_str(),
+                    f.agent.as_str(),
+                    f.agent_session_id.as_str(),
+                ),
+                f,
+            )
+        })
         .collect();
     for s in &mut out {
-        if let Some(f) = s.key().and_then(|k| by.get(&k)) {
-            s.forked_from = Some(f.parent.clone());
-            s.forked_at = f.at.clone();
+        let link = s
+            .key()
+            .and_then(|k| by.get(&k))
+            .map(|f| (f.parent.clone(), f.at.clone()));
+        if let Some((parent, at)) = link {
+            s.forked_from = Some(parent);
+            s.forked_at = at;
         }
     }
     out
@@ -433,7 +458,9 @@ fn sessions_alone(picture: &Picture, helpers: &Helpers, archive: &[Archived]) ->
         let Some(s) = session_of(t, helpers) else {
             continue;
         };
-        let Some((m, a, c)) = s.key().map(|(m, a, c)| (m.to_string(), a.to_string(), c.to_string()))
+        let Some((m, a, c)) = s
+            .key()
+            .map(|(m, a, c)| (m.to_string(), a.to_string(), c.to_string()))
         else {
             out.push(s);
             continue;
@@ -451,10 +478,21 @@ fn sessions_alone(picture: &Picture, helpers: &Helpers, archive: &[Archived]) ->
         }
     }
     for a in archive {
-        if by_key.contains_key(&(a.machine.clone(), a.agent.clone(), a.agent_session_id.clone())) {
+        let key = (
+            a.machine.clone(),
+            a.agent.clone(),
+            a.agent_session_id.clone(),
+        );
+        let at = by_key.get(&key).copied();
+        // A finished terminal the archive wrote of since is the archive's:
+        // its why is the end's (a close, a helper that came back as a
+        // shell), not how the terminal finished (`killed`, by Sheepy).
+        if let Some(i) = at
+            && (out[i].live() || !matches!(out[i].now, Now::Ended { at, .. } if a.ended >= at))
+        {
             continue;
         }
-        out.push(Session {
+        let s = Session {
             address: None,
             created_ms: None,
             machine: a.machine.clone(),
@@ -476,7 +514,11 @@ fn sessions_alone(picture: &Picture, helpers: &Helpers, archive: &[Archived]) ->
                 why: a.why.clone(),
                 at: a.ended,
             },
-        });
+        };
+        match at {
+            Some(i) => out[i] = s,
+            None => out.push(s),
+        }
     }
     out
 }
@@ -496,16 +538,33 @@ fn better(a: &Session, b: &Session) -> bool {
 pub fn fork_mismatches(picture: &Picture, forks: &[Fork]) -> Vec<(String, String, String)> {
     let by: HashMap<(&str, &str, &str), &Fork> = forks
         .iter()
-        .map(|f| ((f.machine.as_str(), f.agent.as_str(), f.agent_session_id.as_str()), f))
+        .map(|f| {
+            (
+                (
+                    f.machine.as_str(),
+                    f.agent.as_str(),
+                    f.agent_session_id.as_str(),
+                ),
+                f,
+            )
+        })
         .collect();
     let mut out = vec![];
     for t in picture.terminals.values() {
-        let Some(s) = session_of(t, &Helpers::new()) else { continue };
-        let label = t["labels"][FORKED_FROM_LABEL].as_str().filter(|l| !l.is_empty());
+        let Some(s) = session_of(t, &Helpers::new()) else {
+            continue;
+        };
+        let label = t["labels"][FORKED_FROM_LABEL]
+            .as_str()
+            .filter(|l| !l.is_empty());
         if let (Some(label), Some(f)) = (label, s.key().and_then(|k| by.get(&k)))
             && label != f.parent
         {
-            out.push((s.address.clone().unwrap_or_default(), label.to_string(), f.parent.clone()));
+            out.push((
+                s.address.clone().unwrap_or_default(),
+                label.to_string(),
+                f.parent.clone(),
+            ));
         }
     }
     out
@@ -520,7 +579,9 @@ pub fn copies(picture: &Picture, helpers: &Helpers) -> Vec<Vec<Session>> {
             && s.live()
             && let Some((m, a, c)) = s.key()
         {
-            by.entry((m.into(), a.into(), c.into())).or_default().push(s.clone());
+            by.entry((m.into(), a.into(), c.into()))
+                .or_default()
+                .push(s.clone());
         }
     }
     by.into_values()
@@ -565,31 +626,68 @@ pub(crate) mod tests {
     #[test]
     fn the_stream_keeps_the_picture() {
         let mut p = Picture::default();
-        assert_eq!(p.apply(&json!({"seq": 1, "terminals": [terminal("t1", json!({}), "live")]})), Change::Whole);
+        assert_eq!(
+            p.apply(&json!({"seq": 1, "terminals": [terminal("t1", json!({}), "live")]})),
+            Change::Whole
+        );
+        let seq = std::cell::Cell::new(1);
         let ev = |kind: &str, t: &str, data: Value| {
-            json!({"jsonrpc": "2.0", "method": "event", "params": {"type": kind, "terminal": t, "seq": 2, "data": data}})
+            seq.set(seq.get() + 1);
+            json!({"jsonrpc": "2.0", "method": "event", "params": {"type": kind, "terminal": t, "seq": seq.get(), "data": data}})
         };
-        p.apply(&ev("created", "devdesk/t2", terminal("devdesk/t2", json!({}), "live")));
-        p.apply(&ev("labels", "t1", json!({"labels": {"sheepy.title": "A"}})));
+        p.apply(&ev(
+            "created",
+            "devdesk/t2",
+            terminal("devdesk/t2", json!({}), "live"),
+        ));
+        p.apply(&ev(
+            "labels",
+            "t1",
+            json!({"labels": {"sheepy.title": "A"}}),
+        ));
         p.apply(&ev("status", "t1", json!({"status": {"state": "working"}})));
         p.apply(&ev("lost", "devdesk/t2", json!({"reason": "holder_lost"})));
         assert_eq!(p.terminals["t1"]["labels"]["sheepy.title"], "A");
         assert_eq!(p.terminals["t1"]["status"]["state"], "working");
-        assert_eq!(p.terminals["devdesk/t2"]["state"], "live", "lost isn't finished");
+        assert_eq!(
+            p.terminals["devdesk/t2"]["state"], "live",
+            "lost isn't finished"
+        );
         assert_eq!(p.terminals["devdesk/t2"]["pid"], Value::Null);
-        p.apply(&ev("finished", "t1", json!({"reason": "killed", "exit_code": null, "finished_ms": 9})));
+        p.apply(&ev(
+            "finished",
+            "t1",
+            json!({"reason": "killed", "exit_code": null, "finished_ms": 9}),
+        ));
         assert_eq!(p.terminals["t1"]["state"], "finished");
         p.apply(&ev("removed", "t1", json!({})));
         assert!(!p.terminals.contains_key("t1"));
         assert_eq!(
-            p.apply(&json!({"jsonrpc": "2.0", "method": "event", "params": {"type": "machine", "seq": 3, "data": {}}})),
+            p.apply(&json!({"jsonrpc": "2.0", "method": "event", "params": {"type": "machine", "seq": 30, "data": {}}})),
             Change::Machine
         );
-        assert_eq!(p.apply(&json!({"jsonrpc": "2.0", "method": "heartbeat"})), Change::Nothing);
+        // A change older than what's applied (a snapshot taken since had it).
+        assert_eq!(
+            p.apply(&ev("removed", "devdesk/t2", json!({}))),
+            Change::Nothing,
+            "seq 8, after 30"
+        );
+        assert!(p.terminals.contains_key("devdesk/t2"));
+        p.apply(&json!({"seq": 50, "terminals": [terminal("t7", json!({}), "live")]}));
+        let old = json!({"jsonrpc": "2.0", "method": "event", "params": {"type": "removed", "terminal": "t7", "seq": 50, "data": {}}});
+        assert_eq!(p.apply(&old), Change::Nothing);
+        assert!(p.terminals.contains_key("t7"));
+        p.apply(&json!({"seq": 9, "terminals": [terminal("devdesk/t1", json!({}), "live")]}));
+        assert_eq!(
+            p.apply(&json!({"jsonrpc": "2.0", "method": "heartbeat"})),
+            Change::Nothing
+        );
         assert_eq!(p.on("devdesk").count(), 1);
         assert_eq!(p.on("").count(), 0);
         // A subscriber that fell behind gets everything again.
-        p.apply(&json!({"jsonrpc": "2.0", "method": "missed", "params": {"seq": 9, "terminals": []}}));
+        p.apply(
+            &json!({"jsonrpc": "2.0", "method": "missed", "params": {"seq": 9, "terminals": []}}),
+        );
         assert!(p.terminals.is_empty());
         assert_eq!(p.seq, 9);
     }
@@ -597,12 +695,25 @@ pub(crate) mod tests {
     #[test]
     fn a_helpers_terminal_is_its_session_its_conversation_from_the_helper() {
         let p = picture(vec![terminal("devdesk/t3", helper_labels("k1"), "live")]);
-        let h = helpers("devdesk", "k1", json!({"agent": "claude", "session": "c-1", "state": "idle", "version": 8}));
+        let h = helpers(
+            "devdesk",
+            "k1",
+            json!({"agent": "claude", "session": "c-1", "state": "idle", "version": 8}),
+        );
         let s = &sessions(&p, &h, &[], &[])[0];
         assert_eq!(s.agent_session_id.as_deref(), Some("c-1"));
         assert_eq!(s.labelled, None, "not labelled yet");
-        assert_eq!((s.machine.as_str(), s.helper_version, s.keep), ("devdesk", Some(8), true));
-        assert_eq!(s.now, Now::Running { status: Some("idle".into()), kind: None });
+        assert_eq!(
+            (s.machine.as_str(), s.helper_version, s.keep),
+            ("devdesk", Some(8), true)
+        );
+        assert_eq!(
+            s.now,
+            Now::Running {
+                status: Some("idle".into()),
+                kind: None
+            }
+        );
         assert_eq!(s.name(), "Fix the build");
     }
 
@@ -613,19 +724,54 @@ pub(crate) mod tests {
         lost["reason"] = json!("holder_lost");
         let mut shell = terminal("t2", helper_labels("k2"), "live");
         shell["agent"] = json!("zsh");
-        let mut killed = terminal("t3", json!({"sheepy.agent_session_id": "c-3", "sheepy.agent": "claude"}), "finished");
+        let mut killed = terminal(
+            "t3",
+            json!({"sheepy.agent_session_id": "c-3", "sheepy.agent": "claude"}),
+            "finished",
+        );
         killed["reason"] = json!("killed");
         killed["exit_code"] = Value::Null;
         let mut blocked = terminal("t4", json!({"sheepy.agent_session_id": "c-4"}), "live");
         blocked["status"] = json!({"state": "blocked", "kind": "question"});
         let p = picture(vec![lost, shell, killed, blocked]);
-        let h = helpers("", "k2", json!({"state": "exited", "error": "boom", "session": "c-2"}));
+        let h = helpers(
+            "",
+            "k2",
+            json!({"state": "exited", "error": "boom", "session": "c-2"}),
+        );
         let all = sessions(&p, &h, &[], &[]);
-        let now = |a: &str| all.iter().find(|s| s.address.as_deref() == Some(a)).unwrap().now.clone();
-        assert_eq!(now("t1"), Now::Recovering { reason: "holder_lost".into() });
-        assert!(matches!(now("t2"), Now::Ended { reason, error: Some(e), .. } if reason == "not_recovered" && e == "boom"));
-        assert_eq!(now("t3"), Now::Ended { reason: "killed".into(), exit_code: None, at: 200, error: None });
-        assert_eq!(now("t4"), Now::Running { status: Some("blocked".into()), kind: Some("question".into()) });
+        let now = |a: &str| {
+            all.iter()
+                .find(|s| s.address.as_deref() == Some(a))
+                .unwrap()
+                .now
+                .clone()
+        };
+        assert_eq!(
+            now("t1"),
+            Now::Recovering {
+                reason: "holder_lost".into()
+            }
+        );
+        assert!(
+            matches!(now("t2"), Now::Ended { reason, error: Some(e), .. } if reason == "not_recovered" && e == "boom")
+        );
+        assert_eq!(
+            now("t3"),
+            Now::Ended {
+                reason: "killed".into(),
+                exit_code: None,
+                at: 200,
+                error: None
+            }
+        );
+        assert_eq!(
+            now("t4"),
+            Now::Running {
+                status: Some("blocked".into()),
+                kind: Some("question".into())
+            }
+        );
     }
 
     #[test]
@@ -644,13 +790,24 @@ pub(crate) mod tests {
 
     #[test]
     fn one_session_per_conversation_the_live_terminal_then_the_archive() {
-        let old = terminal("t1", json!({"sheepy.agent_session_id": "c-1", "sheepy.agent": "claude"}), "finished");
-        let mut new = terminal("t5", json!({"sheepy.agent_session_id": "c-1", "sheepy.agent": "claude"}), "live");
+        let old = terminal(
+            "t1",
+            json!({"sheepy.agent_session_id": "c-1", "sheepy.agent": "claude"}),
+            "finished",
+        );
+        let mut new = terminal(
+            "t5",
+            json!({"sheepy.agent_session_id": "c-1", "sheepy.agent": "claude"}),
+            "live",
+        );
         new["created_ms"] = json!(300);
         let p = picture(vec![old.clone(), new]);
         let archive = vec![
             crate::sessions::record::tests::archived("c-1", true),
-            Archived { machine: "".into(), ..crate::sessions::record::tests::archived("c-1", false) },
+            Archived {
+                machine: "".into(),
+                ..crate::sessions::record::tests::archived("c-1", false)
+            },
             crate::sessions::record::tests::archived("c-9", false),
         ];
         let all = sessions(&p, &Helpers::new(), &archive, &[]);
@@ -660,35 +817,92 @@ pub(crate) mod tests {
             .collect();
         // This computer's c-1 is its live terminal; devdesk's c-1 and c-9
         // are archived (a conversation is its machine's).
-        assert_eq!(got, [(Some("t5"), "", true), (None, "devdesk", false), (None, "devdesk", false)]);
+        assert_eq!(
+            got,
+            [
+                (Some("t5"), "", true),
+                (None, "devdesk", false),
+                (None, "devdesk", false)
+            ]
+        );
         // Only the finished one: it's the session, not the archive row.
         let p = picture(vec![old]);
-        let archive = vec![Archived { machine: "".into(), ..crate::sessions::record::tests::archived("c-1", true) }];
+        let archive = vec![Archived {
+            machine: "".into(),
+            ..crate::sessions::record::tests::archived("c-1", true)
+        }];
         let all = sessions(&p, &Helpers::new(), &archive, &[]);
         assert_eq!(all.len(), 1);
         assert!(matches!(all[0].now, Now::Ended { .. }));
+        // Archived since it finished (a close whose terminal is still
+        // there): the archive's word, not the kill's.
+        let archive = vec![Archived {
+            machine: "".into(),
+            ended: 200,
+            ..crate::sessions::record::tests::archived("c-1", true)
+        }];
+        let all = sessions(&p, &Helpers::new(), &archive, &[]);
+        assert_eq!(all.len(), 1);
+        assert!(
+            matches!(&all[0].now, Now::Archived { closed: true, .. }),
+            "{:?}",
+            all[0].now
+        );
+        assert_eq!(all[0].address, None);
     }
 
     #[test]
     fn a_forks_parent_is_the_records_and_a_label_that_differs_is_found() {
-        let t = terminal("t1", json!({"sheepy.agent_session_id": "child", "sheepy.agent": "claude", "sheepy.forked_from": "wrong"}), "live");
+        let t = terminal(
+            "t1",
+            json!({"sheepy.agent_session_id": "child", "sheepy.agent": "claude", "sheepy.forked_from": "wrong"}),
+            "live",
+        );
         let p = picture(vec![t]);
-        let forks = vec![Fork { machine: "".into(), agent: "claude".into(), agent_session_id: "child".into(), parent: "parent".into(), at: Some("m1".into()), made: 1 }];
+        let forks = vec![Fork {
+            machine: "".into(),
+            agent: "claude".into(),
+            agent_session_id: "child".into(),
+            parent: "parent".into(),
+            at: Some("m1".into()),
+            made: 1,
+        }];
         let s = &sessions(&p, &Helpers::new(), &[], &forks)[0];
-        assert_eq!((s.forked_from.as_deref(), s.forked_at.as_deref()), (Some("parent"), Some("m1")));
-        assert_eq!(fork_mismatches(&p, &forks), [("t1".to_string(), "wrong".to_string(), "parent".to_string())]);
-        let archived = vec![Archived { machine: "".into(), ..crate::sessions::record::tests::archived("child", true) }];
+        assert_eq!(
+            (s.forked_from.as_deref(), s.forked_at.as_deref()),
+            (Some("parent"), Some("m1"))
+        );
+        assert_eq!(
+            fork_mismatches(&p, &forks),
+            [("t1".to_string(), "wrong".to_string(), "parent".to_string())]
+        );
+        let archived = vec![Archived {
+            machine: "".into(),
+            ..crate::sessions::record::tests::archived("child", true)
+        }];
         let s = &sessions(&Picture::default(), &Helpers::new(), &archived, &forks)[0];
-        assert_eq!(s.forked_from.as_deref(), Some("parent"), "an archived fork keeps its parent");
+        assert_eq!(
+            s.forked_from.as_deref(),
+            Some("parent"),
+            "an archived fork keeps its parent"
+        );
     }
 
     #[test]
     fn second_copies_are_found_oldest_first() {
-        let a = terminal("t1", json!({"sheepy.agent_session_id": "c-1", "sheepy.agent": "claude"}), "live");
+        let a = terminal(
+            "t1",
+            json!({"sheepy.agent_session_id": "c-1", "sheepy.agent": "claude"}),
+            "live",
+        );
         let mut b = a.clone();
         b["address"] = json!("t2");
         b["created_ms"] = json!(50);
-        let other = terminal("devdesk/t1", json!({"sheepy.agent_session_id": "c-1", "sheepy.agent": "claude"}), "live");
+        let other = terminal(
+            "devdesk/t1",
+            json!({"sheepy.agent_session_id": "c-1", "sheepy.agent": "claude"}),
+            "live",
+        );
         let c = copies(&picture(vec![a, b, other]), &Helpers::new());
         assert_eq!(c.len(), 1, "another machine's is another conversation");
         let order: Vec<&str> = c[0].iter().map(|s| s.address.as_deref().unwrap()).collect();
@@ -697,12 +911,28 @@ pub(crate) mod tests {
 
     #[test]
     fn the_old_label_is_read_and_a_command_line_tells_the_conversation() {
-        assert_eq!(resumed(&["claude", "--resume", "abcdef12-3"]), Some("abcdef12-3".into()));
-        assert_eq!(resumed(&["codex", "resume", "abcdef12-3"]), Some("abcdef12-3".into()));
-        assert_eq!(resumed(&["claude", "--resume=abcdef12-3"]), Some("abcdef12-3".into()));
-        assert_eq!(resumed(&["claude", "--resume", "abcdef12-3", "--fork-session"]), None);
+        assert_eq!(
+            resumed(&["claude", "--resume", "abcdef12-3"]),
+            Some("abcdef12-3".into())
+        );
+        assert_eq!(
+            resumed(&["codex", "resume", "abcdef12-3"]),
+            Some("abcdef12-3".into())
+        );
+        assert_eq!(
+            resumed(&["claude", "--resume=abcdef12-3"]),
+            Some("abcdef12-3".into())
+        );
+        assert_eq!(
+            resumed(&["claude", "--resume", "abcdef12-3", "--fork-session"]),
+            None
+        );
         assert_eq!(resumed(&["claude", "-r", "short"]), None);
-        let p = picture(vec![terminal("t1", json!({"sheepy.session": "c-old", "sheepy.title": "x"}), "live")]);
+        let p = picture(vec![terminal(
+            "t1",
+            json!({"sheepy.session": "c-old", "sheepy.title": "x"}),
+            "live",
+        )]);
         let s = &sessions(&p, &Helpers::new(), &[], &[])[0];
         assert_eq!(s.agent_session_id.as_deref(), Some("c-old"));
     }

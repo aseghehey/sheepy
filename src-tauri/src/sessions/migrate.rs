@@ -1,48 +1,45 @@
-//! The record from today's files (docs/design/sessions.md, "From today's
-//! files"): `~/.sheepy/sheepy.db` (release builds) and `sheepy-dev.db`
+//! The record from today's files (docs/design/sessions-plan.md, decision
+//! 23): `~/.sheepy/sheepy.db` (release builds) and `sheepy-dev.db`
 //! (development builds), each opened to read only and never changed.
 //!
-//! A session in either file becomes one session here, its id a UUIDv7 made
-//! from the earliest time either file knows of it; where the files
-//! disagree, the later change wins (so one closed in either after it was
-//! last opened stays closed). Its last known state becomes a run: one still
-//! open, a run not ended yet in the terminal it was last in (which the
-//! observer then finds running, or decides how it ended); one that ended,
-//! a run ended as it did. Forks are the union of both files'. Each file's
-//! history becomes events by `migration`.
-//!
-//! Run again (each pass, while today's window still decides: phase 1), it
-//! makes the sessions it hasn't yet and brings each one's intent, name and
-//! group to the window's latest (`mirrored`), unless the person renamed it
-//! here. Nothing it made before is made twice.
+//! Every session in them goes to the archive, once: closed if it was
+//! closed in either after it was last opened (where the files disagree,
+//! the later change wins; the release's on a tie), and closed too when only
+//! the development build knew it. None is started again on its own: one
+//! that runs is its terminal (view.rs), and its archive row goes when the
+//! reconciler tidies. Forks are both files' links; each file's history
+//! becomes events by `migration`. A conversation the archive has already
+//! is left as it is.
 
-use super::record::{By, EndKind, Intent, NewRun, NewSession, Record, Result, StartedBy};
+use super::record::{Archived, By, Fork, Record, Result};
 use rusqlite::{Connection, OpenFlags};
 use serde_json::json;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
 /// Today's files, in `dir` (`~/.sheepy`): the release's first, which wins
 /// a tie.
 pub fn old_files(dir: &Path) -> Vec<PathBuf> {
-    ["sheepy.db", "sheepy-dev.db"]
-        .iter()
-        .map(|f| dir.join(f))
-        .collect()
+    [RELEASE, DEV].iter().map(|f| dir.join(f)).collect()
 }
+
+const RELEASE: &str = "sheepy.db";
+const DEV: &str = "sheepy-dev.db";
+
+/// The event that says the files were migrated.
+pub const DONE: &str = "migrated_files";
 
 #[derive(Debug, Clone)]
 struct Old {
+    file: String,
     session: String,
     machine: String,
     agent: Option<String>,
-    address: Option<String>,
     cwd: Option<String>,
     title: Option<String>,
     grp: Option<String>,
     state: String,
-    holder: Option<String>,
-    seen: i64,
+    why: Option<String>,
     changed: i64,
 }
 
@@ -61,6 +58,7 @@ struct OldEvent {
 struct OldFork {
     session: String,
     machine: String,
+    agent: Option<String>,
     parent: String,
     at: Option<String>,
     made: i64,
@@ -78,16 +76,55 @@ struct Read {
 pub struct Summary {
     pub files: Vec<String>,
     pub unreadable: Vec<String>,
-    pub made: usize,
-    pub runs: usize,
+    pub archived: usize,
+    /// In the archive already: left as they were.
+    pub kept: usize,
     pub events: usize,
     pub forks: usize,
-    pub mirrored: usize,
 }
 
-/// Brings `record` up to today's files (`files`; missing ones are passed
-/// over).
-pub fn sync(record: &mut Record, files: &[PathBuf]) -> Result<Summary> {
+/// Whether the files were migrated into `record` already.
+pub fn done(record: &Record) -> Result<bool> {
+    Ok(!record.events(None, Some(DONE), 1)?.is_empty())
+}
+
+/// Migrates today's files (`files`; missing ones are passed over) into
+/// `record`, once: run again, it does nothing.
+pub fn once(record: &mut Record, files: &[PathBuf], now: i64) -> Result<Option<Summary>> {
+    if done(record)? {
+        return Ok(None);
+    }
+    let s = migrate(record, files)?;
+    record.note(
+        None,
+        "",
+        DONE,
+        &json!({"files": s.files, "unreadable": s.unreadable, "archived": s.archived,
+                "kept": s.kept, "forks": s.forks, "events": s.events}),
+        By::Migration,
+        now,
+    )?;
+    Ok(Some(s))
+}
+
+/// Today's `state` and `why` in words for the archive.
+fn why_of(old: &Old, closed: bool) -> String {
+    if let Some(w) = old.why.as_deref().filter(|w| !w.trim().is_empty()) {
+        return w.trim().to_string();
+    }
+    match old.state.as_str() {
+        _ if closed && old.file == DEV && old.state != "closed" => {
+            "known only to a development build".into()
+        }
+        "closed" | "closing" => "closed in Sheepy".into(),
+        "quit" => "its agent quit".into(),
+        "lost" => "it was lost".into(),
+        _ => "from Sheepy's earlier record".into(),
+    }
+}
+
+/// Every session and fork of `files` into `record`'s archive and forks.
+pub fn migrate(record: &mut Record, files: &[PathBuf]) -> Result<Summary> {
     let mut summary = Summary::default();
     let mut read = Read::default();
     for path in files {
@@ -108,19 +145,15 @@ pub fn sync(record: &mut Record, files: &[PathBuf]) -> Result<Summary> {
             Err(e) => summary.unreadable.push(format!("{name}: {e}")),
         }
     }
-    // Per (machine, agent's id): the later change, the release's on a tie.
+    // Per (machine, conversation): the later change, the release's on a
+    // tie (it's read first).
     let mut latest: BTreeMap<(String, String), Old> = BTreeMap::new();
-    let mut earliest: BTreeMap<(String, String), i64> = BTreeMap::new();
-    let mut note_time = |key: &(String, String), t: i64| {
-        if t > 0 {
-            let e = earliest.entry(key.clone()).or_insert(t);
-            *e = (*e).min(t);
-        }
-    };
+    let mut in_release: HashSet<(String, String)> = HashSet::new();
     for s in &read.sessions {
         let key = (s.machine.clone(), s.session.clone());
-        note_time(&key, s.seen);
-        note_time(&key, s.changed);
+        if s.file == RELEASE {
+            in_release.insert(key.clone());
+        }
         match latest.get(&key) {
             Some(have) if have.changed >= s.changed => {}
             _ => {
@@ -128,141 +161,88 @@ pub fn sync(record: &mut Record, files: &[PathBuf]) -> Result<Summary> {
             }
         }
     }
-    for e in &read.events {
-        note_time(&(e.machine.clone(), e.session.clone()), e.at);
-    }
-    for f in &read.forks {
-        note_time(&(f.machine.clone(), f.session.clone()), f.made);
-    }
-    record.batch(|b| {
-        for (key, old) in &latest {
-            let agent = old.agent.clone().unwrap_or_else(|| "claude".into());
-            let intent = match old.state.as_str() {
-                "closed" | "closing" => Intent::Closed,
-                _ => Intent::Open,
-            };
-            if let Some(have) = b.find(&agent, &old.machine, &old.session)? {
-                if old.changed > have.changed {
-                    let before = have.rev;
-                    b.mirror(
-                        &have.id,
-                        intent,
-                        old.title.as_deref(),
-                        old.grp.as_deref(),
-                        old.changed,
-                    )?;
-                    if b.session(&have.id)?.is_some_and(|s| s.rev != before) {
-                        summary.mirrored += 1;
-                    }
-                }
+    for (key, old) in &latest {
+        let agent = old.agent.clone().unwrap_or_else(|| "claude".into());
+        if record
+            .archived_conversation(&old.machine, &agent, &old.session)?
+            .is_some()
+        {
+            summary.kept += 1;
+            continue;
+        }
+        let closed =
+            matches!(old.state.as_str(), "closed" | "closing") || !in_release.contains(key);
+        record.archive_put(
+            &Archived {
+                machine: old.machine.clone(),
+                agent: agent.clone(),
+                agent_session_id: old.session.clone(),
+                cwd: old.cwd.clone().unwrap_or_default(),
+                title: old.title.clone(),
+                grp: old.grp.clone(),
+                closed,
+                why: why_of(old, closed),
+                ended: old.changed,
+            },
+            By::Migration,
+            old.changed,
+        )?;
+        summary.archived += 1;
+        // Its history, from both files, once.
+        let mut seen = HashSet::new();
+        let mut history: Vec<&OldEvent> = read
+            .events
+            .iter()
+            .filter(|e| e.machine == old.machine && e.session == old.session)
+            .collect();
+        history.sort_by_key(|e| e.at);
+        for e in history {
+            if !seen.insert((e.at, e.from.clone(), e.to.clone(), e.why.clone())) {
                 continue;
             }
-            let born = earliest.get(key).copied().unwrap_or(old.changed).max(0);
-            let id = super::uuid7::new(born as u64);
-            b.create(
-                &NewSession {
-                    id: Some(id.clone()),
-                    agent: agent.clone(),
-                    machine: old.machine.clone(),
-                    cwd: old.cwd.clone().unwrap_or_default(),
-                    agent_session_id: Some(old.session.clone()),
-                    closed: intent == Intent::Closed,
-                    title: old.title.clone(),
-                    title_by_person: false,
-                    grp: old.grp.clone(),
-                    forked_from_id: None,
-                    forked_at: None,
-                },
+            record.note(
+                Some(&old.session),
+                &old.machine,
+                "migrated",
+                &json!({"from": e.from, "to": e.to, "why": e.why, "file": e.file}),
                 By::Migration,
-                old.changed.max(born),
+                e.at,
             )?;
-            summary.made += 1;
-            // Its last known state, as a run.
-            let terminal = old
-                .address
-                .as_deref()
-                .map(|a| a.rsplit('/').next().unwrap_or(a).to_string())
-                .filter(|t| !t.is_empty());
-            let ended = match old.state.as_str() {
-                "quit" => Some(EndKind::Quit),
-                "closed" => Some(EndKind::Closed),
-                "lost" => Some(EndKind::Lost),
-                _ => None,
-            };
-            // A live run's terminal, unless another session's live run is in
-            // it already (a stale record of a reused terminal).
-            let terminal = match (&terminal, ended) {
-                (Some(t), None) if b.terminal_taken(&old.machine, t)? => None,
-                _ => terminal,
-            };
-            b.run(
-                &NewRun {
-                    session_id: id.clone(),
-                    machine: old.machine.clone(),
-                    terminal_id: terminal,
-                    holder_id: old.holder.clone(),
-                    helper_key: None,
-                    helper_version: None,
-                    started_by: StartedBy::Sheepy,
-                    started: born,
-                    status: None,
-                    ended: ended.map(|k| (old.changed, k)),
-                },
-                By::Migration,
-                old.seen.max(born),
-            )?;
-            summary.runs += 1;
-            // Its history, from both files, once.
-            let mut seen = std::collections::HashSet::new();
-            let mut history: Vec<&OldEvent> = read
-                .events
-                .iter()
-                .filter(|e| e.machine == old.machine && e.session == old.session)
-                .collect();
-            history.sort_by_key(|e| e.at);
-            for e in history {
-                if !seen.insert((e.at, e.from.clone(), e.to.clone(), e.why.clone())) {
-                    continue;
-                }
-                b.event(
-                    e.at,
-                    Some(&id),
-                    &old.machine,
-                    "migrated",
-                    &json!({"from": e.from, "to": e.to, "why": e.why, "file": e.file}),
-                    By::Migration,
-                )?;
-                summary.events += 1;
-            }
-        }
-        // Forks: both files'; linked where both are here.
-        for f in &read.forks {
-            let child = find_any(b, &f.machine, &f.session)?;
-            let parent = find_any(b, &f.machine, &f.parent)?;
-            if let (Some(child), Some(parent)) = (child, parent)
-                && child.forked_from_id.is_none()
-                && child.id != parent.id
-            {
-                b.link_fork(&child.id, &parent.id, f.at.as_deref())?;
-                summary.forks += 1;
-            }
-        }
-        Ok(())
-    })?;
-    Ok(summary)
-}
-
-fn find_any(
-    b: &super::record::Batch,
-    machine: &str,
-    asid: &str,
-) -> Result<Option<super::record::Session>> {
-    for agent in ["claude", "codex"] {
-        if let Some(s) = b.find(agent, machine, asid)? {
-            return Ok(Some(s));
+            summary.events += 1;
         }
     }
-    Ok(None)
+    // Forks: both files' (the release's first); a link is written once.
+    let agent_of = |machine: &str, session: &str| {
+        latest
+            .get(&(machine.to_string(), session.to_string()))
+            .and_then(|o| o.agent.clone())
+    };
+    let mut linked = HashSet::new();
+    for f in &read.forks {
+        if f.session == f.parent || !linked.insert((f.machine.clone(), f.session.clone())) {
+            continue;
+        }
+        let agent = f
+            .agent
+            .clone()
+            .or_else(|| agent_of(&f.machine, &f.session))
+            .unwrap_or_else(|| "claude".into());
+        let fork = Fork {
+            machine: f.machine.clone(),
+            agent,
+            agent_session_id: f.session.clone(),
+            parent: f.parent.clone(),
+            at: f.at.clone(),
+            made: f.made,
+        };
+        match record.fork_put(&fork, By::Migration, f.made) {
+            Ok(()) => summary.forks += 1,
+            // The record has another parent for it: the record's stays.
+            Err(super::record::Error::Db(e)) => log::info!("a fork from today's files: {e}"),
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(summary)
 }
 
 fn read_file(path: &Path, name: &str) -> rusqlite::Result<Read> {
@@ -273,22 +253,21 @@ fn read_file(path: &Path, name: &str) -> rusqlite::Result<Read> {
     conn.busy_timeout(std::time::Duration::from_secs(5))?;
     let mut out = Read::default();
     let mut q = conn.prepare(
-        "SELECT session, machine, agent, address, cwd, title, grp, state, holder, seen, changed FROM sessions",
+        "SELECT session, machine, agent, cwd, title, grp, state, why, changed FROM sessions",
     )?;
     out.sessions = q
         .query_map([], |r| {
             Ok(Old {
+                file: name.into(),
                 session: r.get(0)?,
                 machine: r.get(1)?,
                 agent: r.get(2)?,
-                address: r.get(3)?,
-                cwd: r.get(4)?,
-                title: r.get(5)?,
-                grp: r.get(6)?,
-                state: r.get(7)?,
-                holder: r.get(8)?,
-                seen: r.get(9)?,
-                changed: r.get(10)?,
+                cwd: r.get(3)?,
+                title: r.get(4)?,
+                grp: r.get(5)?,
+                state: r.get(6)?,
+                why: r.get(7)?,
+                changed: r.get(8)?,
             })
         })?
         .collect::<rusqlite::Result<_>>()?;
@@ -307,16 +286,25 @@ fn read_file(path: &Path, name: &str) -> rusqlite::Result<Read> {
             })
         })?
         .collect::<rusqlite::Result<_>>()?;
-    // A file from before forks were kept has no forks table.
-    if let Ok(mut q) = conn.prepare("SELECT session, machine, parent, at, made FROM forks") {
+    // A file from before forks were kept has no forks table; one from
+    // before forks had an agent, no agent.
+    let forks = conn
+        .prepare("SELECT session, machine, agent, parent, at, made FROM forks")
+        .map(|q| (q, true))
+        .or_else(|_| {
+            conn.prepare("SELECT session, machine, NULL, parent, at, made FROM forks")
+                .map(|q| (q, false))
+        });
+    if let Ok((mut q, _)) = forks {
         out.forks = q
             .query_map([], |r| {
                 Ok(OldFork {
                     session: r.get(0)?,
                     machine: r.get(1)?,
-                    parent: r.get(2)?,
-                    at: r.get(3)?,
-                    made: r.get(4)?,
+                    agent: r.get(2)?,
+                    parent: r.get(3)?,
+                    at: r.get(4)?,
+                    made: r.get(5)?,
                 })
             })?
             .collect::<rusqlite::Result<_>>()?;
@@ -333,7 +321,7 @@ mod tests {
     fn old_file(
         dir: &Path,
         name: &str,
-        rows: &[(&str, &str, &str, &str, i64)],
+        rows: &[(&str, &str, &str, i64)],
         forks: &[(&str, &str, Option<&str>)],
     ) -> PathBuf {
         let path = dir.join(name);
@@ -348,11 +336,11 @@ mod tests {
                at TEXT, agent TEXT, cwd TEXT, title TEXT, made INTEGER NOT NULL DEFAULT 0);",
         )
         .unwrap();
-        for (session, machine, address, state, changed) in rows {
+        for (session, machine, state, changed) in rows {
             conn.execute(
                 "INSERT INTO sessions (session, machine, agent, address, cwd, title, grp, state, holder, seen, changed)
-                 VALUES (?1, ?2, 'claude', ?3, '/srv/shop', 'A name', 'WIP', ?4, 'h1', ?5, ?5)",
-                rusqlite::params![session, machine, address, state, changed],
+                 VALUES (?1, ?2, 'claude', 't1', '/srv/shop', 'A name', 'WIP', ?3, 'h1', ?4, ?4)",
+                rusqlite::params![session, machine, state, changed],
             )
             .unwrap();
             conn.execute(
@@ -371,71 +359,83 @@ mod tests {
         path
     }
 
+    fn row<'a>(r: &'a [Archived], asid: &str) -> &'a Archived {
+        r.iter().find(|a| a.agent_session_id == asid).unwrap()
+    }
+
     #[test]
-    fn both_files_become_one_record_the_later_change_winning() {
+    fn both_files_go_to_the_archive_the_later_change_winning() {
         let dir = tempdir();
         let release = old_file(
             &dir,
-            "sheepy.db",
+            RELEASE,
             &[
-                ("a1", "", "t1", "open", 100),
-                ("b2", "devdesk", "devdesk/t9", "quit", 300),
-                ("c3", "", "t3", "lost", 50),
+                ("a1", "", "open", 100),
+                ("b2", "devdesk", "quit", 300),
+                ("c3", "", "lost", 50),
+                ("d4", "", "closed", 400),
             ],
             &[("c3", "a1", Some("m7"))],
         );
-        // Closed in the development build after the release last opened it.
+        // Closed in the development build after the release last opened
+        // it; reopened there before the release's quit; one only it knew.
         let dev = old_file(
             &dir,
-            "sheepy-dev.db",
+            DEV,
             &[
-                ("a1", "", "t1", "closed", 200),
-                ("b2", "devdesk", "devdesk/t9", "open", 250),
+                ("a1", "", "closed", 200),
+                ("b2", "devdesk", "open", 250),
+                ("d4", "", "open", 500),
+                ("e5", "vps", "open", 600),
             ],
-            &[("c3", "a1", Some("m7"))],
+            &[("c3", "a1", Some("m7")), ("e5", "a1", None)],
         );
         let before = (
             std::fs::read(&release).unwrap(),
             std::fs::read(&dev).unwrap(),
         );
         let mut r = Record::in_memory("t").unwrap();
-        let s = sync(
+        let s = migrate(
             &mut r,
             &[release.clone(), dev.clone(), dir.join("missing.db")],
         )
         .unwrap();
-        assert_eq!((s.made, s.runs, s.forks, s.files.len()), (3, 3, 1, 2));
-        let a1 = r.find("claude", "", "a1").unwrap().unwrap();
-        assert_eq!(
-            a1.intent,
-            Intent::Closed,
+        assert_eq!((s.archived, s.forks, s.files.len()), (5, 2, 2));
+        let a = r.archived().unwrap();
+        assert!(
+            row(&a, "a1").closed,
             "closed in either after it was last opened stays closed"
         );
-        // Its id says when it was first known (the earliest time either file has).
-        assert_eq!(crate::sessions::uuid7::time_of(&a1.id), Some(100));
-        let b2 = r.find("claude", "devdesk", "b2").unwrap().unwrap();
-        assert_eq!(b2.intent, Intent::Open);
-        let runs = r.runs().unwrap();
-        let run = |id: &str| runs.iter().find(|x| x.session_id == id).unwrap().clone();
+        assert_eq!(row(&a, "a1").ended, 200);
+        let b2 = row(&a, "b2");
+        assert!(!b2.closed);
         assert_eq!(
-            (run(&b2.id).end_kind, run(&b2.id).terminal_id.as_deref()),
-            (Some(EndKind::Quit), Some("t9"))
+            (b2.machine.as_str(), b2.why.as_str()),
+            ("devdesk", "its agent quit")
         );
+        assert!(!row(&a, "c3").closed);
+        assert!(
+            !row(&a, "d4").closed,
+            "opened again in the development build after the close"
+        );
+        let e5 = row(&a, "e5");
+        assert!(e5.closed, "known only to a development build");
         assert_eq!(
-            run(&a1.id).end_kind,
-            Some(EndKind::Closed),
-            "closed by its later record"
+            (e5.cwd.as_str(), e5.title.as_deref(), e5.grp.as_deref()),
+            ("/srv/shop", Some("A name"), Some("WIP"))
         );
-        let c3 = r.find("claude", "", "c3").unwrap().unwrap();
-        assert_eq!(run(&c3.id).end_kind, Some(EndKind::Lost));
+        let forks = r.forks().unwrap();
+        assert_eq!(forks.len(), 2);
+        let c3 = forks.iter().find(|f| f.agent_session_id == "c3").unwrap();
         assert_eq!(
-            (c3.forked_from_id.as_deref(), c3.forked_at.as_deref()),
-            (Some(a1.id.as_str()), Some("m7"))
+            (c3.parent.as_str(), c3.at.as_deref(), c3.made),
+            ("a1", Some("m7"), 5)
         );
-        // History from both files, by migration.
-        let ev = r.events(Some(&a1.id), Some("migrated"), 10).unwrap();
+        // History from both files, by migration, at the time it happened.
+        let ev = r.events(Some("a1"), Some("migrated"), 10).unwrap();
         assert_eq!(ev.len(), 2);
         assert!(ev.iter().all(|e| e.by == "migration"));
+        assert_eq!(ev.iter().map(|e| e.at).collect::<Vec<_>>(), [100, 200]);
         // Today's files are untouched.
         assert_eq!(
             before,
@@ -448,102 +448,115 @@ mod tests {
     }
 
     #[test]
-    fn run_again_it_makes_nothing_twice_and_follows_the_windows_latest() {
-        let dir = tempdir();
-        let release = old_file(&dir, "sheepy.db", &[("a1", "", "t1", "open", 100)], &[]);
-        let mut r = Record::in_memory("t").unwrap();
-        sync(&mut r, std::slice::from_ref(&release)).unwrap();
-        let again = sync(&mut r, std::slice::from_ref(&release)).unwrap();
-        assert_eq!(
-            (again.made, again.runs, again.events, again.mirrored),
-            (0, 0, 0, 0)
-        );
-        assert_eq!(r.sessions().unwrap().len(), 1);
-        // The window closes it.
-        let conn = Connection::open(&release).unwrap();
-        conn.execute(
-            "UPDATE sessions SET state = 'closed', changed = 150, grp = 'Done'",
-            [],
-        )
-        .unwrap();
-        drop(conn);
-        let third = sync(&mut r, std::slice::from_ref(&release)).unwrap();
-        assert_eq!(third.mirrored, 1);
-        let a1 = r.find("claude", "", "a1").unwrap().unwrap();
-        assert_eq!(
-            (a1.intent, a1.grp.as_deref(), a1.rev),
-            (Intent::Closed, Some("Done"), 2)
-        );
-        assert_eq!(
-            r.events(Some(&a1.id), Some("mirrored"), 5).unwrap().len(),
-            1
-        );
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn a_name_the_person_gave_here_isnt_replaced_by_the_windows() {
-        let dir = tempdir();
-        let release = old_file(&dir, "sheepy.db", &[("a1", "", "t1", "open", 100)], &[]);
-        let mut r = Record::in_memory("t").unwrap();
-        sync(&mut r, std::slice::from_ref(&release)).unwrap();
-        let a1 = r.find("claude", "", "a1").unwrap().unwrap();
-        r.rename(&a1.id, a1.rev, Some("Mine"), true, By::Person, 120)
-            .unwrap();
-        let conn = Connection::open(&release).unwrap();
-        conn.execute("UPDATE sessions SET title = 'Theirs', changed = 500", [])
-            .unwrap();
-        drop(conn);
-        sync(&mut r, std::slice::from_ref(&release)).unwrap();
-        assert_eq!(
-            r.find("claude", "", "a1")
-                .unwrap()
-                .unwrap()
-                .title
-                .as_deref(),
-            Some("Mine")
-        );
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn two_stale_records_in_one_terminal_dont_stop_the_migration() {
+    fn it_runs_once_and_leaves_what_the_archive_has() {
         let dir = tempdir();
         let release = old_file(
             &dir,
-            "sheepy.db",
-            &[("a1", "", "t1", "open", 100), ("b2", "", "t1", "open", 200)],
+            RELEASE,
+            &[("a1", "", "open", 100), ("b2", "", "quit", 100)],
             &[],
         );
         let mut r = Record::in_memory("t").unwrap();
-        let s = sync(&mut r, &[release]).unwrap();
-        assert_eq!(s.made, 2);
-        let terminals: Vec<Option<String>> = r
-            .runs()
+        // The archive knows b2 already, closed since.
+        r.archive_put(
+            &Archived {
+                machine: "".into(),
+                ..crate::sessions::record::tests::archived("b2", true)
+            },
+            By::Person,
+            900,
+        )
+        .unwrap();
+        let s = once(&mut r, std::slice::from_ref(&release), 1_000)
             .unwrap()
-            .into_iter()
-            .map(|x| x.terminal_id)
-            .collect();
-        assert_eq!(
-            terminals
-                .iter()
-                .filter(|t| t.as_deref() == Some("t1"))
-                .count(),
-            1
+            .unwrap();
+        assert_eq!((s.archived, s.kept), (1, 1));
+        assert!(
+            row(&r.archived().unwrap(), "b2").closed,
+            "the record's word stays"
         );
-        assert!(terminals.contains(&None));
+        assert!(done(&r).unwrap());
+        assert_eq!(once(&mut r, &[release], 2_000).unwrap(), None);
+        assert_eq!(r.archived().unwrap().len(), 2);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
-    fn an_unreadable_file_is_said_and_the_other_still_read() {
+    fn a_fork_the_record_links_elsewhere_keeps_the_records_parent() {
         let dir = tempdir();
-        let release = old_file(&dir, "sheepy.db", &[("a1", "", "t1", "open", 100)], &[]);
-        let junk = dir.join("sheepy-dev.db");
+        let release = old_file(
+            &dir,
+            RELEASE,
+            &[("c3", "", "open", 100)],
+            &[("c3", "a1", None)],
+        );
+        let mut r = Record::in_memory("t").unwrap();
+        r.fork_put(
+            &Fork {
+                machine: "".into(),
+                agent: "claude".into(),
+                agent_session_id: "c3".into(),
+                parent: "z9".into(),
+                at: None,
+                made: 1,
+            },
+            By::Reconciler,
+            1,
+        )
+        .unwrap();
+        let s = migrate(&mut r, &[release]).unwrap();
+        assert_eq!(s.forks, 0);
+        assert_eq!(r.forks().unwrap()[0].parent, "z9");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_file_from_before_forks_and_an_unreadable_one() {
+        let dir = tempdir();
+        let release = old_file(&dir, RELEASE, &[("a1", "", "open", 100)], &[]);
+        Connection::open(&release)
+            .unwrap()
+            .execute_batch("DROP TABLE forks;")
+            .unwrap();
+        let junk = dir.join(DEV);
         std::fs::write(&junk, b"not a database").unwrap();
         let mut r = Record::in_memory("t").unwrap();
-        let s = sync(&mut r, &[release, junk]).unwrap();
-        assert_eq!((s.made, s.files.len(), s.unreadable.len()), (1, 1, 1));
+        let s = migrate(&mut r, &[release, junk]).unwrap();
+        assert_eq!((s.archived, s.files.len(), s.unreadable.len()), (1, 1, 1));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn why_says_how_it_was_left() {
+        let old = |file: &str, state: &str, why: Option<&str>| Old {
+            file: file.into(),
+            session: "a".into(),
+            machine: "".into(),
+            agent: None,
+            cwd: None,
+            title: None,
+            grp: None,
+            state: state.into(),
+            why: why.map(String::from),
+            changed: 0,
+        };
+        assert_eq!(
+            why_of(&old(RELEASE, "closed", None), true),
+            "closed in Sheepy"
+        );
+        assert_eq!(why_of(&old(RELEASE, "quit", None), false), "its agent quit");
+        assert_eq!(why_of(&old(RELEASE, "lost", None), false), "it was lost");
+        assert_eq!(
+            why_of(&old(RELEASE, "open", None), false),
+            "from Sheepy's earlier record"
+        );
+        assert_eq!(
+            why_of(&old(DEV, "open", None), true),
+            "known only to a development build"
+        );
+        assert_eq!(
+            why_of(&old(DEV, "open", Some(" lost on vps ")), true),
+            "lost on vps"
+        );
     }
 }

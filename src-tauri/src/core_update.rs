@@ -404,7 +404,7 @@ pub fn notices(steps: &[Step]) -> Vec<crate::sessions::act::Notice> {
             key: format!("herdr-core:{to}"),
             text: format!("herdr-core updated to {to} on {}.", in_words(places)),
             failed: false,
-            session_id: None,
+            ..Default::default()
         })
         .collect();
     for s in steps {
@@ -413,7 +413,7 @@ pub fn notices(steps: &[Step]) -> Vec<crate::sessions::act::Notice> {
                 key: format!("herdr-core:{}", where_(&s.on)),
                 text: format!("Couldn't update herdr-core on {}: {e}", where_(&s.on)),
                 failed: true,
-                session_id: None,
+                ..Default::default()
             });
         }
     }

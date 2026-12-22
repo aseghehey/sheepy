@@ -148,7 +148,6 @@ pub type Result<T> = std::result::Result<T, Error>;
 #[serde(rename_all = "lowercase")]
 pub enum By {
     Person,
-    Observer,
     Reconciler,
     Migration,
 }
@@ -157,7 +156,6 @@ impl By {
     pub fn as_str(self) -> &'static str {
         match self {
             By::Person => "person",
-            By::Observer => "observer",
             By::Reconciler => "reconciler",
             By::Migration => "migration",
         }
@@ -194,9 +192,12 @@ pub struct Fork {
     pub made: i64,
 }
 
-/// A value kept for a conversation (`extras`), of its kind.
+/// A value kept for a conversation (`extras`), of its kind: the room the
+/// plan keeps for per-conversation features (decision 17 allows it as the
+/// model's table; nothing outside tests writes one yet).
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(untagged)]
+#[cfg_attr(not(test), allow(dead_code))]
 pub enum Extra {
     Text(String),
     Int(i64),
@@ -204,6 +205,7 @@ pub enum Extra {
     Json(Value),
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 impl Extra {
     fn stored(&self) -> (&'static str, String) {
         match self {
@@ -284,7 +286,11 @@ impl Record {
         }
         let conn = Connection::open(path)?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
-        let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        // A file that isn't a database can't say its version: it fails its
+        // checks below.
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap_or(0);
         if version > VERSION {
             drop(conn);
             let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
@@ -318,7 +324,14 @@ impl Record {
                 good.display(),
                 aside.display()
             );
-            r.note(None, "", "restored", &json!({"why": note}), By::Reconciler, now_ms())?;
+            r.note(
+                None,
+                "",
+                "restored",
+                &json!({"why": note}),
+                By::Reconciler,
+                now_ms(),
+            )?;
             r.restored = Some(note);
             return Ok(r);
         }
@@ -326,6 +339,7 @@ impl Record {
     }
 
     /// A record in memory (tests; trying things out).
+    #[cfg(test)]
     pub fn in_memory(app: &str) -> Result<Record> {
         Record::ready(Connection::open_in_memory()?, app)
     }
@@ -353,8 +367,11 @@ impl Record {
     }
 
     /// SQLite's `synchronous` setting now (2: FULL).
+    #[cfg(test)]
     pub fn synchronous(&self) -> Result<i64> {
-        Ok(self.conn.query_row("PRAGMA synchronous", [], |r| r.get(0))?)
+        Ok(self
+            .conn
+            .query_row("PRAGMA synchronous", [], |r| r.get(0))?)
     }
 
     fn tx<T>(&mut self, f: impl FnOnce(&Transaction, &str) -> Result<T>) -> Result<T> {
@@ -362,7 +379,11 @@ impl Record {
             return Err(Error::ReadOnly);
         }
         let app = self.app.clone();
-        let tx = self.conn.transaction()?;
+        // Written at once: two Sheepys (or a Sheepy's loops) that read then
+        // write never meet half way, which a deferred one can't wait out.
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let out = f(&tx, &app)?;
         tx.commit()?;
         Ok(out)
@@ -418,7 +439,16 @@ impl Record {
                 params![machine, agent, asid],
             )?;
             if n > 0 {
-                event_in(tx, app, now, Some(asid), machine, "unarchived", &json!({"agent": agent, "why": why}), by)?;
+                event_in(
+                    tx,
+                    app,
+                    now,
+                    Some(asid),
+                    machine,
+                    "unarchived",
+                    &json!({"agent": agent, "why": why}),
+                    by,
+                )?;
             }
             Ok(n > 0)
         })
@@ -428,7 +458,8 @@ impl Record {
         let mut q = self.conn.prepare(&format!(
             "SELECT {ARCHIVE_COLS} FROM archive ORDER BY ended DESC, machine, agent, agent_session_id"
         ))?;
-        Ok(q.query_map([], archive_row)?.collect::<rusqlite::Result<_>>()?)
+        Ok(q.query_map([], archive_row)?
+            .collect::<rusqlite::Result<_>>()?)
     }
 
     /// The archived conversation `asid` of `agent` on `machine`.
@@ -503,6 +534,7 @@ impl Record {
 
     /// Sets `key` of a conversation to `value` (None: removes it). The
     /// file checks the value is of its kind.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn extra_set(
         &mut self,
         (machine, agent, asid): (&str, &str, &str),
@@ -530,6 +562,7 @@ impl Record {
     }
 
     /// A conversation's values, by key.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn extras(
         &self,
         (machine, agent, asid): (&str, &str, &str),
@@ -538,7 +571,9 @@ impl Record {
             "SELECT key, kind, value FROM extras WHERE machine = ?1 AND agent = ?2 AND agent_session_id = ?3",
         )?;
         let rows: Vec<(String, String, String)> = q
-            .query_map(params![machine, agent, asid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .query_map(params![machine, agent, asid], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })?
             .collect::<rusqlite::Result<_>>()?;
         Ok(rows
             .into_iter()
@@ -605,7 +640,10 @@ impl Record {
     /// Action `id` did step `step`.
     pub fn action_step(&mut self, id: i64, step: &str) -> Result<()> {
         self.tx(|tx, _| {
-            tx.execute("UPDATE actions SET step = ?1 WHERE id = ?2", params![step, id])?;
+            tx.execute(
+                "UPDATE actions SET step = ?1 WHERE id = ?2",
+                params![step, id],
+            )?;
             Ok(())
         })
     }
@@ -697,7 +735,8 @@ impl Record {
         let mut q = self
             .conn
             .prepare(&format!("SELECT {ACTION_COLS} FROM actions ORDER BY id"))?;
-        Ok(q.query_map([], action_row)?.collect::<rusqlite::Result<_>>()?)
+        Ok(q.query_map([], action_row)?
+            .collect::<rusqlite::Result<_>>()?)
     }
 
     /// This Sheepy (`pid`, acting since `since`) is the one that acts.
@@ -795,9 +834,7 @@ impl Record {
 
 /// Where the copies of the record at `path` are kept.
 pub fn backups_dir(path: &Path) -> PathBuf {
-    path.parent()
-        .unwrap_or(Path::new("."))
-        .join("backups")
+    path.parent().unwrap_or(Path::new(".")).join("backups")
 }
 
 /// The copies in `dir`, oldest first: (when, file).
@@ -808,7 +845,11 @@ fn backups_in(dir: &Path) -> Vec<(i64, PathBuf)> {
         .flatten()
         .filter_map(|e| {
             let name = e.file_name().to_string_lossy().into_owned();
-            let at = name.strip_prefix("sessions-")?.strip_suffix(".db")?.parse().ok()?;
+            let at = name
+                .strip_prefix("sessions-")?
+                .strip_suffix(".db")?
+                .parse()
+                .ok()?;
             Some((at, e.path()))
         })
         .collect();
@@ -1019,7 +1060,11 @@ pub(crate) mod tests {
             cwd: "/srv/shop".into(),
             agent_session_id: asid.into(),
             title: Some("Fix the build".into()),
-            why: if closed { "closed in Sheepy".into() } else { "exited".into() },
+            why: if closed {
+                "closed in Sheepy".into()
+            } else {
+                "exited".into()
+            },
             closed,
             ended: 5,
             ..Default::default()
@@ -1041,18 +1086,28 @@ pub(crate) mod tests {
     #[test]
     fn one_row_per_conversation_the_latest_winning() {
         let mut r = Record::in_memory("t").unwrap();
-        r.archive_put(&archived("c1", false), By::Observer, 1).unwrap();
+        r.archive_put(&archived("c1", false), By::Reconciler, 1)
+            .unwrap();
         // Closed later: the same conversation, one row.
         r.archive_put(&archived("c1", true), By::Person, 2).unwrap();
         // The same id on another machine is another conversation.
         let mut there = archived("c1", false);
         there.machine = String::new();
-        r.archive_put(&there, By::Observer, 3).unwrap();
+        r.archive_put(&there, By::Reconciler, 3).unwrap();
         assert_eq!(r.archived().unwrap().len(), 2);
-        let a = r.archived_conversation("devdesk", "claude", "c1").unwrap().unwrap();
+        let a = r
+            .archived_conversation("devdesk", "claude", "c1")
+            .unwrap()
+            .unwrap();
         assert!(a.closed);
-        assert!(r.archive_remove("devdesk", "claude", "c1", "resumed", By::Person, 4).unwrap());
-        assert!(!r.archive_remove("devdesk", "claude", "c1", "resumed", By::Person, 5).unwrap());
+        assert!(
+            r.archive_remove("devdesk", "claude", "c1", "resumed", By::Person, 4)
+                .unwrap()
+        );
+        assert!(
+            !r.archive_remove("devdesk", "claude", "c1", "resumed", By::Person, 5)
+                .unwrap()
+        );
         assert_eq!(r.archived().unwrap().len(), 1);
         let whats: Vec<String> = r
             .events(Some("c1"), None, 10)
@@ -1067,7 +1122,14 @@ pub(crate) mod tests {
     fn one_action_at_a_time_per_session_its_steps_kept() {
         let mut r = Record::in_memory("t").unwrap();
         let id = r
-            .action_begin(Some("s1"), "", "close", &json!({"address": "t1"}), By::Person, 1)
+            .action_begin(
+                Some("s1"),
+                "",
+                "close",
+                &json!({"address": "t1"}),
+                By::Person,
+                1,
+            )
             .unwrap()
             .unwrap();
         assert_eq!(
@@ -1077,7 +1139,10 @@ pub(crate) mod tests {
         );
         r.action_step(id, "killed").unwrap();
         let a = &r.actions().unwrap()[0];
-        assert_eq!((a.step.as_deref(), &a.detail["address"]), (Some("killed"), &json!("t1")));
+        assert_eq!(
+            (a.step.as_deref(), &a.detail["address"]),
+            (Some("killed"), &json!("t1"))
+        );
         assert_eq!(r.action_failed(id, "busy", 10, true, 3).unwrap(), 0);
         assert_eq!(r.action_failed(id, "no", 10, false, 4).unwrap(), 1);
         r.action_again(id).unwrap();
@@ -1098,13 +1163,23 @@ pub(crate) mod tests {
             made: 0,
         };
         r.fork_put(&f, By::Person, 7).unwrap();
-        r.fork_put(&f, By::Observer, 8).unwrap();
-        let other = Fork { parent: "someone-else".into(), ..f.clone() };
-        assert!(r.fork_put(&other, By::Observer, 9).is_err());
+        r.fork_put(&f, By::Reconciler, 8).unwrap();
+        let other = Fork {
+            parent: "someone-else".into(),
+            ..f.clone()
+        };
+        assert!(r.fork_put(&other, By::Reconciler, 9).is_err());
         let all = r.forks().unwrap();
-        assert_eq!((all.len(), all[0].parent.as_str(), all[0].made), (1, "parent", 7));
+        assert_eq!(
+            (all.len(), all[0].parent.as_str(), all[0].made),
+            (1, "parent", 7)
+        );
         // Its own parent: refused by the file itself.
-        let me = Fork { agent_session_id: "x".into(), parent: "x".into(), ..f };
+        let me = Fork {
+            agent_session_id: "x".into(),
+            parent: "x".into(),
+            ..f
+        };
         assert!(r.fork_put(&me, By::Person, 10).is_err());
     }
 
@@ -1112,10 +1187,13 @@ pub(crate) mod tests {
     fn extras_keep_their_kind_and_the_file_checks_it() {
         let mut r = Record::in_memory("t").unwrap();
         let c = ("", "claude", "c-1");
-        r.extra_set(c, "pinned", Some(&Extra::Bool(true)), 1).unwrap();
+        r.extra_set(c, "pinned", Some(&Extra::Bool(true)), 1)
+            .unwrap();
         r.extra_set(c, "order", Some(&Extra::Int(-3)), 1).unwrap();
-        r.extra_set(c, "note", Some(&Extra::Text("look at the CI".into())), 1).unwrap();
-        r.extra_set(c, "settings", Some(&Extra::Json(json!({"model": "x"}))), 1).unwrap();
+        r.extra_set(c, "note", Some(&Extra::Text("look at the CI".into())), 1)
+            .unwrap();
+        r.extra_set(c, "settings", Some(&Extra::Json(json!({"model": "x"}))), 1)
+            .unwrap();
         let got = r.extras(c).unwrap();
         assert_eq!(got["pinned"], Extra::Bool(true));
         assert_eq!(got["order"], Extra::Int(-3));
@@ -1142,7 +1220,10 @@ pub(crate) mod tests {
         let r = Record::open(&path, "t").unwrap();
         let day = BACKUP_EVERY_MS;
         assert!(r.backup(&path, day).unwrap().is_some());
-        assert!(r.backup(&path, day + 1000).unwrap().is_none(), "not a day yet");
+        assert!(
+            r.backup(&path, day + 1000).unwrap().is_none(),
+            "not a day yet"
+        );
         for n in 2..12 {
             assert!(r.backup(&path, n * day).unwrap().is_some());
         }
@@ -1173,7 +1254,12 @@ pub(crate) mod tests {
         }
         let r = Record::open(&path, "t").unwrap();
         assert!(r.restored.as_deref().unwrap().contains("put back from"));
-        let ids: Vec<String> = r.archived().unwrap().into_iter().map(|a| a.agent_session_id).collect();
+        let ids: Vec<String> = r
+            .archived()
+            .unwrap()
+            .into_iter()
+            .map(|a| a.agent_session_id)
+            .collect();
         assert_eq!(ids, ["c1"], "as of the copy");
         assert!(
             std::fs::read_dir(&dir)
@@ -1252,7 +1338,14 @@ INSERT INTO events VALUES (1, 1, 'p', '', 'created', '{}', 'person', 'old');
         all.sort_by(|a, b| a.agent_session_id.cmp(&b.agent_session_id));
         let got: Vec<(&str, bool, &str, i64)> = all
             .iter()
-            .map(|a| (a.agent_session_id.as_str(), a.closed, a.why.as_str(), a.ended))
+            .map(|a| {
+                (
+                    a.agent_session_id.as_str(),
+                    a.closed,
+                    a.why.as_str(),
+                    a.ended,
+                )
+            })
             .collect();
         // The one still running ("c-r") is its terminal's now, and one with
         // no conversation has nothing to resume: neither is archived.
@@ -1265,7 +1358,14 @@ INSERT INTO events VALUES (1, 1, 'p', '', 'created', '{}', 'person', 'old');
         );
         let forks = r.forks().unwrap();
         assert_eq!(
-            forks.iter().map(|f| (f.agent_session_id.as_str(), f.parent.as_str(), f.at.as_deref())).collect::<Vec<_>>(),
+            forks
+                .iter()
+                .map(|f| (
+                    f.agent_session_id.as_str(),
+                    f.parent.as_str(),
+                    f.at.as_deref()
+                ))
+                .collect::<Vec<_>>(),
             [("c-f", "c-p", Some("m1"))]
         );
         let tables: Vec<String> = r
@@ -1276,7 +1376,17 @@ INSERT INTO events VALUES (1, 1, 'p', '', 'created', '{}', 'person', 'old');
             .unwrap()
             .collect::<rusqlite::Result<_>>()
             .unwrap();
-        assert_eq!(tables, ["actions", "archive", "events", "extras", "forks", "reconciler"]);
+        assert_eq!(
+            tables,
+            [
+                "actions",
+                "archive",
+                "events",
+                "extras",
+                "forks",
+                "reconciler"
+            ]
+        );
         let whats: Vec<String> = r
             .events(None, None, 10)
             .unwrap()

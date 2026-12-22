@@ -22,7 +22,7 @@
 #   sh scripts/sheepy-test.sh status     its cores, machine, binaries, record
 #   sh scripts/sheepy-test.sh check      the record's check (sheepy-sessions)
 #   sh scripts/sheepy-test.sh sessions   the record's sessions and actions
-#   sh scripts/sheepy-test.sh close ID   want a session closed (the reconciler stops it)
+#   sh scripts/sheepy-test.sh close ADDRESS  close a session as Sheepy does (ended, archived, removed)
 #   sh scripts/sheepy-test.sh update-herdr  ask Sheepy Test to update herdr-core
 #   sh scripts/sheepy-test.sh hc ARGS...  the test core's hc (hc ls, hc run …)
 #   sh scripts/sheepy-test.sh teardown   quit it, stop its cores, remove it

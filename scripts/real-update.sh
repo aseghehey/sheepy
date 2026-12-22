@@ -2,13 +2,14 @@
 # Updates a real herdr-core from one release ($1, else 0.1.22) to the one
 # Sheepy wants (src-tauri/herdr-core.json), here and on a machine, as the
 # session reconciler does it (src-tauri/src/core_update.rs), with an agent
-# running on each, and checks that both kept running and that the record's
-# observer sees nothing lost; then, on the updated cores, takes over a
-# conversation running outside herdr-core there and starts a lost session
-# again, as the reconciler does. The machine is reached as Sheepy Test reaches
-# its machine (scripts/sheepy-test.sh): its herdr-core is the test setup's,
-# in ~/.sheepy-test/bin, through the same wrapper, and the one in
-# ~/.local/bin (the machine's own) must be left as it was.
+# running on each, and checks that both kept running, the terminal list is
+# the same, and the reconciler would do nothing; then, on the updated cores,
+# takes over a conversation running outside herdr-core there and finishes,
+# as the reconciler does, a reopen a Sheepy left part way. The machine is
+# reached as Sheepy Test reaches its machine (scripts/sheepy-test.sh): its
+# herdr-core is the test setup's, in ~/.sheepy-test/bin, through the same
+# wrapper, and the one in ~/.local/bin (the machine's own) must be left as
+# it was.
 #
 # Both homes are folders of their own under /tmp, each core is named
 # (HC_SESSION=sheepy-test) and has none of the caller's HC_ variables:
@@ -127,8 +128,8 @@ SHEEPY_REAL_HERE_ID="$here_id" SHEEPY_REAL_THERE_ID="$there_id" SHEEPY_REAL_MACH
   cargo test --locked real_update -- --ignored --test-threads=1 --nocapture
 
 # Then the reconciler's actions there, on the updated cores: a take-over
-# of a conversation running outside herdr-core on vps, and a lost session
-# started again (lib.rs, real_acting).
+# of a conversation running outside herdr-core on vps, and a reopen a
+# Sheepy left part way, finished (lib.rs, real_acting).
 outside_id=11111111-2222-4333-8444-555555555553
 lost_id=11111111-2222-4333-8444-555555555554
 (cd "$b/work" && exec env -i HOME="$b" PATH="$b/.sheepy-test/bin:/usr/bin:/bin" SHELL=/bin/sh \

@@ -15,7 +15,8 @@
 //!     with Resume;
 //!   - `Retry`: a helper that failed (not `/exit`, not a close), started
 //!     again after 5 s, then 30 s; after `RETRIES` it's archived and told;
-//!   - `Tidy`: a conversation running again: out of the archive, its old
+//!   - `Tidy`: a conversation running again: out of the archive (an end's
+//!     row; a close's is the check's: closed stays closed), its old
 //!     finished terminals removed;
 //!   - `StopCopy`: a second copy Sheepy started of a conversation;
 //!   - `MoveHelper`: an idle session on an older helper.
@@ -23,7 +24,7 @@
 //! A machine's facts count only from its current connection, once it has
 //! settled (`settled`); a slow or unreachable one waits alone.
 
-use super::record::{Action, Archived, Fork, now_ms as _now};
+use super::record::{Action, Archived, Fork};
 use super::view::{FORKED_AT_LABEL, FORKED_FROM_LABEL, Now, Picture, Session, copies};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
@@ -65,9 +66,8 @@ pub struct MachineNow {
 /// while, its helpers read in this connection.
 pub fn settled(m: &MachineNow, now: i64) -> bool {
     m.state == "connected"
-        && m.since.is_some_and(|s| {
-            now - s >= SETTLE_MS && m.helpers_at.is_some_and(|h| h >= s)
-        })
+        && m.since
+            .is_some_and(|s| now - s >= SETTLE_MS && m.helpers_at.is_some_and(|h| h >= s))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -100,12 +100,17 @@ pub enum Plan {
         machine: String,
         agent: String,
         conversation: String,
+        /// The terminal it runs in now, read again before anything goes.
+        live: String,
+        /// It has an archive row of an end (not a close) to go.
         archived: bool,
         finished: Vec<String>,
     },
     StopCopy {
         address: String,
         created_ms: Option<i64>,
+        /// The copy that stays: it must still run when this one is stopped.
+        keep: String,
     },
     MoveHelper {
         address: String,
@@ -236,7 +241,10 @@ pub fn decide(
             && let Some(s) = super::view::session_of(t, helpers)
             && let (Some(asid), Some(a)) = (s.agent_session_id.clone(), s.address.clone())
         {
-            finished_of.entry((s.agent.clone(), asid)).or_default().push(a);
+            finished_of
+                .entry((s.agent.clone(), asid))
+                .or_default()
+                .push(a);
         }
     }
     for s in sessions.iter().filter(|s| s.machine == name) {
@@ -262,7 +270,8 @@ pub fn decide(
                     continue;
                 }
                 if let Some(c) = &asid
-                    && let Some(parent) = picture.terminals[&address]["labels"][FORKED_FROM_LABEL].as_str()
+                    && let Some(parent) =
+                        picture.terminals[&address]["labels"][FORKED_FROM_LABEL].as_str()
                     && !parent.is_empty()
                     && parent != c
                     && !forked.contains(&(s.agent.as_str(), c.as_str()))
@@ -285,12 +294,17 @@ pub fn decide(
                 if let Some(c) = &asid {
                     let key = (s.agent.clone(), c.clone());
                     let old = finished_of.get(&key).cloned().unwrap_or_default();
-                    let in_archive = archived.contains_key(&(s.agent.as_str(), c.as_str()));
+                    // A close's row with the conversation running is a
+                    // violation the check shows, never tidied away.
+                    let in_archive = archived
+                        .get(&(s.agent.as_str(), c.as_str()))
+                        .is_some_and(|a| !a.closed);
                     if in_archive || !old.is_empty() {
                         plans.push(Plan::Tidy {
                             machine: name.into(),
                             agent: s.agent.clone(),
                             conversation: c.clone(),
+                            live: address.clone(),
                             archived: in_archive,
                             finished: old,
                         });
@@ -322,7 +336,12 @@ pub fn decide(
                     let tries: Vec<i64> = known
                         .retries
                         .get(c)
-                        .map(|v| v.iter().copied().filter(|t| now - t <= RETRY_WINDOW_MS).collect())
+                        .map(|v| {
+                            v.iter()
+                                .copied()
+                                .filter(|t| now - t <= RETRY_WINDOW_MS)
+                                .collect()
+                        })
                         .unwrap_or_default();
                     if tries.len() < RETRIES {
                         if now >= at + retry_after_ms(tries.len()) {
@@ -336,7 +355,9 @@ pub fn decide(
                     }
                 }
                 let (code, error) = match &s.now {
-                    Now::Ended { exit_code, error, .. } => (*exit_code, error.clone()),
+                    Now::Ended {
+                        exit_code, error, ..
+                    } => (*exit_code, error.clone()),
                     _ => (None, None),
                 };
                 let mut why = why_words(reason, code, error.as_deref());
@@ -364,19 +385,11 @@ pub fn decide(
             plans.push(Plan::StopCopy {
                 address: later.address.clone().unwrap_or_default(),
                 created_ms: later.created_ms,
+                keep: group[0].address.clone().unwrap_or_default(),
             });
         }
     }
     plans
-}
-
-/// The text a final end is told with.
-pub fn ended_text(s: &Session, why: &str) -> String {
-    format!(
-        "“{}” ended on {} ({why}). Sheepy no longer runs it.",
-        s.name(),
-        place(&s.machine)
-    )
 }
 
 pub fn place(machine: &str) -> String {
@@ -385,11 +398,6 @@ pub fn place(machine: &str) -> String {
     } else {
         machine.into()
     }
-}
-
-#[allow(dead_code)]
-fn _unused() -> i64 {
-    _now()
 }
 
 #[cfg(test)]
@@ -479,14 +487,21 @@ pub(crate) mod tests {
 
     #[test]
     fn nothing_is_done_on_a_machine_that_hasnt_settled_in_this_connection() {
-        let w = World::new(vec![ended(terminal("t1", labelled("c1"), "live"), "exited", Some(0))]);
+        let w = World::new(vec![ended(
+            terminal("t1", labelled("c1"), "live"),
+            "exited",
+            Some(0),
+        )]);
         assert_eq!(w.plans().len(), 1);
         let mut m = machine("");
         m.since = Some(NOW - 2_000);
         assert!(w.plans_on(&m, NOW).is_empty(), "not settled");
         let mut m = machine("");
         m.helpers_at = Some(NOW - 120_000);
-        assert!(w.plans_on(&m, NOW).is_empty(), "helpers read in an earlier connection");
+        assert!(
+            w.plans_on(&m, NOW).is_empty(),
+            "helpers read in an earlier connection"
+        );
         let mut m = machine("");
         m.state = "disconnected".into();
         assert!(w.plans_on(&m, NOW).is_empty());
@@ -496,21 +511,37 @@ pub(crate) mod tests {
 
     #[test]
     fn a_conversation_the_helper_tells_is_labelled_and_relabelled_after_clear() {
-        let w = World::new(vec![terminal("t1", helper_labels("k1"), "live")])
-            .helper("k1", json!({"session": "c1", "state": "idle", "version": 8}));
-        assert_eq!(
-            w.plans(),
-            [Plan::Label { address: "t1".into(), created_ms: Some(100), conversation: "c1".into(), before: None }]
+        let w = World::new(vec![terminal("t1", helper_labels("k1"), "live")]).helper(
+            "k1",
+            json!({"session": "c1", "state": "idle", "version": 8}),
         );
-        let w = World::new(vec![terminal("t1", labelled("c1"), "live")])
-            .helper("k1", json!({"session": "c2", "state": "idle", "version": 8}));
         assert_eq!(
             w.plans(),
-            [Plan::Label { address: "t1".into(), created_ms: Some(100), conversation: "c2".into(), before: Some("c1".into()) }]
+            [Plan::Label {
+                address: "t1".into(),
+                created_ms: Some(100),
+                conversation: "c1".into(),
+                before: None
+            }]
+        );
+        let w = World::new(vec![terminal("t1", labelled("c1"), "live")]).helper(
+            "k1",
+            json!({"session": "c2", "state": "idle", "version": 8}),
+        );
+        assert_eq!(
+            w.plans(),
+            [Plan::Label {
+                address: "t1".into(),
+                created_ms: Some(100),
+                conversation: "c2".into(),
+                before: Some("c1".into())
+            }]
         );
         // Labelled as it is: nothing.
-        let w = World::new(vec![terminal("t1", labelled("c1"), "live")])
-            .helper("k1", json!({"session": "c1", "state": "idle", "version": 8}));
+        let w = World::new(vec![terminal("t1", labelled("c1"), "live")]).helper(
+            "k1",
+            json!({"session": "c1", "state": "idle", "version": 8}),
+        );
         assert!(w.plans().is_empty());
     }
 
@@ -519,7 +550,10 @@ pub(crate) mod tests {
         let mut t = terminal("t1", labelled("c1"), "live");
         t["pid"] = Value::Null;
         t["reason"] = json!("holder_lost");
-        let w = World::new(vec![t]).helper("k1", json!({"session": "c1", "state": "working", "version": 8}));
+        let w = World::new(vec![t]).helper(
+            "k1",
+            json!({"session": "c1", "state": "working", "version": 8}),
+        );
         assert!(w.plans().is_empty(), "never resumed by Sheepy");
     }
 
@@ -531,10 +565,19 @@ pub(crate) mod tests {
             ("holder_lost", None, "herdr-core lost its terminal"),
             ("host_shutdown", None, "the computer shut down"),
         ] {
-            let w = World::new(vec![ended(terminal("t1", labelled("c1"), "live"), reason, code)]);
+            let w = World::new(vec![ended(
+                terminal("t1", labelled("c1"), "live"),
+                reason,
+                code,
+            )]);
             assert_eq!(
                 w.plans(),
-                [Plan::Archive { address: "t1".into(), created_ms: Some(100), why: why.into(), stop: false }],
+                [Plan::Archive {
+                    address: "t1".into(),
+                    created_ms: Some(100),
+                    why: why.into(),
+                    stop: false
+                }],
                 "{reason}"
             );
             // Archived at that end: told already.
@@ -552,7 +595,11 @@ pub(crate) mod tests {
 
     #[test]
     fn a_close_in_the_journal_is_left_to_it() {
-        let mut w = World::new(vec![ended(terminal("t1", labelled("c1"), "live"), "killed", None)]);
+        let mut w = World::new(vec![ended(
+            terminal("t1", labelled("c1"), "live"),
+            "killed",
+            None,
+        )]);
         w.actions = vec![Action {
             id: 1,
             session: Some("c1".into()),
@@ -573,20 +620,45 @@ pub(crate) mod tests {
     fn a_failed_helper_is_started_again_twice_then_told() {
         let t = ended(terminal("t1", labelled("c1"), "live"), "exited", Some(1));
         let mut w = World::new(vec![t]).helper("k1", json!({"session": "c1", "state": "exited", "error": "the helper stopped: boom", "version": 8}));
-        assert_eq!(w.plans(), [Plan::Retry { address: "t1".into(), created_ms: Some(100), attempt: 0 }]);
+        assert_eq!(
+            w.plans(),
+            [Plan::Retry {
+                address: "t1".into(),
+                created_ms: Some(100),
+                attempt: 0
+            }]
+        );
         // The second, 30 s after it ended.
         w.retries.insert("c1".into(), vec![NOW - 50_000]);
-        assert_eq!(w.plans(), [Plan::Retry { address: "t1".into(), created_ms: Some(100), attempt: 1 }]);
-        assert!(w.plans_on(&machine(""), NOW - 40_000).is_empty(), "not due yet");
-        w.retries.insert("c1".into(), vec![NOW - 50_000, NOW - 20_000]);
+        assert_eq!(
+            w.plans(),
+            [Plan::Retry {
+                address: "t1".into(),
+                created_ms: Some(100),
+                attempt: 1
+            }]
+        );
+        assert!(
+            w.plans_on(&machine(""), NOW - 40_000).is_empty(),
+            "not due yet"
+        );
+        w.retries
+            .insert("c1".into(), vec![NOW - 50_000, NOW - 20_000]);
         let plans = w.plans();
         assert!(
             matches!(&plans[..], [Plan::Archive { why, .. }] if why.contains("boom") && why.contains("2 times")),
             "{plans:?}"
         );
         // An /exit isn't a failure; nor is a session without a helper.
-        let w = World::new(vec![ended(terminal("t1", labelled("c1"), "live"), "exited", Some(0))])
-            .helper("k1", json!({"session": "c1", "state": "exited", "version": 8}));
+        let w = World::new(vec![ended(
+            terminal("t1", labelled("c1"), "live"),
+            "exited",
+            Some(0),
+        )])
+        .helper(
+            "k1",
+            json!({"session": "c1", "state": "exited", "version": 8}),
+        );
         assert!(matches!(&w.plans()[..], [Plan::Archive { .. }]));
     }
 
@@ -595,7 +667,9 @@ pub(crate) mod tests {
         let mut t = terminal("t1", labelled("c1"), "live");
         t["agent"] = json!("zsh");
         let w = World::new(vec![t]);
-        assert!(matches!(&w.plans()[..], [Plan::Archive { stop: true, why, .. }] if why == "herdr-core couldn't start it again"));
+        assert!(
+            matches!(&w.plans()[..], [Plan::Archive { stop: true, why, .. }] if why == "herdr-core couldn't start it again")
+        );
     }
 
     #[test]
@@ -603,12 +677,42 @@ pub(crate) mod tests {
         let old = ended(terminal("t1", labelled("c1"), "live"), "exited", Some(0));
         let mut new = terminal("t2", labelled("c1"), "live");
         new["created_ms"] = json!(500);
-        let mut w = World::new(vec![old, new]).helper("k1", json!({"session": "c1", "state": "idle", "version": 8}));
+        let mut w = World::new(vec![old, new.clone()]).helper(
+            "k1",
+            json!({"session": "c1", "state": "idle", "version": 8}),
+        );
+        w.archive = vec![here(archived("c1", false))];
+        assert_eq!(
+            w.plans(),
+            [Plan::Tidy {
+                machine: "".into(),
+                agent: "claude".into(),
+                conversation: "c1".into(),
+                live: "t2".into(),
+                archived: true,
+                finished: vec!["t1".into()]
+            }]
+        );
         w.archive = vec![here(archived("c1", true))];
         assert_eq!(
             w.plans(),
-            [Plan::Tidy { machine: "".into(), agent: "claude".into(), conversation: "c1".into(), archived: true, finished: vec!["t1".into()] }]
+            [Plan::Tidy {
+                machine: "".into(),
+                agent: "claude".into(),
+                conversation: "c1".into(),
+                live: "t2".into(),
+                archived: false,
+                finished: vec!["t1".into()]
+            }],
+            "a close's row stays: the check shows it"
         );
+        // Nothing to tidy: no plan at all.
+        let mut w = World::new(vec![new]).helper(
+            "k1",
+            json!({"session": "c1", "state": "idle", "version": 8}),
+        );
+        w.archive = vec![here(archived("c1", true))];
+        assert!(w.plans().is_empty());
     }
 
     #[test]
@@ -616,12 +720,31 @@ pub(crate) mod tests {
         let mut labels = labelled("child");
         labels["sheepy.forked_from"] = json!("parent");
         labels["sheepy.forked_at"] = json!("m4");
-        let mut w = World::new(vec![terminal("t1", labels, "live")]).helper("k1", json!({"session": "child", "state": "idle", "version": 8}));
+        let mut w = World::new(vec![terminal("t1", labels, "live")]).helper(
+            "k1",
+            json!({"session": "child", "state": "idle", "version": 8}),
+        );
         assert_eq!(
             w.plans(),
-            [Plan::Fork { address: "t1".into(), fork: ForkOf { machine: "".into(), agent: "claude".into(), child: "child".into(), parent: "parent".into(), at: Some("m4".into()) } }]
+            [Plan::Fork {
+                address: "t1".into(),
+                fork: ForkOf {
+                    machine: "".into(),
+                    agent: "claude".into(),
+                    child: "child".into(),
+                    parent: "parent".into(),
+                    at: Some("m4".into())
+                }
+            }]
         );
-        w.forks = vec![Fork { machine: "".into(), agent: "claude".into(), agent_session_id: "child".into(), parent: "parent".into(), at: Some("m4".into()), made: 1 }];
+        w.forks = vec![Fork {
+            machine: "".into(),
+            agent: "claude".into(),
+            agent_session_id: "child".into(),
+            parent: "parent".into(),
+            at: Some("m4".into()),
+            made: 1,
+        }];
         assert!(w.plans().is_empty());
     }
 
@@ -630,32 +753,64 @@ pub(crate) mod tests {
         let a = terminal("t1", labelled("c1"), "live");
         let mut b = terminal("t2", labelled("c1"), "live");
         b["created_ms"] = json!(500);
-        let w = World::new(vec![a.clone(), b]).helper("k1", json!({"session": "c1", "state": "idle", "version": 8}));
-        assert_eq!(w.plans(), [Plan::StopCopy { address: "t2".into(), created_ms: Some(500) }]);
+        let w = World::new(vec![a.clone(), b]).helper(
+            "k1",
+            json!({"session": "c1", "state": "idle", "version": 8}),
+        );
+        assert_eq!(
+            w.plans(),
+            [Plan::StopCopy {
+                address: "t2".into(),
+                created_ms: Some(500),
+                keep: "t1".into()
+            }]
+        );
         let mut outside = terminal("t2", json!({}), "live");
         outside["argv"] = json!(["claude", "--resume", "c1c1c1c1-0"]);
         outside["created_ms"] = json!(500);
         let mut a = a;
         a["labels"]["sheepy.agent_session_id"] = json!("c1c1c1c1-0");
-        let w = World::new(vec![a, outside]).helper("k1", json!({"session": "c1c1c1c1-0", "state": "idle", "version": 8}));
+        let w = World::new(vec![a, outside]).helper(
+            "k1",
+            json!({"session": "c1c1c1c1-0", "state": "idle", "version": 8}),
+        );
         assert!(w.plans().is_empty());
     }
 
     #[test]
     fn an_idle_session_on_an_older_helper_is_moved() {
-        let w = World::new(vec![terminal("t1", labelled("c1"), "live")])
-            .helper("k1", json!({"session": "c1", "state": "idle", "version": 7}));
-        assert_eq!(w.plans(), [Plan::MoveHelper { address: "t1".into(), created_ms: Some(100) }]);
-        let w = World::new(vec![terminal("t1", labelled("c1"), "live")])
-            .helper("k1", json!({"session": "c1", "state": "working", "version": 7}));
+        let w = World::new(vec![terminal("t1", labelled("c1"), "live")]).helper(
+            "k1",
+            json!({"session": "c1", "state": "idle", "version": 7}),
+        );
+        assert_eq!(
+            w.plans(),
+            [Plan::MoveHelper {
+                address: "t1".into(),
+                created_ms: Some(100)
+            }]
+        );
+        let w = World::new(vec![terminal("t1", labelled("c1"), "live")]).helper(
+            "k1",
+            json!({"session": "c1", "state": "working", "version": 7}),
+        );
         assert!(w.plans().is_empty(), "only once it's idle");
     }
 
     #[test]
     fn the_words_for_each_reason() {
-        assert_eq!(why_words("exited", Some(2), None), "its agent stopped with code 2");
-        assert_eq!(why_words("exited", Some(1), Some("boom")), "its agent stopped with code 1: boom");
-        assert_eq!(why_words("server_stop", None, None), "herdr-core was stopped");
+        assert_eq!(
+            why_words("exited", Some(2), None),
+            "its agent stopped with code 2"
+        );
+        assert_eq!(
+            why_words("exited", Some(1), Some("boom")),
+            "its agent stopped with code 1: boom"
+        );
+        assert_eq!(
+            why_words("server_stop", None, None),
+            "herdr-core was stopped"
+        );
         assert_eq!(why_words("something_new", None, None), "something new");
     }
 }

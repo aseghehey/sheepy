@@ -1,46 +1,45 @@
-//! Phase 2, "Acting" (docs/design/sessions.md, "Rolling out"): with
-//! `SHEEPY_RECONCILE=1`, the reconciler carries out what it decided
-//! instead of only writing it down. Off, nothing here runs and the
-//! reconciler only watches (watch.rs).
+//! The reconciler's hands (docs/design/sessions-plan.md, decisions 3, 4,
+//! 10–13): what decide.rs plans for a machine, carried out one at a time.
 //!
-//! Every action is written to `actions` before it runs (`action_begin`),
-//! checked again against the record just before (`recheck`), and recorded
-//! when it's done (`acted`) or no longer needed (`dropped`). One that
-//! fails waits (`retry_at`: 2, 5, 15, 30 minutes, then hourly) and is tried
-//! again; a machine that's busy ("16 execs are running already") or not
-//! settled only waits, without counting as a failure. The window hears of
-//! each action once, and of a failure once per error.
+//! Every action reads again, just before it acts, exactly what it depends
+//! on (`Hands::get`: that terminal, still the one planned on by its
+//! `created_ms`), and is dropped when that's no longer so. One of more
+//! than one step (a stop, a retry, a helper move, the person's close and
+//! reopen) is written to the journal (`actions`) before it starts, each
+//! step as it's done, and finished when it's over: one left part way, its
+//! Sheepy gone, is finished by the next (`unfinished`). One that fails
+//! waits and is tried again (`backoff_ms`); a machine that's busy ("16
+//! execs are running already") only waits, and that isn't a failure.
 //!
-//! An action this Sheepy found `running` from before it started (one that
-//! crashed or quit part way) is finished: a move or take-over that stopped
-//! the old copy starts the session again; a stop is done if still needed.
-//!
-//! Actions run one after another in the reconciler's pass, at most
-//! `PER_PASS` a pass and one helper move per machine, so a machine never
-//! sees more than one of them at once (herdr-core runs 16 commands at once).
+//! herdr-core recovers a lost kept terminal itself: nothing here starts one
+//! it's recovering. Only `Retry` (a helper that failed) and the person's
+//! reopen start a conversation, and `Hands::start` refuses one that runs
+//! anywhere on its machine already (the machine-wide copy check).
 
-use super::decide::{Plan, Would, fresh, live, undecided};
-use super::record::{Action, By, Intent, Machine, Record, Result, Run, Session, StartedBy};
-use serde::Serialize;
-use serde_json::json;
-use std::collections::{HashMap, HashSet};
+use super::decide::{self, Plan};
+use super::record::{Action, Archived, By, Fork, Record, Result};
+use super::view::{self, CONVERSATION_LABEL, Session};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::HashMap;
 
 /// The kinds of action, as `actions.kind` names them.
-pub const RESUME: &str = "resume";
-pub const STOP: &str = "stop";
+pub const STOP_COPY: &str = "stop_copy";
+pub const RETRY: &str = "retry";
 pub const MOVE_HELPER: &str = "move_helper";
-pub const TAKE_OVER: &str = "take_over";
-pub const REOPEN: &str = "reopen";
+/// A helper's terminal that came back as a shell: ended, then archived.
+pub const ARCHIVE: &str = "archive";
 pub const CLOSE: &str = "close";
+pub const REOPEN: &str = "reopen";
+pub const TAKE_OVER: &str = "take_over";
 pub const CORE_UPDATE: &str = "core_update";
 
-/// Actions a pass carries out at most.
+/// Actions one pass on a machine carries out at most.
 pub const PER_PASS: usize = 4;
-/// How long an action waits when its machine is busy or isn't settled.
+/// How long an action waits when its machine is busy.
 pub const WAIT_MS: i64 = 15_000;
-/// After acting on a session, how long nothing more is decided about it,
-/// so the facts catch up with what was done (a resumed chat's helper
-/// telling its conversation, say).
+/// After acting on a conversation, how long nothing more is planned for it,
+/// so herdr-core's picture catches up with what was done.
 pub const HOLD_MS: i64 = 30_000;
 
 /// Whether this Sheepy acts: only when started with `SHEEPY_RECONCILE=1`.
@@ -73,155 +72,171 @@ pub fn busy(error: &str) -> bool {
     error.contains("execs are running already")
 }
 
-/// What an action does now, from the record as it is just before it runs.
-#[derive(Debug, Clone, PartialEq)]
-pub enum Step {
-    /// Start the session again where it was.
-    Resume,
-    /// Stop this run of it.
-    Stop(Run),
-    /// Move this run to the current helper.
-    MoveHelper(Run),
-    /// Nothing to do: it's so already.
-    Done(String),
-    /// Nothing to do any more: the person changed their mind, say.
-    Drop(String),
-    /// Not now: its machine isn't ready.
-    Wait(String),
+/// What it takes to start a conversation again, as the journal keeps it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct Conversation {
+    /// `""`: this computer.
+    pub machine: String,
+    pub agent: String,
+    pub agent_session_id: String,
+    pub cwd: String,
+    pub title: Option<String>,
+    pub grp: Option<String>,
 }
 
-/// What action `kind` for session `s` does now, from its runs and its
-/// machine's state (None: not known), `helper_version` the current helper.
-pub fn recheck(
-    kind: &str,
-    s: &Session,
-    runs: &[Run],
-    m: Option<&Machine>,
-    helper_version: i64,
-    now: i64,
-) -> Step {
-    let Some(m) = m else {
-        return Step::Wait(format!("{} isn't known yet", place(&s.machine)));
-    };
-    if !fresh(m, now) {
-        return Step::Wait(format!("{} isn't connected and settled", place(&s.machine)));
+impl Conversation {
+    /// Session `s`'s, once it has a conversation.
+    pub fn of(s: &Session) -> Option<Conversation> {
+        Some(Conversation {
+            machine: s.machine.clone(),
+            agent: s.agent.clone(),
+            agent_session_id: s.agent_session_id.clone()?,
+            cwd: s.cwd.clone(),
+            title: s.title.clone(),
+            grp: s.grp.clone(),
+        })
     }
-    let mine: Vec<&Run> = runs
-        .iter()
-        .filter(|r| r.session_id == s.id && r.machine == s.machine)
-        .collect();
-    if mine.iter().any(|r| undecided(r, m)) {
-        return Step::Wait("how its last run ended isn't known yet".into());
-    }
-    let mut alive: Vec<&Run> = mine.into_iter().filter(|r| live(r, m)).collect();
-    alive.sort_by_key(|r| (r.started, r.id));
-    match kind {
-        STOP | CLOSE => match s.intent {
-            Intent::Closed => match alive.first() {
-                Some(r) => Step::Stop((*r).clone()),
-                None => Step::Done("it isn't running".into()),
-            },
-            Intent::Open if kind == CLOSE => Step::Drop("it was reopened meanwhile".into()),
-            Intent::Open => match alive[1.min(alive.len())..]
-                .iter()
-                .find(|r| r.started_by != StartedBy::Outside)
-            {
-                Some(r) => Step::Stop((*r).clone()),
-                None => Step::Done("one copy of it runs".into()),
-            },
-        },
-        _ if s.intent == Intent::Closed => Step::Drop("it was closed meanwhile".into()),
-        MOVE_HELPER => match alive.as_slice() {
-            [] => Step::Resume,
-            [r] if r.helper_version.is_some_and(|v| v < helper_version) => {
-                if r.helper_key.is_some() && r.status.as_deref() == Some("idle") {
-                    Step::MoveHelper((*r).clone())
-                } else {
-                    Step::Drop("it isn't idle: it's moved once it is".into())
-                }
-            }
-            _ => Step::Done("it runs on the current helper".into()),
-        },
-        _ => {
-            if alive.is_empty() {
-                Step::Resume
-            } else {
-                Step::Done("it runs".into())
-            }
+
+    /// Its archive row: `closed` by the person, else ended, as `why` says.
+    pub fn archived(&self, closed: bool, why: &str, at: i64) -> Archived {
+        Archived {
+            machine: self.machine.clone(),
+            agent: self.agent.clone(),
+            agent_session_id: self.agent_session_id.clone(),
+            cwd: self.cwd.clone(),
+            title: self.title.clone(),
+            grp: self.grp.clone(),
+            closed,
+            why: why.into(),
+            ended: at,
         }
     }
-}
 
-fn place(machine: &str) -> String {
-    if machine.is_empty() {
-        "this computer".into()
-    } else {
-        machine.into()
+    /// Its name for people: its title, else its folder's name.
+    pub fn name(&self) -> String {
+        self.title
+            .clone()
+            .filter(|t| !t.trim().is_empty())
+            .or_else(|| {
+                self.cwd
+                    .rsplit('/')
+                    .find(|p| !p.is_empty())
+                    .map(String::from)
+            })
+            .unwrap_or_else(|| "a session".into())
     }
 }
 
-/// A session's name for the window: its title, else its folder's name.
-pub fn name_of(s: &Session) -> String {
-    s.title
-        .clone()
-        .filter(|t| !t.trim().is_empty())
-        .or_else(|| s.cwd.rsplit('/').find(|p| !p.is_empty()).map(String::from))
-        .unwrap_or_else(|| "a session".into())
-}
-
-/// The address of run `r`'s terminal, as herdr-core names it.
-pub fn address_of(r: &Run) -> Option<String> {
-    let t = r.terminal_id.as_deref()?;
-    Some(if r.machine.is_empty() {
-        t.to_string()
-    } else {
-        format!("{}/{t}", r.machine)
-    })
-}
-
-/// What starts, stops and moves sessions (lib.rs, the same code the
-/// window's buttons use, with its checks that a conversation isn't running
-/// anywhere else on its machine).
+/// What starts, ends and moves sessions (lib.rs: the window's own
+/// commands, with their checks that a conversation runs nowhere else on
+/// its machine).
 pub trait Hands {
-    /// Starts session `s` again: its new address.
-    async fn resume(&self, s: &Session) -> std::result::Result<String, String>;
-    /// Stops run `r` of session `s`.
-    async fn stop(&self, s: &Session, r: &Run) -> std::result::Result<(), String>;
-    /// Moves run `r` of session `s` to the current helper: its new address.
-    async fn move_helper(&self, s: &Session, r: &Run) -> std::result::Result<String, String>;
+    /// Terminal `address`'s record as herdr-core has it now; None when it
+    /// has none.
+    async fn get(&self, address: &str) -> std::result::Result<Option<Value>, String>;
+    /// Sets labels (`key`, `value`) on terminal `address`.
+    async fn label(
+        &self,
+        address: &str,
+        pairs: &[(String, String)],
+    ) -> std::result::Result<(), String>;
+    /// Ends live terminal `address` for good (herdr-core won't bring it
+    /// back): confirmed finished, or gone.
+    async fn end(&self, address: &str) -> std::result::Result<(), String>;
+    /// Removes finished terminal `address` (one that's gone counts).
+    async fn remove(&self, address: &str) -> std::result::Result<(), String>;
+    /// Starts conversation `c` again in Sheepy's chat on its machine, in its
+    /// folder, with its labels: the new terminal's address. Refused when it
+    /// runs anywhere there already ("It's open in Sheepy already").
+    async fn start(&self, c: &Conversation) -> std::result::Result<String, String>;
+    /// Helper `key`'s state on `machine` now (None: it has none).
+    async fn helper(&self, machine: &str, key: &str) -> std::result::Result<Option<Value>, String>;
+    /// Moves live session `s` to the current helper: its new address.
+    async fn move_helper(&self, s: &Session) -> std::result::Result<String, String>;
 }
 
 /// What the window is told: once per action done, once per error.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Default)]
 pub struct Notice {
     pub key: String,
     pub text: String,
     pub failed: bool,
-    pub session_id: Option<String>,
+    /// The conversation it's about (never shown).
+    pub conversation: Option<String>,
+    pub machine: String,
+    /// It can be resumed from the notice (an end).
+    pub resume: bool,
 }
 
-/// The reconciler's own memory between passes.
+/// Who runs an action: a Sheepy process, as long as it lives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Owner {
+    pub pid: u32,
+    /// When that process began acting (a pid can be used again).
+    pub since: i64,
+}
+
+/// When this process first acted: with its pid, who owns its actions (a
+/// pid can be used again by a later process).
+fn since() -> i64 {
+    static SINCE: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+    *SINCE.get_or_init(super::record::now_ms)
+}
+
+impl Owner {
+    /// This process.
+    pub fn me() -> Owner {
+        Owner {
+            pid: std::process::id(),
+            since: since(),
+        }
+    }
+
+    /// The owner action `a`'s detail names, if any.
+    pub fn of(a: &Action) -> Option<Owner> {
+        serde_json::from_value(a.detail["owner"].clone()).ok()
+    }
+}
+
+/// Whether process `pid` runs.
+pub fn alive(pid: u32) -> bool {
+    let Ok(pid) = i32::try_from(pid) else {
+        return false;
+    };
+    if pid <= 0 {
+        return false;
+    }
+    // SAFETY: signal 0 sends nothing; it asks whether the process is there.
+    let r = unsafe { libc::kill(pid, 0) };
+    r == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+/// Whether running action `a` was left part way: the Sheepy that runs it
+/// is gone (its process ended, or its pid is this later process's).
+pub fn left(a: &Action) -> bool {
+    match Owner::of(a) {
+        None => true,
+        Some(o) if o == Owner::me() => false,
+        Some(o) => o.pid == std::process::id() || !alive(o.pid),
+    }
+}
+
+/// Whether action `a` is one to carry out now: left part way, or waiting
+/// and due.
+pub fn due(a: &Action, now: i64) -> bool {
+    match a.state.as_str() {
+        "waiting" => a.retry_at.is_none_or(|r| r <= now),
+        _ => left(a),
+    }
+}
+
+/// The reconciler's own memory between passes on a machine.
 #[derive(Debug, Default)]
 pub struct Acting {
-    /// When this Sheepy started acting: a `running` action from before is
-    /// one it left part way.
-    pub since: i64,
-    /// Sessions acted on, until when nothing more is decided about them.
+    /// Conversations acted on, until when nothing more is planned for them.
     held: HashMap<String, i64>,
     /// The error each action was last told with.
     told: HashMap<String, String>,
-    /// Plans told that aren't acted on (a copy outside Sheepy, a resume
-    /// only offered), while they hold.
-    shown: HashSet<String>,
-}
-
-impl Acting {
-    pub fn new(since: i64) -> Acting {
-        Acting {
-            since,
-            ..Default::default()
-        }
-    }
 }
 
 /// What a pass did.
@@ -232,17 +247,48 @@ pub struct Done {
     pub waiting: usize,
 }
 
-/// Carries out the unfinished actions that are due, then `plans` (this
-/// pass's), unless their machine is in `updating` (herdr-core is being
-/// updated there). The window hears through `tell`.
-#[allow(clippy::too_many_arguments)] // the pass's state, each one
+/// What became of one action.
+enum Outcome {
+    /// Done: the event's detail.
+    Acted(Value),
+    /// No longer needed, as `why` says.
+    Dropped(String),
+    /// Not now: tried again after `WAIT_MS` (busy, or not settled).
+    Wait(String),
+    /// It failed: tried again later, the window told.
+    Failed(String),
+}
+
+/// Whether record `t` (herdr-core's, read again) is still the terminal
+/// planned on, created at `created_ms`.
+pub fn same(t: &Value, created_ms: Option<i64>) -> bool {
+    created_ms.is_none_or(|c| t["created_ms"].as_i64() == Some(c))
+}
+
+fn live(t: &Value) -> bool {
+    t["state"] == "live"
+}
+
+/// The conversation terminal record `t` runs, as its labels and command
+/// line say.
+fn conversation_in(t: &Value) -> Option<String> {
+    view::session_of(t, &view::Helpers::new()).and_then(|s| s.agent_session_id)
+}
+
+/// Carries out, on machine `machine`, the journal's unfinished actions
+/// there that are due (a Sheepy that's gone left them part way, or they
+/// failed and wait), then this pass's `plans`, at most `PER_PASS`.
+/// `picture` and `helpers`: what the plans were made from. The window
+/// hears through `tell`.
+#[allow(clippy::too_many_arguments)] // a pass's state, each one
 pub async fn act<H: Hands>(
     record: &mut Record,
+    machine: &str,
     plans: &[Plan],
+    picture: &view::Picture,
+    helpers: &view::Helpers,
     hands: &H,
     state: &mut Acting,
-    updating: &HashSet<String>,
-    helper_version: i64,
     now: &(dyn Fn() -> i64 + Sync),
     tell: &mut (dyn FnMut(Notice) + Send),
 ) -> Result<Done> {
@@ -250,240 +296,106 @@ pub async fn act<H: Hands>(
     let mut budget = PER_PASS;
     let t = now();
     state.held.retain(|_, until| *until > t);
-    // Unfinished ones first: due, or left running by a Sheepy before this one.
     let due: Vec<Action> = record
         .actions()?
         .into_iter()
-        .filter(|a| a.kind != CORE_UPDATE && a.session_id.is_some())
-        .filter(|a| match a.state.as_str() {
-            "waiting" => a.retry_at.is_none_or(|r| r <= t),
-            _ => a.started < state.since,
-        })
+        .filter(|a| a.machine == machine && a.kind != CORE_UPDATE)
+        .filter(|a| due(a, t))
         .collect();
-    let mut moved_on: HashSet<String> = HashSet::new();
     for a in due {
         if budget == 0 {
-            break;
-        }
-        if updating.contains(&a.machine) {
-            continue;
+            return Ok(done);
         }
         budget -= 1;
         if a.state == "waiting" {
             record.action_again(a.id)?;
         }
-        if a.kind == MOVE_HELPER {
-            moved_on.insert(a.machine.clone());
-        }
-        carry_out(
-            record,
-            &a,
-            hands,
-            state,
-            helper_version,
-            now,
-            tell,
-            &mut done,
-        )
-        .await?;
+        let outcome = finish(record, &a, hands, now).await;
+        settle(record, &a, outcome, state, now, tell, &mut done)?;
     }
-    // Then this pass's plans.
     for p in plans {
-        let shown_key = format!("{} {:?}", p.session_id, p.would);
-        let kind = match &p.would {
-            Would::Stop { .. } => STOP,
-            Would::Resume => RESUME,
-            Would::MoveHelper { .. } => MOVE_HELPER,
-            Would::Show { .. } | Would::OfferResume => {
-                if state.shown.insert(shown_key) {
-                    let s = record.session(&p.session_id)?;
-                    let name = s.as_ref().map(name_of).unwrap_or_default();
-                    let text = match p.would {
-                        Would::Show { .. } => format!(
-                            "A second copy of “{name}” runs on {}, started outside Sheepy: it's left running.",
-                            place(&p.machine)
-                        ),
-                        _ => format!(
-                            "“{name}” on {} was lost over 14 days ago: reopen it from Archived if you want it.",
-                            place(&p.machine)
-                        ),
-                    };
-                    tell(Notice {
-                        key: format!("shown:{}", p.session_id),
-                        text,
-                        failed: false,
-                        session_id: Some(p.session_id.clone()),
-                    });
-                }
-                continue;
-            }
-        };
         if budget == 0 {
             break;
         }
-        if updating.contains(&p.machine) || state.held.contains_key(&p.session_id) {
-            continue;
-        }
-        if kind == MOVE_HELPER && !moved_on.insert(p.machine.clone()) {
-            continue;
-        }
-        let Some(id) = record.action_begin(
-            Some(&p.session_id),
-            &p.machine,
-            kind,
-            &json!({"why": p.why}),
-            By::Reconciler,
-            now(),
-        )?
-        else {
-            continue;
+        // The session in the plan's terminal, as decide saw it.
+        let s = p
+            .address()
+            .and_then(|at| picture.terminals.get(at))
+            .and_then(|t| view::session_of(t, helpers));
+        let s = s.as_ref();
+        let key = match (p, s) {
+            (Plan::Tidy { conversation, .. }, _) => conversation.clone(),
+            (_, Some(s)) => s.name_key(),
+            (_, None) => p.address().unwrap_or_default().to_string(),
         };
+        if state.held.contains_key(&key) {
+            continue;
+        }
         budget -= 1;
-        let a = record
-            .actions()?
-            .into_iter()
-            .find(|a| a.id == id)
-            .expect("just written");
-        carry_out(
-            record,
-            &a,
-            hands,
-            state,
-            helper_version,
-            now,
-            tell,
-            &mut done,
-        )
-        .await?;
+        if let Some((a, outcome)) = carry_out(record, machine, p, s, &key, hands, now, tell).await?
+        {
+            settle(record, &a, outcome, state, now, tell, &mut done)?;
+        }
+        state.held.insert(key, now() + HOLD_MS);
     }
-    let live: HashSet<String> = plans
-        .iter()
-        .map(|p| format!("{} {:?}", p.session_id, p.would))
-        .collect();
-    state.shown.retain(|k| live.contains(k));
     Ok(done)
 }
 
-/// Action `a`, checked again and done: its row finished, or waiting.
-#[allow(clippy::too_many_arguments)]
-async fn carry_out<H: Hands>(
+/// Writes down what became of action `a`.
+fn settle(
     record: &mut Record,
     a: &Action,
-    hands: &H,
+    outcome: Outcome,
     state: &mut Acting,
-    helper_version: i64,
     now: &(dyn Fn() -> i64 + Sync),
     tell: &mut (dyn FnMut(Notice) + Send),
     done: &mut Done,
 ) -> Result<()> {
-    let sid = a.session_id.clone().unwrap_or_default();
-    let Some(s) = record.session(&sid)? else {
-        record.action_finished(
-            a.id,
-            "dropped",
-            &json!({"why": "no such session"}),
-            By::Reconciler,
-            now(),
-        )?;
-        done.dropped += 1;
-        return Ok(());
-    };
-    let machines = record.machines()?;
-    let m = machines.iter().find(|m| m.name == s.machine);
-    let step = recheck(&a.kind, &s, &record.runs()?, m, helper_version, now());
-    let name = name_of(&s);
-    let at = place(&s.machine);
-    let (verb, did) = match a.kind.as_str() {
-        STOP if s.intent == Intent::Closed => {
-            ("stop", format!("Stopped “{name}” on {at}: it's closed"))
-        }
-        STOP => ("stop", format!("Stopped a second copy of “{name}” on {at}")),
-        CLOSE => ("close", format!("Closed “{name}” on {at}")),
-        MOVE_HELPER => (
-            "move",
-            format!("Moved “{name}” on {at} to Sheepy's current helper"),
-        ),
-        TAKE_OVER => ("bring in", format!("Brought “{name}” on {at} into Sheepy")),
-        REOPEN => ("reopen", format!("Reopened “{name}” on {at}")),
-        _ => ("reopen", format!("Reopened “{name}” on {at}: it was lost")),
-    };
-    let outcome: std::result::Result<Option<String>, String> = match &step {
-        Step::Done(why) => {
-            record.action_finished(
-                a.id,
-                "acted",
-                &json!({"why": why, "already": true}),
-                By::Reconciler,
-                now(),
-            )?;
-            done.acted += 1;
-            state.told.remove(&a.id.to_string());
-            return Ok(());
-        }
-        Step::Drop(why) => {
-            record.action_finished(a.id, "dropped", &json!({"why": why}), By::Reconciler, now())?;
-            done.dropped += 1;
-            state.told.remove(&a.id.to_string());
-            return Ok(());
-        }
-        Step::Wait(why) => {
-            record.action_failed(a.id, why, now() + WAIT_MS, false, now())?;
-            done.waiting += 1;
-            return Ok(());
-        }
-        Step::Resume => hands.resume(&s).await.map(Some),
-        Step::Stop(r) => hands.stop(&s, r).await.map(|()| None),
-        Step::MoveHelper(r) => hands.move_helper(&s, r).await.map(Some),
-    };
     let key = a.id.to_string();
+    let by = if matches!(a.kind.as_str(), CLOSE | REOPEN | TAKE_OVER) {
+        By::Person
+    } else {
+        By::Reconciler
+    };
     match outcome {
-        Ok(address) => {
-            record.action_finished(
-                a.id,
-                "acted",
-                &json!({"step": format!("{step:?}").split('(').next(), "address": address}),
-                By::Reconciler,
-                now(),
-            )?;
-            done.acted += 1;
+        Outcome::Acted(detail) => {
+            record.action_finished(a.id, "acted", &detail, by, now())?;
             state.told.remove(&key);
-            state.held.insert(sid.clone(), now() + HOLD_MS);
-            tell(Notice {
-                key: format!("action:{key}"),
-                text: format!("{did}."),
-                failed: false,
-                session_id: Some(sid),
-            });
-        }
-        Err(e) if e.starts_with("It's open in Sheepy already") => {
-            record.action_finished(
-                a.id,
-                "acted",
-                &json!({"why": e, "already": true}),
-                By::Reconciler,
-                now(),
-            )?;
             done.acted += 1;
-            state.held.insert(sid, now() + HOLD_MS);
         }
-        Err(e) if busy(&e) => {
-            record.action_failed(a.id, &e, now() + WAIT_MS, false, now())?;
+        Outcome::Dropped(why) => {
+            record.action_finished(a.id, "dropped", &json!({ "why": why }), by, now())?;
+            state.told.remove(&key);
+            done.dropped += 1;
+        }
+        Outcome::Wait(why) => {
+            record.action_failed(a.id, &why, now() + WAIT_MS, true, now())?;
             done.waiting += 1;
         }
-        Err(e) => {
-            let retry = now() + backoff_ms(a.attempts + 1);
-            record.action_failed(a.id, &e, retry, true, now())?;
+        Outcome::Failed(e) => {
+            let attempts = a.attempts + 1;
+            record.action_failed(a.id, &e, now() + backoff_ms(attempts), false, now())?;
             done.waiting += 1;
             if state.told.get(&key) != Some(&e) {
                 state.told.insert(key.clone(), e.clone());
+                let c = conversation_of(a);
+                let name = c
+                    .as_ref()
+                    .map(Conversation::name)
+                    .unwrap_or("a session".into());
                 tell(Notice {
                     key: format!("action:{key}"),
                     text: format!(
-                        "Couldn't {verb} “{name}” on {at}: {e} Sheepy tries again in {} minutes.",
-                        backoff_ms(a.attempts + 1) / 60_000
+                        "Couldn't {} “{name}” on {}: {} Sheepy tries again in {} minutes.",
+                        verb(&a.kind),
+                        decide::place(&a.machine),
+                        sentence(&e),
+                        backoff_ms(attempts) / 60_000
                     ),
                     failed: true,
-                    session_id: Some(sid),
+                    conversation: c.map(|c| c.agent_session_id),
+                    machine: a.machine.clone(),
+                    resume: false,
                 });
             }
         }
@@ -491,121 +403,509 @@ async fn carry_out<H: Hands>(
     Ok(())
 }
 
-/// Session `s`'s action of the person's (closing, reopening, bringing in):
-/// written down while it runs, so the reconciler leaves the session alone
-/// meanwhile and finishes it if this Sheepy ends part way. None when
-/// another action of it is unfinished (it goes on without a row of its
-/// own; the reconciler's next pass sees what came of both).
-pub fn person_begin(record: &mut Record, s: &Session, kind: &str, now: i64) -> Option<i64> {
-    record
-        .action_begin(Some(&s.id), &s.machine, kind, &json!({}), By::Person, now)
-        .ok()
-        .flatten()
-}
-
-/// The person's action `id` ended: done, or failed with `error`. A
-/// failure that left the session stopped (`stopped`: a take-over that
-/// ended the copy it took from) waits for the reconciler to start it
-/// again; any other is the person's to try again, and dropped.
-pub fn person_end(
-    record: &mut Record,
-    id: Option<i64>,
-    result: std::result::Result<(), &str>,
-    stopped: bool,
-    now: i64,
-) {
-    let Some(id) = id else { return };
-    let r = match result {
-        Ok(()) => record.action_finished(id, "acted", &json!({}), By::Person, now),
-        Err(e) if stopped => record.action_failed(id, e, now + WAIT_MS, true, now),
-        Err(e) => record.action_finished(id, "dropped", &json!({"error": e}), By::Person, now),
-    };
-    if let Err(e) = r {
-        log::warn!("the session record: {e}");
+fn verb(kind: &str) -> &'static str {
+    match kind {
+        STOP_COPY => "stop a second copy of",
+        RETRY => "start again",
+        MOVE_HELPER => "move",
+        ARCHIVE => "end",
+        CLOSE => "close",
+        REOPEN => "reopen",
+        TAKE_OVER => "bring in",
+        _ => "act on",
     }
 }
 
-/// The session a conversation is (`agent`'s `agent_session_id` on
-/// `machine`), made when the record doesn't have it yet, and wanted
-/// `intent` by the person for `why`. Its row, as it is now.
-#[allow(clippy::too_many_arguments)]
-pub fn person_wants(
+/// `text` as a sentence of its own: a capital first, a full stop last.
+fn sentence(text: &str) -> String {
+    let text = text.trim();
+    let mut chars = text.chars();
+    let mut s: String = chars
+        .next()
+        .map(|c| c.to_uppercase().chain(chars).collect())
+        .unwrap_or_default();
+    if !s.ends_with(['.', '!', '?']) {
+        s.push('.');
+    }
+    s
+}
+
+/// The conversation an action's detail names.
+pub fn conversation_of(a: &Action) -> Option<Conversation> {
+    serde_json::from_value(a.detail["conversation"].clone()).ok()
+}
+
+/// The journal's detail of an action on session `s` (in `address`,
+/// created at `created_ms`), owned by this Sheepy.
+pub fn detail(
+    owner: Owner,
+    address: Option<&str>,
+    created_ms: Option<i64>,
+    conversation: Option<&Conversation>,
+) -> Value {
+    json!({
+        "owner": owner,
+        "address": address,
+        "created_ms": created_ms,
+        "conversation": conversation,
+    })
+}
+
+/// Plan `p` for session `s` (named `key` in the journal), carried out: the
+/// journal row it was written as, with its outcome; None when it took no
+/// row (a step of one: a label, a fork's link, an archive row, a tidy).
+#[allow(clippy::too_many_arguments)] // a plan and its pass's state
+async fn carry_out<H: Hands>(
     record: &mut Record,
     machine: &str,
-    agent: &str,
-    agent_session_id: &str,
-    cwd: &str,
-    title: Option<&str>,
-    intent: Intent,
-    why: &str,
-    now: i64,
-) -> Result<Session> {
-    let s = match record.find(agent, machine, agent_session_id)? {
-        Some(s) => s,
-        None => {
-            let id = record.create(
-                &super::record::NewSession {
-                    agent: agent.into(),
+    p: &Plan,
+    s: Option<&Session>,
+    key: &str,
+    hands: &H,
+    now: &(dyn Fn() -> i64 + Sync),
+    tell: &mut (dyn FnMut(Notice) + Send),
+) -> Result<Option<(Action, Outcome)>> {
+    let journal = |record: &mut Record, kind: &str, address: &str, created_ms, more: Value| {
+        let c = s.and_then(Conversation::of);
+        let mut d = detail(Owner::me(), Some(address), created_ms, c.as_ref());
+        if let (Some(d), Some(more)) = (d.as_object_mut(), more.as_object()) {
+            d.extend(more.clone());
+        }
+        let id = record.action_begin(Some(key), machine, kind, &d, By::Reconciler, now())?;
+        Ok::<_, super::record::Error>(match id {
+            Some(id) => record.actions()?.into_iter().find(|a| a.id == id),
+            None => None,
+        })
+    };
+    match p {
+        Plan::Label {
+            address,
+            created_ms,
+            conversation,
+            before,
+        } => {
+            match hands.get(address).await {
+                Ok(Some(t))
+                    if same(&t, *created_ms)
+                        && live(&t)
+                        && t["labels"][CONVERSATION_LABEL].as_str() == before.as_deref() =>
+                {
+                    let pair = [(CONVERSATION_LABEL.to_string(), conversation.clone())];
+                    match hands.label(address, &pair).await {
+                        Ok(()) => record.note(
+                            Some(conversation),
+                            machine,
+                            "labelled",
+                            &json!({"address": address, "before": before}),
+                            By::Reconciler,
+                            now(),
+                        )?,
+                        Err(e) => log::info!("labelling {address}: {e}"),
+                    }
+                }
+                Ok(_) => {}
+                Err(e) => log::info!("{address} couldn't be read again: {e}"),
+            }
+            Ok(None)
+        }
+        Plan::Fork { address, fork } => {
+            if let Ok(Some(t)) = hands.get(address).await
+                && t["labels"][view::FORKED_FROM_LABEL].as_str() == Some(fork.parent.as_str())
+                && conversation_in(&t).is_none_or(|c| c == fork.child)
+            {
+                let f = Fork {
+                    machine: fork.machine.clone(),
+                    agent: fork.agent.clone(),
+                    agent_session_id: fork.child.clone(),
+                    parent: fork.parent.clone(),
+                    at: fork.at.clone(),
+                    made: now(),
+                };
+                if let Err(e) = record.fork_put(&f, By::Reconciler, now()) {
+                    log::warn!("a fork's link: {e}");
+                }
+            }
+            Ok(None)
+        }
+        Plan::Archive {
+            address,
+            created_ms,
+            why,
+            stop,
+        } => {
+            let Some(s) = s else { return Ok(None) };
+            let Some(c) = Conversation::of(s) else {
+                return Ok(None);
+            };
+            if *stop {
+                let Some(a) = journal(record, ARCHIVE, address, *created_ms, json!({"why": why}))?
+                else {
+                    return Ok(None);
+                };
+                let outcome = end_then_archive(record, &a, hands, &c, why, now, tell).await;
+                return Ok(Some((a, outcome)));
+            }
+            match hands.get(address).await {
+                // Live again (a resume beat this), or another terminal now.
+                Ok(Some(t)) if live(&t) || !same(&t, *created_ms) => return Ok(None),
+                Ok(_) => {}
+                Err(e) => {
+                    log::info!("{address} couldn't be read again: {e}");
+                    return Ok(None);
+                }
+            }
+            let at = match &s.now {
+                view::Now::Ended { at, .. } if *at > 0 => *at,
+                _ => now(),
+            };
+            record.archive_put(&c.archived(false, why, at), By::Reconciler, now())?;
+            tell(ended_notice(&c, why));
+            Ok(None)
+        }
+        Plan::Retry {
+            address,
+            created_ms,
+            attempt,
+        } => {
+            let Some(a) = journal(
+                record,
+                RETRY,
+                address,
+                *created_ms,
+                json!({"attempt": attempt}),
+            )?
+            else {
+                return Ok(None);
+            };
+            let outcome = match hands.get(address).await {
+                Ok(Some(t)) if same(&t, *created_ms) && !live(&t) => {
+                    match conversation_of(&a) {
+                        None => Outcome::Dropped("it has no conversation to go on with".into()),
+                        Some(c) => {
+                            let r = hands.start(&c).await;
+                            record.note(
+                                Some(&c.agent_session_id),
+                                machine,
+                                "retried",
+                                &json!({"attempt": attempt, "from": address, "to": r}),
+                                By::Reconciler,
+                                now(),
+                            )?;
+                            match r {
+                                Ok(to) => Outcome::Acted(json!({"from": address, "to": to})),
+                                Err(e) if open_already(&e) => Outcome::Acted(json!({"already": e})),
+                                Err(e) if busy(&e) => Outcome::Wait(e),
+                                // Counted (`retried`): the next pass tries again
+                                // or, after `RETRIES`, archives it and tells.
+                                Err(e) => Outcome::Dropped(format!("it didn't start: {e}")),
+                            }
+                        }
+                    }
+                }
+                Ok(_) => Outcome::Dropped("its terminal isn't the one that failed".into()),
+                Err(e) => Outcome::Wait(e),
+            };
+            Ok(Some((a, outcome)))
+        }
+        Plan::Tidy {
+            agent,
+            conversation,
+            live: running,
+            archived,
+            finished,
+            ..
+        } => {
+            // Only while it still runs where it was seen.
+            match hands.get(running).await {
+                Ok(Some(t)) if live(&t) && conversation_in(&t).as_deref() == Some(conversation) => {
+                }
+                _ => return Ok(None),
+            }
+            if *archived {
+                record.archive_remove(
+                    machine,
+                    agent,
+                    conversation,
+                    "it runs again",
+                    By::Reconciler,
+                    now(),
+                )?;
+            }
+            for old in finished {
+                match hands.get(old).await {
+                    Ok(Some(t))
+                        if !live(&t) && conversation_in(&t).as_deref() == Some(conversation) =>
+                    {
+                        if let Err(e) = hands.remove(old).await {
+                            log::info!("removing {old}: {e}");
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Ok(None)
+        }
+        Plan::StopCopy {
+            address,
+            created_ms,
+            keep,
+        } => {
+            let Some(a) = journal(
+                record,
+                STOP_COPY,
+                address,
+                *created_ms,
+                json!({"keep": keep}),
+            )?
+            else {
+                return Ok(None);
+            };
+            let outcome = stop_copy(&a, hands, address, *created_ms, keep).await;
+            if let Outcome::Acted(_) = &outcome {
+                let c = conversation_of(&a);
+                tell(Notice {
+                    key: format!("action:{}", a.id),
+                    text: format!(
+                        "Stopped a second copy of “{}” on {}: one copy runs.",
+                        c.as_ref()
+                            .map(Conversation::name)
+                            .unwrap_or("a session".into()),
+                        decide::place(machine)
+                    ),
+                    failed: false,
+                    conversation: c.map(|c| c.agent_session_id),
                     machine: machine.into(),
-                    cwd: cwd.into(),
-                    agent_session_id: Some(agent_session_id.into()),
-                    closed: intent == Intent::Closed,
-                    title: title.map(String::from),
-                    ..Default::default()
-                },
-                By::Person,
-                now,
-            )?;
-            return Ok(record.session(&id)?.expect("just made"));
+                    resume: false,
+                });
+            }
+            Ok(Some((a, outcome)))
         }
-    };
-    set_intent(record, s, intent, why, now)
+        Plan::MoveHelper {
+            address,
+            created_ms,
+        } => {
+            let Some(s) = s else { return Ok(None) };
+            let Some(a) = journal(record, MOVE_HELPER, address, *created_ms, json!({}))? else {
+                return Ok(None);
+            };
+            let outcome = move_helper(hands, s, address, *created_ms).await;
+            Ok(Some((a, outcome)))
+        }
+    }
 }
 
-/// The session whose live run is in terminal `address`, wanted `intent`
-/// by the person: None when no session's run is there.
-pub fn person_wants_at(
-    record: &mut Record,
+fn open_already(e: &str) -> bool {
+    e.starts_with("It's open in Sheepy already")
+}
+
+/// The notice of a final end that wasn't a close.
+pub fn ended_notice(c: &Conversation, why: &str) -> Notice {
+    Notice {
+        key: format!("ended:{}:{}", c.machine, c.agent_session_id),
+        text: format!(
+            "“{}” ended on {} ({why}). Sheepy no longer runs it.",
+            c.name(),
+            decide::place(&c.machine)
+        ),
+        failed: true,
+        conversation: Some(c.agent_session_id.clone()),
+        machine: c.machine.clone(),
+        resume: true,
+    }
+}
+
+async fn stop_copy<H: Hands>(
+    a: &Action,
+    hands: &H,
     address: &str,
-    intent: Intent,
-    why: &str,
-    now: i64,
-) -> Result<Option<Session>> {
-    let machine = crate::hc::machine_of(address).unwrap_or("");
-    let terminal = address.rsplit('/').next().unwrap_or(address);
-    let Some(run) = record.runs()?.into_iter().find(|r| {
-        r.ended.is_none() && r.machine == machine && r.terminal_id.as_deref() == Some(terminal)
-    }) else {
-        return Ok(None);
-    };
-    let Some(s) = record.session(&run.session_id)? else {
-        return Ok(None);
-    };
-    set_intent(record, s, intent, why, now).map(Some)
+    created_ms: Option<i64>,
+    keep: &str,
+) -> Outcome {
+    let c = conversation_of(a).map(|c| c.agent_session_id);
+    // The copy that stays must still run it, or this one is the only one.
+    match hands.get(keep).await {
+        Ok(Some(t)) if live(&t) && conversation_in(&t) == c => {}
+        Ok(_) => return Outcome::Dropped("the other copy no longer runs it".into()),
+        Err(e) => return Outcome::Wait(e),
+    }
+    match hands.get(address).await {
+        Ok(Some(t)) if same(&t, created_ms) && live(&t) && conversation_in(&t) == c => {}
+        Ok(_) => return Outcome::Dropped("this copy no longer runs".into()),
+        Err(e) => return Outcome::Wait(e),
+    }
+    if let Err(e) = hands.end(address).await {
+        return if busy(&e) {
+            Outcome::Wait(e)
+        } else {
+            Outcome::Failed(e)
+        };
+    }
+    if let Err(e) = hands.remove(address).await {
+        log::info!("removing {address}: {e}");
+    }
+    Outcome::Acted(json!({"stopped": address, "kept": keep}))
 }
 
-fn set_intent(
-    record: &mut Record,
-    s: Session,
-    intent: Intent,
-    why: &str,
-    now: i64,
-) -> Result<Session> {
-    if s.intent == intent {
-        return Ok(s);
+async fn move_helper<H: Hands>(
+    hands: &H,
+    s: &Session,
+    address: &str,
+    created_ms: Option<i64>,
+) -> Outcome {
+    match hands.get(address).await {
+        Ok(Some(t)) if same(&t, created_ms) && live(&t) => {}
+        Ok(_) => return Outcome::Dropped("it no longer runs there".into()),
+        Err(e) => return Outcome::Wait(e),
     }
-    let mut rev = s.rev;
-    // Changed since it was read (the observer or the migration wrote it):
-    // read again and try once more.
-    for _ in 0..3 {
-        match record.set_intent(&s.id, rev, intent, why, By::Person, now) {
-            Ok(_) => break,
-            Err(super::record::Error::Conflict { rev: at }) => rev = at,
-            Err(e) => return Err(e),
+    if let Some(key) = &s.helper_key {
+        match hands.helper(&s.machine, key).await {
+            Ok(Some(h)) if h["state"] == "idle" => {}
+            Ok(_) => return Outcome::Dropped("it isn't idle: it's moved once it is".into()),
+            Err(e) => return Outcome::Wait(e),
         }
     }
-    Ok(record.session(&s.id)?.unwrap_or(s))
+    match hands.move_helper(s).await {
+        Ok(to) => Outcome::Acted(json!({"from": address, "to": to})),
+        Err(e) if busy(&e) => Outcome::Wait(e),
+        // If the old helper stopped, the next try finds it ended and
+        // starts the conversation (`finish`).
+        Err(e) => Outcome::Failed(e),
+    }
+}
+
+/// A helper's terminal that came back as a shell: ended, archived and
+/// told, then removed, so what's shown is the archive's why, not the
+/// kill's.
+async fn end_then_archive<H: Hands>(
+    record: &mut Record,
+    a: &Action,
+    hands: &H,
+    c: &Conversation,
+    why: &str,
+    now: &(dyn Fn() -> i64 + Sync),
+    tell: &mut (dyn FnMut(Notice) + Send),
+) -> Outcome {
+    let address = a.detail["address"].as_str().unwrap_or_default();
+    let created_ms = a.detail["created_ms"].as_i64();
+    match hands.get(address).await {
+        Ok(Some(t)) if same(&t, created_ms) && live(&t) => {
+            if let Err(e) = hands.end(address).await {
+                return if busy(&e) {
+                    Outcome::Wait(e)
+                } else {
+                    Outcome::Failed(e)
+                };
+            }
+        }
+        Ok(Some(t)) if same(&t, created_ms) => {}
+        Ok(Some(_)) => return Outcome::Dropped("its terminal is another now".into()),
+        Ok(None) => {}
+        Err(e) => return Outcome::Wait(e),
+    }
+    if let Err(e) = record.action_step(a.id, "ended") {
+        return Outcome::Failed(e.to_string());
+    }
+    if let Err(e) = record.archive_put(&c.archived(false, why, now()), By::Reconciler, now()) {
+        return Outcome::Failed(e.to_string());
+    }
+    tell(ended_notice(c, why));
+    if let Err(e) = hands.remove(address).await {
+        log::info!("removing {address}: {e}");
+    }
+    Outcome::Acted(json!({"why": why}))
+}
+
+/// An unfinished action from the journal, finished: what it does now
+/// depends on what's so now, read again.
+async fn finish<H: Hands>(
+    record: &mut Record,
+    a: &Action,
+    hands: &H,
+    now: &(dyn Fn() -> i64 + Sync),
+) -> Outcome {
+    let address = a.detail["address"].as_str().map(String::from);
+    let created_ms = a.detail["created_ms"].as_i64();
+    let Some(c) = conversation_of(a) else {
+        return Outcome::Dropped("it names no conversation".into());
+    };
+    let t = match &address {
+        Some(at) => match hands.get(at).await {
+            Ok(t) => t.filter(|t| same(t, created_ms)),
+            Err(e) => return Outcome::Wait(e),
+        },
+        None => None,
+    };
+    let running = t.as_ref().is_some_and(live);
+    match a.kind.as_str() {
+        CLOSE => {
+            if running
+                && let Some(at) = &address
+                && let Err(e) = hands.end(at).await
+            {
+                return Outcome::Failed(e);
+            }
+            if let Err(e) = record.archive_put(
+                &c.archived(true, "closed in Sheepy", now()),
+                By::Person,
+                now(),
+            ) {
+                return Outcome::Failed(e.to_string());
+            }
+            if let Some(at) = &address
+                && let Err(e) = hands.remove(at).await
+            {
+                log::info!("removing {at}: {e}");
+            }
+            Outcome::Acted(json!({"finished": "close"}))
+        }
+        STOP_COPY => {
+            let keep = a.detail["keep"].as_str().unwrap_or_default().to_string();
+            match &address {
+                Some(at) if running => stop_copy(a, hands, at, created_ms, &keep).await,
+                _ => Outcome::Acted(json!({"already": "it no longer runs"})),
+            }
+        }
+        ARCHIVE => {
+            let why = a.detail["why"]
+                .as_str()
+                .unwrap_or("herdr-core couldn't start it again")
+                .to_string();
+            let mut quiet = |_n: Notice| {};
+            end_then_archive(record, a, hands, &c, &why, now, &mut quiet).await
+        }
+        // A start (a retry, a move, a reopen, a take-over) left part way:
+        // the conversation goes on, unless it runs (the old copy still
+        // does, or the new one started).
+        RETRY | MOVE_HELPER | REOPEN | TAKE_OVER => {
+            if running && a.kind == MOVE_HELPER {
+                return Outcome::Dropped(
+                    "it still runs in its terminal: moved once it's idle".into(),
+                );
+            }
+            match hands.start(&c).await {
+                Ok(to) => {
+                    if matches!(a.kind.as_str(), REOPEN | TAKE_OVER)
+                        && let Err(e) = record.archive_remove(
+                            &c.machine,
+                            &c.agent,
+                            &c.agent_session_id,
+                            "reopened",
+                            By::Person,
+                            now(),
+                        )
+                    {
+                        return Outcome::Failed(e.to_string());
+                    }
+                    Outcome::Acted(json!({"started": to}))
+                }
+                Err(e) if open_already(&e) => Outcome::Acted(json!({"already": e})),
+                Err(e) if busy(&e) => Outcome::Wait(e),
+                Err(e) => Outcome::Failed(e),
+            }
+        }
+        _ => Outcome::Dropped(format!("Sheepy doesn't finish a {}", a.kind)),
+    }
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

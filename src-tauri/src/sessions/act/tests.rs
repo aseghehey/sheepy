@@ -1,672 +1,985 @@
-//! The reconciler acting (act.rs): each action, its re-check, its retries,
-//! what the window is told, and the incidents of December 2026 it's for.
+//! The reconciler acting (act.rs): each plan carried out against hands
+//! that play herdr-core's terminals, the re-read before each step, the
+//! journal, and an action left part way finished by the next Sheepy.
 
 use super::*;
-use crate::sessions::decide::decide;
-use crate::sessions::record::{EndKind, NewRun, NewSession};
-use std::cell::RefCell;
+use crate::sessions::record::tests::archived;
+use crate::sessions::view::{HELPER_LABEL, Picture, sessions};
 
-const T0: i64 = 1_000_000_000;
-/// Settled: 40 s after the machine came.
-const NOW: i64 = T0 + 40_000;
+use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
 
-/// Hands that write down what they're asked and answer from a script.
+pub(crate) const NOW: i64 = 1_000_000_000;
+
+/// Hands that keep terminals as herdr-core would, write down what they're
+/// asked, and fail a call when told to (`fail`).
 #[derive(Default)]
-struct Fake {
-    calls: RefCell<Vec<String>>,
-    resume: RefCell<Vec<std::result::Result<String, String>>>,
-    stop: RefCell<Vec<std::result::Result<(), String>>>,
-    moved: RefCell<Vec<std::result::Result<String, String>>>,
+pub(crate) struct Fake {
+    pub terminals: RefCell<BTreeMap<String, Value>>,
+    pub helpers: RefCell<view::Helpers>,
+    pub calls: RefCell<Vec<String>>,
+    /// The errors the next calls named so answer with ("end vps/t1",
+    /// "start", …), first one first.
+    pub fail: RefCell<HashMap<String, Vec<String>>>,
+    /// Calls named so are answered, then the terminal changes as given
+    /// (an answer that arrives after something else happened).
+    pub after: RefCell<HashMap<String, Value>>,
+    made: Cell<u32>,
 }
-
-// One test, one thread: the fake is used only from it.
-unsafe impl Sync for Fake {}
 
 impl Fake {
-    fn calls(&self) -> Vec<String> {
+    pub fn calls(&self) -> Vec<String> {
         self.calls.borrow().clone()
     }
-}
 
-fn next<T: Clone>(v: &RefCell<Vec<T>>, otherwise: T) -> T {
-    let mut v = v.borrow_mut();
-    if v.is_empty() { otherwise } else { v.remove(0) }
+    pub fn fail(&self, call: &str, error: &str) {
+        self.fail
+            .borrow_mut()
+            .entry(call.into())
+            .or_default()
+            .push(error.into());
+    }
+
+    pub fn add(&self, t: Value) {
+        let at = t["address"].as_str().unwrap().to_string();
+        self.terminals.borrow_mut().insert(at, t);
+    }
+
+    pub fn terminal(&self, address: &str) -> Option<Value> {
+        self.terminals.borrow().get(address).cloned()
+    }
+
+    pub fn picture(&self) -> Picture {
+        let mut p = Picture::default();
+        let ts: Vec<Value> = self.terminals.borrow().values().cloned().collect();
+        p.apply(&json!({"seq": 1, "terminals": ts}));
+        p
+    }
+
+    /// The call, written down: Err when it's to fail.
+    fn call(&self, what: String) -> std::result::Result<(), String> {
+        self.calls.borrow_mut().push(what.clone());
+        let mut fail = self.fail.borrow_mut();
+        match fail.get_mut(&what) {
+            Some(v) if !v.is_empty() => Err(v.remove(0)),
+            _ => Ok(()),
+        }
+    }
+
+    /// What happens meanwhile, once `what` was answered.
+    fn meanwhile(&self, what: &str) {
+        if let Some(change) = self.after.borrow_mut().remove(what) {
+            let at = change["address"].as_str().unwrap().to_string();
+            let mut ts = self.terminals.borrow_mut();
+            match change.get("removed") {
+                Some(_) => {
+                    ts.remove(&at);
+                }
+                None => {
+                    let t = ts.entry(at).or_insert(json!({}));
+                    for (k, v) in change.as_object().unwrap() {
+                        t[k] = v.clone();
+                    }
+                }
+            }
+        }
+    }
+
+    fn runs(&self, machine: &str, conversation: &str) -> Option<String> {
+        self.terminals
+            .borrow()
+            .values()
+            .filter(|t| t["state"] == "live")
+            .filter(|t| view::machine_of(t["address"].as_str().unwrap_or("")) == machine)
+            .find(|t| conversation_in(t).as_deref() == Some(conversation))
+            .and_then(|t| t["address"].as_str().map(String::from))
+    }
 }
 
 impl Hands for Fake {
-    async fn resume(&self, s: &Session) -> std::result::Result<String, String> {
-        self.calls.borrow_mut().push(format!(
-            "resume {}",
-            s.agent_session_id.clone().unwrap_or_default()
-        ));
-        next(&self.resume, Ok("vps/t9".into()))
+    async fn get(&self, address: &str) -> std::result::Result<Option<Value>, String> {
+        let what = format!("get {address}");
+        self.call(what.clone())?;
+        let t = self.terminal(address);
+        self.meanwhile(&what);
+        Ok(t)
     }
-    async fn stop(&self, _s: &Session, r: &Run) -> std::result::Result<(), String> {
-        self.calls.borrow_mut().push(format!(
-            "stop {}",
-            r.terminal_id.clone().unwrap_or_default()
-        ));
-        next(&self.stop, Ok(()))
+
+    async fn label(
+        &self,
+        address: &str,
+        pairs: &[(String, String)],
+    ) -> std::result::Result<(), String> {
+        self.call(format!("label {address}"))?;
+        let mut ts = self.terminals.borrow_mut();
+        let t = ts.get_mut(address).ok_or("not_found")?;
+        for (k, v) in pairs {
+            t["labels"][k] = json!(v);
+        }
+        Ok(())
     }
-    async fn move_helper(&self, _s: &Session, r: &Run) -> std::result::Result<String, String> {
-        self.calls.borrow_mut().push(format!(
-            "move {}",
-            r.terminal_id.clone().unwrap_or_default()
-        ));
-        next(&self.moved, Ok("vps/t8".into()))
+
+    async fn end(&self, address: &str) -> std::result::Result<(), String> {
+        self.call(format!("end {address}"))?;
+        if let Some(t) = self.terminals.borrow_mut().get_mut(address)
+            && t["state"] == "live"
+        {
+            t["state"] = json!("finished");
+            t["reason"] = json!("killed");
+            t["finished_ms"] = json!(NOW);
+            t["keep"] = json!(false);
+        }
+        Ok(())
+    }
+
+    async fn remove(&self, address: &str) -> std::result::Result<(), String> {
+        self.call(format!("remove {address}"))?;
+        let mut ts = self.terminals.borrow_mut();
+        match ts.get(address) {
+            Some(t) if t["state"] == "live" => Err(format!("{address} is still running")),
+            _ => {
+                ts.remove(address);
+                Ok(())
+            }
+        }
+    }
+
+    async fn start(&self, c: &Conversation) -> std::result::Result<String, String> {
+        self.call("start".into())?;
+        if let Some(at) = self.runs(&c.machine, &c.agent_session_id) {
+            return Err(format!("It's open in Sheepy already ({at})."));
+        }
+        let n = self.made.get() + 1;
+        self.made.set(n);
+        let address = match c.machine.as_str() {
+            "" => format!("n{n}"),
+            m => format!("{m}/n{n}"),
+        };
+        let mut labels = json!({
+            HELPER_LABEL: format!("k{n}"),
+            view::AGENT_LABEL: c.agent,
+            CONVERSATION_LABEL: c.agent_session_id,
+        });
+        if let Some(t) = &c.title {
+            labels[view::TITLE_LABEL] = json!(t);
+        }
+        self.add(json!({
+            "address": address, "argv": ["python3"], "cwd": c.cwd, "state": "live",
+            "created_ms": NOW + i64::from(n), "keep": true, "pid": 7, "labels": labels,
+            "status": {"state": "idle"}, "agent": "python3",
+        }));
+        Ok(address)
+    }
+
+    async fn helper(&self, machine: &str, key: &str) -> std::result::Result<Option<Value>, String> {
+        self.call(format!("helper {key}"))?;
+        Ok(self
+            .helpers
+            .borrow()
+            .get(&(machine.to_string(), key.to_string()))
+            .cloned())
+    }
+
+    async fn move_helper(&self, s: &Session) -> std::result::Result<String, String> {
+        let at = s.address.clone().unwrap_or_default();
+        self.call(format!("move {at}"))?;
+        self.end(&at).await?;
+        let c = Conversation::of(s).ok_or("no conversation")?;
+        self.start(&c).await
     }
 }
 
-struct World {
-    r: Record,
-    state: Acting,
-    told: Vec<Notice>,
+/// Terminal `address` of conversation `asid` (None: not labelled yet), a
+/// helper's, live or finished for `reason`.
+pub(crate) fn chat(address: &str, asid: Option<&str>, reason: Option<&str>) -> Value {
+    let mut labels = json!({
+        HELPER_LABEL: format!("h-{}", address.replace('/', "-")),
+        view::AGENT_LABEL: "claude",
+        view::TITLE_LABEL: "Fix the build",
+    });
+    if let Some(a) = asid {
+        labels[CONVERSATION_LABEL] = json!(a);
+    }
+    let live = reason.is_none();
+    json!({
+        "address": address, "argv": ["python3", "-I", "-c", "…"], "cwd": "/srv/shop",
+        "created_ms": 100, "state": if live { "live" } else { "finished" }, "keep": true,
+        "labels": labels, "pid": if live { json!(42) } else { Value::Null },
+        "reason": reason, "exit_code": if live { Value::Null } else { json!(1) },
+        "finished_ms": if live { Value::Null } else { json!(NOW - 60_000) },
+        "status": {"state": "idle"}, "agent": "python3",
+    })
+}
+
+pub(crate) struct World {
+    pub r: Record,
+    pub state: Acting,
+    pub told: Vec<Notice>,
+    pub hands: Fake,
+    pub now: i64,
 }
 
 impl World {
-    fn new() -> World {
-        let mut r = Record::in_memory("t").unwrap();
-        r.machine_seen("vps", "connected", Some(&["h1".into()]), true, T0)
-            .unwrap();
+    pub fn new() -> World {
         World {
-            r,
-            state: Acting::new(T0),
+            r: Record::in_memory("test").unwrap(),
+            state: Acting::default(),
             told: vec![],
+            hands: Fake::default(),
+            now: NOW,
         }
     }
 
-    /// A session of conversation `asid`, wanted `intent`.
-    fn session(&mut self, asid: &str, intent: Intent) -> String {
-        self.r
-            .create(
-                &NewSession {
-                    agent: "claude".into(),
-                    machine: "vps".into(),
-                    cwd: "/srv/shop".into(),
-                    agent_session_id: Some(asid.into()),
-                    closed: intent == Intent::Closed,
-                    title: Some(format!("{asid} title")),
-                    ..Default::default()
-                },
-                By::Person,
-                T0,
-            )
-            .unwrap()
-    }
-
-    /// A run of `session` in terminal `t`, ended as `end` (None: live).
-    fn run(&mut self, session: &str, t: &str, by: StartedBy, end: Option<EndKind>) -> i64 {
-        self.r
-            .run_started(
-                &NewRun {
-                    session_id: session.into(),
-                    machine: "vps".into(),
-                    terminal_id: Some(t.into()),
-                    holder_id: Some("h1".into()),
-                    helper_key: Some(format!("k-{t}")),
-                    helper_version: Some(7),
-                    started_by: by,
-                    started: T0,
-                    status: Some("idle".into()),
-                    ended: end.map(|k| (T0, k)),
-                },
-                By::Observer,
-                T0,
-            )
-            .unwrap()
-    }
-
-    /// The machine listed again at `at`, its live runs seen.
-    fn listed(&mut self, at: i64) {
-        self.r
-            .machine_seen("vps", "connected", Some(&["h1".into()]), true, at)
-            .unwrap();
-        for run in self
-            .r
-            .runs()
-            .unwrap()
-            .into_iter()
-            .filter(|x| x.ended.is_none())
-        {
-            self.r
-                .run_seen(run.id, run.status.as_deref(), run.helper_version, at)
-                .unwrap();
-        }
-    }
-
-    fn plans(&self, at: i64, helper: i64) -> Vec<Plan> {
-        decide(
-            &self.r.sessions().unwrap(),
-            &self.r.runs().unwrap(),
-            &self.r.machines().unwrap(),
-            &self.r.actions().unwrap(),
-            helper,
-            at,
+    pub fn sessions(&self) -> Vec<Session> {
+        let archive = self.r.archived().unwrap();
+        let forks = self.r.forks().unwrap();
+        sessions(
+            &self.hands.picture(),
+            &self.hands.helpers.borrow(),
+            &archive,
+            &forks,
         )
     }
 
-    /// One pass at `at`: lists, decides and acts.
-    async fn pass(&mut self, hands: &Fake, at: i64) -> Done {
-        self.pass_with(hands, at, 7, &HashSet::new()).await
+    /// One pass on `machine` with `plans`, made from herdr-core's picture
+    /// as it is now.
+    pub async fn act(&mut self, machine: &str, plans: &[Plan]) -> Done {
+        let picture = self.hands.picture();
+        self.act_from(machine, plans, &picture).await
     }
 
-    async fn pass_with(
-        &mut self,
-        hands: &Fake,
-        at: i64,
-        helper: i64,
-        updating: &HashSet<String>,
-    ) -> Done {
-        self.listed(at);
-        let plans = self.plans(at, helper);
-        let told = &mut self.told;
-        act(
+    /// One pass on `machine` with `plans`, made from `picture` (what
+    /// herdr-core said before it changed).
+    pub async fn act_from(&mut self, machine: &str, plans: &[Plan], picture: &Picture) -> Done {
+        let helpers = self.hands.helpers.borrow().clone();
+        let now = self.now;
+        let mut told = vec![];
+        let d = act(
             &mut self.r,
-            &plans,
-            hands,
+            machine,
+            plans,
+            picture,
+            &helpers,
+            &self.hands,
             &mut self.state,
-            updating,
-            helper,
-            &move || at,
+            &move || now,
             &mut |n| told.push(n),
         )
         .await
+        .unwrap();
+        self.told.extend(told);
+        d
+    }
+
+    /// Decides on `machine` as the reconciler would, then acts.
+    pub async fn pass(&mut self, machine: &str) -> (Vec<Plan>, Done) {
+        let ss = self.sessions();
+        let archive = self.r.archived().unwrap();
+        let forks = self.r.forks().unwrap();
+        let actions = self.r.actions().unwrap();
+        let retries = HashMap::new();
+        let known = decide::Known {
+            archive: &archive,
+            forks: &forks,
+            actions: &actions,
+            retries: &retries,
+            helper_version: 8,
+        };
+        let m = decide::MachineNow {
+            name: machine.into(),
+            state: "connected".into(),
+            since: Some(self.now - 60_000),
+            helpers_at: Some(self.now - 1_000),
+            ..Default::default()
+        };
+        let plans = decide::decide(
+            &m,
+            &ss,
+            &self.hands.picture(),
+            &self.hands.helpers.borrow(),
+            &known,
+            self.now,
+        );
+        let d = self.act(machine, &plans).await;
+        (plans, d)
+    }
+
+    pub fn events(&self, what: &str) -> Vec<super::super::record::Event> {
+        self.r.events(None, Some(what), 100).unwrap()
+    }
+}
+
+/// An action written by a Sheepy that's gone (`pid` no process has).
+pub(crate) fn left_part_way(
+    r: &mut Record,
+    kind: &str,
+    address: &str,
+    c: &Conversation,
+    more: Value,
+) -> i64 {
+    let gone = Owner {
+        pid: u32::MAX,
+        since: 1,
+    };
+    let mut d = detail(gone, Some(address), Some(100), Some(c));
+    d.as_object_mut()
         .unwrap()
-    }
+        .extend(more.as_object().unwrap().clone());
+    let id = r
+        .action_begin(
+            Some(&c.agent_session_id),
+            &c.machine,
+            kind,
+            &d,
+            By::Reconciler,
+            NOW - 5_000,
+        )
+        .unwrap()
+        .unwrap();
+    r.action_step(id, "started").unwrap();
+    id
+}
 
-    fn actions(&self) -> Vec<Action> {
-        self.r.actions().unwrap()
+pub(crate) fn conversation(machine: &str, asid: &str) -> Conversation {
+    Conversation {
+        machine: machine.into(),
+        agent: "claude".into(),
+        agent_session_id: asid.into(),
+        cwd: "/srv/shop".into(),
+        title: Some("Fix the build".into()),
+        grp: None,
     }
 }
 
 #[test]
-fn only_asked_for_it_acts() {
-    assert!(!enabled(None));
-    assert!(!enabled(Some("0")));
+fn backoff_grows_then_stays_hourly() {
+    assert_eq!(backoff_ms(1), 2 * 60_000);
+    assert_eq!(backoff_ms(2), 5 * 60_000);
+    assert_eq!(backoff_ms(3), 15 * 60_000);
+    assert_eq!(backoff_ms(4), 30 * 60_000);
+    assert_eq!(backoff_ms(9), 60 * 60_000);
+    assert!(busy("16 execs are running already"));
+    assert!(!busy("not_found"));
+}
+
+#[test]
+fn acting_needs_asking_and_never_in_tests() {
     assert!(enabled(Some("1")));
-    assert!(!acting(), "never in tests");
+    assert!(!enabled(Some("0")));
+    assert!(!enabled(None));
+    assert!(!acting());
 }
 
 #[test]
-fn failures_wait_2_5_15_30_minutes_then_an_hour() {
-    let m: Vec<i64> = (1..=7).map(|n| backoff_ms(n) / 60_000).collect();
-    assert_eq!(m, [2, 5, 15, 30, 60, 60, 60]);
+fn an_action_is_left_part_way_only_when_its_sheepy_is_gone() {
+    let mut r = Record::in_memory("t").unwrap();
+    let c = conversation("vps", "c1");
+    let id = left_part_way(&mut r, STOP_COPY, "vps/t2", &c, json!({}));
+    let a = r
+        .actions()
+        .unwrap()
+        .into_iter()
+        .find(|a| a.id == id)
+        .unwrap();
+    assert!(left(&a), "its pid runs nothing");
+    assert!(due(&a, NOW));
+    let mine = detail(
+        Owner::me(),
+        Some("vps/t3"),
+        Some(1),
+        Some(&conversation("vps", "c2")),
+    );
+    let id = r
+        .action_begin(Some("c2"), "vps", CLOSE, &mine, By::Person, NOW)
+        .unwrap()
+        .unwrap();
+    let a = r
+        .actions()
+        .unwrap()
+        .into_iter()
+        .find(|a| a.id == id)
+        .unwrap();
+    assert!(!left(&a), "this Sheepy runs it");
+    // This pid before: a Sheepy that ran with it once, since gone.
+    let before = Owner {
+        pid: std::process::id(),
+        since: Owner::me().since - 1,
+    };
+    let old = detail(
+        before,
+        Some("vps/t4"),
+        Some(1),
+        Some(&conversation("vps", "c3")),
+    );
+    let id = r
+        .action_begin(Some("c3"), "vps", CLOSE, &old, By::Person, NOW)
+        .unwrap()
+        .unwrap();
+    let a = r
+        .actions()
+        .unwrap()
+        .into_iter()
+        .find(|a| a.id == id)
+        .unwrap();
+    assert!(left(&a));
+    // One that waits is due once its time came, whoever wrote it.
+    r.action_failed(id, "no", NOW + 10, false, NOW).unwrap();
+    let a = r
+        .actions()
+        .unwrap()
+        .into_iter()
+        .find(|a| a.id == id)
+        .unwrap();
+    assert!(!due(&a, NOW));
+    assert!(due(&a, NOW + 10));
 }
 
-/// A session lost to a restart (its holder gone): started again once, its
-/// action written down before and recorded after, the window told once.
+#[test]
+fn alive_tells_a_running_process() {
+    assert!(alive(std::process::id()));
+    assert!(!alive(u32::MAX));
+    assert!(!alive(0));
+}
+
+#[test]
+fn a_conversation_is_named_by_its_title_else_its_folder() {
+    let mut c = conversation("vps", "c1");
+    assert_eq!(c.name(), "Fix the build");
+    c.title = Some("  ".into());
+    assert_eq!(c.name(), "shop");
+    c.cwd = "/".into();
+    assert_eq!(c.name(), "a session");
+    assert_eq!(sentence("no route to host"), "No route to host.");
+    assert_eq!(sentence("Done!"), "Done!");
+    assert_eq!(sentence(""), ".");
+}
+
 #[tokio::test]
-async fn a_lost_session_is_started_again_and_its_action_recorded() {
+async fn a_label_goes_on_the_terminal_it_was_planned_for() {
     let mut w = World::new();
-    let s = w.session("a1", Intent::Open);
-    w.run(&s, "t1", StartedBy::Sheepy, Some(EndKind::Lost));
-    let hands = Fake::default();
-    let d = w.pass(&hands, NOW).await;
+    w.hands.add(chat("vps/t1", None, None));
+    let plan = Plan::Label {
+        address: "vps/t1".into(),
+        created_ms: Some(100),
+        conversation: "c1".into(),
+        before: None,
+    };
+    w.act("vps", std::slice::from_ref(&plan)).await;
     assert_eq!(
-        d,
-        Done {
-            acted: 1,
-            dropped: 0,
-            waiting: 0
+        w.hands.terminal("vps/t1").unwrap()["labels"][CONVERSATION_LABEL],
+        "c1"
+    );
+    assert_eq!(w.events("labelled").len(), 1);
+    // Held: nothing more about it for a while.
+    w.act("vps", std::slice::from_ref(&plan)).await;
+    assert_eq!(
+        w.hands
+            .calls()
+            .iter()
+            .filter(|c| c.starts_with("label"))
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn a_label_isnt_put_on_a_terminal_that_changed_since() {
+    for (why, change) in [
+        (
+            "another terminal at that address",
+            json!({"created_ms": 999}),
+        ),
+        (
+            "it finished",
+            json!({"state": "finished", "reason": "exited"}),
+        ),
+        (
+            "labelled meanwhile",
+            json!({"labels": {CONVERSATION_LABEL: "c0"}}),
+        ),
+    ] {
+        let mut w = World::new();
+        let mut t = chat("vps/t1", None, None);
+        for (k, v) in change.as_object().unwrap() {
+            t[k] = v.clone();
         }
-    );
-    assert_eq!(hands.calls(), ["resume a1"]);
-    assert!(w.actions().is_empty(), "finished actions are deleted");
-    let acting = w.r.events(Some(&s), Some("acting"), 10).unwrap();
-    let acted = w.r.events(Some(&s), Some("acted"), 10).unwrap();
-    assert_eq!((acting.len(), acted.len()), (1, 1));
-    assert!(acting[0].id < acted[0].id, "written before it ran");
-    assert_eq!(acted[0].detail["kind"], "resume");
-    assert_eq!(acted[0].detail["address"], "vps/t9");
-    assert_eq!(w.told.len(), 1);
-    assert_eq!(w.told[0].text, "Reopened “a1 title” on vps: it was lost.");
-    assert!(!w.told[0].failed);
-    // Held a while: the next pass, before its run is seen, starts nothing.
-    w.pass(&hands, NOW + 15_000).await;
-    assert_eq!(hands.calls().len(), 1, "not started twice");
+        w.hands.add(t);
+        let plan = Plan::Label {
+            address: "vps/t1".into(),
+            created_ms: Some(100),
+            conversation: "c1".into(),
+            before: None,
+        };
+        w.act("vps", &[plan]).await;
+        assert!(
+            !w.hands.calls().iter().any(|c| c.starts_with("label")),
+            "{why}: {:?}",
+            w.hands.calls()
+        );
+    }
+    // herdr-core not answering: nothing done, nothing broken.
+    let mut w = World::new();
+    w.hands.add(chat("vps/t1", None, None));
+    w.hands.fail("get vps/t1", "no route to host");
+    let plan = Plan::Label {
+        address: "vps/t1".into(),
+        created_ms: Some(100),
+        conversation: "c1".into(),
+        before: None,
+    };
+    w.act("vps", &[plan]).await;
+    assert!(w.hands.terminal("vps/t1").unwrap()["labels"][CONVERSATION_LABEL].is_null());
 }
 
-/// Stop, then a failed start (Dec 18): the action isn't forgotten. It
-/// waits, is tried again at 2 minutes, then 5; the window hears of the
-/// error once, and again only when it changes.
 #[tokio::test]
-async fn a_failed_start_waits_and_is_tried_again_told_once_per_error() {
+async fn a_fork_link_is_written_once_from_the_terminal_read_again() {
     let mut w = World::new();
-    let s = w.session("a1", Intent::Open);
-    w.run(&s, "t1", StartedBy::Sheepy, Some(EndKind::Lost));
-    let hands = Fake::default();
-    *hands.resume.borrow_mut() = vec![
-        Err("its helper didn't start.".into()),
-        Err("its helper didn't start.".into()),
-        Err("its folder is gone.".into()),
-    ];
-    w.pass(&hands, NOW).await;
-    let a = &w.actions()[0];
-    assert_eq!(
-        (a.state.as_str(), a.attempts, a.retry_at),
-        ("waiting", 1, Some(NOW + 120_000))
+    let mut t = chat("vps/t1", Some("child"), None);
+    t["labels"][view::FORKED_FROM_LABEL] = json!("parent");
+    w.hands.add(t);
+    let plan = Plan::Fork {
+        address: "vps/t1".into(),
+        fork: decide::ForkOf {
+            machine: "vps".into(),
+            agent: "claude".into(),
+            child: "child".into(),
+            parent: "parent".into(),
+            at: Some("m3".into()),
+        },
+    };
+    w.act("vps", std::slice::from_ref(&plan)).await;
+    let forks = w.r.forks().unwrap();
+    assert_eq!(forks.len(), 1);
+    assert_eq!(forks[0].parent, "parent");
+    assert_eq!(forks[0].at.as_deref(), Some("m3"));
+    // Its label changed meanwhile: not written.
+    let mut w = World::new();
+    let mut t = chat("vps/t1", Some("child"), None);
+    t["labels"][view::FORKED_FROM_LABEL] = json!("other");
+    w.hands.add(t);
+    w.act("vps", &[plan]).await;
+    assert!(w.r.forks().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_final_end_is_archived_and_told_once_with_resume() {
+    let mut w = World::new();
+    w.hands.add(chat("vps/t1", Some("c1"), Some("killed")));
+    let (plans, _) = w.pass("vps").await;
+    assert!(
+        matches!(plans[..], [Plan::Archive { stop: false, .. }]),
+        "{plans:?}"
     );
-    assert_eq!(a.error.as_deref(), Some("its helper didn't start."));
+    let a = w.r.archived().unwrap();
+    assert_eq!(a.len(), 1);
+    assert!(!a[0].closed);
+    assert_eq!(w.told.len(), 1);
+    assert!(w.told[0].resume);
+    assert_eq!(
+        w.told[0].text,
+        "“Fix the build” ended on vps (it was stopped outside Sheepy). Sheepy no longer runs it."
+    );
+    assert!(!w.told[0].text.contains("c1"), "no id shown");
+    // The next pass: told already.
+    w.now += HOLD_MS + 1;
+    let (plans, _) = w.pass("vps").await;
+    assert!(plans.is_empty(), "{plans:?}");
+    assert_eq!(w.told.len(), 1);
+}
+
+#[tokio::test]
+async fn an_end_isnt_archived_when_it_runs_again_by_then() {
+    let mut w = World::new();
+    w.hands.add(chat("vps/t1", Some("c1"), Some("exited")));
+    let plan = Plan::Archive {
+        address: "vps/t1".into(),
+        created_ms: Some(100),
+        why: "its agent quit".into(),
+        stop: false,
+    };
+    // herdr-core started it again in place before the action ran.
+    w.hands.terminals.borrow_mut().get_mut("vps/t1").unwrap()["state"] = json!("live");
+    w.act("vps", &[plan]).await;
+    assert!(w.r.archived().unwrap().is_empty());
+    assert!(w.told.is_empty());
+}
+
+#[tokio::test]
+async fn a_helper_back_as_a_shell_is_ended_archived_and_removed() {
+    let mut w = World::new();
+    let mut t = chat("vps/t1", Some("c1"), None);
+    t["agent"] = json!("bash");
+    w.hands.add(t);
+    let (plans, d) = w.pass("vps").await;
+    assert!(
+        matches!(plans[..], [Plan::Archive { stop: true, .. }]),
+        "{plans:?}"
+    );
+    assert_eq!(d.acted, 1);
+    assert_eq!(
+        w.hands.calls(),
+        ["get vps/t1", "end vps/t1", "remove vps/t1"],
+        "read again, ended, then removed"
+    );
+    assert!(w.hands.terminal("vps/t1").is_none());
+    let a = w.r.archived().unwrap();
+    assert_eq!(a[0].why, "herdr-core couldn't start it again");
+    assert!(w.r.actions().unwrap().is_empty());
+    assert_eq!(w.told.len(), 1);
+}
+
+#[tokio::test]
+async fn a_failed_end_waits_and_is_told_once_per_error() {
+    let mut w = World::new();
+    let mut t = chat("vps/t1", Some("c1"), None);
+    t["agent"] = json!("bash");
+    w.hands.add(t);
+    w.hands.fail("end vps/t1", "permission denied");
+    let (_, d) = w.pass("vps").await;
+    assert_eq!(d.waiting, 1);
+    let a = w.r.actions().unwrap();
+    assert_eq!(a[0].state, "waiting");
+    assert_eq!(a[0].attempts, 1);
+    assert_eq!(a[0].retry_at, Some(NOW + backoff_ms(1)));
+    assert!(
+        w.r.archived().unwrap().is_empty(),
+        "not archived while it runs"
+    );
     assert_eq!(w.told.len(), 1);
     assert!(w.told[0].failed);
-    assert_eq!(
-        w.told[0].text,
-        "Couldn't reopen “a1 title” on vps: its helper didn't start. Sheepy tries again in 2 minutes."
-    );
-    // Before it's due: nothing, and no second action for the session.
-    w.pass(&hands, NOW + 60_000).await;
-    assert_eq!(hands.calls().len(), 1);
-    assert_eq!(w.actions().len(), 1);
-    // Due: again, the same error, not told again; then 5 minutes.
-    w.pass(&hands, NOW + 121_000).await;
-    assert_eq!(hands.calls().len(), 2);
-    assert_eq!(w.told.len(), 1, "the same error isn't told again");
-    assert_eq!(w.actions()[0].retry_at, Some(NOW + 121_000 + 300_000));
-    // A new error is.
-    w.pass(&hands, NOW + 500_000).await;
-    assert_eq!(w.told.len(), 2);
-    assert_eq!(w.actions()[0].attempts, 3);
-    // Then it starts: done, and said.
-    w.pass(&hands, NOW + 500_000 + 15 * 60_000 + 1).await;
-    assert!(w.actions().is_empty());
-    assert_eq!(
-        w.told.last().unwrap().text,
-        "Reopened “a1 title” on vps: it was lost."
-    );
-    assert_eq!(
-        w.r.events(Some(&s), Some("action_failed"), 10)
-            .unwrap()
-            .len(),
-        3
-    );
-}
-
-/// herdr-core's limit of 16 at once on a machine: try again soon, not a
-/// failure, nothing told.
-#[tokio::test]
-async fn a_busy_machine_is_waited_for_not_failed() {
-    let mut w = World::new();
-    let s = w.session("a1", Intent::Open);
-    w.run(&s, "t1", StartedBy::Sheepy, Some(EndKind::Lost));
-    let hands = Fake::default();
-    *hands.resume.borrow_mut() = vec![Err("16 execs are running already on vps".into())];
-    w.pass(&hands, NOW).await;
-    let a = &w.actions()[0];
-    assert_eq!((a.attempts, a.retry_at), (0, Some(NOW + WAIT_MS)));
-    assert!(w.told.is_empty());
-    w.pass(&hands, NOW + WAIT_MS).await;
-    assert!(w.actions().is_empty());
-    assert_eq!(hands.calls().len(), 2);
-}
-
-/// Closed in Sheepy but still running (its terminal didn't end, or
-/// another app reopened it): stopped.
-#[tokio::test]
-async fn a_closed_session_that_runs_is_stopped() {
-    let mut w = World::new();
-    let s = w.session("a1", Intent::Closed);
-    w.run(&s, "t1", StartedBy::Sheepy, None);
-    let hands = Fake::default();
-    w.pass(&hands, NOW).await;
-    assert_eq!(hands.calls(), ["stop t1"]);
-    assert!(w.actions().is_empty());
-    assert_eq!(w.told[0].text, "Stopped “a1 title” on vps: it's closed.");
-}
-
-/// Two copies (Dec 18's blind overwrite): the later one Sheepy started is
-/// stopped, the first kept; one started outside Sheepy is only shown, and
-/// said once.
-#[tokio::test]
-async fn of_two_copies_the_later_is_stopped_one_from_outside_only_shown() {
-    let mut w = World::new();
-    let s = w.session("a1", Intent::Open);
-    w.run(&s, "t1", StartedBy::Sheepy, None);
-    w.run(&s, "t2", StartedBy::Sheepy, None);
-    let hands = Fake::default();
-    w.pass(&hands, NOW).await;
-    assert_eq!(hands.calls(), ["stop t2"]);
-    assert_eq!(
-        w.told[0].text,
-        "Stopped a second copy of “a1 title” on vps."
-    );
-
-    let mut w = World::new();
-    let s = w.session("a1", Intent::Open);
-    w.run(&s, "t1", StartedBy::Sheepy, None);
-    w.run(&s, "t2", StartedBy::Outside, None);
-    let hands = Fake::default();
-    w.pass(&hands, NOW).await;
-    w.pass(&hands, NOW + 15_000).await;
-    assert!(hands.calls().is_empty());
-    assert!(w.actions().is_empty());
-    assert_eq!(w.told.len(), 1, "{:?}", w.told);
     assert!(
         w.told[0]
             .text
-            .starts_with("A second copy of “a1 title” runs on vps, started outside Sheepy")
+            .starts_with("Couldn't end “Fix the build” on vps: Permission denied.")
     );
+    // Not due yet: nothing.
+    w.now += 60_000;
+    w.pass("vps").await;
+    assert_eq!(
+        w.hands
+            .calls()
+            .iter()
+            .filter(|c| *c == "end vps/t1")
+            .count(),
+        1
+    );
+    // Due: done.
+    w.now = NOW + backoff_ms(1);
+    let (_, d) = w.pass("vps").await;
+    assert_eq!(d.acted, 1);
+    assert!(w.r.actions().unwrap().is_empty());
+    assert_eq!(w.r.archived().unwrap().len(), 1);
 }
 
-/// Checked again just before it runs: one the person closed meanwhile
-/// isn't started again; one that runs again (the person reopened it) is
-/// done.
 #[tokio::test]
-async fn an_action_no_longer_needed_is_dropped_or_done() {
+async fn a_busy_machine_only_waits() {
     let mut w = World::new();
-    let s = w.session("a1", Intent::Open);
-    w.run(&s, "t1", StartedBy::Sheepy, Some(EndKind::Lost));
-    let hands = Fake::default();
-    *hands.resume.borrow_mut() = vec![Err("no".into())];
-    w.pass(&hands, NOW).await;
-    let rev = w.r.session(&s).unwrap().unwrap().rev;
-    w.r.set_intent(&s, rev, Intent::Closed, "closed", By::Person, NOW + 1)
-        .unwrap();
-    w.pass(&hands, NOW + 200_000).await;
-    assert_eq!(hands.calls().len(), 1, "not started again");
-    assert!(w.actions().is_empty());
-    assert_eq!(
-        w.r.events(Some(&s), Some("dropped"), 10).unwrap()[0].detail["why"],
-        "it was closed meanwhile"
-    );
-
-    let mut w = World::new();
-    let s = w.session("a1", Intent::Open);
-    w.run(&s, "t1", StartedBy::Sheepy, Some(EndKind::Lost));
-    let hands = Fake::default();
-    *hands.resume.borrow_mut() = vec![Err("no".into())];
-    w.pass(&hands, NOW).await;
-    w.run(&s, "t5", StartedBy::Sheepy, None);
-    w.pass(&hands, NOW + 200_000).await;
-    assert_eq!(hands.calls().len(), 1);
-    assert!(w.actions().is_empty());
-    assert_eq!(
-        w.r.events(Some(&s), Some("acted"), 10).unwrap()[0].detail["already"],
-        true
-    );
-}
-
-/// "It's open in Sheepy already": what the resume was for is so.
-#[tokio::test]
-async fn open_already_counts_as_done() {
-    let mut w = World::new();
-    let s = w.session("a1", Intent::Open);
-    w.run(&s, "t1", StartedBy::Sheepy, Some(EndKind::Lost));
-    let hands = Fake::default();
-    *hands.resume.borrow_mut() = vec![Err("It's open in Sheepy already (vps/t4).".into())];
-    w.pass(&hands, NOW).await;
-    assert!(w.actions().is_empty());
+    let mut t = chat("vps/t1", Some("c1"), None);
+    t["agent"] = json!("bash");
+    w.hands.add(t);
+    w.hands.fail("end vps/t1", "16 execs are running already");
+    let (_, d) = w.pass("vps").await;
+    assert_eq!(d.waiting, 1);
+    let a = w.r.actions().unwrap();
+    assert_eq!(a[0].attempts, 0, "not a failure");
+    assert_eq!(a[0].retry_at, Some(NOW + WAIT_MS));
     assert!(w.told.is_empty());
 }
 
-/// A Sheepy that ended part way through a move (the old helper stopped, the
-/// new one not started): the next one finds the action running, from
-/// before it started, and starts the session (invariant 5).
 #[tokio::test]
-async fn a_move_left_part_way_by_a_sheepy_before_is_finished() {
+async fn a_failed_helper_is_started_again_and_counted() {
     let mut w = World::new();
-    let s = w.session("a1", Intent::Open);
-    let run = w.run(&s, "t1", StartedBy::Sheepy, None);
-    w.r.action_begin(
-        Some(&s),
-        "vps",
-        MOVE_HELPER,
-        &json!({}),
-        By::Reconciler,
-        T0 - 5,
-    )
-    .unwrap();
-    // Its helper stopped, so the observer ended its run as quit.
-    w.r.run_ended(
-        run,
-        EndKind::Quit,
-        "its helper says: stopped to move to a new helper",
-        By::Observer,
-        T0,
-    )
-    .unwrap();
-    let hands = Fake::default();
-    w.state = Acting::new(T0);
-    w.pass(&hands, NOW).await;
-    assert_eq!(hands.calls(), ["resume a1"]);
-    assert!(w.actions().is_empty());
-    // One running from this Sheepy (the person's, in progress) isn't touched.
-    let mut w = World::new();
-    let s = w.session("a1", Intent::Open);
-    w.run(&s, "t1", StartedBy::Sheepy, Some(EndKind::Lost));
-    w.r.action_begin(Some(&s), "vps", REOPEN, &json!({}), By::Person, T0 + 1)
-        .unwrap();
-    let hands = Fake::default();
-    w.pass(&hands, NOW).await;
-    assert!(hands.calls().is_empty(), "{:?}", hands.calls());
-    assert_eq!(w.actions().len(), 1);
-}
-
-/// A move whose start failed after the old helper stopped: tried again as a
-/// start, never left stopped.
-#[tokio::test]
-async fn a_move_that_failed_after_stopping_is_tried_again_as_a_start() {
-    let mut w = World::new();
-    let s = w.session("a1", Intent::Open);
-    let run = w.run(&s, "t1", StartedBy::Sheepy, None);
-    let hands = Fake::default();
-    *hands.moved.borrow_mut() = vec![Err("It ended there, but couldn't start here.".into())];
-    w.pass_with(&hands, NOW, 8, &HashSet::new()).await;
-    assert_eq!(hands.calls(), ["move t1"]);
-    assert_eq!(w.actions()[0].state, "waiting");
-    w.r.run_ended(
-        run,
-        EndKind::Quit,
-        "its helper says: stopped",
-        By::Observer,
-        NOW + 1,
-    )
-    .unwrap();
-    w.pass_with(&hands, NOW + 121_000, 8, &HashSet::new()).await;
-    assert_eq!(hands.calls(), ["move t1", "resume a1"]);
-    assert!(w.actions().is_empty());
-}
-
-/// Helper moves: one per machine a pass, only idle ones, and within the
-/// pass's budget.
-#[tokio::test]
-async fn helper_moves_go_one_at_a_time_per_machine() {
-    let mut w = World::new();
-    for n in 1..=3 {
-        let s = w.session(&format!("a{n}"), Intent::Open);
-        w.run(&s, &format!("t{n}"), StartedBy::Sheepy, None);
-    }
-    let hands = Fake::default();
-    w.pass_with(&hands, NOW, 8, &HashSet::new()).await;
-    assert_eq!(hands.calls().len(), 1);
-    assert!(hands.calls()[0].starts_with("move "));
+    w.hands.add(chat("vps/t1", Some("c1"), Some("exited")));
+    let plan = Plan::Retry {
+        address: "vps/t1".into(),
+        created_ms: Some(100),
+        attempt: 0,
+    };
+    let d = w.act("vps", &[plan]).await;
+    assert_eq!(d.acted, 1);
+    assert_eq!(w.hands.runs("vps", "c1").as_deref(), Some("vps/n1"));
+    let tried = w.events("retried");
+    assert_eq!(tried.len(), 1);
+    assert_eq!(tried[0].session.as_deref(), Some("c1"));
+    assert!(w.r.actions().unwrap().is_empty());
 }
 
 #[tokio::test]
-async fn a_pass_does_at_most_its_budget() {
+async fn a_retry_that_doesnt_start_is_counted_and_dropped() {
     let mut w = World::new();
-    for n in 1..=6 {
-        let s = w.session(&format!("a{n}"), Intent::Open);
-        w.run(&s, &format!("t{n}"), StartedBy::Sheepy, Some(EndKind::Lost));
-    }
-    let hands = Fake::default();
-    w.pass(&hands, NOW).await;
-    assert_eq!(hands.calls().len(), PER_PASS);
-    w.pass(&hands, NOW + 15_000).await;
-    assert_eq!(hands.calls().len(), 6);
+    w.hands.add(chat("vps/t1", Some("c1"), Some("exited")));
+    w.hands.fail("start", "claude isn't installed on vps");
+    let plan = Plan::Retry {
+        address: "vps/t1".into(),
+        created_ms: Some(100),
+        attempt: 0,
+    };
+    let d = w.act("vps", &[plan]).await;
+    assert_eq!(d.dropped, 1);
+    assert_eq!(w.events("retried").len(), 1, "counted toward the limit");
+    assert!(w.r.actions().unwrap().is_empty());
 }
 
-/// While herdr-core updates on a machine, nothing is done there.
 #[tokio::test]
-async fn nothing_is_done_on_a_machine_while_it_updates() {
+async fn a_retry_finds_it_running_already_and_starts_nothing() {
     let mut w = World::new();
-    let s = w.session("a1", Intent::Open);
-    w.run(&s, "t1", StartedBy::Sheepy, Some(EndKind::Lost));
-    let hands = Fake::default();
-    let updating: HashSet<String> = ["vps".to_string()].into();
-    w.pass_with(&hands, NOW, 7, &updating).await;
-    assert!(hands.calls().is_empty());
-    assert!(w.actions().is_empty());
-    // And it settles again after: nothing until 30 s on.
-    w.r.unsettle(None, NOW + 1).unwrap();
-    w.pass(&hands, NOW + 20_000).await;
-    assert!(hands.calls().is_empty());
-    w.pass(&hands, NOW + 31_000).await;
-    assert_eq!(hands.calls(), ["resume a1"]);
+    w.hands.add(chat("vps/t1", Some("c1"), Some("exited")));
+    // Planned from this; meanwhile it started again elsewhere on vps.
+    let before = w.hands.picture();
+    let mut t2 = chat("vps/t2", Some("c1"), None);
+    t2["created_ms"] = json!(200);
+    w.hands.add(t2);
+    let plan = Plan::Retry {
+        address: "vps/t1".into(),
+        created_ms: Some(100),
+        attempt: 0,
+    };
+    let d = w.act_from("vps", &[plan], &before).await;
+    assert_eq!(d.acted, 1);
+    assert_eq!(w.hands.terminals.borrow().len(), 2, "no third copy");
 }
 
-/// A machine that isn't connected: its action waits, uncounted.
-#[test]
-fn an_action_waits_for_its_machine() {
-    let s = crate::sessions::decide::tests::session("a", Intent::Open);
-    let mut m = crate::sessions::decide::tests::machine(NOW);
-    m.state = "connecting".into();
-    assert!(matches!(
-        recheck(RESUME, &s, &[], Some(&m), 7, NOW),
-        Step::Wait(_)
-    ));
-    assert!(matches!(
-        recheck(RESUME, &s, &[], None, 7, NOW),
-        Step::Wait(_)
-    ));
-    // A run not yet decided: waits too.
-    let m = crate::sessions::decide::tests::machine(NOW);
-    let r = crate::sessions::decide::tests::run(1, "a", 0, NOW - 1);
-    assert!(matches!(
-        recheck(RESUME, &s, &[r], Some(&m), 7, NOW),
-        Step::Wait(_)
-    ));
+#[tokio::test]
+async fn a_retry_of_a_terminal_that_changed_is_dropped() {
+    let mut w = World::new();
+    let mut t = chat("vps/t1", Some("c1"), Some("exited"));
+    t["created_ms"] = json!(555);
+    w.hands.add(t);
+    let plan = Plan::Retry {
+        address: "vps/t1".into(),
+        created_ms: Some(100),
+        attempt: 0,
+    };
+    let d = w.act("vps", &[plan]).await;
+    assert_eq!(d.dropped, 1);
+    assert!(!w.hands.calls().contains(&"start".to_string()));
 }
 
-#[test]
-fn a_close_reopened_meanwhile_is_dropped() {
-    let s = crate::sessions::decide::tests::session("a", Intent::Open);
-    let m = crate::sessions::decide::tests::machine(NOW);
-    let r = crate::sessions::decide::tests::run(1, "a", 0, NOW);
-    assert!(matches!(
-        recheck(CLOSE, &s, std::slice::from_ref(&r), Some(&m), 7, NOW),
-        Step::Drop(_)
-    ));
-    assert!(matches!(
-        recheck(STOP, &s, &[r], Some(&m), 7, NOW),
-        Step::Done(_)
-    ));
+#[tokio::test]
+async fn running_again_it_leaves_the_archive_and_its_old_terminal_goes() {
+    let mut w = World::new();
+    w.hands.add(chat("vps/t1", Some("c1"), Some("exited")));
+    let mut t2 = chat("vps/t2", Some("c1"), None);
+    t2["created_ms"] = json!(200);
+    w.hands.add(t2);
+    let mut a = archived("c1", false);
+    a.machine = "vps".into();
+    w.r.archive_put(&a, By::Reconciler, NOW).unwrap();
+    let (plans, _) = w.pass("vps").await;
+    assert!(
+        matches!(plans[..], [Plan::Tidy { archived: true, .. }]),
+        "{plans:?}"
+    );
+    assert!(w.r.archived().unwrap().is_empty());
+    assert!(w.hands.terminal("vps/t1").is_none());
+    assert!(w.hands.terminal("vps/t2").is_some());
 }
 
-/// The person's actions: wanted in the record first (made if it isn't
-/// there), written down while they run, and one at a time with the
-/// reconciler's.
-#[test]
-fn the_persons_actions_write_intent_and_hold_the_session() {
-    let mut r = Record::in_memory("t").unwrap();
-    let s = person_wants(
-        &mut r,
-        "vps",
-        "claude",
-        "a1",
-        "/srv/shop",
-        Some("Shop"),
-        Intent::Open,
-        "reopened",
-        NOW,
-    )
-    .unwrap();
-    assert_eq!((s.intent, s.title.as_deref()), (Intent::Open, Some("Shop")));
-    let id = person_begin(&mut r, &s, REOPEN, NOW);
-    assert!(id.is_some());
-    assert_eq!(person_begin(&mut r, &s, CLOSE, NOW), None, "one at a time");
-    person_end(&mut r, id, Ok(()), false, NOW);
-    assert!(r.actions().unwrap().is_empty());
-    // Closed by its terminal's address.
-    r.run_started(
-        &NewRun {
-            session_id: s.id.clone(),
-            machine: "vps".into(),
-            terminal_id: Some("t4".into()),
-            holder_id: None,
-            helper_key: None,
-            helper_version: None,
-            started_by: StartedBy::Sheepy,
-            started: NOW,
-            status: None,
-            ended: None,
-        },
-        By::Observer,
-        NOW,
-    )
-    .unwrap();
-    let closed = person_wants_at(&mut r, "vps/t4", Intent::Closed, "closed in Sheepy", NOW)
-        .unwrap()
-        .unwrap();
-    assert_eq!(closed.intent, Intent::Closed);
+#[tokio::test]
+async fn a_tidy_waits_when_it_no_longer_runs() {
+    let mut w = World::new();
+    w.hands.add(chat("vps/t1", Some("c1"), Some("exited")));
+    let mut a = archived("c1", false);
+    a.machine = "vps".into();
+    w.r.archive_put(&a, By::Reconciler, NOW).unwrap();
+    let plan = Plan::Tidy {
+        machine: "vps".into(),
+        agent: "claude".into(),
+        conversation: "c1".into(),
+        live: "vps/t2".into(),
+        archived: true,
+        finished: vec!["vps/t1".into()],
+    };
+    // vps/t2 ended before the tidy ran.
+    w.act("vps", &[plan]).await;
+    assert_eq!(w.r.archived().unwrap().len(), 1);
+    assert!(w.hands.terminal("vps/t1").is_some());
+}
+
+#[tokio::test]
+async fn a_second_copy_sheepy_started_is_stopped_and_the_first_stays() {
+    let mut w = World::new();
+    w.hands.add(chat("vps/t1", Some("c1"), None));
+    let mut t2 = chat("vps/t2", Some("c1"), None);
+    t2["created_ms"] = json!(200);
+    w.hands.add(t2);
+    let (plans, d) = w.pass("vps").await;
+    assert!(
+        matches!(&plans[..], [Plan::StopCopy { address, keep, .. }] if address == "vps/t2" && keep == "vps/t1"),
+        "{plans:?}"
+    );
+    assert_eq!(d.acted, 1);
+    assert_eq!(w.hands.terminal("vps/t1").unwrap()["state"], "live");
+    assert!(w.hands.terminal("vps/t2").is_none());
+    assert_eq!(w.told.len(), 1);
     assert_eq!(
-        person_wants_at(&mut r, "vps/t5", Intent::Closed, "x", NOW).unwrap(),
-        None
+        w.told[0].text,
+        "Stopped a second copy of “Fix the build” on vps: one copy runs."
     );
-    let ev = r.events(Some(&s.id), Some("intent"), 10).unwrap();
-    assert_eq!(ev.last().unwrap().by, "person");
-    // A take-over that ended the copy it took from, then couldn't start:
-    // waits for the reconciler, which starts it.
-    let id = person_begin(&mut r, &closed, TAKE_OVER, NOW);
-    person_end(
-        &mut r,
-        id,
-        Err("It ended there, but couldn't start here."),
-        true,
-        NOW,
+}
+
+#[tokio::test]
+async fn a_second_copy_isnt_stopped_when_the_first_ended_meanwhile() {
+    let mut w = World::new();
+    w.hands.add(chat("vps/t1", Some("c1"), None));
+    let mut t2 = chat("vps/t2", Some("c1"), None);
+    t2["created_ms"] = json!(200);
+    w.hands.add(t2);
+    let plan = Plan::StopCopy {
+        address: "vps/t2".into(),
+        created_ms: Some(200),
+        keep: "vps/t1".into(),
+    };
+    w.hands.terminals.borrow_mut().get_mut("vps/t1").unwrap()["state"] = json!("finished");
+    let d = w.act("vps", &[plan]).await;
+    assert_eq!(d.dropped, 1);
+    assert_eq!(w.hands.terminal("vps/t2").unwrap()["state"], "live");
+}
+
+#[tokio::test]
+async fn an_idle_session_moves_to_the_current_helper_only_while_idle() {
+    let mut w = World::new();
+    w.hands.add(chat("vps/t1", Some("c1"), None));
+    let key = ("vps".to_string(), "h-vps-t1".to_string());
+    w.hands.helpers.borrow_mut().insert(
+        key.clone(),
+        json!({"state": "idle", "version": 7, "session": "c1"}),
     );
-    let a = &r.actions().unwrap()[0];
-    assert_eq!((a.kind.as_str(), a.state.as_str()), (TAKE_OVER, "waiting"));
-    // One that ended nothing is the person's to try again: dropped.
-    let mut r2 = Record::in_memory("t").unwrap();
-    let s2 = person_wants(
-        &mut r2,
+    let (plans, d) = w.pass("vps").await;
+    assert!(matches!(plans[..], [Plan::MoveHelper { .. }]), "{plans:?}");
+    assert_eq!(d.acted, 1);
+    assert_eq!(w.hands.runs("vps", "c1").as_deref(), Some("vps/n1"));
+    // Working by the time it's read again: not moved.
+    let mut w = World::new();
+    w.hands.add(chat("vps/t1", Some("c1"), None));
+    w.hands.helpers.borrow_mut().insert(
+        key,
+        json!({"state": "working", "version": 7, "session": "c1"}),
+    );
+    let plan = Plan::MoveHelper {
+        address: "vps/t1".into(),
+        created_ms: Some(100),
+    };
+    let d = w.act("vps", &[plan]).await;
+    assert_eq!(d.dropped, 1);
+    assert_eq!(w.hands.terminal("vps/t1").unwrap()["state"], "live");
+}
+
+#[tokio::test]
+async fn at_most_per_pass_actions_a_pass() {
+    let mut w = World::new();
+    let mut plans = vec![];
+    for i in 0..6 {
+        let at = format!("vps/t{i}");
+        w.hands.add(chat(&at, None, None));
+        plans.push(Plan::Label {
+            address: at,
+            created_ms: Some(100),
+            conversation: format!("c{i}"),
+            before: None,
+        });
+    }
+    w.act("vps", &plans).await;
+    assert_eq!(
+        w.hands
+            .calls()
+            .iter()
+            .filter(|c| c.starts_with("label"))
+            .count(),
+        PER_PASS
+    );
+}
+
+#[tokio::test]
+async fn a_close_left_part_way_is_finished() {
+    let mut w = World::new();
+    w.hands.add(chat("vps/t1", Some("c1"), None));
+    let c = conversation("vps", "c1");
+    left_part_way(&mut w.r, CLOSE, "vps/t1", &c, json!({}));
+    let d = w.act("vps", &[]).await;
+    assert_eq!(d.acted, 1);
+    assert!(w.hands.terminal("vps/t1").is_none());
+    let a = w.r.archived().unwrap();
+    assert!(a[0].closed);
+    assert!(w.r.actions().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_move_left_part_way_starts_it_again_unless_it_runs() {
+    // The old copy stopped, the new one never started: it starts.
+    let mut w = World::new();
+    w.hands.add(chat("vps/t1", Some("c1"), Some("killed")));
+    let c = conversation("vps", "c1");
+    left_part_way(&mut w.r, MOVE_HELPER, "vps/t1", &c, json!({}));
+    w.act("vps", &[]).await;
+    assert_eq!(w.hands.runs("vps", "c1").as_deref(), Some("vps/n1"));
+    // The new one started: nothing more.
+    let mut w = World::new();
+    w.hands.add(chat("vps/t1", Some("c1"), Some("killed")));
+    w.hands.add(chat("vps/t5", Some("c1"), None));
+    left_part_way(&mut w.r, MOVE_HELPER, "vps/t1", &c, json!({}));
+    let d = w.act("vps", &[]).await;
+    assert_eq!(d.acted, 1);
+    assert_eq!(w.hands.terminals.borrow().len(), 2);
+    // The old one never stopped: left for the next plan, once idle.
+    let mut w = World::new();
+    w.hands.add(chat("vps/t1", Some("c1"), None));
+    left_part_way(&mut w.r, MOVE_HELPER, "vps/t1", &c, json!({}));
+    let d = w.act("vps", &[]).await;
+    assert_eq!(d.dropped, 1);
+    assert!(!w.hands.calls().contains(&"start".to_string()));
+}
+
+#[tokio::test]
+async fn a_reopen_left_part_way_starts_and_leaves_the_archive() {
+    let mut w = World::new();
+    let c = conversation("vps", "c1");
+    w.r.archive_put(&c.archived(true, "closed in Sheepy", 5), By::Person, NOW)
+        .unwrap();
+    let gone = Owner {
+        pid: u32::MAX,
+        since: 1,
+    };
+    w.r.action_begin(
+        Some("c1"),
         "vps",
-        "claude",
-        "a2",
-        "/srv",
-        None,
-        Intent::Open,
-        "x",
+        REOPEN,
+        &detail(gone, None, None, Some(&c)),
+        By::Person,
         NOW,
     )
     .unwrap();
-    let id = person_begin(&mut r2, &s2, TAKE_OVER, NOW);
-    person_end(&mut r2, id, Err("It runs in iTerm on vps"), false, NOW);
-    assert!(r2.actions().unwrap().is_empty());
+    w.act("vps", &[]).await;
+    assert!(w.hands.runs("vps", "c1").is_some());
+    assert!(w.r.archived().unwrap().is_empty());
 }
 
-/// A take-over left waiting (it ended the copy outside, then couldn't
-/// start here): the reconciler starts the session.
 #[tokio::test]
-async fn a_take_over_that_stopped_its_copy_is_finished_by_the_reconciler() {
+async fn another_machines_actions_are_left_to_its_own_pass() {
     let mut w = World::new();
-    let s = w.session("a1", Intent::Open);
-    let row = w.r.session(&s).unwrap().unwrap();
-    let id = person_begin(&mut w.r, &row, TAKE_OVER, T0 + 1);
-    person_end(
-        &mut w.r,
-        id,
-        Err("It ended there, but couldn't start here."),
-        true,
-        T0 + 1,
-    );
-    let hands = Fake::default();
-    w.pass(&hands, NOW).await;
-    assert_eq!(hands.calls(), ["resume a1"]);
-    assert!(w.actions().is_empty());
-    assert_eq!(w.told[0].text, "Brought “a1 title” on vps into Sheepy.");
+    w.hands.add(chat("devdesk/t1", Some("c1"), None));
+    let c = conversation("devdesk", "c1");
+    left_part_way(&mut w.r, CLOSE, "devdesk/t1", &c, json!({}));
+    let d = w.act("vps", &[]).await;
+    assert_eq!(d, Done::default());
+    assert!(w.hands.calls().is_empty());
 }
 
-#[test]
-fn names_and_addresses() {
-    let mut s = crate::sessions::decide::tests::session("a", Intent::Open);
-    assert_eq!(name_of(&s), "shop");
-    s.title = Some("Fix the build".into());
-    assert_eq!(name_of(&s), "Fix the build");
-    let mut r = crate::sessions::decide::tests::run(1, "a", 0, 0);
-    assert_eq!(address_of(&r).as_deref(), Some("vps/t1"));
-    r.machine = String::new();
-    assert_eq!(address_of(&r).as_deref(), Some("t1"));
-    r.terminal_id = None;
-    assert_eq!(address_of(&r), None);
+#[tokio::test]
+async fn an_action_of_a_running_sheepy_is_left_to_it() {
+    let mut w = World::new();
+    w.hands.add(chat("vps/t1", Some("c1"), None));
+    let c = conversation("vps", "c1");
+    w.r.action_begin(
+        Some("c1"),
+        "vps",
+        CLOSE,
+        &detail(Owner::me(), Some("vps/t1"), Some(100), Some(&c)),
+        By::Person,
+        NOW,
+    )
+    .unwrap();
+    let d = w.act("vps", &[]).await;
+    assert_eq!(d, Done::default());
+    assert_eq!(w.hands.terminal("vps/t1").unwrap()["state"], "live");
 }

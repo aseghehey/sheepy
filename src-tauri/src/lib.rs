@@ -22,7 +22,6 @@ mod timing;
 
 use serde_json::Value;
 use sessions::act;
-use sessions::record::Intent;
 use std::sync::Mutex;
 use tauri::{AppHandle, Emitter, Manager, Runtime, State};
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -68,8 +67,8 @@ async fn follow_events<R: Runtime>(app: &AppHandle<R>, quiet: std::time::Duratio
             let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
             while let Ok(Ok(Some(line))) = tokio::time::timeout(quiet, lines.next_line()).await {
                 if let Ok(v) = serde_json::from_str::<Value>(&line) {
+                    sessions::watch::seen(&v);
                     let _ = app.emit("terminals", keep_if_full(app, &v).unwrap_or(v));
-                    sessions::watch::poke();
                 }
             }
             let _ = app.emit("core", serde_json::json!({ "state": "disconnected" }));
@@ -149,10 +148,17 @@ fn refresh_terminals(app: AppHandle) {
 /// starting a session, so it doesn't wait for the next refresh).
 #[tauri::command]
 async fn refresh_now<R: Runtime>(app: AppHandle<R>) -> Result<(), String> {
-    if let Some(picture) = keep_if_full(&app, &fresh_picture().await?) {
+    let fresh = fresh_picture().await?;
+    sessions::watch::seen(&fresh);
+    if let Some(picture) = keep_if_full(&app, &fresh) {
         let _ = app.emit("terminals", picture);
     }
     Ok(())
+}
+
+/// herdr-core's picture now (the first line of a fresh `events --json`).
+pub(crate) async fn picture_now() -> Result<Value, String> {
+    fresh_picture().await
 }
 
 /// Everything herdr-core knows now, in full (the same shape as an event):
@@ -825,15 +831,13 @@ fn started(out: &hc::Out, machine: Option<&str>, folder: Option<&str>) -> Result
 /// Ends a session: its program (Claude Code), then its terminal. Its log
 /// stays, so it can be resumed later (Archived).
 ///
-/// When the reconciler acts (sessions/act.rs), the session is wanted
-/// closed in the record first, and the close is written down while it
-/// runs: a run still there after is the reconciler's to stop.
+/// Ended for good, then archived as closed, then removed (person.rs): a
+/// close left part way is finished by the next one, or the reconciler.
 #[tauri::command]
 async fn close_session(address: String) -> Result<(), String> {
-    let doing = person::at(&address, Intent::Closed, "closed in Sheepy", act::CLOSE);
-    let r = close_terminal(address).await;
-    person::end(doing, &r, false);
-    r
+    person::close_here(&address).await.inspect_err(|e| {
+        log::warn!("closing {address} failed: {e}");
+    })
 }
 
 /// Ends terminal `address` and its program (`remove_terminal`), in words
@@ -860,7 +864,34 @@ const FINISH_CHECK_GAP: std::time::Duration = std::time::Duration::from_millis(2
 /// gets a shell in its place (runtime.rs:373-374, terminals.rs:351-356,
 /// kept.rs:122), so keep goes off first; `keep` refuses a terminal that
 /// isn't live (api.rs:427-429), which has nothing left to keep or kill.
-async fn remove_terminal(address: &str) -> Result<(), String> {
+pub(crate) async fn end_and_remove(address: &str) -> Result<(), String> {
+    remove_terminal(address).await
+}
+
+/// Ends terminal `address` for good, confirmed (as `remove_terminal`,
+/// without the remove): finished, or gone. One kept before that couldn't
+/// be ended is kept again, so a failed close leaves it as it was.
+async fn end_terminal(address: &str) -> Result<(), String> {
+    let kept = hc::run(&["get", address, "--json"])
+        .await
+        .ok()
+        .filter(hc::Out::ok)
+        .and_then(|out| serde_json::from_str::<Value>(out.stdout.trim()).ok())
+        .is_some_and(|t| t["keep"] == true && t["state"] == "live");
+    match ended(address).await {
+        Ok(_) => Ok(()),
+        Err(e) => {
+            if kept && let Err(again) = hc::run(&["keep", address]).await {
+                log::warn!("{address} couldn't be kept again: {again}");
+            }
+            Err(e)
+        }
+    }
+}
+
+/// Ends terminal `address`: how it is once it's not live (finished, or
+/// gone), else why not.
+async fn ended(address: &str) -> Result<TerminalNow, String> {
     let keep = hc::run(&["keep", address, "--off"]).await?;
     let mut now = if error_kind(&keep).as_deref() == Some("invalid_params") {
         TerminalNow::Finished
@@ -879,9 +910,14 @@ async fn remove_terminal(address: &str) -> Result<(), String> {
         now = terminal_now(&hc::run(&["get", address, "--json"]).await?)?;
     }
     match now {
-        TerminalNow::Gone => return Ok(()),
-        TerminalNow::Live => return Err(format!("{address} is still running")),
-        TerminalNow::Finished => {}
+        TerminalNow::Live => Err(format!("{address} is still running")),
+        now => Ok(now),
+    }
+}
+
+async fn remove_terminal(address: &str) -> Result<(), String> {
+    if ended(address).await? == TerminalNow::Gone {
+        return Ok(());
     }
     let rm = hc::run(&["rm", address]).await?;
     log::info!("removed {address}: rm {}", rm.code);
@@ -1012,12 +1048,7 @@ async fn restart_timed(
             .pointer(&format!("/labels/{}", agentd::KEY_LABEL))
             .and_then(Value::as_str)
     {
-        let doing = person::at(
-            &address,
-            Intent::Open,
-            "restarted in Sheepy",
-            act::MOVE_HELPER,
-        );
+        let doing = person::at(&address, act::MOVE_HELPER).await;
         let r = restart_in_helper(
             clock,
             &address,
@@ -1028,7 +1059,7 @@ async fn restart_timed(
             (model.as_deref(), effort.as_deref()),
         )
         .await;
-        person::end(doing, &r, ended_there(&r));
+        person::ended(doing, &r, ended_there(&r));
         return r;
     }
     // Closing the terminal ends all that runs there: only when that's the
@@ -1714,16 +1745,18 @@ async fn take_over<R: Runtime>(
     let mut clock = timing::Clock::new();
     let on = machine.clone();
     let doing = person::conversation(
-        machine.as_deref(),
-        &agent,
-        &session,
-        &cwd,
-        title.as_deref(),
-        "brought into Sheepy",
         act::TAKE_OVER,
+        &act::Conversation {
+            machine: machine.clone().unwrap_or_default(),
+            agent: agent.clone(),
+            agent_session_id: session.clone(),
+            cwd: cwd.clone(),
+            title: title.clone(),
+            grp: None,
+        },
     );
     let r = take_over_timed(&mut clock, machine, pid, agent, session, cwd, title).await;
-    person::end(doing, &r, ended_there(&r));
+    person::ended(doing, &r, ended_there(&r));
     timing::timed(&app, "resume", on.as_deref(), &r, &clock);
     r
 }
@@ -3573,16 +3606,18 @@ async fn resume<R: Runtime>(
     let mut clock = timing::Clock::new();
     let on = machine.clone();
     let doing = person::conversation(
-        machine.as_deref(),
-        agent.as_deref().unwrap_or("claude"),
-        &session,
-        &project,
-        title.as_deref(),
-        "reopened in Sheepy",
         act::REOPEN,
+        &act::Conversation {
+            machine: machine.clone().unwrap_or_default(),
+            agent: agent.clone().unwrap_or_else(|| "claude".into()),
+            agent_session_id: session.clone(),
+            cwd: project.clone(),
+            title: title.clone(),
+            grp: None,
+        },
     );
     let r = resume_timed(&mut clock, machine, project, session, title, agent).await;
-    person::end(doing, &r, false);
+    person::ended(doing, &r, false);
     timing::timed(&app, "resume", on.as_deref(), &r, &clock);
     r
 }
@@ -4364,47 +4399,70 @@ fn machine_opt(machine: &str) -> Option<String> {
 }
 
 impl act::Hands for Hands {
-    async fn resume(&self, s: &sessions::record::Session) -> Result<String, String> {
-        let asid = s
-            .agent_session_id
-            .clone()
-            .ok_or("it has no conversation to resume")?;
+    async fn get(&self, address: &str) -> Result<Option<Value>, String> {
+        let machine = hc::machine_of(address).unwrap_or_default();
+        let args = ["get", address, "--json"];
+        let out = sessions::budget::within(machine, || hc::run(&args)).await?;
+        if is_not_found(&out) {
+            return Ok(None);
+        }
+        if !out.ok() {
+            return Err(core_error(&out));
+        }
+        serde_json::from_str(out.stdout.trim())
+            .map(Some)
+            .map_err(|e| format!("herdr-core's record of {address}: {e}"))
+    }
+
+    async fn label(&self, address: &str, pairs: &[(String, String)]) -> Result<(), String> {
+        let mut args = vec!["label".to_string(), address.to_string()];
+        args.extend(pairs.iter().map(|(k, v)| format!("{k}={v}")));
+        let words: Vec<&str> = args.iter().map(String::as_str).collect();
+        let machine = hc::machine_of(address).unwrap_or_default();
+        let out = sessions::budget::within(machine, || hc::run(&words)).await?;
+        if out.ok() {
+            Ok(())
+        } else {
+            Err(core_error(&out))
+        }
+    }
+
+    async fn end(&self, address: &str) -> Result<(), String> {
+        end_terminal(address).await
+    }
+
+    async fn remove(&self, address: &str) -> Result<(), String> {
+        let rm = hc::run(&["rm", address]).await?;
+        if rm.ok() || is_not_found(&rm) {
+            Ok(())
+        } else {
+            Err(core_error(&rm))
+        }
+    }
+
+    async fn start(&self, c: &act::Conversation) -> Result<String, String> {
         resume_grouped(
             &mut timing::Clock::new(),
-            machine_opt(&s.machine),
-            s.cwd.clone(),
-            asid,
-            s.title.clone(),
-            Some(s.agent.clone()),
-            s.grp.as_deref(),
+            machine_opt(&c.machine),
+            c.cwd.clone(),
+            c.agent_session_id.clone(),
+            c.title.clone(),
+            Some(c.agent.clone()),
+            c.grp.as_deref(),
         )
         .await
     }
 
-    async fn stop(
-        &self,
-        _s: &sessions::record::Session,
-        r: &sessions::record::Run,
-    ) -> Result<(), String> {
-        let address = act::address_of(r).ok_or("its terminal isn't known")?;
-        if let Some(key) = &r.helper_key {
-            // Its helper first, so the agent ends as it does when asked.
-            if let Err(e) = agentd::stop(hc::machine_of(&address), key).await {
-                log::info!("{address}'s helper didn't stop ({e}): its terminal is ended");
-            }
-        }
-        remove_terminal(&address).await
+    async fn helper(&self, machine: &str, key: &str) -> Result<Option<Value>, String> {
+        let on = machine_opt(machine);
+        let states = sessions::budget::within(machine, || agentd::states(on.as_deref())).await?;
+        Ok(states.into_iter().find(|h| h["key"] == key))
     }
 
-    async fn move_helper(
-        &self,
-        s: &sessions::record::Session,
-        r: &sessions::record::Run,
-    ) -> Result<String, String> {
-        let address = act::address_of(r).ok_or("its terminal isn't known")?;
+    async fn move_helper(&self, s: &sessions::view::Session) -> Result<String, String> {
         agent_restart(
-            address,
-            r.helper_key.clone().ok_or("it has no helper")?,
+            s.address.clone().ok_or("its terminal isn't known")?,
+            s.helper_key.clone().ok_or("it has no helper")?,
             s.agent.clone(),
             s.agent_session_id.clone().ok_or("it has no conversation")?,
             s.cwd.clone(),
@@ -4423,16 +4481,28 @@ fn sessions_acting() -> bool {
 }
 
 /// The reconciler as the window shows it: whether it acts, its heartbeat
-/// (which Sheepy, since when, its last pass) and its unfinished actions,
-/// each with its session's name.
+/// (which Sheepy, since when, its last beat), each machine as its loop
+/// last found it, and its unfinished actions, each with its session's
+/// name (never its id).
 #[tauri::command]
 fn sessions_state() -> Result<Value, String> {
+    let known = sessions::watch::now_known();
+    let machines: Vec<Value> = known
+        .machines
+        .values()
+        .map(|m| {
+            serde_json::json!({
+                "machine": m.name, "state": m.state, "error": m.error, "retry_at": m.retry_at,
+                "settled": sessions::decide::settled(m, sessions::record::now_ms()),
+            })
+        })
+        .collect();
     let Some(dir) = hc::sheepy_dir() else {
-        return Ok(serde_json::json!({ "acting": act::acting() }));
+        return Ok(serde_json::json!({ "acting": act::acting(), "machines": machines }));
     };
     let path = dir.join("sessions.db");
     if !path.exists() {
-        return Ok(serde_json::json!({ "acting": act::acting() }));
+        return Ok(serde_json::json!({ "acting": act::acting(), "machines": machines }));
     }
     let r = sessions::record::Record::open(&path, "sheepy").map_err(|e| e.to_string())?;
     let actions: Vec<Value> = r
@@ -4440,20 +4510,18 @@ fn sessions_state() -> Result<Value, String> {
         .map_err(|e| e.to_string())?
         .into_iter()
         .map(|a| {
-            let s = a
-                .session_id
-                .as_deref()
-                .and_then(|id| r.session(id).ok().flatten());
+            let name = act::conversation_of(&a).map(|c| c.name());
             serde_json::json!({
                 "kind": a.kind, "state": a.state, "machine": a.machine,
                 "attempts": a.attempts, "retry_at": a.retry_at, "error": a.error,
-                "started": a.started, "session": s.as_ref().map(act::name_of),
+                "started": a.started, "session": name,
             })
         })
         .collect();
     Ok(serde_json::json!({
         "acting": act::acting(),
         "beat": r.heartbeat().map_err(|e| e.to_string())?,
+        "machines": machines,
         "actions": actions,
     }))
 }
@@ -4513,16 +4581,18 @@ async fn agent_from_terminal(
     group: Option<String>,
 ) -> Result<String, String> {
     let doing = person::conversation(
-        hc::machine_of(&address),
-        &agent,
-        &session,
-        &cwd,
-        title.as_deref(),
-        "moved to Sheepy's chat",
         act::TAKE_OVER,
+        &act::Conversation {
+            machine: hc::machine_of(&address).unwrap_or_default().to_string(),
+            agent: agent.clone(),
+            agent_session_id: session.clone(),
+            cwd: cwd.clone(),
+            title: title.clone(),
+            grp: group.clone(),
+        },
     );
     let r = from_terminal(address, pid, agent, session, cwd, title, group).await;
-    person::end(doing, &r, ended_there(&r));
+    person::ended(doing, &r, ended_there(&r));
     r
 }
 
@@ -13233,8 +13303,8 @@ mod real_machine {
 #[cfg(test)]
 mod real_acting {
     use crate::hc::fake::Herdr;
-    use crate::sessions::act::{self, Acting};
-    use crate::sessions::record::{By, EndKind, Intent, NewRun, NewSession, Record, StartedBy};
+    use crate::sessions::act::{self, Acting, Conversation, Hands as _};
+    use crate::sessions::record::{By, Record};
 
     fn var(k: &str) -> String {
         std::env::var(k).unwrap_or_else(|_| panic!("{k}: run by scripts/real-update.sh"))
@@ -13259,7 +13329,7 @@ mod real_acting {
 
     #[tokio::test]
     #[ignore]
-    async fn real_take_over_then_the_reconciler_starts_a_lost_session() {
+    async fn real_take_over_then_the_reconciler_finishes_a_reopen_left_part_way() {
         let hc = var("SHEEPY_REAL_HC");
         let pid: u64 = var("SHEEPY_REAL_OUTSIDE_PID").parse().unwrap();
         let outside = var("SHEEPY_REAL_OUTSIDE_ID");
@@ -13303,64 +13373,48 @@ mod real_acting {
         .await;
         assert!(again.is_err(), "{again:?}");
 
-        // A session lost on vps: the reconciler starts it again, once.
+        // A reopen of a closed conversation on vps that a Sheepy left part
+        // way (it ended before it started it): the reconciler finishes it,
+        // once, and it's out of the archive.
         let mut rec = Record::in_memory("t").unwrap();
-        let t0 = crate::sessions::record::now_ms() - 40_000;
-        rec.machine_seen("vps", "connected", Some(&["h0".into()]), true, t0)
-            .unwrap();
-        let s = rec
-            .create(
-                &NewSession {
-                    agent: "claude".into(),
-                    machine: "vps".into(),
-                    cwd: work.clone(),
-                    agent_session_id: Some(lost.clone()),
-                    title: Some("Lost one".into()),
-                    grp: Some("Tests".into()),
-                    ..Default::default()
-                },
-                By::Person,
-                t0,
-            )
-            .unwrap();
-        rec.run_started(
-            &NewRun {
-                session_id: s.clone(),
-                machine: "vps".into(),
-                terminal_id: Some("t99".into()),
-                holder_id: Some("h-gone".into()),
-                helper_key: None,
-                helper_version: None,
-                started_by: StartedBy::Sheepy,
-                started: t0,
-                status: None,
-                ended: Some((t0, EndKind::Lost)),
-            },
-            By::Migration,
-            t0,
+        let now = crate::sessions::record::now_ms();
+        let c = Conversation {
+            machine: "vps".into(),
+            agent: "claude".into(),
+            agent_session_id: lost.clone(),
+            cwd: work.clone(),
+            title: Some("Lost one".into()),
+            grp: Some("Tests".into()),
+        };
+        rec.archive_put(
+            &c.archived(true, "closed in Sheepy", now - 60_000),
+            By::Person,
+            now,
         )
         .unwrap();
-        let now = crate::sessions::record::now_ms();
-        rec.machine_seen("vps", "connected", Some(&["h0".into()]), true, now)
-            .unwrap();
-        let plans = crate::sessions::decide::decide(
-            &rec.sessions().unwrap(),
-            &rec.runs().unwrap(),
-            &rec.machines().unwrap(),
-            &rec.actions().unwrap(),
-            7,
+        let gone = act::Owner {
+            pid: u32::MAX,
+            since: 1,
+        };
+        rec.action_begin(
+            Some(&lost),
+            "vps",
+            act::REOPEN,
+            &act::detail(gone, None, None, Some(&c)),
+            By::Person,
             now,
-        );
-        assert_eq!(plans.len(), 1, "{plans:?}");
-        let mut state = Acting::new(now);
+        )
+        .unwrap();
+        let mut state = Acting::default();
         let mut told = vec![];
         let done = act::act(
             &mut rec,
-            &plans,
+            "vps",
+            &[],
+            &Default::default(),
+            &Default::default(),
             &super::Hands,
             &mut state,
-            &Default::default(),
-            7,
             &crate::sessions::record::now_ms,
             &mut |n| told.push(n),
         )
@@ -13368,16 +13422,15 @@ mod real_acting {
         .unwrap();
         println!(
             "{done:?} {told:?} {:?}",
-            rec.events(Some(&s), None, 20).unwrap()
+            rec.events(Some(&lost), None, 20).unwrap()
         );
         assert_eq!(done.acted, 1, "{told:?}");
         assert!(rec.actions().unwrap().is_empty());
+        assert!(rec.archived().unwrap().is_empty());
         let started = running(&lost).await.expect("it runs on vps");
         println!("started in {started}");
         // It isn't there twice: starting it again is refused by the check.
-        let mut s2 = rec.session(&s).unwrap().unwrap();
-        s2.intent = Intent::Open;
-        let twice = <super::Hands as act::Hands>::resume(&super::Hands, &s2).await;
+        let twice = super::Hands.start(&c).await;
         assert!(twice.is_err(), "{twice:?}");
     }
 }

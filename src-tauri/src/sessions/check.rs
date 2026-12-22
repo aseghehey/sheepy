@@ -1,123 +1,136 @@
-//! The check that never stops (docs/design/sessions.md, "Reliability"):
-//! what isn't as it should be, from the record and the last pass's facts.
-//! Each is written down as a "violation" event; in phase 1 that's all.
+//! The check on every pass (docs/design/sessions-plan.md, decision 22):
+//! what isn't as it should be on a machine, from herdr-core's picture, the
+//! helpers' states, the archive, the forks and the journal. Each is
+//! written down as a "violation" event and shown; none is mended here.
+//!
+//! Only on a machine that has settled in its current connection (watch.rs
+//! asks only then): one that's away says nothing of its sessions.
 
-use super::decide::{FRESH_MS, live, undecided};
-use super::record::{Action, EndKind, Intent, Machine, Run, Session};
+use super::record::{Action, Archived, Fork};
+use super::view::{self, Helpers, Picture};
 use serde::Serialize;
-use std::collections::HashMap;
+use std::collections::HashSet;
 
-/// How long something may be off before it's a violation: long enough for
-/// the reconciler to have mended it.
+/// How long an action may take before it's stuck.
 pub const GRACE_MS: i64 = 10 * 60 * 1000;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Violation {
-    /// What's wrong: `two_live`, `closed_running`, `open_not_running`,
-    /// `action_stuck`, `run_undecided`, `stale_facts`, `untold`.
+    /// What's wrong: `two_copies` (a conversation runs twice), `closed_running`
+    /// (closed in Sheepy, yet it runs), `lost` (it had a terminal; now it
+    /// has neither one nor an archive row), `action_stuck`, `fork_mismatch`
+    /// (a terminal's fork label isn't the record's).
     pub kind: &'static str,
-    pub session_id: Option<String>,
+    /// The conversation it's about, when one.
+    pub conversation: Option<String>,
     pub machine: String,
-    /// What it's about (a run, a terminal), so the same one is said once.
+    /// What it's about (terminals, an action), so the same one is said once.
     pub about: String,
 }
 
-/// Everything that's off now; `untold`: (machine, address) of agents
-/// whose conversation couldn't be told in the last pass.
+/// The conversations (agent, id) of Sheepy's sessions with a terminal on
+/// `machine` now: what `check` is given next pass as `before`.
+pub fn with_terminals(
+    machine: &str,
+    picture: &Picture,
+    helpers: &Helpers,
+) -> HashSet<(String, String)> {
+    picture
+        .on(machine)
+        .filter_map(|t| view::session_of(t, helpers))
+        .filter(|s| s.sheepys)
+        .filter_map(|s| Some((s.agent.clone(), s.agent_session_id.clone()?)))
+        .collect()
+}
+
+/// Everything that's off on `machine` now. `before`: `with_terminals` as
+/// the last pass found it.
+#[allow(clippy::too_many_arguments)] // what's known, each part of it
 pub fn check(
-    sessions: &[Session],
-    runs: &[Run],
-    machines: &[Machine],
+    machine: &str,
+    picture: &Picture,
+    helpers: &Helpers,
+    archive: &[Archived],
+    forks: &[Fork],
     actions: &[Action],
-    untold: &[(String, String)],
+    before: &HashSet<(String, String)>,
     now: i64,
 ) -> Vec<Violation> {
-    let machines: HashMap<&str, &Machine> = machines.iter().map(|m| (m.name.as_str(), m)).collect();
     let mut out = vec![];
-    let v = |kind, s: Option<&str>, machine: &str, about: String| Violation {
+    let v = |kind, c: Option<&str>, about: String| Violation {
         kind,
-        session_id: s.map(String::from),
+        conversation: c.map(String::from),
         machine: machine.to_string(),
         about,
     };
-    for m in machines.values() {
-        if m.state == "connected" && now - m.seen > FRESH_MS {
-            out.push(v(
-                "stale_facts",
-                None,
-                &m.name,
-                format!("last listed {}s ago", (now - m.seen) / 1000),
-            ));
+    let acting: HashSet<&str> = actions
+        .iter()
+        .filter(|a| a.machine == machine)
+        .filter_map(|a| a.session.as_deref())
+        .collect();
+    for group in view::copies(picture, helpers) {
+        if group[0].machine != machine {
+            continue;
         }
+        let at: Vec<&str> = group.iter().filter_map(|s| s.address.as_deref()).collect();
+        out.push(v(
+            "two_copies",
+            group[0].agent_session_id.as_deref(),
+            at.join(","),
+        ));
     }
-    for s in sessions {
-        let Some(m) = machines.get(s.machine.as_str()) else {
-            continue;
-        };
-        // Only from a machine that answers: one away says nothing.
-        if m.state != "connected" {
+    let live: Vec<view::Session> = picture
+        .on(machine)
+        .filter_map(|t| view::session_of(t, helpers))
+        .filter(|s| s.live())
+        .collect();
+    for a in archive.iter().filter(|a| a.machine == machine && a.closed) {
+        if acting.contains(a.agent_session_id.as_str()) {
             continue;
         }
-        let mine: Vec<&Run> = runs
-            .iter()
-            .filter(|r| r.session_id == s.id && r.machine == s.machine)
-            .collect();
-        let alive: Vec<&&Run> = mine.iter().filter(|r| live(r, m)).collect();
-        if alive.len() > 1 {
-            let ids: Vec<String> = alive
-                .iter()
-                .map(|r| r.terminal_id.clone().unwrap_or_default())
-                .collect();
-            out.push(v("two_live", Some(&s.id), &s.machine, ids.join(",")));
-        }
-        if s.intent == Intent::Closed && !alive.is_empty() {
+        if let Some(s) = live.iter().find(|s| {
+            s.agent == a.agent && s.agent_session_id.as_deref() == Some(a.agent_session_id.as_str())
+        }) {
             out.push(v(
                 "closed_running",
-                Some(&s.id),
-                &s.machine,
-                alive[0].terminal_id.clone().unwrap_or_default(),
-            ));
-        }
-        if s.intent == Intent::Open && alive.is_empty() && !mine.iter().any(|r| r.ended.is_none()) {
-            let last = mine
-                .iter()
-                .filter(|r| r.ended.is_some())
-                .max_by_key(|r| (r.ended, r.id));
-            let since = match last {
-                Some(r) if r.end_kind == Some(EndKind::Lost) => r.ended,
-                Some(_) => None,
-                // Never seen running: since it was last changed.
-                None => Some(s.changed),
-            };
-            if since.is_some_and(|t| now - t > GRACE_MS) {
-                let about = last
-                    .map(|r| format!("run {}", r.id))
-                    .unwrap_or_else(|| "never seen running".into());
-                out.push(v("open_not_running", Some(&s.id), &s.machine, about));
-            }
-        }
-        for r in mine
-            .iter()
-            .filter(|r| undecided(r, m) && m.seen - r.seen > GRACE_MS)
-        {
-            out.push(v(
-                "run_undecided",
-                Some(&s.id),
-                &s.machine,
-                format!("run {}", r.id),
+                Some(&a.agent_session_id),
+                s.address.clone().unwrap_or_default(),
             ));
         }
     }
-    for a in actions.iter().filter(|a| now - a.started > GRACE_MS) {
+    let now_with = with_terminals(machine, picture, helpers);
+    let mut lost: Vec<&(String, String)> = before
+        .iter()
+        .filter(|k| !now_with.contains(*k))
+        .filter(|(_, c)| !acting.contains(c.as_str()))
+        .filter(|(agent, c)| {
+            !archive
+                .iter()
+                .any(|a| a.machine == machine && &a.agent == agent && &a.agent_session_id == c)
+        })
+        .collect();
+    lost.sort();
+    for (agent, c) in lost {
+        out.push(v("lost", Some(c), format!("{agent} conversation")));
+    }
+    for a in actions
+        .iter()
+        .filter(|a| a.machine == machine && now - a.started > GRACE_MS)
+    {
         out.push(v(
             "action_stuck",
-            a.session_id.as_deref(),
-            &a.machine,
+            a.session.as_deref(),
             format!("action {} ({})", a.id, a.kind),
         ));
     }
-    for (machine, address) in untold {
-        out.push(v("untold", None, machine, address.clone()));
+    for (address, label, record) in view::fork_mismatches(picture, forks) {
+        if view::machine_of(&address) == machine {
+            out.push(v(
+                "fork_mismatch",
+                None,
+                format!("{address}: label {label}, record {record}"),
+            ));
+        }
     }
     out
 }
@@ -125,23 +138,140 @@ pub fn check(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sessions::decide::tests::{machine, run, session};
+    use crate::sessions::record::tests::archived;
+    use serde_json::{Value, json};
 
     const NOW: i64 = 1_000_000_000;
+
+    fn t(address: &str, asid: &str, state: &str, created: i64) -> Value {
+        json!({
+            "address": address, "argv": ["python3"], "cwd": "/srv/shop", "created_ms": created,
+            "state": state, "keep": true, "pid": 4, "agent": "python3", "status": {"state": "idle"},
+            "labels": {"sheepy.agent_session_id": asid, "sheepy.agent": "claude", "sheepy.helper": format!("k{created}")},
+        })
+    }
+
+    fn picture(ts: Vec<Value>) -> Picture {
+        let mut p = Picture::default();
+        p.apply(&json!({"seq": 1, "terminals": ts}));
+        p
+    }
 
     fn kinds(v: &[Violation]) -> Vec<&'static str> {
         v.iter().map(|v| v.kind).collect()
     }
 
+    fn on_vps(closed: bool, asid: &str) -> Archived {
+        Archived {
+            machine: "vps".into(),
+            ..archived(asid, closed)
+        }
+    }
+
+    fn action(session: &str, started: i64) -> Action {
+        Action {
+            id: 4,
+            session: Some(session.into()),
+            machine: "vps".into(),
+            kind: "close".into(),
+            state: "running".into(),
+            step: None,
+            detail: json!({}),
+            attempts: 0,
+            retry_at: None,
+            error: None,
+            started,
+        }
+    }
+
     #[test]
     fn as_it_should_be_says_nothing() {
+        let p = picture(vec![t("vps/t1", "c1", "live", 1)]);
+        let before = with_terminals("vps", &p, &Helpers::new());
+        assert_eq!(before.len(), 1);
+        let v = check(
+            "vps",
+            &p,
+            &Helpers::new(),
+            &[on_vps(false, "c2")],
+            &[],
+            &[],
+            &before,
+            NOW,
+        );
+        assert_eq!(v, []);
+    }
+
+    #[test]
+    fn two_copies_and_a_closed_one_running() {
+        let p = picture(vec![
+            t("vps/t1", "c1", "live", 1),
+            t("vps/t2", "c1", "live", 2),
+            t("vps/t3", "c3", "live", 3),
+            t("devdesk/t1", "c1", "live", 1),
+        ]);
+        let v = check(
+            "vps",
+            &p,
+            &Helpers::new(),
+            &[on_vps(true, "c3")],
+            &[],
+            &[],
+            &HashSet::new(),
+            NOW,
+        );
+        assert_eq!(kinds(&v), ["two_copies", "closed_running"]);
+        assert_eq!(v[0].about, "vps/t1,vps/t2");
+        assert_eq!(v[1].about, "vps/t3");
+        assert_eq!(v[1].conversation.as_deref(), Some("c3"));
+        // A reopen under way: not yet a violation.
+        let v = check(
+            "vps",
+            &p,
+            &Helpers::new(),
+            &[on_vps(true, "c3")],
+            &[],
+            &[action("c3", NOW)],
+            &HashSet::new(),
+            NOW,
+        );
+        assert_eq!(kinds(&v), ["two_copies"]);
+    }
+
+    #[test]
+    fn a_conversation_gone_without_an_archive_row_is_lost() {
+        let before = picture(vec![
+            t("vps/t1", "c1", "finished", 1),
+            t("vps/t2", "c2", "live", 2),
+        ]);
+        let before = with_terminals("vps", &before, &Helpers::new());
+        let now = picture(vec![t("vps/t2", "c2", "live", 2)]);
+        let v = check("vps", &now, &Helpers::new(), &[], &[], &[], &before, NOW);
+        assert_eq!(kinds(&v), ["lost"]);
+        assert_eq!(v[0].conversation.as_deref(), Some("c1"));
+        // Archived, or an action on it: as it should be.
         assert_eq!(
             check(
-                &[session("a", Intent::Open)],
-                &[run(1, "a", 0, NOW)],
-                &[machine(NOW)],
+                "vps",
+                &now,
+                &Helpers::new(),
+                &[on_vps(true, "c1")],
                 &[],
                 &[],
+                &before,
+                NOW
+            ),
+            []
+        );
+        assert_eq!(
+            check(
+                "vps",
+                &now,
+                &Helpers::new(),
+                &[],
+                &[],
+                &[action("c1", NOW)],
+                &before,
                 NOW
             ),
             []
@@ -149,86 +279,72 @@ mod tests {
     }
 
     #[test]
-    fn two_copies_and_a_closed_one_running() {
-        let runs = [
-            run(1, "a", 0, NOW),
-            run(2, "a", 5, NOW),
-            run(3, "b", 0, NOW),
-        ];
-        let s = [session("a", Intent::Open), session("b", Intent::Closed)];
-        let v = check(&s, &runs, &[machine(NOW)], &[], &[], NOW);
-        assert_eq!(kinds(&v), ["two_live", "closed_running"]);
-        assert_eq!(v[0].about, "t1,t2");
-    }
-
-    #[test]
-    fn open_but_not_running_after_its_grace() {
-        let s = [session("a", Intent::Open)];
-        let mut lost = run(1, "a", 0, 10);
-        lost.ended = Some(NOW - GRACE_MS + 1);
-        lost.end_kind = Some(EndKind::Lost);
-        assert_eq!(
-            check(&s, &[lost.clone()], &[machine(NOW)], &[], &[], NOW),
-            [],
-            "within its grace"
-        );
-        lost.ended = Some(NOW - GRACE_MS - 1);
-        assert_eq!(
-            kinds(&check(&s, &[lost.clone()], &[machine(NOW)], &[], &[], NOW)),
-            ["open_not_running"]
-        );
-        // Quit: the person ended it there; that's as it should be.
-        lost.end_kind = Some(EndKind::Quit);
-        assert_eq!(check(&s, &[lost], &[machine(NOW)], &[], &[], NOW), []);
-        // Never seen running since long ago.
-        assert_eq!(
-            kinds(&check(&s, &[], &[machine(NOW)], &[], &[], NOW)),
-            ["open_not_running"]
-        );
-    }
-
-    #[test]
-    fn stuck_undecided_stale_and_untold() {
-        let s = [session("a", Intent::Open)];
-        let old = run(1, "a", 0, NOW - GRACE_MS - 1);
-        let a = Action {
-            id: 4,
-            session_id: Some("a".into()),
-            machine: "vps".into(),
-            kind: "resume".into(),
-            state: "running".into(),
-            attempts: 1,
-            retry_at: None,
-            error: None,
-            started: NOW - GRACE_MS - 1,
-        };
-        let v = check(
-            &s,
-            &[old],
-            &[machine(NOW)],
-            &[a],
-            &[("vps".into(), "vps/t9".into())],
-            NOW,
-        );
-        assert_eq!(kinds(&v), ["run_undecided", "action_stuck", "untold"]);
-        let v = check(
-            &s,
-            &[run(1, "a", 0, NOW - 60_000)],
-            &[machine(NOW - 60_000)],
+    fn an_action_running_past_its_grace_is_stuck() {
+        let p = picture(vec![]);
+        let none = HashSet::new();
+        let ok = check(
+            "vps",
+            &p,
+            &Helpers::new(),
             &[],
             &[],
+            &[action("c1", NOW - GRACE_MS)],
+            &none,
             NOW,
         );
-        assert_eq!(kinds(&v), ["stale_facts"]);
-    }
-
-    #[test]
-    fn a_machine_away_says_nothing_of_its_sessions() {
-        let mut m = machine(NOW - GRACE_MS * 3);
-        m.state = "unreachable".into();
+        assert_eq!(ok, []);
+        let v = check(
+            "vps",
+            &p,
+            &Helpers::new(),
+            &[],
+            &[],
+            &[action("c1", NOW - GRACE_MS - 1)],
+            &none,
+            NOW,
+        );
+        assert_eq!(kinds(&v), ["action_stuck"]);
+        assert_eq!(v[0].about, "action 4 (close)");
+        // Another machine's: its own check's.
         assert_eq!(
-            check(&[session("a", Intent::Open)], &[], &[m], &[], &[], NOW),
+            check(
+                "devdesk",
+                &p,
+                &Helpers::new(),
+                &[],
+                &[],
+                &[action("c1", 0)],
+                &none,
+                NOW
+            ),
             []
         );
+    }
+
+    #[test]
+    fn a_fork_label_that_isnt_the_records_is_found() {
+        let mut child = t("vps/t1", "child", "live", 1);
+        child["labels"]["sheepy.forked_from"] = json!("wrong");
+        let p = picture(vec![child]);
+        let forks = [Fork {
+            machine: "vps".into(),
+            agent: "claude".into(),
+            agent_session_id: "child".into(),
+            parent: "parent".into(),
+            at: None,
+            made: 1,
+        }];
+        let v = check(
+            "vps",
+            &p,
+            &Helpers::new(),
+            &[],
+            &forks,
+            &[],
+            &HashSet::new(),
+            NOW,
+        );
+        assert_eq!(kinds(&v), ["fork_mismatch"]);
+        assert_eq!(v[0].about, "vps/t1: label wrong, record parent");
     }
 }
