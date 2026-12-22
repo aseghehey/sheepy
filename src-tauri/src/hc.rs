@@ -454,21 +454,29 @@ pub async fn exec(on: Option<&str>, argv: &[String], timeout: u64) -> Result<Out
             })
         }
         Some(machine) => {
-            let t = timeout.to_string();
-            let mut args = vec![
-                "exec",
-                "--json",
-                "--on",
-                machine,
-                "--timeout",
-                t.as_str(),
-                "--",
-            ];
-            args.extend(argv.iter().map(String::as_str));
-            let out = run(&args).await?;
+            let out = exec_raw(machine, argv, timeout).await?;
             exec_answer(machine, timeout, &out)
         }
     }
+}
+
+/// herdr-core's own answer to running `argv` on `machine` (`exec --json`),
+/// at most `timeout` seconds, as it printed it: for a caller that needs
+/// herdr-core's error kind, before `exec_answer` reads the program's
+/// answer from it.
+pub async fn exec_raw(machine: &str, argv: &[String], timeout: u64) -> Result<Out, String> {
+    let t = timeout.to_string();
+    let mut args = vec![
+        "exec",
+        "--json",
+        "--on",
+        machine,
+        "--timeout",
+        t.as_str(),
+        "--",
+    ];
+    args.extend(argv.iter().map(String::as_str));
+    run(&args).await
 }
 
 /// What the program `exec --json --on machine` ran printed and its code,
@@ -568,6 +576,11 @@ pub async fn sh(
     args: &[&str],
     timeout: u64,
 ) -> Result<Out, String> {
+    exec(on, &sh_argv(script, args), timeout).await
+}
+
+/// The command line of `sh -c script` with `args` as $1.. (`sh`).
+pub fn sh_argv(script: &str, args: &[&str]) -> Vec<String> {
     let mut argv = vec![
         "sh".to_string(),
         "-c".to_string(),
@@ -575,7 +588,7 @@ pub async fn sh(
         "sh".to_string(),
     ];
     argv.extend(args.iter().map(|s| s.to_string()));
-    exec(on, &argv, timeout).await
+    argv
 }
 
 #[cfg(test)]

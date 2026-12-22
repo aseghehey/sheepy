@@ -54,17 +54,40 @@ test("CI runs every suite and holds what they cover to a floor: types, logic, wi
   assert.ok(rust.indexOf("rust-coverage.mjs") > rust.indexOf("cargo llvm-cov"));
   assert.doesNotMatch(rust, /run: cargo test/, "no second, unmeasured run of the tests");
   assert.doesNotMatch(rust, /--fail-under/, "llvm-cov's own floor counts the tests' lines");
-  // Sheepy's questions to a machine, against the real latest herdr-core with a machine, after the measured run:
-  // only the ignored `real_machine` tests, which the stand-in can't stand in for.
-  assert.ok(rust.includes("run: sh scripts/real-machine.sh\n"), "the real herdr-core check");
-  assert.ok(rust.indexOf("scripts/real-machine.sh") > rust.indexOf("rust-coverage.mjs"));
-  const realMachine = readFileSync(new URL("../scripts/real-machine.sh", import.meta.url), "utf8");
-  assert.match(realMachine, /cargo test --locked real_machine_open_and_not_open -- --ignored/);
-  assert.match(realMachine, /cargo test --locked real_machine_not_answering -- --ignored/);
-  assert.match(realMachine, /env -i HOME=/, "a home of its own, none of the caller's HC_ variables");
+  assert.doesNotMatch(rust, /real-machine/, "the real herdr-core check has a job of its own");
   // `npm run check` (before every commit) runs the same.
   assert.equal(scripts.test, `${scripts["test:logic"]} && ${scripts["test:ui"]}`);
   for (const part of ["npm run typecheck", "npm test", "cargo fmt --check", "cargo clippy --all-targets --locked -- -D warnings", "cargo test --locked"]) assert.ok(scripts.check.includes(part), part);
+});
+
+test("the real herdr-core check runs a pinned release in a job of its own: no token rights, no cache, not on a release's run", () => {
+  const real = job(ci, "real-machine");
+  // A release's run of the checks (workflow_call) skips it; pull requests and pushes to main run it.
+  assert.match(real, /^ {4}if: github\.event_name == 'pull_request' \|\| github\.event_name == 'push'$/m);
+  assert.match(real, /^ {4}permissions: \{\}$/m);
+  assert.match(real, /persist-credentials: false/);
+  // Nothing it leaves behind is saved for the jobs and runs after it.
+  assert.doesNotMatch(real, /cache/);
+  assert.ok(real.includes("run: sh scripts/real-machine.sh"), "the check");
+  // Only the ignored `real_machine` tests, which the stand-in can't stand in for, each core in a home of its own.
+  const script = read("scripts/real-machine.sh");
+  assert.match(script, /cargo test --locked real_machine_open_and_not_open -- --ignored/);
+  assert.match(script, /cargo test --locked real_machine_not_answering -- --ignored/);
+  assert.match(script, /env -i HOME=/, "a home of its own, none of the caller's HC_ variables");
+  // 0.1.23 by default, the release's tarball checked against the sha256 kept in the script; no manifest or installer.
+  assert.match(script, /^version=\$\{1:-0\.1\.23\}$/m);
+  const pinned = {
+    "linux-x86_64": "c2779a183d8dae5183e08a3492b7fcb24e95d5da26386428365a884a9c02066d",
+    "linux-aarch64": "7ea2d4a3ed1d5b8b93331f72666aabf6e219dc73c1791a84ab4ff4a6ef93483d",
+    "macos-aarch64": "42627cb9328d181b80aaa82f64e4f404fd7df12f9f8c723269d7208d5ea76d09",
+    "macos-x86_64": "e0fb56a1ed6209bfff082ad78344e2b5847fbe3122db55df355d5bbb4c2a8e33",
+  };
+  for (const [target, hash] of Object.entries(pinned)) assert.ok(script.includes(`  0.1.23/${target}) want=${hash} ;;\n`), target);
+  assert.match(script, /^ {2}\*\) echo "no pinned sha256 for herdr-core \$version on \$target.*exit 1 ;;$/m, "any other version fails");
+  assert.ok(script.includes('curl -fsSL --retry 3 "https://releases.herdr.dev/core/$version/$tarball"'), "the tarball itself");
+  assert.ok(script.includes('[ "$got" = "$want" ] || {'), "checked before it's unpacked");
+  assert.ok(script.indexOf('[ "$got" = "$want" ]') < script.indexOf("tar -xzf"));
+  assert.doesNotMatch(script, /latest\.json|install\.sh/);
 });
 
 test("a release builds nothing unless the checks passed on its commit", () => {
