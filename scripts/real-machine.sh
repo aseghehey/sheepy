@@ -23,10 +23,6 @@ echo "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' || { echo "not a herdr-cor
 top=$(mktemp -d /tmp/sheepy-rm.XXXXXX)
 a="$top/A" b="$top/B"
 mkdir -p "$a/.tmp" "$b/.tmp" "$b/.local/bin" "$b/work"
-# A test build reads a Linux machine's processes from ~/.harness/proc, not
-# /proc (proc_root in lib.rs): none there, so only herdr-core's own records
-# tell where the conversation is open.
-mkdir -p "$b/.harness/proc"
 # Only this home: no HC_ variables of a terminal this runs in, a socket of its own.
 in_home() { home=$1; shift; env -i HOME="$home" PATH="$home/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin" \
   TMPDIR="$home/.tmp" HC_SOCKET="$home/core.sock" SHELL=/bin/sh LANG=C.UTF-8 "$@"; }
@@ -62,7 +58,9 @@ at=$("$top/hc" run --on vps --bg --json --no-parent --cwd "$b/work" --label "she
 echo "herdr-core $(in_home "$a" "$real" --version): vps connected, $id open in $at"
 
 cd "$root/src-tauri"
-export SHEEPY_REAL_HC="$top/hc" SHEEPY_REAL_ID="$id" SHEEPY_REAL_AT="$at"
+# The machine's home: a test build reads its processes from a stand-in
+# there, not /proc (proc_root in lib.rs), which the tests write.
+export SHEEPY_REAL_HC="$top/hc" SHEEPY_REAL_ID="$id" SHEEPY_REAL_AT="$at" SHEEPY_REAL_MACHINE_HOME="$b"
 cargo test --locked real_machine_open_and_not_open -- --ignored --test-threads=1
 # The machine stops answering: its herdr-core can't be started there again.
 in_home "$b" "$b/.local/bin/herdr-core" server stop >/dev/null

@@ -12684,13 +12684,19 @@ mod real_machine {
         let hc = std::env::var("SHEEPY_REAL_HC").ok()?;
         let id = std::env::var("SHEEPY_REAL_ID").ok()?;
         let at = std::env::var("SHEEPY_REAL_AT").ok()?;
+        // A test build reads a Linux machine's processes from the
+        // stand-in's /proc in its home (proc_root): only its init, so herdr-
+        // core's own records alone tell where the conversation is open.
+        let machine = std::env::var("SHEEPY_REAL_MACHINE_HOME").ok()?;
+        crate::hc::fake::processes(std::path::Path::new(&machine), &[]);
         Some((Herdr::new(&format!("exec '{hc}' \"$@\"")), id, at))
     }
 
     #[tokio::test]
     #[ignore]
     async fn real_machine_open_and_not_open() {
-        let (_herdr, id, at) = real().expect("SHEEPY_REAL_HC, SHEEPY_REAL_ID, SHEEPY_REAL_AT");
+        let (_herdr, id, at) = real()
+            .expect("SHEEPY_REAL_HC, SHEEPY_REAL_ID, SHEEPY_REAL_AT, SHEEPY_REAL_MACHINE_HOME");
         let open = super::open_in(Some("vps"), &id, &[]).await;
         println!("open one: {}", said(&open));
         assert_eq!(
@@ -12712,7 +12718,8 @@ mod real_machine {
     #[tokio::test]
     #[ignore]
     async fn real_machine_not_answering() {
-        let (_herdr, id, _) = real().expect("SHEEPY_REAL_HC, SHEEPY_REAL_ID, SHEEPY_REAL_AT");
+        let (_herdr, id, _) = real()
+            .expect("SHEEPY_REAL_HC, SHEEPY_REAL_ID, SHEEPY_REAL_AT, SHEEPY_REAL_MACHINE_HOME");
         let r = super::open_in(Some("vps"), &id, &[]).await;
         println!("not answering: {}", said(&r));
         assert!(
