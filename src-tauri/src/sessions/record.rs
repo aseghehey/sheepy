@@ -1,88 +1,99 @@
-//! The record of every session (docs/design/sessions.md): one SQLite file
-//! per Mac, `~/.sheepy/sessions.db`, for every Sheepy. What the person wants
-//! (`sessions`: intent) and what is (`runs`, `machines`: facts), what the
-//! reconciler is doing (`actions`), who it is (`reconciler`), and everything
-//! that happened (`events`). The only code that opens the file: each change
-//! is one function and one transaction that writes the row and its event
-//! together, or neither. A change of a session names the `rev` it was made
-//! from; one made from an older rev is refused (`Error::Conflict`).
-
-// The changes the window makes (intent, names, groups) and the reconciler's
-// errors are used from phase 2 on; phase 1 tests them.
-#![cfg_attr(not(test), allow(dead_code))]
+//! What Sheepy keeps of its sessions (docs/design/sessions.md, "What
+//! Sheepy keeps"): only what herdr-core can't. A session with a terminal,
+//! live or finished, is that terminal and its labels (view.rs); herdr-core
+//! keeps a finished one a day at most, so this keeps
+//!
+//!   - `archive`: one row per conversation that has no terminal any more,
+//!     closed by the person or ended, written when its end is final, so
+//!     Resume and Reopen work after herdr-core forgets it. A session is
+//!     known across its terminals by its agent's own conversation id
+//!     (machine, agent, agent_session_id): Sheepy has no ids of its own;
+//!   - `forks`: which conversation was forked from which, and through
+//!     what point: written once when the fork is made, never changed, so
+//!     it outlives every terminal (the `sheepy.forked_from` label is only
+//!     its mirror on a live terminal; where they differ, this wins);
+//!   - `extras`: typed values kept per conversation (a pin, a note, a
+//!     setting), for what's added later without a migration each time;
+//!   - `session` in `actions` and `events`: that conversation id, or
+//!     the terminal's address while it has none yet;
+//!   - `actions`: a journal of the actions that take more than one step
+//!     (a close, a move to the chat, a helper move, a herdr-core update),
+//!     so one left part way is finished;
+//!   - `events`: what happened, for "why";
+//!   - `reconciler`: which Sheepy acts on its own, and its heartbeat.
+//!
+//! Every write is one transaction, `synchronous=FULL` in WAL mode, so a
+//! write that returned is on disk. A copy is kept each day (`backup`, the
+//! last `KEEP_BACKUPS`); a file that fails SQLite's checks on opening is
+//! set aside and the newest good copy put in its place.
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, params};
 use serde::Serialize;
 use serde_json::{Value, json};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-/// The schema's version (`PRAGMA user_version`). Migrations only add.
-pub const VERSION: i64 = 1;
+/// The schema's version (`PRAGMA user_version`).
+pub const VERSION: i64 = 2;
+
+/// How many daily copies are kept.
+pub const KEEP_BACKUPS: usize = 7;
+/// How old the newest copy may be before another is made.
+pub const BACKUP_EVERY_MS: i64 = 24 * 3600 * 1000;
 
 pub const SCHEMA: &str = r#"
-CREATE TABLE sessions (
-  id               TEXT PRIMARY KEY,
-  agent            TEXT NOT NULL,
+CREATE TABLE archive (
   machine          TEXT NOT NULL,
+  agent            TEXT NOT NULL,
+  agent_session_id TEXT NOT NULL,
   cwd              TEXT NOT NULL,
-  agent_session_id TEXT,
-  intent           TEXT NOT NULL CHECK (intent IN ('open', 'closed')),
   title            TEXT,
-  title_by_person  INTEGER NOT NULL DEFAULT 0 CHECK (title_by_person IN (0, 1)),
   grp              TEXT,
-  archived         INTEGER NOT NULL DEFAULT 0 CHECK (archived IN (0, 1)),
-  forked_from_id   TEXT REFERENCES sessions (id),
-  forked_at        TEXT,
-  changed          INTEGER NOT NULL,
-  rev              INTEGER NOT NULL DEFAULT 1,
-  CHECK (forked_at IS NULL OR forked_from_id IS NOT NULL),
-  CHECK (forked_from_id IS NULL OR forked_from_id <> id)
+  closed           INTEGER NOT NULL CHECK (closed IN (0, 1)),
+  why              TEXT NOT NULL,
+  ended            INTEGER NOT NULL,
+  PRIMARY KEY (machine, agent, agent_session_id)
 );
-CREATE UNIQUE INDEX sessions_agent_session
-  ON sessions (agent, machine, agent_session_id) WHERE agent_session_id IS NOT NULL;
 
-CREATE TABLE runs (
-  id             INTEGER PRIMARY KEY,
-  session_id     TEXT NOT NULL REFERENCES sessions (id),
-  machine        TEXT NOT NULL,
-  terminal_id    TEXT,
-  holder_id      TEXT,
-  helper_key     TEXT,
-  helper_version INTEGER,
-  started_by     TEXT NOT NULL CHECK (started_by IN ('reconciler', 'sheepy', 'outside')),
-  started        INTEGER NOT NULL,
-  ended          INTEGER,
-  end_kind       TEXT CHECK (end_kind IN ('quit', 'closed', 'lost', 'replaced')),
-  status         TEXT,
-  seen           INTEGER NOT NULL,
-  CHECK ((ended IS NULL) = (end_kind IS NULL))
+CREATE TABLE forks (
+  machine          TEXT NOT NULL,
+  agent            TEXT NOT NULL,
+  agent_session_id TEXT NOT NULL,
+  parent           TEXT NOT NULL,
+  at               TEXT,
+  made             INTEGER NOT NULL,
+  PRIMARY KEY (machine, agent, agent_session_id),
+  CHECK (parent <> agent_session_id)
 );
-CREATE UNIQUE INDEX runs_one_live
-  ON runs (session_id) WHERE ended IS NULL AND started_by = 'reconciler';
-CREATE UNIQUE INDEX runs_terminal
-  ON runs (machine, terminal_id) WHERE terminal_id IS NOT NULL AND ended IS NULL;
-CREATE INDEX runs_session ON runs (session_id);
+
+CREATE TABLE extras (
+  machine          TEXT NOT NULL,
+  agent            TEXT NOT NULL,
+  agent_session_id TEXT NOT NULL,
+  key              TEXT NOT NULL CHECK (length(key) BETWEEN 1 AND 64),
+  kind             TEXT NOT NULL CHECK (kind IN ('text', 'int', 'bool', 'json')),
+  value            TEXT NOT NULL CHECK (
+    (kind = 'text') OR
+    (kind = 'int' AND CAST(value AS INTEGER) || '' = value) OR
+    (kind = 'bool' AND value IN ('0', '1')) OR
+    (kind = 'json' AND json_valid(value))),
+  changed          INTEGER NOT NULL,
+  PRIMARY KEY (machine, agent, agent_session_id, key)
+);
 
 CREATE TABLE actions (
   id          INTEGER PRIMARY KEY,
-  session_id  TEXT REFERENCES sessions (id),
+  session     TEXT,
   machine     TEXT NOT NULL,
   kind        TEXT NOT NULL,
   state       TEXT NOT NULL CHECK (state IN ('running', 'waiting')),
+  step        TEXT,
+  detail      TEXT NOT NULL DEFAULT '{}',
   attempts    INTEGER NOT NULL DEFAULT 0,
   retry_at    INTEGER,
   error       TEXT,
   started     INTEGER NOT NULL
 );
-CREATE UNIQUE INDEX actions_one_per_session ON actions (session_id) WHERE session_id IS NOT NULL;
-
-CREATE TABLE machines (
-  name        TEXT PRIMARY KEY,
-  state       TEXT NOT NULL,
-  holder_ids  TEXT NOT NULL DEFAULT '[]',
-  settled     INTEGER,
-  seen        INTEGER NOT NULL
-);
+CREATE UNIQUE INDEX actions_one_per_session ON actions (machine, session) WHERE session IS NOT NULL;
 
 CREATE TABLE reconciler (
   one    INTEGER PRIMARY KEY CHECK (one = 1),
@@ -95,26 +106,22 @@ CREATE TABLE reconciler (
 CREATE TABLE events (
   id          INTEGER PRIMARY KEY,
   at          INTEGER NOT NULL,
-  session_id  TEXT,
+  session     TEXT,
   machine     TEXT NOT NULL,
   what        TEXT NOT NULL,
   detail      TEXT,
   by          TEXT NOT NULL CHECK (by IN ('person', 'observer', 'reconciler', 'migration')),
   app         TEXT NOT NULL
 );
-CREATE INDEX events_session ON events (session_id, at);
+CREATE INDEX events_session ON events (session, at);
 CREATE INDEX events_what ON events (what, at);
 "#;
 
 #[derive(Debug, PartialEq)]
 pub enum Error {
-    /// The session changed since `rev` was read: it's at this one now.
-    Conflict {
-        rev: i64,
-    },
     /// A newer Sheepy's file, opened to read only.
     ReadOnly,
-    /// No such session or run.
+    /// No such row.
     Missing,
     Db(String),
 }
@@ -122,7 +129,6 @@ pub enum Error {
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Error::Conflict { rev } => write!(f, "it changed meanwhile (now at {rev})"),
             Error::ReadOnly => write!(f, "a newer Sheepy's record: update Sheepy to change it"),
             Error::Missing => write!(f, "not in the record"),
             Error::Db(e) => write!(f, "{e}"),
@@ -137,92 +143,6 @@ impl From<rusqlite::Error> for Error {
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Intent {
-    Open,
-    Closed,
-}
-
-impl Intent {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Intent::Open => "open",
-            Intent::Closed => "closed",
-        }
-    }
-    fn parse(s: &str) -> Intent {
-        if s == "closed" {
-            Intent::Closed
-        } else {
-            Intent::Open
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum StartedBy {
-    /// By the reconciler's own action: at most one live per session.
-    Reconciler,
-    /// A terminal a Sheepy labelled (its window, an older Sheepy).
-    Sheepy,
-    /// Nothing of Sheepy's: the person's own terminal.
-    Outside,
-}
-
-impl StartedBy {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            StartedBy::Reconciler => "reconciler",
-            StartedBy::Sheepy => "sheepy",
-            StartedBy::Outside => "outside",
-        }
-    }
-    fn parse(s: &str) -> StartedBy {
-        match s {
-            "reconciler" => StartedBy::Reconciler,
-            "sheepy" => StartedBy::Sheepy,
-            _ => StartedBy::Outside,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum EndKind {
-    /// The agent ended (its helper said so, or its terminal ended while its
-    /// holder kept running): not reopened.
-    Quit,
-    /// Sheepy closed it.
-    Closed,
-    /// Its terminal went with its holder (herdr-core or the machine
-    /// restarted): reopened while it's wanted open.
-    Lost,
-    /// Stopped to start again (a helper move): the next run follows.
-    Replaced,
-}
-
-impl EndKind {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            EndKind::Quit => "quit",
-            EndKind::Closed => "closed",
-            EndKind::Lost => "lost",
-            EndKind::Replaced => "replaced",
-        }
-    }
-    pub fn parse(s: &str) -> Option<EndKind> {
-        match s {
-            "quit" => Some(EndKind::Quit),
-            "closed" => Some(EndKind::Closed),
-            "lost" => Some(EndKind::Lost),
-            "replaced" => Some(EndKind::Replaced),
-            _ => None,
-        }
-    }
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -244,90 +164,79 @@ impl By {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct Session {
-    pub id: String,
-    pub agent: String,
+/// A session with no terminal any more.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Default)]
+pub struct Archived {
+    /// `""`: this computer.
     pub machine: String,
+    pub agent: String,
+    /// The agent's own id for the conversation (never shown).
+    pub agent_session_id: String,
     pub cwd: String,
-    pub agent_session_id: Option<String>,
-    pub intent: Intent,
     pub title: Option<String>,
-    pub title_by_person: bool,
     pub grp: Option<String>,
-    pub archived: bool,
-    pub forked_from_id: Option<String>,
-    pub forked_at: Option<String>,
-    pub changed: i64,
-    pub rev: i64,
-}
-
-/// A session to make.
-#[derive(Debug, Clone, Default)]
-pub struct NewSession {
-    /// Its id; a new UUIDv7 when None.
-    pub id: Option<String>,
-    pub agent: String,
-    pub machine: String,
-    pub cwd: String,
-    pub agent_session_id: Option<String>,
+    /// Closed by the person (else it ended).
     pub closed: bool,
-    pub title: Option<String>,
-    pub title_by_person: bool,
-    pub grp: Option<String>,
-    pub forked_from_id: Option<String>,
-    pub forked_at: Option<String>,
+    /// How it ended, in words (herdr-core's reason, or "closed in Sheepy").
+    pub why: String,
+    pub ended: i64,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct Run {
-    pub id: i64,
-    pub session_id: String,
+/// A fork: conversation `agent_session_id` was forked from `parent`
+/// (through point `at`; None: all of it).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Default)]
+pub struct Fork {
     pub machine: String,
-    pub terminal_id: Option<String>,
-    pub holder_id: Option<String>,
-    pub helper_key: Option<String>,
-    pub helper_version: Option<i64>,
-    pub started_by: StartedBy,
-    pub started: i64,
-    pub ended: Option<i64>,
-    pub end_kind: Option<EndKind>,
-    pub status: Option<String>,
-    pub seen: i64,
+    pub agent: String,
+    pub agent_session_id: String,
+    pub parent: String,
+    pub at: Option<String>,
+    pub made: i64,
 }
 
-/// A run to record.
-#[derive(Debug, Clone)]
-pub struct NewRun {
-    pub session_id: String,
-    pub machine: String,
-    pub terminal_id: Option<String>,
-    pub holder_id: Option<String>,
-    pub helper_key: Option<String>,
-    pub helper_version: Option<i64>,
-    pub started_by: StartedBy,
-    pub started: i64,
-    pub status: Option<String>,
-    /// Recorded as ended already (a migrated end).
-    pub ended: Option<(i64, EndKind)>,
-}
-
+/// A value kept for a conversation (`extras`), of its kind.
 #[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct Machine {
-    pub name: String,
-    pub state: String,
-    pub holder_ids: Vec<String>,
-    pub settled: Option<i64>,
-    pub seen: i64,
+#[serde(untagged)]
+pub enum Extra {
+    Text(String),
+    Int(i64),
+    Bool(bool),
+    Json(Value),
+}
+
+impl Extra {
+    fn stored(&self) -> (&'static str, String) {
+        match self {
+            Extra::Text(s) => ("text", s.clone()),
+            Extra::Int(n) => ("int", n.to_string()),
+            Extra::Bool(b) => ("bool", if *b { "1" } else { "0" }.into()),
+            Extra::Json(v) => ("json", v.to_string()),
+        }
+    }
+    fn read(kind: &str, v: &str) -> Option<Extra> {
+        Some(match kind {
+            "text" => Extra::Text(v.into()),
+            "int" => Extra::Int(v.parse().ok()?),
+            "bool" => Extra::Bool(v == "1"),
+            "json" => Extra::Json(serde_json::from_str(v).ok()?),
+            _ => return None,
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Action {
     pub id: i64,
-    pub session_id: Option<String>,
+    /// Its conversation id, or its terminal's address.
+    pub session: Option<String>,
     pub machine: String,
     pub kind: String,
     pub state: String,
+    /// The last step done (a close: `killed`, `archived`).
+    pub step: Option<String>,
+    /// What it needs to be finished by another Sheepy (the session's
+    /// labels, its address).
+    pub detail: Value,
     pub attempts: i64,
     pub retry_at: Option<i64>,
     pub error: Option<String>,
@@ -338,7 +247,7 @@ pub struct Action {
 pub struct Event {
     pub id: i64,
     pub at: i64,
-    pub session_id: Option<String>,
+    pub session: Option<String>,
     pub machine: String,
     pub what: String,
     pub detail: Value,
@@ -359,13 +268,16 @@ pub struct Record {
     /// Opened to read only: a newer Sheepy's schema.
     pub read_only: bool,
     app: String,
+    /// What opening it did besides (a copy put back): for the log.
+    pub restored: Option<String>,
 }
 
 impl Record {
     /// The record at `path` (made when it isn't there), as Sheepy `app`
-    /// (version and build, e.g. "0.3.0-dev") writes it. A newer schema than
-    /// this one knows is opened to read only. A file that fails its
-    /// checks is left as it is, copied beside it, and refused.
+    /// writes it. A newer schema than this one knows is opened to read
+    /// only. A file that fails its checks is set aside (`.broken-<ms>`)
+    /// and the newest copy in `backups/` beside it that passes them put in
+    /// its place; with none, it's refused.
     pub fn open(path: &Path, app: &str) -> Result<Record> {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).map_err(|e| Error::Db(e.to_string()))?;
@@ -381,17 +293,34 @@ impl Record {
                 conn,
                 read_only: true,
                 app: app.into(),
+                restored: None,
             });
         }
         if let Err(problem) = checked(&conn) {
             drop(conn);
             let aside = path.with_extension(format!("db.broken-{}", now_ms()));
-            let _ = std::fs::copy(path, &aside);
-            return Err(Error::Db(format!(
-                "{} failed its check ({problem}); a copy is at {}",
+            let _ = std::fs::rename(path, &aside);
+            for x in ["-wal", "-shm"] {
+                let _ = std::fs::remove_file(with_suffix(path, x));
+            }
+            let Some(good) = newest_good_backup(&backups_dir(path)) else {
+                return Err(Error::Db(format!(
+                    "{} failed its check ({problem}) and no copy passes it; it's at {}",
+                    path.display(),
+                    aside.display()
+                )));
+            };
+            std::fs::copy(&good, path).map_err(|e| Error::Db(e.to_string()))?;
+            let mut r = Record::open(path, app)?;
+            let note = format!(
+                "{} failed its check ({problem}): put back from {}; the broken file is at {}",
                 path.display(),
+                good.display(),
                 aside.display()
-            )));
+            );
+            r.note(None, "", "restored", &json!({"why": note}), By::Reconciler, now_ms())?;
+            r.restored = Some(note);
+            return Ok(r);
         }
         Record::ready(conn, app)
     }
@@ -403,18 +332,29 @@ impl Record {
 
     fn ready(conn: Connection, app: &str) -> Result<Record> {
         conn.pragma_update(None, "journal_mode", "WAL")?;
+        // Every commit waits for the disk, WAL or not: a write that
+        // returned survives a power cut.
+        conn.pragma_update(None, "synchronous", "FULL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        if version == 0 {
-            conn.execute_batch(&format!(
+        match version {
+            0 => conn.execute_batch(&format!(
                 "BEGIN; {SCHEMA} PRAGMA user_version = {VERSION}; COMMIT;"
-            ))?;
+            ))?,
+            1 => migrate_v1(&conn, app)?,
+            _ => {}
         }
         Ok(Record {
             conn,
             read_only: false,
             app: app.into(),
+            restored: None,
         })
+    }
+
+    /// SQLite's `synchronous` setting now (2: FULL).
+    pub fn synchronous(&self) -> Result<i64> {
+        Ok(self.conn.query_row("PRAGMA synchronous", [], |r| r.get(0))?)
     }
 
     fn tx<T>(&mut self, f: impl FnOnce(&Transaction, &str) -> Result<T>) -> Result<T> {
@@ -428,285 +368,185 @@ impl Record {
         Ok(out)
     }
 
-    /// Makes a session: its id.
-    pub fn create(&mut self, s: &NewSession, by: By, now: i64) -> Result<String> {
-        self.tx(|tx, app| create_in(tx, app, s, by, now, "created"))
-    }
-
-    /// Wants session `id` open or closed, from its `rev`: its new rev.
-    pub fn set_intent(
-        &mut self,
-        id: &str,
-        rev: i64,
-        intent: Intent,
-        why: &str,
-        by: By,
-        now: i64,
-    ) -> Result<i64> {
-        self.change(id, rev, by, now, "intent", |s| {
-            let before = json!({"intent": s.intent.as_str()});
-            (
-                "intent = ?1".into(),
-                vec![intent.as_str().to_string().into()],
-                before,
-                json!({"intent": intent.as_str(), "why": why}),
-            )
-        })
-    }
-
-    /// Names session `id` (None: no name of its own); `by_person`: a name
-    /// the person gave, which the agent's never replaces.
-    pub fn rename(
-        &mut self,
-        id: &str,
-        rev: i64,
-        title: Option<&str>,
-        by_person: bool,
-        by: By,
-        now: i64,
-    ) -> Result<i64> {
-        let title_v: rusqlite::types::Value = title.map(|t| t.to_string()).into();
-        self.change(id, rev, by, now, "renamed", |s| {
-            (
-                "title = ?1, title_by_person = ?2".into(),
-                vec![title_v, i64::from(by_person).into()],
-                json!({"title": s.title, "by_person": s.title_by_person}),
-                json!({"title": title, "by_person": by_person}),
-            )
-        })
-    }
-
-    pub fn set_group(
-        &mut self,
-        id: &str,
-        rev: i64,
-        grp: Option<&str>,
-        by: By,
-        now: i64,
-    ) -> Result<i64> {
-        let v: rusqlite::types::Value = grp.map(|g| g.to_string()).into();
-        self.change(id, rev, by, now, "grouped", |s| {
-            (
-                "grp = ?1".into(),
-                vec![v],
-                json!({"grp": s.grp}),
-                json!({"grp": grp}),
-            )
-        })
-    }
-
-    pub fn set_archived(
-        &mut self,
-        id: &str,
-        rev: i64,
-        archived: bool,
-        by: By,
-        now: i64,
-    ) -> Result<i64> {
-        self.change(id, rev, by, now, "archived", |s| {
-            (
-                "archived = ?1".into(),
-                vec![i64::from(archived).into()],
-                json!({"archived": s.archived}),
-                json!({"archived": archived}),
-            )
-        })
-    }
-
-    /// The agent's own id for session `id`, once it gives one: written once.
-    pub fn set_agent_session_id(
-        &mut self,
-        id: &str,
-        agent_session_id: &str,
-        by: By,
-        now: i64,
-    ) -> Result<()> {
+    /// Conversation `a` has no terminal any more: archived, replacing the
+    /// row it had.
+    pub fn archive_put(&mut self, a: &Archived, by: By, now: i64) -> Result<()> {
         self.tx(|tx, app| {
-            let s = session_in(tx, id)?.ok_or(Error::Missing)?;
-            if s.agent_session_id.as_deref() == Some(agent_session_id) {
-                return Ok(());
-            }
-            if s.agent_session_id.is_some() {
-                return Err(Error::Db(format!("{id} has its agent's id already")));
-            }
             tx.execute(
-                "UPDATE sessions SET agent_session_id = ?1, changed = ?2, rev = rev + 1 WHERE id = ?3",
-                params![agent_session_id, now, id],
-            )?;
-            event_in(tx, app, now, Some(id), &s.machine, "agent_id", &json!({"agent_session_id": agent_session_id}), by)
-        })
-    }
-
-    fn change(
-        &mut self,
-        id: &str,
-        rev: i64,
-        by: By,
-        now: i64,
-        what: &str,
-        set: impl FnOnce(&Session) -> (String, Vec<rusqlite::types::Value>, Value, Value),
-    ) -> Result<i64> {
-        self.tx(|tx, app| {
-            let s = session_in(tx, id)?.ok_or(Error::Missing)?;
-            if s.rev != rev {
-                return Err(Error::Conflict { rev: s.rev });
-            }
-            let (assign, mut values, before, after) = set(&s);
-            let n = values.len();
-            values.push(now.into());
-            values.push(id.to_string().into());
-            values.push(rev.into());
-            let sql = format!(
-                "UPDATE sessions SET {assign}, changed = ?{}, rev = rev + 1 WHERE id = ?{} AND rev = ?{}",
-                n + 1,
-                n + 2,
-                n + 3
-            );
-            let changed = tx.execute(&sql, rusqlite::params_from_iter(values))?;
-            if changed != 1 {
-                return Err(Error::Conflict { rev: s.rev });
-            }
-            event_in(tx, app, now, Some(id), &s.machine, what, &json!({"before": before, "after": after}), by)?;
-            Ok(rev + 1)
-        })
-    }
-
-    /// Records a run of a session: its id.
-    pub fn run_started(&mut self, r: &NewRun, by: By, now: i64) -> Result<i64> {
-        self.tx(|tx, app| run_in(tx, app, r, by, now))
-    }
-
-    /// Run `run` seen again, now: its status and helper's version as seen.
-    /// An event when its status changed.
-    pub fn run_seen(
-        &mut self,
-        run: i64,
-        status: Option<&str>,
-        helper_version: Option<i64>,
-        now: i64,
-    ) -> Result<()> {
-        self.tx(|tx, app| {
-            let r = run_by_id(tx, run)?.ok_or(Error::Missing)?;
-            tx.execute(
-                "UPDATE runs SET seen = ?1, status = ?2, helper_version = COALESCE(?3, helper_version) WHERE id = ?4",
-                params![now, status, helper_version, run],
-            )?;
-            if r.status.as_deref() != status {
-                event_in(
-                    tx,
-                    app,
-                    now,
-                    Some(&r.session_id),
-                    &r.machine,
-                    "status",
-                    &json!({"run": run, "terminal": r.terminal_id, "before": r.status, "after": status}),
-                    By::Observer,
-                )?;
-            }
-            Ok(())
-        })
-    }
-
-    /// Run `run` ended, as `kind` says, for `why`.
-    pub fn run_ended(
-        &mut self,
-        run: i64,
-        kind: EndKind,
-        why: &str,
-        by: By,
-        now: i64,
-    ) -> Result<()> {
-        self.tx(|tx, app| {
-            let r = run_by_id(tx, run)?.ok_or(Error::Missing)?;
-            if r.ended.is_some() {
-                return Ok(());
-            }
-            tx.execute(
-                "UPDATE runs SET ended = ?1, end_kind = ?2 WHERE id = ?3",
-                params![now, kind.as_str(), run],
+                "INSERT OR REPLACE INTO archive (machine, agent, agent_session_id, cwd, title, grp,
+                   closed, why, ended)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![
+                    a.machine,
+                    a.agent,
+                    a.agent_session_id,
+                    a.cwd,
+                    a.title,
+                    a.grp,
+                    a.closed,
+                    a.why,
+                    a.ended
+                ],
             )?;
             event_in(
                 tx,
                 app,
                 now,
-                Some(&r.session_id),
-                &r.machine,
-                "run_ended",
-                &json!({"run": run, "terminal": r.terminal_id, "end": kind.as_str(), "why": why}),
+                Some(&a.agent_session_id),
+                &a.machine,
+                "archived",
+                &json!({"agent": a.agent, "closed": a.closed, "why": a.why}),
                 by,
             )
         })
     }
 
-    /// Machine `name` as observed now: its state, its live holders, and
-    /// whether its terminals were listed (`listed`: its facts are fresh).
-    /// It settles again (`settled`) when it comes back, or a holder appears
-    /// (herdr-core started again there).
-    pub fn machine_seen(
+    /// Conversation `asid` of `agent` on `machine` runs again: out of the
+    /// archive. Whether it was there.
+    pub fn archive_remove(
         &mut self,
-        name: &str,
-        state: &str,
-        holder_ids: Option<&[String]>,
-        listed: bool,
+        machine: &str,
+        agent: &str,
+        asid: &str,
+        why: &str,
+        by: By,
+        now: i64,
+    ) -> Result<bool> {
+        self.tx(|tx, app| {
+            let n = tx.execute(
+                "DELETE FROM archive WHERE machine = ?1 AND agent = ?2 AND agent_session_id = ?3",
+                params![machine, agent, asid],
+            )?;
+            if n > 0 {
+                event_in(tx, app, now, Some(asid), machine, "unarchived", &json!({"agent": agent, "why": why}), by)?;
+            }
+            Ok(n > 0)
+        })
+    }
+
+    pub fn archived(&self) -> Result<Vec<Archived>> {
+        let mut q = self.conn.prepare(&format!(
+            "SELECT {ARCHIVE_COLS} FROM archive ORDER BY ended DESC, machine, agent, agent_session_id"
+        ))?;
+        Ok(q.query_map([], archive_row)?.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The archived conversation `asid` of `agent` on `machine`.
+    pub fn archived_conversation(
+        &self,
+        machine: &str,
+        agent: &str,
+        asid: &str,
+    ) -> Result<Option<Archived>> {
+        Ok(self
+            .conn
+            .query_row(
+                &format!(
+                    "SELECT {ARCHIVE_COLS} FROM archive WHERE machine = ?1 AND agent = ?2 AND agent_session_id = ?3"
+                ),
+                params![machine, agent, asid],
+                archive_row,
+            )
+            .optional()?)
+    }
+
+    /// Conversation `f.agent_session_id` was forked from `f.parent`:
+    /// written once. A second write of the same link is nothing; one that
+    /// says another parent is refused (a link never changes).
+    pub fn fork_put(&mut self, f: &Fork, by: By, now: i64) -> Result<()> {
+        self.tx(|tx, app| {
+            let before: Option<(String, Option<String>)> = tx
+                .query_row(
+                    "SELECT parent, at FROM forks WHERE machine = ?1 AND agent = ?2 AND agent_session_id = ?3",
+                    params![f.machine, f.agent, f.agent_session_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            match before {
+                Some((p, at)) if p == f.parent && at == f.at => return Ok(()),
+                Some(_) => return Err(Error::Db("a fork's parent never changes".into())),
+                None => {}
+            }
+            tx.execute(
+                "INSERT INTO forks (machine, agent, agent_session_id, parent, at, made) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![f.machine, f.agent, f.agent_session_id, f.parent, f.at, now],
+            )?;
+            event_in(
+                tx,
+                app,
+                now,
+                Some(&f.agent_session_id),
+                &f.machine,
+                "forked",
+                &json!({"agent": f.agent, "parent": f.parent, "at": f.at}),
+                by,
+            )
+        })
+    }
+
+    pub fn forks(&self) -> Result<Vec<Fork>> {
+        let mut q = self.conn.prepare(
+            "SELECT machine, agent, agent_session_id, parent, at, made FROM forks ORDER BY made, agent_session_id",
+        )?;
+        Ok(q.query_map([], |r| {
+            Ok(Fork {
+                machine: r.get(0)?,
+                agent: r.get(1)?,
+                agent_session_id: r.get(2)?,
+                parent: r.get(3)?,
+                at: r.get(4)?,
+                made: r.get(5)?,
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Sets `key` of a conversation to `value` (None: removes it). The
+    /// file checks the value is of its kind.
+    pub fn extra_set(
+        &mut self,
+        (machine, agent, asid): (&str, &str, &str),
+        key: &str,
+        value: Option<&Extra>,
         now: i64,
     ) -> Result<()> {
-        self.tx(|tx, app| {
-            let before = machine_in(tx, name)?;
-            let connected = state == "connected";
-            let holders: Vec<String> = match (holder_ids, &before) {
-                (Some(h), _) => h.to_vec(),
-                (None, Some(b)) => b.holder_ids.clone(),
-                (None, None) => vec![],
-            };
-            let came_back = connected && before.as_ref().is_none_or(|b| b.state != "connected");
-            let new_holder = holder_ids.is_some()
-                && before
-                    .as_ref()
-                    .is_some_and(|b| holders.iter().any(|h| !b.holder_ids.contains(h)));
-            let settled = if came_back || new_holder {
-                Some(now)
-            } else if connected {
-                before.as_ref().and_then(|b| b.settled)
-            } else {
-                None
-            };
-            let seen = if listed { now } else { before.as_ref().map_or(0, |b| b.seen) };
-            tx.execute(
-                "INSERT INTO machines (name, state, holder_ids, settled, seen) VALUES (?1, ?2, ?3, ?4, ?5)
-                 ON CONFLICT (name) DO UPDATE SET state = ?2, holder_ids = ?3, settled = ?4, seen = ?5",
-                params![name, state, serde_json::to_string(&holders).unwrap_or_default(), settled, seen],
-            )?;
-            if before.as_ref().is_none_or(|b| b.state != state) || new_holder {
-                event_in(
-                    tx,
-                    app,
-                    now,
-                    None,
-                    name,
-                    "machine",
-                    &json!({"before": before.map(|b| json!({"state": b.state, "holders": b.holder_ids})), "state": state, "holders": holders}),
-                    By::Observer,
-                )?;
-            }
-            Ok(())
-        })
-    }
-
-    /// Machine `name` (every machine: None) settles again from now:
-    /// herdr-core is being updated there, so nothing is decided from its
-    /// facts until it has been back a while.
-    pub fn unsettle(&mut self, name: Option<&str>, now: i64) -> Result<()> {
         self.tx(|tx, _| {
-            tx.execute(
-                "UPDATE machines SET settled = ?1 WHERE (?2 IS NULL OR name = ?2) AND settled IS NOT NULL",
-                params![now, name],
-            )?;
+            match value {
+                None => tx.execute(
+                    "DELETE FROM extras WHERE machine = ?1 AND agent = ?2 AND agent_session_id = ?3 AND key = ?4",
+                    params![machine, agent, asid, key],
+                )?,
+                Some(v) => {
+                    let (kind, text) = v.stored();
+                    tx.execute(
+                        "INSERT OR REPLACE INTO extras (machine, agent, agent_session_id, key, kind, value, changed)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                        params![machine, agent, asid, key, kind, text, now],
+                    )?
+                }
+            };
             Ok(())
         })
     }
 
-    /// An event of its own: what the reconciler would do, a violation, an
-    /// adoption…
+    /// A conversation's values, by key.
+    pub fn extras(
+        &self,
+        (machine, agent, asid): (&str, &str, &str),
+    ) -> Result<std::collections::BTreeMap<String, Extra>> {
+        let mut q = self.conn.prepare(
+            "SELECT key, kind, value FROM extras WHERE machine = ?1 AND agent = ?2 AND agent_session_id = ?3",
+        )?;
+        let rows: Vec<(String, String, String)> = q
+            .query_map(params![machine, agent, asid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|(k, kind, v)| Some((k, Extra::read(&kind, &v)?)))
+            .collect())
+    }
+
+    /// Writes `what` down, by `by`.
     pub fn note(
         &mut self,
         session: Option<&str>,
@@ -719,9 +559,8 @@ impl Record {
         self.tx(|tx, app| event_in(tx, app, now, session, machine, what, detail, by))
     }
 
-    /// Writes down action `kind` on `machine` (for `session`, if it's one
-    /// session's) before it runs: its id, or None when the session has an
-    /// unfinished action already (one thing at a time per session).
+    /// Begins action `kind` (on session `session`, None: on a machine):
+    /// its id, or None when the session has an unfinished action already.
     pub fn action_begin(
         &mut self,
         session: Option<&str>,
@@ -732,111 +571,136 @@ impl Record {
         now: i64,
     ) -> Result<Option<i64>> {
         self.tx(|tx, app| {
-            let taken = match session {
-                Some(s) => tx
-                    .query_row("SELECT 1 FROM actions WHERE session_id = ?1", [s], |_| {
-                        Ok(())
-                    })
+            if let Some(s) = session
+                && tx
+                    .query_row(
+                        "SELECT 1 FROM actions WHERE machine = ?1 AND session = ?2",
+                        params![machine, s],
+                        |_| Ok(()),
+                    )
                     .optional()?
-                    .is_some(),
-                None => false,
-            };
-            if taken {
+                    .is_some()
+            {
                 return Ok(None);
             }
             tx.execute(
-                "INSERT INTO actions (session_id, machine, kind, state, attempts, started) VALUES (?1, ?2, ?3, 'running', 0, ?4)",
-                params![session, machine, kind, now],
+                "INSERT INTO actions (session, machine, kind, state, detail, started) VALUES (?1, ?2, ?3, 'running', ?4, ?5)",
+                params![session, machine, kind, detail.to_string(), now],
             )?;
             let id = tx.last_insert_rowid();
-            let mut d = detail.clone();
-            if let Some(o) = d.as_object_mut() {
-                o.insert("action".into(), json!(id));
-                o.insert("kind".into(), json!(kind));
-            }
-            event_in(tx, app, now, session, machine, "acting", &d, by)?;
+            event_in(
+                tx,
+                app,
+                now,
+                session,
+                machine,
+                "action",
+                &json!({"id": id, "kind": kind, "detail": detail}),
+                by,
+            )?;
             Ok(Some(id))
         })
     }
 
-    /// Action `id` is being tried again, now.
-    pub fn action_again(&mut self, id: i64) -> Result<()> {
+    /// Action `id` did step `step`.
+    pub fn action_step(&mut self, id: i64, step: &str) -> Result<()> {
         self.tx(|tx, _| {
-            let n = tx.execute(
-                "UPDATE actions SET state = 'running', retry_at = NULL WHERE id = ?1",
-                [id],
-            )?;
-            if n == 1 { Ok(()) } else { Err(Error::Missing) }
+            tx.execute("UPDATE actions SET step = ?1 WHERE id = ?2", params![step, id])?;
+            Ok(())
         })
     }
 
-    /// Action `id` failed with `error`: it waits until `retry_at`.
-    /// `counts`: a failure of its own (not the machine being busy or out of
-    /// reach, which only waits), an event and one more attempt.
+    /// Action `id` runs again (it was waiting).
+    pub fn action_again(&mut self, id: i64) -> Result<()> {
+        self.tx(|tx, _| {
+            tx.execute(
+                "UPDATE actions SET state = 'running', retry_at = NULL WHERE id = ?1",
+                [id],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Action `id` failed with `error` (`waiting_only`: it only waits, a
+    /// busy machine, say, which isn't counted): tried again at `retry_at`.
     pub fn action_failed(
         &mut self,
         id: i64,
         error: &str,
         retry_at: i64,
-        counts: bool,
+        waiting_only: bool,
         now: i64,
-    ) -> Result<()> {
+    ) -> Result<i64> {
         self.tx(|tx, app| {
-            let a = action_in(tx, id)?.ok_or(Error::Missing)?;
-            let attempts = a.attempts + i64::from(counts);
+            let (session, machine, attempts): (Option<String>, String, i64) = tx
+                .query_row(
+                    "SELECT session, machine, attempts FROM actions WHERE id = ?1",
+                    [id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?
+                .ok_or(Error::Missing)?;
+            let attempts = if waiting_only { attempts } else { attempts + 1 };
             tx.execute(
                 "UPDATE actions SET state = 'waiting', attempts = ?1, retry_at = ?2, error = ?3 WHERE id = ?4",
                 params![attempts, retry_at, error, id],
             )?;
-            if counts {
-                event_in(
-                    tx,
-                    app,
-                    now,
-                    a.session_id.as_deref(),
-                    &a.machine,
-                    "action_failed",
-                    &json!({"action": id, "kind": a.kind, "attempts": attempts, "error": error, "retry_at": retry_at}),
-                    By::Reconciler,
-                )?;
-            }
-            Ok(())
+            event_in(
+                tx,
+                app,
+                now,
+                session.as_deref(),
+                &machine,
+                "action_failed",
+                &json!({"id": id, "error": error, "attempts": attempts, "retry_at": retry_at}),
+                By::Reconciler,
+            )?;
+            Ok(attempts)
         })
     }
 
-    /// Action `id` is finished (`what`: "acted", done; "dropped", no longer
-    /// needed or given up): deleted, and recorded in `events`.
+    /// Action `id` is done (`outcome`: acted, dropped, …).
     pub fn action_finished(
         &mut self,
         id: i64,
-        what: &str,
+        outcome: &str,
         detail: &Value,
         by: By,
         now: i64,
     ) -> Result<()> {
         self.tx(|tx, app| {
-            let a = action_in(tx, id)?.ok_or(Error::Missing)?;
+            let Some((session, machine, kind)): Option<(Option<String>, String, String)> = tx
+                .query_row(
+                    "SELECT session, machine, kind FROM actions WHERE id = ?1",
+                    [id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?
+            else {
+                return Ok(());
+            };
             tx.execute("DELETE FROM actions WHERE id = ?1", [id])?;
-            let mut d = detail.clone();
-            if let Some(o) = d.as_object_mut() {
-                o.insert("action".into(), json!(id));
-                o.insert("kind".into(), json!(a.kind));
-                o.insert("attempts".into(), json!(a.attempts));
-            }
             event_in(
                 tx,
                 app,
                 now,
-                a.session_id.as_deref(),
-                &a.machine,
-                what,
-                &d,
+                session.as_deref(),
+                &machine,
+                outcome,
+                &json!({"id": id, "kind": kind, "detail": detail}),
                 by,
             )
         })
     }
 
-    /// The reconciler's heartbeat: this process (`pid`), there since `since`.
+    pub fn actions(&self) -> Result<Vec<Action>> {
+        let mut q = self
+            .conn
+            .prepare(&format!("SELECT {ACTION_COLS} FROM actions ORDER BY id"))?;
+        Ok(q.query_map([], action_row)?.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// This Sheepy (`pid`, acting since `since`) is the one that acts.
     pub fn beat(&mut self, pid: u32, since: i64, now: i64) -> Result<()> {
         self.tx(|tx, app| {
             tx.execute(
@@ -866,310 +730,191 @@ impl Record {
             .optional()?)
     }
 
-    pub fn sessions(&self) -> Result<Vec<Session>> {
-        let mut st = self
-            .conn
-            .prepare(&format!("SELECT {SESSION_COLS} FROM sessions ORDER BY id"))?;
-        let rows = st.query_map([], session_row)?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
-    }
-
-    pub fn session(&self, id: &str) -> Result<Option<Session>> {
-        Ok(self
-            .conn
-            .query_row(
-                &format!("SELECT {SESSION_COLS} FROM sessions WHERE id = ?1"),
-                [id],
-                session_row,
-            )
-            .optional()?)
-    }
-
-    /// The session of the agent's own id `agent_session_id` on `machine`.
-    pub fn find(
-        &self,
-        agent: &str,
-        machine: &str,
-        agent_session_id: &str,
-    ) -> Result<Option<Session>> {
-        Ok(self
-            .conn
-            .query_row(
-                &format!("SELECT {SESSION_COLS} FROM sessions WHERE agent = ?1 AND machine = ?2 AND agent_session_id = ?3"),
-                params![agent, machine, agent_session_id],
-                session_row,
-            )
-            .optional()?)
-    }
-
-    pub fn runs(&self) -> Result<Vec<Run>> {
-        let mut st = self
-            .conn
-            .prepare(&format!("SELECT {RUN_COLS} FROM runs ORDER BY id"))?;
-        let rows = st.query_map([], run_row)?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
-    }
-
-    pub fn machines(&self) -> Result<Vec<Machine>> {
-        let mut st = self
-            .conn
-            .prepare("SELECT name, state, holder_ids, settled, seen FROM machines ORDER BY name")?;
-        let rows = st.query_map([], machine_row)?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
-    }
-
-    pub fn actions(&self) -> Result<Vec<Action>> {
-        let mut st = self
-            .conn
-            .prepare(&format!("SELECT {ACTION_COLS} FROM actions ORDER BY id"))?;
-        let rows = st.query_map([], action_row)?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
-    }
-
-    /// The latest `limit` events (of `session` when given; of `what` when
-    /// given), oldest first.
+    /// The latest `limit` events (of session `session`; of kind `what`),
+    /// oldest first.
     pub fn events(
         &self,
         session: Option<&str>,
         what: Option<&str>,
         limit: i64,
     ) -> Result<Vec<Event>> {
-        let mut st = self.conn.prepare(
-            "SELECT id, at, session_id, machine, what, detail, by, app FROM events
-             WHERE (?1 IS NULL OR session_id = ?1) AND (?2 IS NULL OR what = ?2)
+        let mut q = self.conn.prepare(
+            "SELECT id, at, session, machine, what, detail, by, app FROM events
+             WHERE (?1 IS NULL OR session = ?1) AND (?2 IS NULL OR what = ?2)
              ORDER BY id DESC LIMIT ?3",
         )?;
-        let rows = st.query_map(params![session, what, limit], |r| {
-            let detail: Option<String> = r.get(5)?;
-            Ok(Event {
-                id: r.get(0)?,
-                at: r.get(1)?,
-                session_id: r.get(2)?,
-                machine: r.get(3)?,
-                what: r.get(4)?,
-                detail: detail
-                    .and_then(|d| serde_json::from_str(&d).ok())
-                    .unwrap_or(Value::Null),
-                by: r.get(6)?,
-                app: r.get(7)?,
-            })
-        })?;
-        let mut out: Vec<Event> = rows.collect::<rusqlite::Result<_>>()?;
+        let mut out: Vec<Event> = q
+            .query_map(params![session, what, limit], |r| {
+                let detail: Option<String> = r.get(5)?;
+                Ok(Event {
+                    id: r.get(0)?,
+                    at: r.get(1)?,
+                    session: r.get(2)?,
+                    machine: r.get(3)?,
+                    what: r.get(4)?,
+                    detail: detail
+                        .and_then(|d| serde_json::from_str(&d).ok())
+                        .unwrap_or(Value::Null),
+                    by: r.get(6)?,
+                    app: r.get(7)?,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?;
         out.reverse();
         Ok(out)
     }
 
-    /// Several changes in one transaction (the migration's).
-    pub(crate) fn batch<T>(&mut self, f: impl FnOnce(&mut Batch) -> Result<T>) -> Result<T> {
-        self.tx(|tx, app| f(&mut Batch { tx, app }))
-    }
-}
-
-/// Changes made in one transaction (`Record::batch`).
-pub(crate) struct Batch<'a> {
-    tx: &'a Transaction<'a>,
-    app: &'a str,
-}
-
-impl Batch<'_> {
-    pub fn create(&mut self, s: &NewSession, by: By, now: i64) -> Result<String> {
-        create_in(self.tx, self.app, s, by, now, "created")
-    }
-    pub fn run(&mut self, r: &NewRun, by: By, now: i64) -> Result<i64> {
-        run_in(self.tx, self.app, r, by, now)
-    }
-    pub fn event(
-        &mut self,
-        at: i64,
-        session: Option<&str>,
-        machine: &str,
-        what: &str,
-        detail: &Value,
-        by: By,
-    ) -> Result<()> {
-        event_in(self.tx, self.app, at, session, machine, what, detail, by)
-    }
-    pub fn find(
-        &self,
-        agent: &str,
-        machine: &str,
-        agent_session_id: &str,
-    ) -> Result<Option<Session>> {
-        Ok(self
-            .tx
-            .query_row(
-                &format!("SELECT {SESSION_COLS} FROM sessions WHERE agent = ?1 AND machine = ?2 AND agent_session_id = ?3"),
-                params![agent, machine, agent_session_id],
-                session_row,
-            )
-            .optional()?)
-    }
-    /// Session `id` as today's window last left it (phase 1: the window
-    /// still decides): its intent, name and group, changed at `changed`.
-    pub fn mirror(
-        &mut self,
-        id: &str,
-        intent: Intent,
-        title: Option<&str>,
-        grp: Option<&str>,
-        changed: i64,
-    ) -> Result<()> {
-        let s = self
-            .tx
-            .query_row(
-                &format!("SELECT {SESSION_COLS} FROM sessions WHERE id = ?1"),
-                [id],
-                session_row,
-            )
-            .optional()?
-            .ok_or(Error::Missing)?;
-        let title = if s.title_by_person {
-            s.title.as_deref()
-        } else {
-            title.or(s.title.as_deref())
-        };
-        if s.intent == intent && s.title.as_deref() == title && s.grp.as_deref() == grp {
-            return Ok(());
+    /// A copy of the record into `backups/` beside `path` (its file), with
+    /// SQLite's backup API, when the newest is a day old or there's none;
+    /// the oldest beyond `KEEP_BACKUPS` removed. The copy made, if one was.
+    pub fn backup(&self, path: &Path, now: i64) -> Result<Option<PathBuf>> {
+        let dir = backups_dir(path);
+        std::fs::create_dir_all(&dir).map_err(|e| Error::Db(e.to_string()))?;
+        let list = backups_in(&dir);
+        if let Some((at, _)) = list.last()
+            && now - at < BACKUP_EVERY_MS
+        {
+            return Ok(None);
         }
-        self.tx.execute(
-            "UPDATE sessions SET intent = ?1, title = ?2, grp = ?3, changed = ?4, rev = rev + 1 WHERE id = ?5",
-            params![intent.as_str(), title, grp, changed, id],
+        let to = dir.join(format!("sessions-{now}.db"));
+        let tmp = dir.join(format!(".sessions-{now}.db"));
+        {
+            let mut dst = Connection::open(&tmp)?;
+            let b = rusqlite::backup::Backup::new(&self.conn, &mut dst)?;
+            b.run_to_completion(256, std::time::Duration::from_millis(5), None)?;
+        }
+        std::fs::rename(&tmp, &to).map_err(|e| Error::Db(e.to_string()))?;
+        let mut list = backups_in(&dir);
+        while list.len() > KEEP_BACKUPS {
+            let (_, old) = list.remove(0);
+            let _ = std::fs::remove_file(old);
+        }
+        Ok(Some(to))
+    }
+}
+
+/// Where the copies of the record at `path` are kept.
+pub fn backups_dir(path: &Path) -> PathBuf {
+    path.parent()
+        .unwrap_or(Path::new("."))
+        .join("backups")
+}
+
+/// The copies in `dir`, oldest first: (when, file).
+fn backups_in(dir: &Path) -> Vec<(i64, PathBuf)> {
+    let mut out: Vec<(i64, PathBuf)> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let at = name.strip_prefix("sessions-")?.strip_suffix(".db")?.parse().ok()?;
+            Some((at, e.path()))
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+/// The newest copy in `dir` that passes SQLite's checks.
+fn newest_good_backup(dir: &Path) -> Option<PathBuf> {
+    backups_in(dir).into_iter().rev().map(|(_, p)| p).find(|p| {
+        Connection::open_with_flags(p, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .ok()
+            .is_some_and(|c| checked(&c).is_ok())
+    })
+}
+
+fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut s = path.as_os_str().to_owned();
+    s.push(suffix);
+    PathBuf::from(s)
+}
+
+/// The first record (sessions, runs, machines: phase 1 and 2, with ids of
+/// Sheepy's own) to this one: each conversation with no run still going is
+/// archived (closed if it was wanted closed); the ones running are their
+/// terminals now. The history is kept, each event under its conversation;
+/// the old tables go.
+fn migrate_v1(conn: &Connection, app: &str) -> Result<()> {
+    let now = now_ms();
+    conn.execute_batch("BEGIN;")?;
+    let r = (|| -> Result<()> {
+        conn.execute_batch(
+            "CREATE TABLE archive (
+               machine TEXT NOT NULL, agent TEXT NOT NULL, agent_session_id TEXT NOT NULL, cwd TEXT NOT NULL,
+               title TEXT, grp TEXT,
+               closed INTEGER NOT NULL CHECK (closed IN (0, 1)), why TEXT NOT NULL, ended INTEGER NOT NULL,
+               PRIMARY KEY (machine, agent, agent_session_id));
+             CREATE TABLE forks (
+               machine TEXT NOT NULL, agent TEXT NOT NULL, agent_session_id TEXT NOT NULL, parent TEXT NOT NULL,
+               at TEXT, made INTEGER NOT NULL, PRIMARY KEY (machine, agent, agent_session_id),
+               CHECK (parent <> agent_session_id));
+             CREATE TABLE extras (
+               machine TEXT NOT NULL, agent TEXT NOT NULL, agent_session_id TEXT NOT NULL,
+               key TEXT NOT NULL CHECK (length(key) BETWEEN 1 AND 64),
+               kind TEXT NOT NULL CHECK (kind IN ('text', 'int', 'bool', 'json')),
+               value TEXT NOT NULL CHECK (
+                 (kind = 'text') OR (kind = 'int' AND CAST(value AS INTEGER) || '' = value) OR
+                 (kind = 'bool' AND value IN ('0', '1')) OR (kind = 'json' AND json_valid(value))),
+               changed INTEGER NOT NULL, PRIMARY KEY (machine, agent, agent_session_id, key));
+             INSERT OR IGNORE INTO forks (machine, agent, agent_session_id, parent, at, made)
+               SELECT s.machine, s.agent, s.agent_session_id, p.agent_session_id, s.forked_at, s.changed
+               FROM sessions s JOIN sessions p ON p.id = s.forked_from_id
+               WHERE s.agent_session_id IS NOT NULL AND p.agent_session_id IS NOT NULL
+                 AND s.agent_session_id <> p.agent_session_id;
+             INSERT OR IGNORE INTO archive (machine, agent, agent_session_id, cwd, title, grp,
+                 closed, why, ended)
+               SELECT s.machine, s.agent, s.agent_session_id, s.cwd, s.title, s.grp,
+                 s.intent = 'closed',
+                 CASE WHEN s.intent = 'closed' THEN 'closed in Sheepy' ELSE 'ended' END,
+                 COALESCE((SELECT max(r.ended) FROM runs r WHERE r.session_id = s.id), s.changed)
+               FROM sessions s
+               WHERE s.agent_session_id IS NOT NULL
+                 AND (s.intent = 'closed'
+                      OR NOT EXISTS (SELECT 1 FROM runs r WHERE r.session_id = s.id AND r.ended IS NULL));
+             CREATE TABLE events2 (
+               id INTEGER PRIMARY KEY, at INTEGER NOT NULL, session TEXT, machine TEXT NOT NULL,
+               what TEXT NOT NULL, detail TEXT,
+               by TEXT NOT NULL CHECK (by IN ('person', 'observer', 'reconciler', 'migration')), app TEXT NOT NULL);
+             INSERT INTO events2 (id, at, session, machine, what, detail, by, app)
+               SELECT e.id, e.at, COALESCE((SELECT s.agent_session_id FROM sessions s WHERE s.id = e.session_id), e.session_id),
+                 e.machine, e.what, e.detail, e.by, e.app FROM events e;
+             DROP TABLE events;
+             ALTER TABLE events2 RENAME TO events;
+             CREATE INDEX events_session ON events (session, at);
+             CREATE INDEX events_what ON events (what, at);
+             DROP TABLE actions;
+             DROP TABLE runs;
+             DROP TABLE machines;
+             DROP TABLE sessions;
+             CREATE TABLE actions (
+               id INTEGER PRIMARY KEY, session TEXT, machine TEXT NOT NULL, kind TEXT NOT NULL,
+               state TEXT NOT NULL CHECK (state IN ('running', 'waiting')), step TEXT,
+               detail TEXT NOT NULL DEFAULT '{}', attempts INTEGER NOT NULL DEFAULT 0, retry_at INTEGER,
+               error TEXT, started INTEGER NOT NULL);
+             CREATE UNIQUE INDEX actions_one_per_session ON actions (machine, session) WHERE session IS NOT NULL;",
         )?;
-        event_in(
-            self.tx,
-            self.app,
-            changed,
-            Some(id),
-            &s.machine,
-            "mirrored",
-            &json!({"before": {"intent": s.intent.as_str(), "title": s.title, "grp": s.grp},
-                    "after": {"intent": intent.as_str(), "title": title, "grp": grp}}),
-            By::Migration,
-        )
-    }
-
-    pub fn session(&self, id: &str) -> Result<Option<Session>> {
-        Ok(self
-            .tx
-            .query_row(
-                &format!("SELECT {SESSION_COLS} FROM sessions WHERE id = ?1"),
-                [id],
-                session_row,
-            )
-            .optional()?)
-    }
-
-    /// Whether a live run is in `terminal` on `machine` already.
-    pub fn terminal_taken(&self, machine: &str, terminal: &str) -> Result<bool> {
-        Ok(self
-            .tx
-            .query_row(
-                "SELECT 1 FROM runs WHERE machine = ?1 AND terminal_id = ?2 AND ended IS NULL",
-                params![machine, terminal],
-                |_| Ok(()),
-            )
-            .optional()?
-            .is_some())
-    }
-
-    pub fn link_fork(&mut self, id: &str, parent: &str, at: Option<&str>) -> Result<()> {
-        self.tx.execute(
-            "UPDATE sessions SET forked_from_id = ?1, forked_at = ?2 WHERE id = ?3 AND forked_from_id IS NULL",
-            params![parent, at, id],
+        conn.execute(
+            "INSERT INTO events (at, session, machine, what, detail, by, app) VALUES (?1, NULL, '', 'schema', ?2, 'migration', ?3)",
+            params![now, json!({"from": 1, "to": VERSION}).to_string(), app],
         )?;
+        conn.execute_batch(&format!("PRAGMA user_version = {VERSION};"))?;
         Ok(())
+    })();
+    match r {
+        Ok(()) => {
+            conn.execute_batch("COMMIT;")?;
+            Ok(())
+        }
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK;");
+            Err(e)
+        }
     }
 }
 
-fn create_in(
-    tx: &Transaction,
-    app: &str,
-    s: &NewSession,
-    by: By,
-    now: i64,
-    what: &str,
-) -> Result<String> {
-    let id =
-        s.id.clone()
-            .unwrap_or_else(|| super::uuid7::new(now.max(0) as u64));
-    let intent = if s.closed {
-        Intent::Closed
-    } else {
-        Intent::Open
-    };
-    tx.execute(
-        "INSERT INTO sessions (id, agent, machine, cwd, agent_session_id, intent, title, title_by_person, grp,
-           forked_from_id, forked_at, changed, rev)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 1)",
-        params![
-            id,
-            s.agent,
-            s.machine,
-            s.cwd,
-            s.agent_session_id,
-            intent.as_str(),
-            s.title,
-            i64::from(s.title_by_person),
-            s.grp,
-            s.forked_from_id,
-            s.forked_at,
-            now
-        ],
-    )?;
-    event_in(
-        tx,
-        app,
-        now,
-        Some(&id),
-        &s.machine,
-        what,
-        &json!({"agent": s.agent, "cwd": s.cwd, "agent_session_id": s.agent_session_id, "intent": intent.as_str(),
-                "forked_from_id": s.forked_from_id}),
-        by,
-    )?;
-    Ok(id)
-}
-
-fn run_in(tx: &Transaction, app: &str, r: &NewRun, by: By, now: i64) -> Result<i64> {
-    let (ended, kind) = match r.ended {
-        Some((at, k)) => (Some(at), Some(k.as_str())),
-        None => (None, None),
-    };
-    tx.execute(
-        "INSERT INTO runs (session_id, machine, terminal_id, holder_id, helper_key, helper_version, started_by,
-           started, ended, end_kind, status, seen)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
-        params![
-            r.session_id,
-            r.machine,
-            r.terminal_id,
-            r.holder_id,
-            r.helper_key,
-            r.helper_version,
-            r.started_by.as_str(),
-            r.started,
-            ended,
-            kind,
-            r.status,
-            now
-        ],
-    )?;
-    let id = tx.last_insert_rowid();
-    event_in(
-        tx,
-        app,
-        now,
-        Some(&r.session_id),
-        &r.machine,
-        "run_started",
-        &json!({"run": id, "terminal": r.terminal_id, "holder": r.holder_id, "helper": r.helper_key,
-                "started_by": r.started_by.as_str(), "ended": kind}),
-        by,
-    )?;
-    Ok(id)
-}
-
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)] // one event's fields
 fn event_in(
     tx: &Transaction,
     app: &str,
@@ -1181,124 +926,46 @@ fn event_in(
     by: By,
 ) -> Result<()> {
     tx.execute(
-        "INSERT INTO events (at, session_id, machine, what, detail, by, app) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        "INSERT INTO events (at, session, machine, what, detail, by, app) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         params![at, session, machine, what, detail.to_string(), by.as_str(), app],
     )?;
     Ok(())
 }
 
-const SESSION_COLS: &str = "id, agent, machine, cwd, agent_session_id, intent, title, title_by_person, grp, archived, \
-                            forked_from_id, forked_at, changed, rev";
+const ARCHIVE_COLS: &str = "machine, agent, agent_session_id, cwd, title, grp, closed, why, ended";
 
-fn session_row(r: &rusqlite::Row) -> rusqlite::Result<Session> {
-    let intent: String = r.get(5)?;
-    Ok(Session {
-        id: r.get(0)?,
+fn archive_row(r: &rusqlite::Row) -> rusqlite::Result<Archived> {
+    Ok(Archived {
+        machine: r.get(0)?,
         agent: r.get(1)?,
-        machine: r.get(2)?,
+        agent_session_id: r.get(2)?,
         cwd: r.get(3)?,
-        agent_session_id: r.get(4)?,
-        intent: Intent::parse(&intent),
-        title: r.get(6)?,
-        title_by_person: r.get::<_, i64>(7)? != 0,
-        grp: r.get(8)?,
-        archived: r.get::<_, i64>(9)? != 0,
-        forked_from_id: r.get(10)?,
-        forked_at: r.get(11)?,
-        changed: r.get(12)?,
-        rev: r.get(13)?,
-    })
-}
-
-fn session_in(tx: &Transaction, id: &str) -> Result<Option<Session>> {
-    Ok(tx
-        .query_row(
-            &format!("SELECT {SESSION_COLS} FROM sessions WHERE id = ?1"),
-            [id],
-            session_row,
-        )
-        .optional()?)
-}
-
-const RUN_COLS: &str = "id, session_id, machine, terminal_id, holder_id, helper_key, helper_version, started_by, \
-                        started, ended, end_kind, status, seen";
-
-fn run_row(r: &rusqlite::Row) -> rusqlite::Result<Run> {
-    let by: String = r.get(7)?;
-    let kind: Option<String> = r.get(10)?;
-    Ok(Run {
-        id: r.get(0)?,
-        session_id: r.get(1)?,
-        machine: r.get(2)?,
-        terminal_id: r.get(3)?,
-        holder_id: r.get(4)?,
-        helper_key: r.get(5)?,
-        helper_version: r.get(6)?,
-        started_by: StartedBy::parse(&by),
-        started: r.get(8)?,
-        ended: r.get(9)?,
-        end_kind: kind.as_deref().and_then(EndKind::parse),
-        status: r.get(11)?,
-        seen: r.get(12)?,
+        title: r.get(4)?,
+        grp: r.get(5)?,
+        closed: r.get(6)?,
+        why: r.get(7)?,
+        ended: r.get(8)?,
     })
 }
 
 const ACTION_COLS: &str =
-    "id, session_id, machine, kind, state, attempts, retry_at, error, started";
+    "id, session, machine, kind, state, step, detail, attempts, retry_at, error, started";
 
 fn action_row(r: &rusqlite::Row) -> rusqlite::Result<Action> {
+    let detail: String = r.get(6)?;
     Ok(Action {
         id: r.get(0)?,
-        session_id: r.get(1)?,
+        session: r.get(1)?,
         machine: r.get(2)?,
         kind: r.get(3)?,
         state: r.get(4)?,
-        attempts: r.get(5)?,
-        retry_at: r.get(6)?,
-        error: r.get(7)?,
-        started: r.get(8)?,
+        step: r.get(5)?,
+        detail: serde_json::from_str(&detail).unwrap_or(Value::Null),
+        attempts: r.get(7)?,
+        retry_at: r.get(8)?,
+        error: r.get(9)?,
+        started: r.get(10)?,
     })
-}
-
-fn action_in(tx: &Transaction, id: i64) -> Result<Option<Action>> {
-    Ok(tx
-        .query_row(
-            &format!("SELECT {ACTION_COLS} FROM actions WHERE id = ?1"),
-            [id],
-            action_row,
-        )
-        .optional()?)
-}
-
-fn run_by_id(tx: &Transaction, id: i64) -> Result<Option<Run>> {
-    Ok(tx
-        .query_row(
-            &format!("SELECT {RUN_COLS} FROM runs WHERE id = ?1"),
-            [id],
-            run_row,
-        )
-        .optional()?)
-}
-
-fn machine_row(r: &rusqlite::Row) -> rusqlite::Result<Machine> {
-    let holders: String = r.get(2)?;
-    Ok(Machine {
-        name: r.get(0)?,
-        state: r.get(1)?,
-        holder_ids: serde_json::from_str(&holders).unwrap_or_default(),
-        settled: r.get(3)?,
-        seen: r.get(4)?,
-    })
-}
-
-fn machine_in(tx: &Transaction, name: &str) -> Result<Option<Machine>> {
-    Ok(tx
-        .query_row(
-            "SELECT name, state, holder_ids, settled, seen FROM machines WHERE name = ?1",
-            [name],
-            machine_row,
-        )
-        .optional()?)
 }
 
 /// SQLite's own checks of a file: its pages, and its foreign keys.
@@ -1333,312 +1000,291 @@ pub fn now_ms() -> i64 {
 pub(crate) mod tests {
     use super::*;
 
-    fn new_session(asid: &str) -> NewSession {
-        NewSession {
+    pub(crate) fn tempdir() -> std::path::PathBuf {
+        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "sheepy-record-{}-{}-{}",
+            std::process::id(),
+            now_ms(),
+            N.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    pub(crate) fn archived(asid: &str, closed: bool) -> Archived {
+        Archived {
             agent: "claude".into(),
             machine: "devdesk".into(),
             cwd: "/srv/shop".into(),
-            agent_session_id: Some(asid.into()),
+            agent_session_id: asid.into(),
+            title: Some("Fix the build".into()),
+            why: if closed { "closed in Sheepy".into() } else { "exited".into() },
+            closed,
+            ended: 5,
             ..Default::default()
         }
     }
 
-    fn run_of(session: &str, terminal: &str, by: StartedBy) -> NewRun {
-        NewRun {
-            session_id: session.into(),
-            machine: "devdesk".into(),
-            terminal_id: Some(terminal.into()),
-            holder_id: Some("h1".into()),
-            helper_key: None,
-            helper_version: None,
-            started_by: by,
-            started: 10,
-            status: Some("idle".into()),
-            ended: None,
-        }
-    }
-
     #[test]
-    fn a_session_is_made_with_a_v7_id_and_its_event() {
-        let mut r = Record::in_memory("0.3.0-test").unwrap();
-        let id = r
-            .create(&new_session("a1"), By::Person, 1_700_000_000_000)
+    fn it_waits_for_the_disk_on_every_commit() {
+        let dir = tempdir();
+        let r = Record::open(&dir.join("sessions.db"), "t").unwrap();
+        assert_eq!(r.synchronous().unwrap(), 2, "FULL");
+        let mode: String = r
+            .conn
+            .query_row("PRAGMA journal_mode", [], |x| x.get(0))
             .unwrap();
-        assert!(super::super::uuid7::is_v7(&id));
-        let s = r.session(&id).unwrap().unwrap();
-        assert_eq!(
-            (s.intent, s.rev, s.agent_session_id.as_deref()),
-            (Intent::Open, 1, Some("a1"))
-        );
-        let ev = r.events(Some(&id), None, 10).unwrap();
-        assert_eq!(ev.len(), 1);
-        assert_eq!(
-            (ev[0].what.as_str(), ev[0].by.as_str(), ev[0].app.as_str()),
-            ("created", "person", "0.3.0-test")
-        );
+        assert_eq!(mode, "wal");
     }
 
     #[test]
-    fn a_change_from_an_old_rev_is_refused_and_nothing_is_written() {
+    fn one_row_per_conversation_the_latest_winning() {
         let mut r = Record::in_memory("t").unwrap();
-        let id = r.create(&new_session("a1"), By::Person, 1).unwrap();
-        // Two windows read rev 1; one closes it.
-        assert_eq!(
-            r.set_intent(&id, 1, Intent::Closed, "closed in Sheepy", By::Person, 2)
-                .unwrap(),
-            2
-        );
-        // The other, with its old copy, writes "open" over it: refused.
-        assert_eq!(
-            r.set_intent(&id, 1, Intent::Open, "a stale window", By::Person, 3),
-            Err(Error::Conflict { rev: 2 })
-        );
-        let s = r.session(&id).unwrap().unwrap();
-        assert_eq!((s.intent, s.rev, s.changed), (Intent::Closed, 2, 2));
+        r.archive_put(&archived("c1", false), By::Observer, 1).unwrap();
+        // Closed later: the same conversation, one row.
+        r.archive_put(&archived("c1", true), By::Person, 2).unwrap();
+        // The same id on another machine is another conversation.
+        let mut there = archived("c1", false);
+        there.machine = String::new();
+        r.archive_put(&there, By::Observer, 3).unwrap();
+        assert_eq!(r.archived().unwrap().len(), 2);
+        let a = r.archived_conversation("devdesk", "claude", "c1").unwrap().unwrap();
+        assert!(a.closed);
+        assert!(r.archive_remove("devdesk", "claude", "c1", "resumed", By::Person, 4).unwrap());
+        assert!(!r.archive_remove("devdesk", "claude", "c1", "resumed", By::Person, 5).unwrap());
+        assert_eq!(r.archived().unwrap().len(), 1);
         let whats: Vec<String> = r
-            .events(Some(&id), None, 10)
+            .events(Some("c1"), None, 10)
             .unwrap()
             .into_iter()
             .map(|e| e.what)
             .collect();
-        assert_eq!(whats, ["created", "intent"]);
+        assert_eq!(whats, ["archived", "archived", "archived", "unarchived"]);
     }
 
     #[test]
-    fn each_change_bumps_rev_and_says_before_and_after() {
+    fn one_action_at_a_time_per_session_its_steps_kept() {
         let mut r = Record::in_memory("t").unwrap();
-        let id = r.create(&new_session("a1"), By::Person, 1).unwrap();
-        let rev = r
-            .rename(&id, 1, Some("Fix the build"), true, By::Person, 2)
-            .unwrap();
-        let rev = r.set_group(&id, rev, Some("WIP"), By::Person, 3).unwrap();
-        let rev = r.set_archived(&id, rev, true, By::Person, 4).unwrap();
-        assert_eq!(rev, 4);
-        let s = r.session(&id).unwrap().unwrap();
-        assert_eq!(
-            (
-                s.title.as_deref(),
-                s.title_by_person,
-                s.grp.as_deref(),
-                s.archived
-            ),
-            (Some("Fix the build"), true, Some("WIP"), true)
-        );
-        let ev = r.events(Some(&id), Some("renamed"), 10).unwrap();
-        assert_eq!(ev[0].detail["before"]["title"], Value::Null);
-        assert_eq!(ev[0].detail["after"]["title"], "Fix the build");
-        assert_eq!(
-            r.set_group("nope", 1, None, By::Person, 5),
-            Err(Error::Missing)
-        );
-    }
-
-    #[test]
-    fn the_database_refuses_what_the_rules_forbid() {
-        let mut r = Record::in_memory("t").unwrap();
-        let id = r.create(&new_session("a1"), By::Person, 1).unwrap();
-        // One session per agent session.
-        assert!(matches!(
-            r.create(&new_session("a1"), By::Person, 2),
-            Err(Error::Db(_))
-        ));
-        // A fork of itself.
-        let mut own = new_session("a2");
-        own.id = Some("017f22e2-79b0-7cc3-98c4-dc0c0c07398f".into());
-        own.forked_from_id = own.id.clone();
-        assert!(matches!(r.create(&own, By::Person, 3), Err(Error::Db(_))));
-        // A fork point without a parent.
-        let mut point = new_session("a3");
-        point.forked_at = Some("m1".into());
-        assert!(matches!(r.create(&point, By::Person, 3), Err(Error::Db(_))));
-        // A parent that isn't there.
-        let mut orphan = new_session("a4");
-        orphan.forked_from_id = Some("missing".into());
-        assert!(matches!(
-            r.create(&orphan, By::Person, 3),
-            Err(Error::Db(_))
-        ));
-        // Two live runs the reconciler started: the second refused.
-        r.run_started(&run_of(&id, "t1", StartedBy::Reconciler), By::Reconciler, 4)
-            .unwrap();
-        assert!(matches!(
-            r.run_started(&run_of(&id, "t2", StartedBy::Reconciler), By::Reconciler, 5),
-            Err(Error::Db(_))
-        ));
-        // A second copy found running (not the reconciler's) is a fact: kept.
-        r.run_started(&run_of(&id, "t3", StartedBy::Sheepy), By::Observer, 6)
-            .unwrap();
-        // Two live runs in one terminal: refused; once ended, its id may come again.
-        assert!(matches!(
-            r.run_started(&run_of(&id, "t3", StartedBy::Outside), By::Observer, 7),
-            Err(Error::Db(_))
-        ));
-        let t3 = r
-            .runs()
+        let id = r
+            .action_begin(Some("s1"), "", "close", &json!({"address": "t1"}), By::Person, 1)
             .unwrap()
-            .into_iter()
-            .find(|x| x.terminal_id.as_deref() == Some("t3"))
             .unwrap();
-        r.run_ended(t3.id, EndKind::Quit, "its agent ended", By::Observer, 8)
-            .unwrap();
-        r.run_started(&run_of(&id, "t3", StartedBy::Outside), By::Observer, 9)
-            .unwrap();
-        // An end without its kind, and the other way round.
-        assert!(
-            r.conn
-                .execute("UPDATE runs SET ended = 5 WHERE end_kind IS NULL", [])
-                .is_err()
+        assert_eq!(
+            r.action_begin(Some("s1"), "", "move_helper", &json!({}), By::Reconciler, 2)
+                .unwrap(),
+            None
         );
+        r.action_step(id, "killed").unwrap();
+        let a = &r.actions().unwrap()[0];
+        assert_eq!((a.step.as_deref(), &a.detail["address"]), (Some("killed"), &json!("t1")));
+        assert_eq!(r.action_failed(id, "busy", 10, true, 3).unwrap(), 0);
+        assert_eq!(r.action_failed(id, "no", 10, false, 4).unwrap(), 1);
+        r.action_again(id).unwrap();
+        r.action_finished(id, "acted", &json!({}), By::Person, 5)
+            .unwrap();
+        assert!(r.actions().unwrap().is_empty());
     }
 
     #[test]
-    fn a_run_seen_again_records_a_status_change_once() {
+    fn a_fork_is_written_once_and_never_changed() {
         let mut r = Record::in_memory("t").unwrap();
-        let id = r.create(&new_session("a1"), By::Person, 1).unwrap();
-        let run = r
-            .run_started(&run_of(&id, "t1", StartedBy::Sheepy), By::Observer, 2)
-            .unwrap();
-        r.run_seen(run, Some("idle"), Some(7), 3).unwrap();
-        r.run_seen(run, Some("blocked:auth"), None, 4).unwrap();
-        r.run_seen(run, Some("blocked:auth"), None, 5).unwrap();
-        let ev = r.events(Some(&id), Some("status"), 10).unwrap();
-        assert_eq!(ev.len(), 1);
-        assert_eq!(ev[0].detail["after"], "blocked:auth");
-        let run = &r.runs().unwrap()[0];
-        assert_eq!(
-            (run.seen, run.helper_version, run.status.as_deref()),
-            (5, Some(7), Some("blocked:auth"))
-        );
-        // Ended once: a second end changes nothing.
-        r.run_ended(run.id, EndKind::Lost, "its holder is gone", By::Observer, 6)
-            .unwrap();
-        r.run_ended(run.id, EndKind::Quit, "later", By::Observer, 7)
-            .unwrap();
-        let run = &r.runs().unwrap()[0];
-        assert_eq!((run.ended, run.end_kind), (Some(6), Some(EndKind::Lost)));
+        let f = Fork {
+            machine: "".into(),
+            agent: "claude".into(),
+            agent_session_id: "child".into(),
+            parent: "parent".into(),
+            at: Some("m3".into()),
+            made: 0,
+        };
+        r.fork_put(&f, By::Person, 7).unwrap();
+        r.fork_put(&f, By::Observer, 8).unwrap();
+        let other = Fork { parent: "someone-else".into(), ..f.clone() };
+        assert!(r.fork_put(&other, By::Observer, 9).is_err());
+        let all = r.forks().unwrap();
+        assert_eq!((all.len(), all[0].parent.as_str(), all[0].made), (1, "parent", 7));
+        // Its own parent: refused by the file itself.
+        let me = Fork { agent_session_id: "x".into(), parent: "x".into(), ..f };
+        assert!(r.fork_put(&me, By::Person, 10).is_err());
     }
 
     #[test]
-    fn a_machine_settles_when_it_comes_back_or_a_holder_appears() {
+    fn extras_keep_their_kind_and_the_file_checks_it() {
         let mut r = Record::in_memory("t").unwrap();
-        let h1 = vec!["h1".to_string()];
-        r.machine_seen("devdesk", "connected", Some(&h1), true, 10)
-            .unwrap();
-        let m = &r.machines().unwrap()[0];
-        assert_eq!((m.settled, m.seen), (Some(10), 10));
-        r.machine_seen("devdesk", "connected", Some(&h1), true, 20)
-            .unwrap();
-        assert_eq!(r.machines().unwrap()[0].settled, Some(10), "nothing new");
-        // herdr-core updated: the old holder keeps its terminals, a new one starts.
-        let both = vec!["h1".to_string(), "h2".to_string()];
-        r.machine_seen("devdesk", "connected", Some(&both), true, 30)
-            .unwrap();
-        assert_eq!(r.machines().unwrap()[0].settled, Some(30));
-        // Out of reach: not settled, its facts as old as they were.
-        r.machine_seen("devdesk", "unreachable", None, false, 40)
-            .unwrap();
-        let m = &r.machines().unwrap()[0];
-        assert_eq!(
-            (m.state.as_str(), m.settled, m.seen, m.holder_ids.len()),
-            ("unreachable", None, 30, 2)
+        let c = ("", "claude", "c-1");
+        r.extra_set(c, "pinned", Some(&Extra::Bool(true)), 1).unwrap();
+        r.extra_set(c, "order", Some(&Extra::Int(-3)), 1).unwrap();
+        r.extra_set(c, "note", Some(&Extra::Text("look at the CI".into())), 1).unwrap();
+        r.extra_set(c, "settings", Some(&Extra::Json(json!({"model": "x"}))), 1).unwrap();
+        let got = r.extras(c).unwrap();
+        assert_eq!(got["pinned"], Extra::Bool(true));
+        assert_eq!(got["order"], Extra::Int(-3));
+        assert_eq!(got["settings"], Extra::Json(json!({"model": "x"})));
+        r.extra_set(c, "note", None, 2).unwrap();
+        assert!(!r.extras(c).unwrap().contains_key("note"));
+        // What isn't of its kind never gets in, whoever writes it.
+        let bad = r.conn.execute(
+            "INSERT INTO extras VALUES ('', 'claude', 'c-1', 'n', 'int', '12abc', 1)",
+            [],
         );
-        r.machine_seen("devdesk", "connected", Some(&both), true, 50)
-            .unwrap();
-        assert_eq!(r.machines().unwrap()[0].settled, Some(50));
-        let changes = r.events(None, Some("machine"), 10).unwrap();
-        assert_eq!(
-            changes.len(),
-            4,
-            "first seen, a new holder, out of reach, back"
+        assert!(bad.is_err());
+        let bad = r.conn.execute(
+            "INSERT INTO extras VALUES ('', 'claude', 'c-1', 'j', 'json', '{nope', 1)",
+            [],
         );
+        assert!(bad.is_err());
     }
 
     #[test]
-    fn a_newer_sheepys_file_is_read_and_never_written() {
+    fn a_copy_a_day_seven_kept() {
+        let dir = tempdir();
+        let path = dir.join("sessions.db");
+        let r = Record::open(&path, "t").unwrap();
+        let day = BACKUP_EVERY_MS;
+        assert!(r.backup(&path, day).unwrap().is_some());
+        assert!(r.backup(&path, day + 1000).unwrap().is_none(), "not a day yet");
+        for n in 2..12 {
+            assert!(r.backup(&path, n * day).unwrap().is_some());
+        }
+        let left = backups_in(&backups_dir(&path));
+        assert_eq!(left.len(), KEEP_BACKUPS);
+        assert_eq!(left[0].0, 5 * day, "the oldest went");
+    }
+
+    #[test]
+    fn a_broken_file_is_set_aside_and_the_newest_good_copy_put_back() {
         let dir = tempdir();
         let path = dir.join("sessions.db");
         {
             let mut r = Record::open(&path, "t").unwrap();
-            r.create(&new_session("a1"), By::Person, 1).unwrap();
-            r.conn
-                .pragma_update(None, "user_version", VERSION + 1)
+            r.archive_put(&archived("c1", true), By::Person, 1).unwrap();
+            r.backup(&path, 100).unwrap().unwrap();
+            r.archive_put(&archived("c2", true), By::Person, 2).unwrap();
+        }
+        // A newer copy that's broken itself: passed over.
+        std::fs::write(
+            backups_dir(&path).join(format!("sessions-{}.db", 100 + BACKUP_EVERY_MS)),
+            b"not a database",
+        )
+        .unwrap();
+        std::fs::write(&path, b"SQLite format 3\0 but the rest is gone").unwrap();
+        for x in ["-wal", "-shm"] {
+            let _ = std::fs::remove_file(with_suffix(&path, x));
+        }
+        let r = Record::open(&path, "t").unwrap();
+        assert!(r.restored.as_deref().unwrap().contains("put back from"));
+        let ids: Vec<String> = r.archived().unwrap().into_iter().map(|a| a.agent_session_id).collect();
+        assert_eq!(ids, ["c1"], "as of the copy");
+        assert!(
+            std::fs::read_dir(&dir)
+                .unwrap()
+                .flatten()
+                .any(|e| e.file_name().to_string_lossy().contains("broken")),
+            "the broken one kept aside"
+        );
+    }
+
+    #[test]
+    fn a_broken_file_with_no_good_copy_is_refused() {
+        let dir = tempdir();
+        let path = dir.join("sessions.db");
+        std::fs::write(&path, b"SQLite format 3\0 garbage").unwrap();
+        assert!(matches!(Record::open(&path, "t"), Err(Error::Db(_))));
+    }
+
+    #[test]
+    fn a_newer_sheepys_file_is_only_read() {
+        let dir = tempdir();
+        let path = dir.join("sessions.db");
+        {
+            let c = Connection::open(&path).unwrap();
+            c.execute_batch(&format!("PRAGMA user_version = {};", VERSION + 1))
                 .unwrap();
         }
         let mut r = Record::open(&path, "t").unwrap();
         assert!(r.read_only);
-        assert_eq!(r.sessions().unwrap().len(), 1);
         assert_eq!(
-            r.create(&new_session("a2"), By::Person, 2),
+            r.note(None, "", "x", &json!({}), By::Person, 1),
             Err(Error::ReadOnly)
         );
-        assert_eq!(r.beat(1, 1, 1), Err(Error::ReadOnly));
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// The first record's schema, as phase 1 and 2 made it.
+    const V1: &str = r#"
+CREATE TABLE sessions (id TEXT PRIMARY KEY, agent TEXT NOT NULL, machine TEXT NOT NULL, cwd TEXT NOT NULL,
+  agent_session_id TEXT, intent TEXT NOT NULL, title TEXT, title_by_person INTEGER NOT NULL DEFAULT 0,
+  grp TEXT, archived INTEGER NOT NULL DEFAULT 0, forked_from_id TEXT REFERENCES sessions (id), forked_at TEXT,
+  changed INTEGER NOT NULL, rev INTEGER NOT NULL DEFAULT 1);
+CREATE TABLE runs (id INTEGER PRIMARY KEY, session_id TEXT NOT NULL REFERENCES sessions (id), machine TEXT NOT NULL,
+  terminal_id TEXT, holder_id TEXT, helper_key TEXT, helper_version INTEGER, started_by TEXT NOT NULL,
+  started INTEGER NOT NULL, ended INTEGER, end_kind TEXT, status TEXT, seen INTEGER NOT NULL);
+CREATE TABLE actions (id INTEGER PRIMARY KEY, session_id TEXT REFERENCES sessions (id), machine TEXT NOT NULL,
+  kind TEXT NOT NULL, state TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, retry_at INTEGER, error TEXT,
+  started INTEGER NOT NULL);
+CREATE TABLE machines (name TEXT PRIMARY KEY, state TEXT NOT NULL, holder_ids TEXT NOT NULL DEFAULT '[]',
+  settled INTEGER, seen INTEGER NOT NULL);
+CREATE TABLE reconciler (one INTEGER PRIMARY KEY CHECK (one = 1), app TEXT NOT NULL, pid INTEGER NOT NULL,
+  since INTEGER NOT NULL, beat INTEGER NOT NULL);
+CREATE TABLE events (id INTEGER PRIMARY KEY, at INTEGER NOT NULL, session_id TEXT, machine TEXT NOT NULL,
+  what TEXT NOT NULL, detail TEXT, by TEXT NOT NULL, app TEXT NOT NULL);
+PRAGMA user_version = 1;
+INSERT INTO sessions VALUES ('p', 'claude', '', '/a', 'c-p', 'closed', 'Parent', 0, NULL, 0, NULL, NULL, 1, 1);
+INSERT INTO sessions VALUES ('f', 'claude', '', '/a', 'c-f', 'open', 'Fork', 0, 'G', 0, 'p', 'm1', 2, 1);
+INSERT INTO sessions VALUES ('r', 'codex', 'devdesk', '/b', 'c-r', 'open', NULL, 0, NULL, 0, NULL, NULL, 3, 1);
+INSERT INTO runs VALUES (1, 'f', '', 't1', 'h', NULL, NULL, 'sheepy', 1, 9, 'quit', NULL, 9);
+INSERT INTO runs VALUES (2, 'r', 'devdesk', 't2', 'h', NULL, NULL, 'sheepy', 1, NULL, NULL, 'idle', 9);
+INSERT INTO sessions VALUES ('n', 'claude', '', '/c', NULL, 'closed', NULL, 0, NULL, 0, NULL, NULL, 4, 1);
+INSERT INTO events VALUES (1, 1, 'p', '', 'created', '{}', 'person', 'old');
+"#;
+
     #[test]
-    fn a_file_that_fails_its_check_is_copied_aside_and_refused() {
+    fn the_first_record_becomes_the_archive_and_its_history_stays() {
         let dir = tempdir();
         let path = dir.join("sessions.db");
-        {
-            let mut r = Record::open(&path, "t").unwrap();
-            let id = r.create(&new_session("a1"), By::Person, 1).unwrap();
-            r.run_started(&run_of(&id, "t1", StartedBy::Sheepy), By::Observer, 2)
-                .unwrap();
-            // A run whose session is gone, written with the checks off.
-            r.conn.pragma_update(None, "foreign_keys", "OFF").unwrap();
-            r.conn.execute("DELETE FROM sessions", []).unwrap();
-        }
-        let Err(Error::Db(e)) = Record::open(&path, "t") else {
-            panic!("opened")
-        };
-        assert!(
-            e.contains("failed its check") && e.contains("point at nothing"),
-            "{e}"
-        );
-        let aside: Vec<_> = std::fs::read_dir(&dir)
-            .unwrap()
-            .filter_map(|e| e.ok())
-            .filter(|e| e.file_name().to_string_lossy().contains("broken"))
+        Connection::open(&path).unwrap().execute_batch(V1).unwrap();
+        let r = Record::open(&path, "t").unwrap();
+        let v: i64 = r
+            .conn
+            .query_row("PRAGMA user_version", [], |x| x.get(0))
+            .unwrap();
+        assert_eq!(v, VERSION);
+        let mut all = r.archived().unwrap();
+        all.sort_by(|a, b| a.agent_session_id.cmp(&b.agent_session_id));
+        let got: Vec<(&str, bool, &str, i64)> = all
+            .iter()
+            .map(|a| (a.agent_session_id.as_str(), a.closed, a.why.as_str(), a.ended))
             .collect();
-        assert_eq!(aside.len(), 1);
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn the_heartbeat_is_one_row() {
-        let mut r = Record::in_memory("0.3.0").unwrap();
-        assert_eq!(r.heartbeat().unwrap(), None);
-        r.beat(42, 100, 110).unwrap();
-        r.beat(42, 100, 125).unwrap();
+        // The one still running ("c-r") is its terminal's now, and one with
+        // no conversation has nothing to resume: neither is archived.
         assert_eq!(
-            r.heartbeat().unwrap(),
-            Some(Beat {
-                app: "0.3.0".into(),
-                pid: 42,
-                since: 100,
-                beat: 125
-            })
+            got,
+            [
+                ("c-f", false, "ended", 9),
+                ("c-p", true, "closed in Sheepy", 1)
+            ]
         );
-    }
-
-    #[test]
-    fn the_agents_id_is_written_once() {
-        let mut r = Record::in_memory("t").unwrap();
-        let mut fork = new_session("x");
-        fork.agent_session_id = None;
-        let id = r.create(&fork, By::Person, 1).unwrap();
-        r.set_agent_session_id(&id, "b2", By::Observer, 2).unwrap();
-        r.set_agent_session_id(&id, "b2", By::Observer, 3).unwrap();
-        assert!(r.set_agent_session_id(&id, "c3", By::Observer, 4).is_err());
-        assert_eq!(r.find("claude", "devdesk", "b2").unwrap().unwrap().id, id);
-    }
-
-    pub(crate) fn tempdir() -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "sheepy-record-{}",
-            super::super::uuid7::new(now_ms() as u64)
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+        let forks = r.forks().unwrap();
+        assert_eq!(
+            forks.iter().map(|f| (f.agent_session_id.as_str(), f.parent.as_str(), f.at.as_deref())).collect::<Vec<_>>(),
+            [("c-f", "c-p", Some("m1"))]
+        );
+        let tables: Vec<String> = r
+            .conn
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
+            .unwrap()
+            .query_map([], |x| x.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(tables, ["actions", "archive", "events", "extras", "forks", "reconciler"]);
+        let whats: Vec<String> = r
+            .events(None, None, 10)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.what)
+            .collect();
+        assert_eq!(whats, ["created", "schema"]);
+        // Each old event under its conversation now.
+        assert_eq!(r.events(Some("c-p"), None, 10).unwrap().len(), 1);
     }
 }

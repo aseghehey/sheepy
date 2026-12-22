@@ -1,0 +1,709 @@
+//! What runs, as herdr-core says (docs/design/sessions.md, "herdr-core is
+//! the truth"): every session that has a terminal is that terminal, live
+//! or finished, and its labels. Nothing here is written anywhere; it's
+//! read again from herdr-core's own picture each time.
+//!
+//! `Picture` is herdr-core's picture of every terminal on every machine,
+//! kept from its `events --json` stream: the snapshot it starts with,
+//! then each change applied to it (`apply`). `sessions` reads the
+//! sessions from it, the helpers' states and the archive (record.rs).
+//!
+//! A live session is its terminal: its address, with herdr-core's
+//! `created_ms` so a reused address isn't taken for the old terminal.
+//! Across terminals (the archive, Resume, the one-copy check, forks) it's
+//! its agent's own conversation id: (machine, agent, agent_session_id).
+
+use super::record::{Archived, Fork};
+use serde::Serialize;
+use serde_json::{Map, Value};
+use std::collections::{BTreeMap, HashMap};
+
+/// The conversation a Sheepy terminal runs, once its helper or its command
+/// line says.
+pub const CONVERSATION_LABEL: &str = "sheepy.agent_session_id";
+/// The same, as Sheepy before 0.3 labelled it: read, not written.
+pub const OLD_CONVERSATION_LABEL: &str = "sheepy.session";
+pub const TITLE_LABEL: &str = "sheepy.title";
+pub const GROUP_LABEL: &str = "sheepy.group";
+/// A fork's parent conversation (its id), and the point it was forked at.
+pub const FORKED_FROM_LABEL: &str = "sheepy.forked_from";
+pub const FORKED_AT_LABEL: &str = "sheepy.forked_at";
+pub const HELPER_LABEL: &str = crate::agentd::KEY_LABEL;
+pub const AGENT_LABEL: &str = crate::agentd::AGENT_LABEL;
+
+/// Programs that are a shell at its prompt: no agent runs there.
+pub const SHELLS: [&str; 9] = [
+    "zsh", "bash", "sh", "dash", "fish", "ksh", "tcsh", "nu", "login",
+];
+
+/// herdr-core's picture of its terminals, by address.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Picture {
+    pub terminals: BTreeMap<String, Value>,
+    /// The last change applied (herdr-core's `seq`).
+    pub seq: i64,
+    /// Whether a snapshot came: before one, nothing is known.
+    pub whole: bool,
+}
+
+/// What a line of the stream did to the picture.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Change {
+    /// A snapshot: everything is new.
+    Whole,
+    /// Terminal `address` changed (`kind`: created, finished, lost, labels …).
+    Terminal { address: String, kind: String },
+    /// A machine's state changed (connected, lost, …).
+    Machine,
+    /// Nothing the picture keeps (a heartbeat).
+    Nothing,
+}
+
+impl Picture {
+    /// Applies one line of `events --json`.
+    pub fn apply(&mut self, v: &Value) -> Change {
+        let snapshot = if v["method"] == "missed" { &v["params"] } else { v };
+        if let Some(list) = snapshot.get("terminals").and_then(Value::as_array) {
+            self.terminals = list
+                .iter()
+                .filter_map(|t| Some((t["address"].as_str()?.to_string(), t.clone())))
+                .collect();
+            self.seq = snapshot["seq"].as_i64().unwrap_or(self.seq);
+            self.whole = true;
+            return Change::Whole;
+        }
+        if v["method"] != "event" {
+            return Change::Nothing;
+        }
+        let p = &v["params"];
+        let kind = p["type"].as_str().unwrap_or("").to_string();
+        if let Some(seq) = p["seq"].as_i64() {
+            self.seq = self.seq.max(seq);
+        }
+        if kind.starts_with("machine") {
+            return Change::Machine;
+        }
+        let Some(address) = p["terminal"]
+            .as_str()
+            .or(p["data"]["address"].as_str())
+            .map(String::from)
+        else {
+            return Change::Nothing;
+        };
+        let data = &p["data"];
+        match kind.as_str() {
+            "created" | "restarted" => {
+                self.terminals.insert(address.clone(), data.clone());
+            }
+            "removed" => {
+                self.terminals.remove(&address);
+            }
+            _ => {
+                let t = self
+                    .terminals
+                    .entry(address.clone())
+                    .or_insert_with(|| serde_json::json!({ "address": address }));
+                let Some(t) = t.as_object_mut() else {
+                    return Change::Nothing;
+                };
+                match kind.as_str() {
+                    "foreground" => {
+                        t.insert("foreground".into(), data.clone());
+                    }
+                    "finished" => {
+                        merge(t, data);
+                        t.insert("state".into(), "finished".into());
+                        t.insert("pid".into(), Value::Null);
+                    }
+                    "lost" => {
+                        merge(t, data);
+                        t.insert("pid".into(), Value::Null);
+                    }
+                    _ => merge(t, data),
+                }
+            }
+        }
+        Change::Terminal { address, kind }
+    }
+
+    /// The terminals on `machine` (`""`: this computer).
+    pub fn on<'a>(&'a self, machine: &'a str) -> impl Iterator<Item = &'a Value> + 'a {
+        self.terminals
+            .iter()
+            .filter(move |(a, _)| machine_of(a) == machine)
+            .map(|(_, t)| t)
+    }
+}
+
+fn merge(t: &mut Map<String, Value>, data: &Value) {
+    if let Some(d) = data.as_object() {
+        for (k, v) in d {
+            t.insert(k.clone(), v.clone());
+        }
+    }
+}
+
+/// The machine of an address (`devdesk/t3`: devdesk; `t3`: `""`).
+pub fn machine_of(address: &str) -> &str {
+    address.rsplit_once('/').map_or("", |(m, _)| m)
+}
+
+/// What a session is doing now.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "now", rename_all = "snake_case")]
+pub enum Now {
+    /// Its terminal is live: `status` as its helper reports it to
+    /// herdr-core (OSC 7501: idle, working, blocked, error), `kind` why
+    /// blocked (question, permission).
+    Running {
+        status: Option<String>,
+        kind: Option<String>,
+    },
+    /// herdr-core lost its program and is starting it again in place
+    /// (a kept terminal: `reason` as herdr-core says, holder_lost …).
+    Recovering { reason: String },
+    /// Its terminal finished, for `reason` (herdr-core's: exited, killed,
+    /// holder_lost, …), at `at`; `error` its helper's, if it failed.
+    Ended {
+        reason: String,
+        exit_code: Option<i64>,
+        at: i64,
+        error: Option<String>,
+    },
+    /// No terminal any more: from the archive.
+    Archived { closed: bool, why: String, at: i64 },
+}
+
+/// One session as Sheepy shows it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Session {
+    /// Its terminal (None: archived only).
+    pub address: Option<String>,
+    /// herdr-core's `created_ms` of that terminal.
+    pub created_ms: Option<i64>,
+    pub machine: String,
+    pub agent: String,
+    /// The agent's own conversation id, once known (never shown).
+    pub agent_session_id: Option<String>,
+    pub cwd: String,
+    pub title: Option<String>,
+    pub grp: Option<String>,
+    pub forked_from: Option<String>,
+    pub forked_at: Option<String>,
+    /// Its helper (Sheepy's chat): its key, version and state.
+    pub helper_key: Option<String>,
+    pub helper_version: Option<i64>,
+    pub helper_state: Option<String>,
+    /// Started by Sheepy (it carries Sheepy's labels).
+    pub sheepys: bool,
+    /// herdr-core recovers it in place when it's lost (`--keep`).
+    pub keep: bool,
+    /// Its terminal's label for its conversation, as it is now.
+    pub labelled: Option<String>,
+    #[serde(flatten)]
+    pub now: Now,
+}
+
+impl Session {
+    pub fn live(&self) -> bool {
+        matches!(self.now, Now::Running { .. } | Now::Recovering { .. })
+    }
+    /// The conversation's key, when it has one.
+    pub fn key(&self) -> Option<(&str, &str, &str)> {
+        Some((
+            self.machine.as_str(),
+            self.agent.as_str(),
+            self.agent_session_id.as_deref()?,
+        ))
+    }
+    /// What `actions` and `events` name it by: its conversation, else its
+    /// terminal's address.
+    pub fn name_key(&self) -> String {
+        self.agent_session_id
+            .clone()
+            .or_else(|| self.address.clone())
+            .unwrap_or_default()
+    }
+    /// Its name for people: its title, else its folder's name.
+    pub fn name(&self) -> String {
+        self.title
+            .clone()
+            .filter(|t| !t.trim().is_empty())
+            .or_else(|| self.cwd.rsplit('/').find(|p| !p.is_empty()).map(String::from))
+            .unwrap_or_else(|| "a session".into())
+    }
+    /// The archive row it becomes once it has no terminal (`closed` by the
+    /// person, else ended, as `why` says, at `at`).
+    pub fn archived(&self, closed: bool, why: &str, at: i64) -> Option<Archived> {
+        Some(Archived {
+            machine: self.machine.clone(),
+            agent: self.agent.clone(),
+            agent_session_id: self.agent_session_id.clone()?,
+            cwd: self.cwd.clone(),
+            title: self.title.clone(),
+            grp: self.grp.clone(),
+            closed,
+            why: why.into(),
+            ended: at,
+        })
+    }
+}
+
+/// The conversation `words` (a command line) resume: `claude --resume <id>`
+/// (`-r`, `--resume=<id>`), `codex resume <id>`. Not a fork of it.
+pub fn resumed(words: &[&str]) -> Option<String> {
+    if words.iter().any(|w| w.starts_with("--fork")) {
+        return None;
+    }
+    let looks = |s: &str| s.len() >= 8 && s.chars().all(|c| c.is_ascii_hexdigit() || c == '-');
+    for (i, w) in words.iter().enumerate() {
+        if let Some(id) = w.strip_prefix("--resume=")
+            && looks(id)
+        {
+            return Some(id.to_string());
+        }
+        if matches!(*w, "--resume" | "-r" | "resume")
+            && let Some(next) = words.get(i + 1)
+            && looks(next)
+        {
+            return Some(next.to_string());
+        }
+    }
+    None
+}
+
+fn words(v: &Value) -> Vec<&str> {
+    v.as_array()
+        .map(|a| a.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default()
+}
+
+pub fn agent_of_program(p: &str) -> Option<&'static str> {
+    let base = p.rsplit('/').next().unwrap_or(p);
+    if base == "claude" || base.starts_with("claude-") || base == "claude-code" {
+        Some("claude")
+    } else if base == "codex" || base.starts_with("codex-") {
+        Some("codex")
+    } else {
+        None
+    }
+}
+
+/// The helpers' last states, by (machine, key).
+pub type Helpers = HashMap<(String, String), Value>;
+
+/// The session in terminal record `t`, if it's one: a terminal Sheepy
+/// started (its labels), or one an agent runs in.
+pub fn session_of(t: &Value, helpers: &Helpers) -> Option<Session> {
+    let address = t["address"].as_str()?.to_string();
+    let machine = machine_of(&address).to_string();
+    let labels = &t["labels"];
+    let label = |k: &str| labels[k].as_str().filter(|s| !s.is_empty()).map(String::from);
+    let sheepys = labels
+        .as_object()
+        .is_some_and(|m| m.keys().any(|k| k.starts_with("sheepy.")));
+    let helper_key = label(HELPER_LABEL);
+    let helper = helper_key
+        .as_ref()
+        .and_then(|k| helpers.get(&(machine.clone(), k.clone())));
+    let argv = words(&t["argv"]);
+    let front = words(&t["foreground"]["argv"]);
+    let herdr_agent = t["agent"].as_str().unwrap_or("");
+    let program_agent = [front.first(), argv.first()]
+        .into_iter()
+        .flatten()
+        .find_map(|p| agent_of_program(p))
+        .or_else(|| agent_of_program(t["foreground"]["name"].as_str().unwrap_or("")))
+        .or_else(|| agent_of_program(herdr_agent));
+    let agent = label(AGENT_LABEL)
+        .or_else(|| helper.and_then(|h| h["agent"].as_str().map(String::from)))
+        .or_else(|| program_agent.map(String::from));
+    // A terminal that isn't Sheepy's and runs no agent isn't a session.
+    let agent = match agent {
+        Some(a) => a,
+        None if sheepys && label(CONVERSATION_LABEL).or(label(OLD_CONVERSATION_LABEL)).is_some() => {
+            "claude".into()
+        }
+        None => return None,
+    };
+    let labelled = label(CONVERSATION_LABEL);
+    let from_helper = helper
+        .and_then(|h| h["session"].as_str())
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let agent_session_id = from_helper
+        .clone()
+        .or_else(|| labelled.clone())
+        .or_else(|| label(OLD_CONVERSATION_LABEL))
+        .or_else(|| resumed(&argv))
+        .or_else(|| resumed(&front));
+    let cwd = t["cwd"]
+        .as_str()
+        .or(t["foreground"]["cwd"].as_str())
+        .unwrap_or("")
+        .to_string();
+    let live = t["state"] == "live";
+    let reason = t["reason"].as_str().map(String::from);
+    let at = t["finished_ms"].as_i64().unwrap_or(0);
+    let helper_error = helper
+        .filter(|h| h["state"] == "exited")
+        .and_then(|h| h["error"].as_str().map(String::from));
+    let now = if live {
+        let shell_now = SHELLS.contains(&herdr_agent);
+        if t["pid"].is_null()
+            && let Some(r) = &reason
+        {
+            Now::Recovering { reason: r.clone() }
+        } else if helper_key.is_some() && shell_now {
+            // A kept helper herdr-core couldn't start again (lost again at
+            // once, or no command to start it with): a shell in its place.
+            Now::Ended {
+                reason: "not_recovered".into(),
+                exit_code: None,
+                at: t["status_ms"].as_i64().unwrap_or(0),
+                error: helper_error.clone(),
+            }
+        } else if !sheepys && shell_now {
+            return None;
+        } else {
+            let st = &t["status"];
+            Now::Running {
+                status: st["state"].as_str().map(String::from),
+                kind: st["kind"].as_str().filter(|k| !k.is_empty()).map(String::from),
+            }
+        }
+    } else {
+        Now::Ended {
+            reason: reason.unwrap_or_else(|| "exited".into()),
+            exit_code: t["exit_code"].as_i64(),
+            at,
+            error: helper_error,
+        }
+    };
+    Some(Session {
+        address: Some(address),
+        created_ms: t["created_ms"].as_i64(),
+        machine,
+        agent,
+        agent_session_id,
+        cwd,
+        title: label(TITLE_LABEL)
+            .or_else(|| helper.and_then(|h| h["title"].as_str().map(String::from))),
+        grp: label(GROUP_LABEL),
+        forked_from: label(FORKED_FROM_LABEL)
+            .or_else(|| helper.and_then(|h| h["fork"].as_str().map(String::from))),
+        forked_at: label(FORKED_AT_LABEL),
+        helper_version: helper.map(|h| h["version"].as_i64().unwrap_or(1)),
+        helper_state: helper.and_then(|h| h["state"].as_str()).map(String::from),
+        helper_key,
+        sheepys,
+        keep: t["keep"].as_bool().unwrap_or(false),
+        labelled,
+        now,
+    })
+}
+
+/// Every session: each terminal's (one per conversation: the live one,
+/// else the one that finished last), then the archived ones that have no
+/// terminal. A fork's parent is the record's (`forks`), else its label's.
+pub fn sessions(
+    picture: &Picture,
+    helpers: &Helpers,
+    archive: &[Archived],
+    forks: &[Fork],
+) -> Vec<Session> {
+    let mut out = sessions_alone(picture, helpers, archive);
+    let by: HashMap<(&str, &str, &str), &Fork> = forks
+        .iter()
+        .map(|f| ((f.machine.as_str(), f.agent.as_str(), f.agent_session_id.as_str()), f))
+        .collect();
+    for s in &mut out {
+        if let Some(f) = s.key().and_then(|k| by.get(&k)) {
+            s.forked_from = Some(f.parent.clone());
+            s.forked_at = f.at.clone();
+        }
+    }
+    out
+}
+
+fn sessions_alone(picture: &Picture, helpers: &Helpers, archive: &[Archived]) -> Vec<Session> {
+    let mut out: Vec<Session> = vec![];
+    let mut by_key: HashMap<(String, String, String), usize> = HashMap::new();
+    for t in picture.terminals.values() {
+        let Some(s) = session_of(t, helpers) else {
+            continue;
+        };
+        let Some((m, a, c)) = s.key().map(|(m, a, c)| (m.to_string(), a.to_string(), c.to_string()))
+        else {
+            out.push(s);
+            continue;
+        };
+        match by_key.get(&(m.clone(), a.clone(), c.clone())) {
+            Some(&i) => {
+                if better(&s, &out[i]) {
+                    out[i] = s;
+                }
+            }
+            None => {
+                by_key.insert((m, a, c), out.len());
+                out.push(s);
+            }
+        }
+    }
+    for a in archive {
+        if by_key.contains_key(&(a.machine.clone(), a.agent.clone(), a.agent_session_id.clone())) {
+            continue;
+        }
+        out.push(Session {
+            address: None,
+            created_ms: None,
+            machine: a.machine.clone(),
+            agent: a.agent.clone(),
+            agent_session_id: Some(a.agent_session_id.clone()),
+            cwd: a.cwd.clone(),
+            title: a.title.clone(),
+            grp: a.grp.clone(),
+            forked_from: None,
+            forked_at: None,
+            helper_key: None,
+            helper_version: None,
+            helper_state: None,
+            sheepys: true,
+            keep: false,
+            labelled: None,
+            now: Now::Archived {
+                closed: a.closed,
+                why: a.why.clone(),
+                at: a.ended,
+            },
+        });
+    }
+    out
+}
+
+/// Which of two terminals of one conversation is the session's: a live
+/// one over a finished one, else the later.
+fn better(a: &Session, b: &Session) -> bool {
+    match (a.live(), b.live()) {
+        (true, false) => true,
+        (false, true) => false,
+        _ => a.created_ms > b.created_ms,
+    }
+}
+
+/// Live terminals whose `sheepy.forked_from` label says another parent
+/// than the record: (address, label, record's).
+pub fn fork_mismatches(picture: &Picture, forks: &[Fork]) -> Vec<(String, String, String)> {
+    let by: HashMap<(&str, &str, &str), &Fork> = forks
+        .iter()
+        .map(|f| ((f.machine.as_str(), f.agent.as_str(), f.agent_session_id.as_str()), f))
+        .collect();
+    let mut out = vec![];
+    for t in picture.terminals.values() {
+        let Some(s) = session_of(t, &Helpers::new()) else { continue };
+        let label = t["labels"][FORKED_FROM_LABEL].as_str().filter(|l| !l.is_empty());
+        if let (Some(label), Some(f)) = (label, s.key().and_then(|k| by.get(&k)))
+            && label != f.parent
+        {
+            out.push((s.address.clone().unwrap_or_default(), label.to_string(), f.parent.clone()));
+        }
+    }
+    out
+}
+
+/// Every live terminal of a conversation (machine, agent, id) beyond the
+/// first: a second copy. Each conversation's live sessions, oldest first.
+pub fn copies(picture: &Picture, helpers: &Helpers) -> Vec<Vec<Session>> {
+    let mut by: BTreeMap<(String, String, String), Vec<Session>> = BTreeMap::new();
+    for t in picture.terminals.values() {
+        if let Some(s) = session_of(t, helpers)
+            && s.live()
+            && let Some((m, a, c)) = s.key()
+        {
+            by.entry((m.into(), a.into(), c.into())).or_default().push(s.clone());
+        }
+    }
+    by.into_values()
+        .filter(|v| v.len() > 1)
+        .map(|mut v| {
+            v.sort_by_key(|s| s.created_ms);
+            v
+        })
+        .collect()
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use serde_json::json;
+
+    pub(crate) fn terminal(address: &str, labels: Value, state: &str) -> Value {
+        json!({
+            "address": address, "argv": ["python3", "-I", "-c", "…"], "cwd": "/srv/shop",
+            "created_ms": 100, "state": state, "keep": true, "labels": labels, "pid": 42,
+            "reason": if state == "live" { Value::Null } else { json!("exited") },
+            "exit_code": if state == "live" { Value::Null } else { json!(0) },
+            "finished_ms": if state == "live" { Value::Null } else { json!(200) },
+            "status": {"state": "idle"}, "agent": "python3"
+        })
+    }
+
+    pub(crate) fn helper_labels(key: &str) -> Value {
+        json!({"sheepy.helper": key, "sheepy.agent": "claude", "sheepy.title": "Fix the build"})
+    }
+
+    fn picture(ts: Vec<Value>) -> Picture {
+        let mut p = Picture::default();
+        p.apply(&json!({"seq": 1, "terminals": ts}));
+        p
+    }
+
+    fn helpers(machine: &str, key: &str, state: Value) -> Helpers {
+        HashMap::from([((machine.to_string(), key.to_string()), state)])
+    }
+
+    #[test]
+    fn the_stream_keeps_the_picture() {
+        let mut p = Picture::default();
+        assert_eq!(p.apply(&json!({"seq": 1, "terminals": [terminal("t1", json!({}), "live")]})), Change::Whole);
+        let ev = |kind: &str, t: &str, data: Value| {
+            json!({"jsonrpc": "2.0", "method": "event", "params": {"type": kind, "terminal": t, "seq": 2, "data": data}})
+        };
+        p.apply(&ev("created", "devdesk/t2", terminal("devdesk/t2", json!({}), "live")));
+        p.apply(&ev("labels", "t1", json!({"labels": {"sheepy.title": "A"}})));
+        p.apply(&ev("status", "t1", json!({"status": {"state": "working"}})));
+        p.apply(&ev("lost", "devdesk/t2", json!({"reason": "holder_lost"})));
+        assert_eq!(p.terminals["t1"]["labels"]["sheepy.title"], "A");
+        assert_eq!(p.terminals["t1"]["status"]["state"], "working");
+        assert_eq!(p.terminals["devdesk/t2"]["state"], "live", "lost isn't finished");
+        assert_eq!(p.terminals["devdesk/t2"]["pid"], Value::Null);
+        p.apply(&ev("finished", "t1", json!({"reason": "killed", "exit_code": null, "finished_ms": 9})));
+        assert_eq!(p.terminals["t1"]["state"], "finished");
+        p.apply(&ev("removed", "t1", json!({})));
+        assert!(!p.terminals.contains_key("t1"));
+        assert_eq!(
+            p.apply(&json!({"jsonrpc": "2.0", "method": "event", "params": {"type": "machine", "seq": 3, "data": {}}})),
+            Change::Machine
+        );
+        assert_eq!(p.apply(&json!({"jsonrpc": "2.0", "method": "heartbeat"})), Change::Nothing);
+        assert_eq!(p.on("devdesk").count(), 1);
+        assert_eq!(p.on("").count(), 0);
+        // A subscriber that fell behind gets everything again.
+        p.apply(&json!({"jsonrpc": "2.0", "method": "missed", "params": {"seq": 9, "terminals": []}}));
+        assert!(p.terminals.is_empty());
+        assert_eq!(p.seq, 9);
+    }
+
+    #[test]
+    fn a_helpers_terminal_is_its_session_its_conversation_from_the_helper() {
+        let p = picture(vec![terminal("devdesk/t3", helper_labels("k1"), "live")]);
+        let h = helpers("devdesk", "k1", json!({"agent": "claude", "session": "c-1", "state": "idle", "version": 8}));
+        let s = &sessions(&p, &h, &[], &[])[0];
+        assert_eq!(s.agent_session_id.as_deref(), Some("c-1"));
+        assert_eq!(s.labelled, None, "not labelled yet");
+        assert_eq!((s.machine.as_str(), s.helper_version, s.keep), ("devdesk", Some(8), true));
+        assert_eq!(s.now, Now::Running { status: Some("idle".into()), kind: None });
+        assert_eq!(s.name(), "Fix the build");
+    }
+
+    #[test]
+    fn herdr_cores_words_say_how_it_is() {
+        let mut lost = terminal("t1", helper_labels("k1"), "live");
+        lost["pid"] = Value::Null;
+        lost["reason"] = json!("holder_lost");
+        let mut shell = terminal("t2", helper_labels("k2"), "live");
+        shell["agent"] = json!("zsh");
+        let mut killed = terminal("t3", json!({"sheepy.agent_session_id": "c-3", "sheepy.agent": "claude"}), "finished");
+        killed["reason"] = json!("killed");
+        killed["exit_code"] = Value::Null;
+        let mut blocked = terminal("t4", json!({"sheepy.agent_session_id": "c-4"}), "live");
+        blocked["status"] = json!({"state": "blocked", "kind": "question"});
+        let p = picture(vec![lost, shell, killed, blocked]);
+        let h = helpers("", "k2", json!({"state": "exited", "error": "boom", "session": "c-2"}));
+        let all = sessions(&p, &h, &[], &[]);
+        let now = |a: &str| all.iter().find(|s| s.address.as_deref() == Some(a)).unwrap().now.clone();
+        assert_eq!(now("t1"), Now::Recovering { reason: "holder_lost".into() });
+        assert!(matches!(now("t2"), Now::Ended { reason, error: Some(e), .. } if reason == "not_recovered" && e == "boom"));
+        assert_eq!(now("t3"), Now::Ended { reason: "killed".into(), exit_code: None, at: 200, error: None });
+        assert_eq!(now("t4"), Now::Running { status: Some("blocked".into()), kind: Some("question".into()) });
+    }
+
+    #[test]
+    fn a_shell_isnt_a_session_and_a_plain_agent_is() {
+        let mut sh = terminal("t1", json!({}), "live");
+        sh["agent"] = json!("zsh");
+        let mut claude = terminal("t2", json!({}), "live");
+        claude["argv"] = json!(["/usr/local/bin/claude", "--resume", "0b1c2d3e-aaaa"]);
+        claude["agent"] = json!("claude-code");
+        let p = picture(vec![sh, claude]);
+        let all = sessions(&p, &Helpers::new(), &[], &[]);
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].agent_session_id.as_deref(), Some("0b1c2d3e-aaaa"));
+        assert!(!all[0].sheepys);
+    }
+
+    #[test]
+    fn one_session_per_conversation_the_live_terminal_then_the_archive() {
+        let old = terminal("t1", json!({"sheepy.agent_session_id": "c-1", "sheepy.agent": "claude"}), "finished");
+        let mut new = terminal("t5", json!({"sheepy.agent_session_id": "c-1", "sheepy.agent": "claude"}), "live");
+        new["created_ms"] = json!(300);
+        let p = picture(vec![old.clone(), new]);
+        let archive = vec![
+            crate::sessions::record::tests::archived("c-1", true),
+            Archived { machine: "".into(), ..crate::sessions::record::tests::archived("c-1", false) },
+            crate::sessions::record::tests::archived("c-9", false),
+        ];
+        let all = sessions(&p, &Helpers::new(), &archive, &[]);
+        let got: Vec<(Option<&str>, &str, bool)> = all
+            .iter()
+            .map(|s| (s.address.as_deref(), s.machine.as_str(), s.live()))
+            .collect();
+        // This computer's c-1 is its live terminal; devdesk's c-1 and c-9
+        // are archived (a conversation is its machine's).
+        assert_eq!(got, [(Some("t5"), "", true), (None, "devdesk", false), (None, "devdesk", false)]);
+        // Only the finished one: it's the session, not the archive row.
+        let p = picture(vec![old]);
+        let archive = vec![Archived { machine: "".into(), ..crate::sessions::record::tests::archived("c-1", true) }];
+        let all = sessions(&p, &Helpers::new(), &archive, &[]);
+        assert_eq!(all.len(), 1);
+        assert!(matches!(all[0].now, Now::Ended { .. }));
+    }
+
+    #[test]
+    fn a_forks_parent_is_the_records_and_a_label_that_differs_is_found() {
+        let t = terminal("t1", json!({"sheepy.agent_session_id": "child", "sheepy.agent": "claude", "sheepy.forked_from": "wrong"}), "live");
+        let p = picture(vec![t]);
+        let forks = vec![Fork { machine: "".into(), agent: "claude".into(), agent_session_id: "child".into(), parent: "parent".into(), at: Some("m1".into()), made: 1 }];
+        let s = &sessions(&p, &Helpers::new(), &[], &forks)[0];
+        assert_eq!((s.forked_from.as_deref(), s.forked_at.as_deref()), (Some("parent"), Some("m1")));
+        assert_eq!(fork_mismatches(&p, &forks), [("t1".to_string(), "wrong".to_string(), "parent".to_string())]);
+        let archived = vec![Archived { machine: "".into(), ..crate::sessions::record::tests::archived("child", true) }];
+        let s = &sessions(&Picture::default(), &Helpers::new(), &archived, &forks)[0];
+        assert_eq!(s.forked_from.as_deref(), Some("parent"), "an archived fork keeps its parent");
+    }
+
+    #[test]
+    fn second_copies_are_found_oldest_first() {
+        let a = terminal("t1", json!({"sheepy.agent_session_id": "c-1", "sheepy.agent": "claude"}), "live");
+        let mut b = a.clone();
+        b["address"] = json!("t2");
+        b["created_ms"] = json!(50);
+        let other = terminal("devdesk/t1", json!({"sheepy.agent_session_id": "c-1", "sheepy.agent": "claude"}), "live");
+        let c = copies(&picture(vec![a, b, other]), &Helpers::new());
+        assert_eq!(c.len(), 1, "another machine's is another conversation");
+        let order: Vec<&str> = c[0].iter().map(|s| s.address.as_deref().unwrap()).collect();
+        assert_eq!(order, ["t2", "t1"]);
+    }
+
+    #[test]
+    fn the_old_label_is_read_and_a_command_line_tells_the_conversation() {
+        assert_eq!(resumed(&["claude", "--resume", "abcdef12-3"]), Some("abcdef12-3".into()));
+        assert_eq!(resumed(&["codex", "resume", "abcdef12-3"]), Some("abcdef12-3".into()));
+        assert_eq!(resumed(&["claude", "--resume=abcdef12-3"]), Some("abcdef12-3".into()));
+        assert_eq!(resumed(&["claude", "--resume", "abcdef12-3", "--fork-session"]), None);
+        assert_eq!(resumed(&["claude", "-r", "short"]), None);
+        let p = picture(vec![terminal("t1", json!({"sheepy.session": "c-old", "sheepy.title": "x"}), "live")]);
+        let s = &sessions(&p, &Helpers::new(), &[], &[])[0];
+        assert_eq!(s.agent_session_id.as_deref(), Some("c-old"));
+    }
+}

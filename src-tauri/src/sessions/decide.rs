@@ -1,539 +1,661 @@
-//! What the reconciler would do (docs/design/sessions.md, "The reconciler's
-//! rules"): a pure function of the record, so every row of the table is a
-//! test. Phase 1 only writes these down ("would" events); nothing acts.
+//! What the reconciler does on its own (docs/design/sessions.md, "What
+//! Sheepy does on its own"): a pure function of herdr-core's picture, the
+//! helpers' states, the archive and the journal, one machine at a time, so
+//! every rule is a test.
 //!
-//! It decides only from fresh facts: a machine connected, listed within
-//! `FRESH_MS` and settled for `SETTLE_MS` (after it came back, or a holder
-//! appeared). A run is live when it was seen in its machine's last whole
-//! list; one unended but missing from that list is undecided, and nothing is
-//! decided for its session until the observer tells how it ended.
+//! herdr-core recovers a lost kept terminal itself (`--keep` and the
+//! helper's OSC 7577 resume command): Sheepy never starts one again. It
+//! acts only on what herdr-core can't know:
+//!
+//!   - `Label`: a terminal's conversation, once its helper says it (and
+//!     again after `/clear`), so the next Sheepy reads it from herdr-core;
+//!   - `Fork`: a fork's link to its parent, into the record once it has
+//!     its own conversation;
+//!   - `Archive`: a final end that wasn't a close, archived and told once,
+//!     with Resume;
+//!   - `Retry`: a helper that failed (not `/exit`, not a close), started
+//!     again after 5 s, then 30 s; after `RETRIES` it's archived and told;
+//!   - `Tidy`: a conversation running again: out of the archive, its old
+//!     finished terminals removed;
+//!   - `StopCopy`: a second copy Sheepy started of a conversation;
+//!   - `MoveHelper`: an idle session on an older helper.
+//!
+//! A machine's facts count only from its current connection, once it has
+//! settled (`settled`); a slow or unreachable one waits alone.
 
-use super::observe::SETTLE_MS;
-use super::record::{Action, EndKind, Intent, Machine, Run, Session, StartedBy};
+use super::record::{Action, Archived, Fork, now_ms as _now};
+use super::view::{FORKED_AT_LABEL, FORKED_FROM_LABEL, Now, Picture, Session, copies};
 use serde::Serialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
-/// How old a machine's last whole list may be for its facts to count.
-pub const FRESH_MS: i64 = 45_000;
+/// How long a machine's connection must have lasted, and its helpers been
+/// read in it, before Sheepy acts on its facts.
+pub const SETTLE_MS: i64 = 10_000;
 
-/// How long after it was last seen a lost session is reopened on its own;
-/// after that it's offered (Decisions: within 14 days).
-pub const REOPEN_WITHIN_MS: i64 = 14 * 24 * 3600 * 1000;
+/// A failed helper is started again this many times, then told.
+pub const RETRIES: usize = 2;
+/// Retries counted within this long.
+pub const RETRY_WINDOW_MS: i64 = 30 * 60 * 1000;
+
+/// How long after a failed helper ended its `n`th retry (from 0) is due.
+pub fn retry_after_ms(n: usize) -> i64 {
+    match n {
+        0 => 5_000,
+        _ => 30_000,
+    }
+}
+
+/// One machine as this Sheepy sees it now (watch.rs keeps it).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Default)]
+pub struct MachineNow {
+    pub name: String,
+    /// herdr-core's word for it (`connected`, …); this computer's is
+    /// `connected` while its core answers.
+    pub state: String,
+    /// When its current connection began (as seen here).
+    pub since: Option<i64>,
+    /// When its helpers' states were last read.
+    pub helpers_at: Option<i64>,
+    /// Why its last look failed, and when it's looked at again.
+    pub error: Option<String>,
+    pub retry_at: Option<i64>,
+}
+
+/// Whether machine `m`'s facts can be acted on now: connected, for a
+/// while, its helpers read in this connection.
+pub fn settled(m: &MachineNow, now: i64) -> bool {
+    m.state == "connected"
+        && m.since.is_some_and(|s| {
+            now - s >= SETTLE_MS && m.helpers_at.is_some_and(|h| h >= s)
+        })
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
-pub enum Would {
-    /// Stop run `run`: a second copy Sheepy started, or a closed session's.
-    Stop { run: i64 },
-    /// A second copy started outside Sheepy: shown, not stopped (Decisions).
-    Show { run: i64 },
-    /// Start it again where it was: it was lost.
-    Resume,
-    /// Offer to start it again: lost too long ago to do it unasked.
-    OfferResume,
-    /// Move run `run` to the current helper: it's idle on an older one.
-    MoveHelper { run: i64 },
+pub enum Plan {
+    Label {
+        address: String,
+        created_ms: Option<i64>,
+        conversation: String,
+        before: Option<String>,
+    },
+    Fork {
+        address: String,
+        fork: ForkOf,
+    },
+    Archive {
+        address: String,
+        created_ms: Option<i64>,
+        why: String,
+        /// Its terminal is live still (a shell where a helper was): ended
+        /// first.
+        stop: bool,
+    },
+    Retry {
+        address: String,
+        created_ms: Option<i64>,
+        attempt: usize,
+    },
+    Tidy {
+        machine: String,
+        agent: String,
+        conversation: String,
+        archived: bool,
+        finished: Vec<String>,
+    },
+    StopCopy {
+        address: String,
+        created_ms: Option<i64>,
+    },
+    MoveHelper {
+        address: String,
+        created_ms: Option<i64>,
+    },
 }
 
+/// A fork's link, as the plan writes it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct Plan {
-    pub session_id: String,
+pub struct ForkOf {
     pub machine: String,
-    pub would: Would,
-    pub why: String,
+    pub agent: String,
+    pub child: String,
+    pub parent: String,
+    pub at: Option<String>,
 }
 
-/// Whether machine `m`'s facts can be decided from, now.
-pub fn fresh(m: &Machine, now: i64) -> bool {
-    m.state == "connected"
-        && now - m.seen <= FRESH_MS
-        && m.settled.is_some_and(|s| now - s >= SETTLE_MS)
+impl Plan {
+    /// The terminal it's about, if one.
+    pub fn address(&self) -> Option<&str> {
+        match self {
+            Plan::Label { address, .. }
+            | Plan::Fork { address, .. }
+            | Plan::Archive { address, .. }
+            | Plan::Retry { address, .. }
+            | Plan::StopCopy { address, .. }
+            | Plan::MoveHelper { address, .. } => Some(address),
+            Plan::Tidy { .. } => None,
+        }
+    }
 }
 
-/// Seen in its machine's last whole list.
-pub fn live(r: &Run, m: &Machine) -> bool {
-    r.ended.is_none() && r.seen >= m.seen
+/// herdr-core's reason (and the helper's error) in words.
+pub fn why_words(reason: &str, exit_code: Option<i64>, error: Option<&str>) -> String {
+    let base = match reason {
+        "exited" if exit_code.unwrap_or(0) == 0 => "its agent quit".to_string(),
+        "exited" => match exit_code {
+            Some(c) => format!("its agent stopped with code {c}"),
+            None => "its agent stopped".into(),
+        },
+        "killed" => "it was stopped outside Sheepy".into(),
+        "signaled" => "its agent was stopped by a signal".into(),
+        "holder_lost" => "herdr-core lost its terminal".into(),
+        "host_shutdown" => "the computer shut down".into(),
+        "server_stop" => "herdr-core was stopped".into(),
+        "stopped_by_restart" => "herdr-core restarted".into(),
+        "not_recovered" => "herdr-core couldn't start it again".into(),
+        "spawn_pending" => "it didn't start".into(),
+        other => other.replace('_', " "),
+    };
+    match error {
+        Some(e) if !e.trim().is_empty() => format!("{base}: {}", e.trim()),
+        _ => base,
+    }
 }
 
-/// Unended, but missing from its machine's last whole list.
-pub fn undecided(r: &Run, m: &Machine) -> bool {
-    r.ended.is_none() && r.seen < m.seen
+/// Whether a session ended because its helper failed: Sheepy's chat, a
+/// finished terminal, its agent ended with an error (not `/exit`, not a
+/// stop).
+pub fn crashed(s: &Session) -> bool {
+    match &s.now {
+        Now::Ended {
+            reason,
+            exit_code,
+            error,
+            ..
+        } => {
+            s.helper_key.is_some()
+                && matches!(reason.as_str(), "exited" | "signaled")
+                && (error.is_some() || exit_code.is_some_and(|c| c != 0) || reason == "signaled")
+        }
+        _ => false,
+    }
 }
 
-/// Everything the reconciler would do now, one plan at most per session;
-/// `helper_version`: the helper this Sheepy starts.
+/// What's known besides herdr-core's picture, for `decide`.
+pub struct Known<'a> {
+    pub archive: &'a [Archived],
+    pub forks: &'a [Fork],
+    pub actions: &'a [Action],
+    /// Each conversation's retries, when (from the events).
+    pub retries: &'a HashMap<String, Vec<i64>>,
+    pub helper_version: i64,
+}
+
+/// What to do on machine `machine` now: nothing unless it's `settled`.
+/// `sessions`: every session (view.rs); `picture`: herdr-core's.
 pub fn decide(
+    machine: &MachineNow,
     sessions: &[Session],
-    runs: &[Run],
-    machines: &[Machine],
-    actions: &[Action],
-    helper_version: i64,
+    picture: &Picture,
+    helpers: &super::view::Helpers,
+    known: &Known,
     now: i64,
 ) -> Vec<Plan> {
-    let machines: HashMap<&str, &Machine> = machines.iter().map(|m| (m.name.as_str(), m)).collect();
-    let mut by_session: HashMap<&str, Vec<&Run>> = HashMap::new();
-    for r in runs {
-        by_session.entry(r.session_id.as_str()).or_default().push(r);
+    if !settled(machine, now) {
+        return vec![];
     }
-    let busy: std::collections::HashSet<&str> = actions
+    let name = machine.name.as_str();
+    let busy: HashSet<&str> = known
+        .actions
         .iter()
-        .filter_map(|a| a.session_id.as_deref())
+        .filter(|a| a.machine == name)
+        .filter_map(|a| a.session.as_deref())
+        .collect();
+    let busy_address: HashSet<&str> = known
+        .actions
+        .iter()
+        .filter_map(|a| a.detail["address"].as_str())
+        .collect();
+    let archived: HashMap<(&str, &str), &Archived> = known
+        .archive
+        .iter()
+        .filter(|a| a.machine == name)
+        .map(|a| ((a.agent.as_str(), a.agent_session_id.as_str()), a))
+        .collect();
+    let forked: HashSet<(&str, &str)> = known
+        .forks
+        .iter()
+        .filter(|f| f.machine == name)
+        .map(|f| (f.agent.as_str(), f.agent_session_id.as_str()))
         .collect();
     let mut plans = vec![];
-    for s in sessions {
-        if busy.contains(s.id.as_str()) {
-            continue;
-        }
-        let Some(m) = machines.get(s.machine.as_str()) else {
-            continue;
-        };
-        if !fresh(m, now) {
-            continue;
-        }
-        let mine = by_session.get(s.id.as_str()).cloned().unwrap_or_default();
-        if mine
-            .iter()
-            .any(|r| r.machine == s.machine && undecided(r, m))
+    // Every terminal of a conversation, for Tidy.
+    let mut finished_of: HashMap<(String, String), Vec<String>> = HashMap::new();
+    for t in picture.on(name) {
+        if t["state"] != "live"
+            && let Some(s) = super::view::session_of(t, helpers)
+            && let (Some(asid), Some(a)) = (s.agent_session_id.clone(), s.address.clone())
         {
-            continue;
-        }
-        let mut alive: Vec<&Run> = mine
-            .iter()
-            .copied()
-            .filter(|r| r.machine == s.machine && live(r, m))
-            .collect();
-        alive.sort_by_key(|r| (r.started, r.id));
-        let plan = |would: Would, why: &str| Plan {
-            session_id: s.id.clone(),
-            machine: s.machine.clone(),
-            would,
-            why: why.to_string(),
-        };
-        match s.intent {
-            Intent::Closed => {
-                // One at a time: the next pass stops the next.
-                if let Some(r) = alive.first() {
-                    plans.push(plan(Would::Stop { run: r.id }, "it's closed but runs"));
-                }
-            }
-            Intent::Open if alive.len() > 1 => {
-                // The first copy stays; the first later one Sheepy started is
-                // stopped, one Sheepy didn't start is shown.
-                let later = &alive[1..];
-                if let Some(r) = later.iter().find(|r| r.started_by != StartedBy::Outside) {
-                    plans.push(plan(Would::Stop { run: r.id }, "a second copy of it runs"));
-                } else if let Some(r) = later.first() {
-                    plans.push(plan(
-                        Would::Show { run: r.id },
-                        "a second copy runs, started outside Sheepy",
-                    ));
-                }
-            }
-            Intent::Open if alive.len() == 1 => {
-                let r = alive[0];
-                let older = r.helper_version.is_some_and(|v| v < helper_version);
-                if older && r.helper_key.is_some() && r.status.as_deref() == Some("idle") {
-                    plans.push(plan(
-                        Would::MoveHelper { run: r.id },
-                        "it's idle on an older helper",
-                    ));
-                }
-            }
-            Intent::Open => {
-                let last = mine
-                    .iter()
-                    .filter(|r| r.ended.is_some())
-                    .max_by_key(|r| (r.ended, r.id));
-                if let Some(r) = last
-                    && r.end_kind == Some(EndKind::Lost)
-                {
-                    if now - r.seen <= REOPEN_WITHIN_MS {
-                        plans.push(plan(Would::Resume, "it was lost"));
-                    } else {
-                        plans.push(plan(
-                            Would::OfferResume,
-                            "it was lost more than 14 days after it was last seen",
-                        ));
-                    }
-                }
-            }
+            finished_of.entry((s.agent.clone(), asid)).or_default().push(a);
         }
     }
-    plans.sort_by(|a, b| a.session_id.cmp(&b.session_id));
+    for s in sessions.iter().filter(|s| s.machine == name) {
+        let Some(address) = s.address.clone() else {
+            continue;
+        };
+        if busy.contains(s.name_key().as_str()) || busy_address.contains(address.as_str()) {
+            continue;
+        }
+        let asid = s.agent_session_id.clone();
+        match &s.now {
+            Now::Running { status, .. } => {
+                if s.sheepys
+                    && let Some(c) = &asid
+                    && s.labelled.as_ref() != Some(c)
+                {
+                    plans.push(Plan::Label {
+                        address: address.clone(),
+                        created_ms: s.created_ms,
+                        conversation: c.clone(),
+                        before: s.labelled.clone(),
+                    });
+                    continue;
+                }
+                if let Some(c) = &asid
+                    && let Some(parent) = picture.terminals[&address]["labels"][FORKED_FROM_LABEL].as_str()
+                    && !parent.is_empty()
+                    && parent != c
+                    && !forked.contains(&(s.agent.as_str(), c.as_str()))
+                {
+                    plans.push(Plan::Fork {
+                        address: address.clone(),
+                        fork: ForkOf {
+                            machine: name.into(),
+                            agent: s.agent.clone(),
+                            child: c.clone(),
+                            parent: parent.into(),
+                            at: picture.terminals[&address]["labels"][FORKED_AT_LABEL]
+                                .as_str()
+                                .filter(|a| !a.is_empty())
+                                .map(String::from),
+                        },
+                    });
+                    continue;
+                }
+                if let Some(c) = &asid {
+                    let key = (s.agent.clone(), c.clone());
+                    let old = finished_of.get(&key).cloned().unwrap_or_default();
+                    let in_archive = archived.contains_key(&(s.agent.as_str(), c.as_str()));
+                    if in_archive || !old.is_empty() {
+                        plans.push(Plan::Tidy {
+                            machine: name.into(),
+                            agent: s.agent.clone(),
+                            conversation: c.clone(),
+                            archived: in_archive,
+                            finished: old,
+                        });
+                        continue;
+                    }
+                }
+                let older = s.helper_version.is_some_and(|v| v < known.helper_version);
+                if older
+                    && s.helper_state.as_deref() == Some("idle")
+                    && status.as_deref().is_none_or(|x| x == "idle")
+                {
+                    plans.push(Plan::MoveHelper {
+                        address,
+                        created_ms: s.created_ms,
+                    });
+                }
+            }
+            Now::Recovering { .. } => {}
+            Now::Ended { reason, at, .. } => {
+                let Some(c) = &asid else { continue };
+                // Told already: archived at or after this end.
+                if archived
+                    .get(&(s.agent.as_str(), c.as_str()))
+                    .is_some_and(|a| a.ended >= *at)
+                {
+                    continue;
+                }
+                if crashed(s) {
+                    let tries: Vec<i64> = known
+                        .retries
+                        .get(c)
+                        .map(|v| v.iter().copied().filter(|t| now - t <= RETRY_WINDOW_MS).collect())
+                        .unwrap_or_default();
+                    if tries.len() < RETRIES {
+                        if now >= at + retry_after_ms(tries.len()) {
+                            plans.push(Plan::Retry {
+                                address,
+                                created_ms: s.created_ms,
+                                attempt: tries.len(),
+                            });
+                        }
+                        continue;
+                    }
+                }
+                let (code, error) = match &s.now {
+                    Now::Ended { exit_code, error, .. } => (*exit_code, error.clone()),
+                    _ => (None, None),
+                };
+                let mut why = why_words(reason, code, error.as_deref());
+                if crashed(s) {
+                    why = format!("{why}; it was started again {RETRIES} times");
+                }
+                plans.push(Plan::Archive {
+                    address,
+                    created_ms: s.created_ms,
+                    why,
+                    stop: reason == "not_recovered",
+                });
+            }
+            Now::Archived { .. } => {}
+        }
+    }
+    for group in copies(picture, helpers) {
+        if group[0].machine != name {
+            continue;
+        }
+        if let Some(later) = group[1..]
+            .iter()
+            .find(|s| s.sheepys && !busy_address.contains(s.address.as_deref().unwrap_or("")))
+        {
+            plans.push(Plan::StopCopy {
+                address: later.address.clone().unwrap_or_default(),
+                created_ms: later.created_ms,
+            });
+        }
+    }
     plans
+}
+
+/// The text a final end is told with.
+pub fn ended_text(s: &Session, why: &str) -> String {
+    format!(
+        "“{}” ended on {} ({why}). Sheepy no longer runs it.",
+        s.name(),
+        place(&s.machine)
+    )
+}
+
+pub fn place(machine: &str) -> String {
+    if machine.is_empty() {
+        "this computer".into()
+    } else {
+        machine.into()
+    }
+}
+
+#[allow(dead_code)]
+fn _unused() -> i64 {
+    _now()
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::sessions::record::tests::archived;
+    use crate::sessions::view::tests::{helper_labels, terminal};
+    use crate::sessions::view::{Helpers, sessions};
+    use serde_json::{Value, json};
 
-    pub(crate) fn session(id: &str, intent: Intent) -> Session {
-        Session {
-            id: id.into(),
-            agent: "claude".into(),
-            machine: "vps".into(),
-            cwd: "/srv/shop".into(),
-            agent_session_id: Some(format!("{id}-asid")),
-            intent,
-            title: None,
-            title_by_person: false,
-            grp: None,
-            archived: false,
-            forked_from_id: None,
-            forked_at: None,
-            changed: 0,
-            rev: 1,
-        }
-    }
+    pub(crate) const NOW: i64 = 1_000_000_000;
 
-    pub(crate) fn run(id: i64, session: &str, started: i64, seen: i64) -> Run {
-        Run {
-            id,
-            session_id: session.into(),
-            machine: "vps".into(),
-            terminal_id: Some(format!("t{id}")),
-            holder_id: Some("h1".into()),
-            helper_key: Some(format!("k{id}")),
-            helper_version: Some(7),
-            started_by: StartedBy::Sheepy,
-            started,
-            ended: None,
-            end_kind: None,
-            status: Some("idle".into()),
-            seen,
-        }
-    }
-
-    fn ended(mut r: Run, at: i64, kind: EndKind) -> Run {
-        r.ended = Some(at);
-        r.end_kind = Some(kind);
-        r
-    }
-
-    const NOW: i64 = 1_000_000_000;
-
-    pub(crate) fn machine(seen: i64) -> Machine {
-        Machine {
-            name: "vps".into(),
+    pub(crate) fn machine(name: &str) -> MachineNow {
+        MachineNow {
+            name: name.into(),
             state: "connected".into(),
-            holder_ids: vec!["h1".into()],
-            settled: Some(0),
-            seen,
+            since: Some(NOW - 60_000),
+            helpers_at: Some(NOW - 1_000),
+            ..Default::default()
         }
     }
 
-    fn one(sessions: &[Session], runs: &[Run]) -> Vec<Would> {
-        decide(sessions, runs, &[machine(NOW)], &[], 7, NOW)
-            .into_iter()
-            .map(|p| p.would)
-            .collect()
+    fn picture(ts: Vec<Value>) -> Picture {
+        let mut p = Picture::default();
+        p.apply(&json!({"seq": 1, "terminals": ts}));
+        p
+    }
+
+    struct World {
+        picture: Picture,
+        helpers: Helpers,
+        archive: Vec<Archived>,
+        forks: Vec<Fork>,
+        actions: Vec<Action>,
+        retries: HashMap<String, Vec<i64>>,
+    }
+
+    impl World {
+        fn new(ts: Vec<Value>) -> World {
+            World {
+                picture: picture(ts),
+                helpers: Helpers::new(),
+                archive: vec![],
+                forks: vec![],
+                actions: vec![],
+                retries: HashMap::new(),
+            }
+        }
+        fn helper(mut self, key: &str, state: Value) -> World {
+            self.helpers.insert((String::new(), key.into()), state);
+            self
+        }
+        fn plans_on(&self, m: &MachineNow, now: i64) -> Vec<Plan> {
+            let all = sessions(&self.picture, &self.helpers, &self.archive, &self.forks);
+            let known = Known {
+                archive: &self.archive,
+                forks: &self.forks,
+                actions: &self.actions,
+                retries: &self.retries,
+                helper_version: 8,
+            };
+            decide(m, &all, &self.picture, &self.helpers, &known, now)
+        }
+        fn plans(&self) -> Vec<Plan> {
+            self.plans_on(&machine(""), NOW)
+        }
+    }
+
+    fn labelled(asid: &str) -> Value {
+        json!({"sheepy.helper": "k1", "sheepy.agent": "claude", "sheepy.agent_session_id": asid})
+    }
+
+    fn here(a: Archived) -> Archived {
+        Archived {
+            machine: String::new(),
+            ..a
+        }
+    }
+
+    fn ended(mut t: Value, reason: &str, code: Option<i64>) -> Value {
+        t["state"] = json!("finished");
+        t["reason"] = json!(reason);
+        t["exit_code"] = json!(code);
+        t["finished_ms"] = json!(NOW - 60_000);
+        t
     }
 
     #[test]
-    fn open_and_running_once_is_left_alone() {
-        assert_eq!(
-            one(&[session("a", Intent::Open)], &[run(1, "a", 0, NOW)]),
-            []
-        );
+    fn nothing_is_done_on_a_machine_that_hasnt_settled_in_this_connection() {
+        let w = World::new(vec![ended(terminal("t1", labelled("c1"), "live"), "exited", Some(0))]);
+        assert_eq!(w.plans().len(), 1);
+        let mut m = machine("");
+        m.since = Some(NOW - 2_000);
+        assert!(w.plans_on(&m, NOW).is_empty(), "not settled");
+        let mut m = machine("");
+        m.helpers_at = Some(NOW - 120_000);
+        assert!(w.plans_on(&m, NOW).is_empty(), "helpers read in an earlier connection");
+        let mut m = machine("");
+        m.state = "disconnected".into();
+        assert!(w.plans_on(&m, NOW).is_empty());
+        // Another machine's terminals are its own loop's.
+        assert!(w.plans_on(&machine("devdesk"), NOW).is_empty());
     }
 
     #[test]
-    fn a_second_copy_sheepy_started_is_stopped_the_first_kept() {
-        let s = [session("a", Intent::Open)];
+    fn a_conversation_the_helper_tells_is_labelled_and_relabelled_after_clear() {
+        let w = World::new(vec![terminal("t1", helper_labels("k1"), "live")])
+            .helper("k1", json!({"session": "c1", "state": "idle", "version": 8}));
         assert_eq!(
-            one(&s, &[run(2, "a", 50, NOW), run(1, "a", 10, NOW)]),
-            [Would::Stop { run: 2 }]
+            w.plans(),
+            [Plan::Label { address: "t1".into(), created_ms: Some(100), conversation: "c1".into(), before: None }]
         );
-        // Started by the reconciler: the same.
-        let mut r = run(2, "a", 50, NOW);
-        r.started_by = StartedBy::Reconciler;
+        let w = World::new(vec![terminal("t1", labelled("c1"), "live")])
+            .helper("k1", json!({"session": "c2", "state": "idle", "version": 8}));
         assert_eq!(
-            one(&s, &[run(1, "a", 10, NOW), r]),
-            [Would::Stop { run: 2 }]
+            w.plans(),
+            [Plan::Label { address: "t1".into(), created_ms: Some(100), conversation: "c2".into(), before: Some("c1".into()) }]
         );
+        // Labelled as it is: nothing.
+        let w = World::new(vec![terminal("t1", labelled("c1"), "live")])
+            .helper("k1", json!({"session": "c1", "state": "idle", "version": 8}));
+        assert!(w.plans().is_empty());
     }
 
     #[test]
-    fn a_second_copy_started_outside_is_shown_not_stopped() {
-        let mut outside = run(2, "a", 50, NOW);
-        outside.started_by = StartedBy::Outside;
-        assert_eq!(
-            one(
-                &[session("a", Intent::Open)],
-                &[run(1, "a", 10, NOW), outside.clone()]
-            ),
-            [Would::Show { run: 2 }]
-        );
-        // The first is outside's, the later Sheepy's: Sheepy's is stopped.
-        let mut first = outside;
-        first.id = 1;
-        first.started = 10;
-        assert_eq!(
-            one(
-                &[session("a", Intent::Open)],
-                &[first, run(2, "a", 50, NOW)]
-            ),
-            [Would::Stop { run: 2 }]
-        );
+    fn a_running_session_is_left_to_herdr_core_even_while_it_recovers() {
+        let mut t = terminal("t1", labelled("c1"), "live");
+        t["pid"] = Value::Null;
+        t["reason"] = json!("holder_lost");
+        let w = World::new(vec![t]).helper("k1", json!({"session": "c1", "state": "working", "version": 8}));
+        assert!(w.plans().is_empty(), "never resumed by Sheepy");
     }
 
     #[test]
-    fn a_lost_session_is_reopened_within_14_days_and_offered_after() {
-        let s = [session("a", Intent::Open)];
-        let lost = ended(run(1, "a", 0, NOW - 1000), NOW - 500, EndKind::Lost);
-        assert_eq!(one(&s, &[lost]), [Would::Resume]);
-        let long_ago = ended(
-            run(1, "a", 0, NOW - REOPEN_WITHIN_MS - 1),
-            NOW - 500,
-            EndKind::Lost,
-        );
-        assert_eq!(one(&s, &[long_ago]), [Would::OfferResume]);
-    }
-
-    #[test]
-    fn quit_closed_or_replaced_last_is_left_alone() {
-        let s = [session("a", Intent::Open)];
-        for kind in [EndKind::Quit, EndKind::Closed, EndKind::Replaced] {
+    fn a_final_end_is_archived_and_told_once() {
+        for (reason, code, why) in [
+            ("exited", Some(0), "its agent quit"),
+            ("killed", None, "it was stopped outside Sheepy"),
+            ("holder_lost", None, "herdr-core lost its terminal"),
+            ("host_shutdown", None, "the computer shut down"),
+        ] {
+            let w = World::new(vec![ended(terminal("t1", labelled("c1"), "live"), reason, code)]);
             assert_eq!(
-                one(&s, &[ended(run(1, "a", 0, 10), 20, kind)]),
-                [],
-                "{kind:?}"
+                w.plans(),
+                [Plan::Archive { address: "t1".into(), created_ms: Some(100), why: why.into(), stop: false }],
+                "{reason}"
             );
+            // Archived at that end: told already.
+            let mut w = w;
+            let mut a = here(archived("c1", false));
+            a.ended = NOW - 60_000;
+            w.archive = vec![a.clone()];
+            assert!(w.plans().is_empty());
+            // An earlier end's row: this end is new.
+            a.ended = NOW - 120_000;
+            w.archive = vec![a];
+            assert_eq!(w.plans().len(), 1);
         }
-        // Only the last end counts: lost, then quit.
-        let runs = [
-            ended(run(1, "a", 0, 10), 20, EndKind::Lost),
-            ended(run(2, "a", 30, 40), 50, EndKind::Quit),
-        ];
-        assert_eq!(one(&s, &runs), []);
-        // Never run: nothing to go by.
-        assert_eq!(one(&s, &[]), []);
     }
 
     #[test]
-    fn a_closed_session_that_runs_is_stopped() {
-        assert_eq!(
-            one(&[session("a", Intent::Closed)], &[run(1, "a", 0, NOW)]),
-            [Would::Stop { run: 1 }]
-        );
-        assert_eq!(
-            one(
-                &[session("a", Intent::Closed)],
-                &[ended(run(1, "a", 0, 10), 20, EndKind::Closed)]
-            ),
-            []
-        );
-    }
-
-    #[test]
-    fn idle_on_an_older_helper_is_moved_busy_or_current_isnt() {
-        let s = [session("a", Intent::Open)];
-        let mut old = run(1, "a", 0, NOW);
-        old.helper_version = Some(6);
-        assert_eq!(one(&s, &[old.clone()]), [Would::MoveHelper { run: 1 }]);
-        old.status = Some("working".into());
-        assert_eq!(one(&s, &[old.clone()]), []);
-        // Not in a helper (a plain terminal): nothing to move.
-        old.status = Some("idle".into());
-        old.helper_key = None;
-        assert_eq!(one(&s, &[old]), []);
-    }
-
-    #[test]
-    fn nothing_is_decided_on_stale_unsettled_or_away_facts() {
-        let s = [session("a", Intent::Closed)];
-        let r = [run(1, "a", 0, NOW - 60_000)];
-        let mut stale = machine(NOW - 60_000);
-        assert_eq!(decide(&s, &r, &[stale.clone()], &[], 7, NOW), []);
-        stale.seen = NOW;
-        stale.settled = Some(NOW - 10_000);
-        assert_eq!(
-            decide(&s, &[run(1, "a", 0, NOW)], &[stale.clone()], &[], 7, NOW),
-            []
-        );
-        stale.settled = Some(0);
-        stale.state = "unreachable".into();
-        assert_eq!(
-            decide(&s, &[run(1, "a", 0, NOW)], &[stale], &[], 7, NOW),
-            []
-        );
-        assert_eq!(
-            decide(&s, &[run(1, "a", 0, NOW)], &[], &[], 7, NOW),
-            [],
-            "a machine never seen"
-        );
-    }
-
-    #[test]
-    fn an_undecided_run_holds_its_session() {
-        // Missing from the last list, its end not told yet: no resume, no stop.
-        let s = [session("a", Intent::Open)];
-        let runs = [
-            ended(run(1, "a", 0, 10), 20, EndKind::Lost),
-            run(2, "a", 30, NOW - 15_000),
-        ];
-        assert_eq!(one(&s, &runs), []);
-    }
-
-    #[test]
-    fn a_session_with_an_action_is_left_to_it() {
-        let s = [session("a", Intent::Closed)];
-        let a = Action {
+    fn a_close_in_the_journal_is_left_to_it() {
+        let mut w = World::new(vec![ended(terminal("t1", labelled("c1"), "live"), "killed", None)]);
+        w.actions = vec![Action {
             id: 1,
-            session_id: Some("a".into()),
-            machine: "vps".into(),
-            kind: "stop".into(),
+            session: Some("c1".into()),
+            machine: "".into(),
+            kind: "close".into(),
             state: "running".into(),
-            attempts: 1,
+            step: Some("killed".into()),
+            detail: json!({"address": "t1"}),
+            attempts: 0,
             retry_at: None,
             error: None,
             started: NOW,
-        };
+        }];
+        assert!(w.plans().is_empty());
+    }
+
+    #[test]
+    fn a_failed_helper_is_started_again_twice_then_told() {
+        let t = ended(terminal("t1", labelled("c1"), "live"), "exited", Some(1));
+        let mut w = World::new(vec![t]).helper("k1", json!({"session": "c1", "state": "exited", "error": "the helper stopped: boom", "version": 8}));
+        assert_eq!(w.plans(), [Plan::Retry { address: "t1".into(), created_ms: Some(100), attempt: 0 }]);
+        // The second, 30 s after it ended.
+        w.retries.insert("c1".into(), vec![NOW - 50_000]);
+        assert_eq!(w.plans(), [Plan::Retry { address: "t1".into(), created_ms: Some(100), attempt: 1 }]);
+        assert!(w.plans_on(&machine(""), NOW - 40_000).is_empty(), "not due yet");
+        w.retries.insert("c1".into(), vec![NOW - 50_000, NOW - 20_000]);
+        let plans = w.plans();
+        assert!(
+            matches!(&plans[..], [Plan::Archive { why, .. }] if why.contains("boom") && why.contains("2 times")),
+            "{plans:?}"
+        );
+        // An /exit isn't a failure; nor is a session without a helper.
+        let w = World::new(vec![ended(terminal("t1", labelled("c1"), "live"), "exited", Some(0))])
+            .helper("k1", json!({"session": "c1", "state": "exited", "version": 8}));
+        assert!(matches!(&w.plans()[..], [Plan::Archive { .. }]));
+    }
+
+    #[test]
+    fn a_helper_that_couldnt_be_recovered_is_stopped_and_told() {
+        let mut t = terminal("t1", labelled("c1"), "live");
+        t["agent"] = json!("zsh");
+        let w = World::new(vec![t]);
+        assert!(matches!(&w.plans()[..], [Plan::Archive { stop: true, why, .. }] if why == "herdr-core couldn't start it again"));
+    }
+
+    #[test]
+    fn running_again_it_leaves_the_archive_and_its_old_terminals_go() {
+        let old = ended(terminal("t1", labelled("c1"), "live"), "exited", Some(0));
+        let mut new = terminal("t2", labelled("c1"), "live");
+        new["created_ms"] = json!(500);
+        let mut w = World::new(vec![old, new]).helper("k1", json!({"session": "c1", "state": "idle", "version": 8}));
+        w.archive = vec![here(archived("c1", true))];
         assert_eq!(
-            decide(&s, &[run(1, "a", 0, NOW)], &[machine(NOW)], &[a], 7, NOW),
-            []
+            w.plans(),
+            [Plan::Tidy { machine: "".into(), agent: "claude".into(), conversation: "c1".into(), archived: true, finished: vec!["t1".into()] }]
         );
     }
 
-    /// A small seeded generator (no crate for it): the same cases each run.
-    pub(crate) struct Lcg(pub u64);
-
-    impl Lcg {
-        pub fn next(&mut self, n: u64) -> u64 {
-            self.0 = self
-                .0
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            (self.0 >> 33) % n
-        }
+    #[test]
+    fn a_forks_link_is_kept_once_it_has_its_conversation() {
+        let mut labels = labelled("child");
+        labels["sheepy.forked_from"] = json!("parent");
+        labels["sheepy.forked_at"] = json!("m4");
+        let mut w = World::new(vec![terminal("t1", labels, "live")]).helper("k1", json!({"session": "child", "state": "idle", "version": 8}));
+        assert_eq!(
+            w.plans(),
+            [Plan::Fork { address: "t1".into(), fork: ForkOf { machine: "".into(), agent: "claude".into(), child: "child".into(), parent: "parent".into(), at: Some("m4".into()) } }]
+        );
+        w.forks = vec![Fork { machine: "".into(), agent: "claude".into(), agent_session_id: "child".into(), parent: "parent".into(), at: Some("m4".into()), made: 1 }];
+        assert!(w.plans().is_empty());
     }
 
-    /// Whatever the record holds: at most one plan a session; never one for
-    /// a stale machine, a session with an action, or an undecided run; never
-    /// a stop of a copy started outside Sheepy or of a session's only copy
-    /// while it's open; a resume only with nothing live; each plan's run is
-    /// the session's own and live.
     #[test]
-    fn rules_hold_for_any_record() {
-        let mut g = Lcg(0x5eed);
-        for case in 0..3000 {
-            let n = 1 + g.next(4) as usize;
-            let sessions: Vec<Session> = (0..n)
-                .map(|i| {
-                    session(
-                        &format!("s{i}"),
-                        if g.next(3) == 0 {
-                            Intent::Closed
-                        } else {
-                            Intent::Open
-                        },
-                    )
-                })
-                .collect();
-            let mut runs = vec![];
-            for (i, s) in sessions.iter().enumerate() {
-                for k in 0..g.next(4) {
-                    let id = (i * 10 + k as usize) as i64;
-                    let mut r = run(
-                        id,
-                        &s.id,
-                        g.next(100) as i64,
-                        [NOW, NOW - 20_000, NOW - REOPEN_WITHIN_MS * 2][g.next(3) as usize],
-                    );
-                    r.started_by = [StartedBy::Sheepy, StartedBy::Outside, StartedBy::Reconciler]
-                        [g.next(3) as usize];
-                    r.helper_version = Some(5 + g.next(3) as i64);
-                    r.status = Some(["idle", "working", "blocked:auth"][g.next(3) as usize].into());
-                    if g.next(2) == 0 {
-                        let kinds = [
-                            EndKind::Quit,
-                            EndKind::Closed,
-                            EndKind::Lost,
-                            EndKind::Replaced,
-                        ];
-                        r = ended(r, 200 + g.next(100) as i64, kinds[g.next(4) as usize]);
-                    }
-                    runs.push(r);
-                }
-            }
-            let mut m = machine(NOW);
-            if g.next(6) == 0 {
-                m.seen = NOW - 60_000;
-            }
-            let actions: Vec<Action> = sessions
-                .iter()
-                .filter(|_| g.next(8) == 0)
-                .map(|s| Action {
-                    id: 0,
-                    session_id: Some(s.id.clone()),
-                    machine: "vps".into(),
-                    kind: "resume".into(),
-                    state: "running".into(),
-                    attempts: 0,
-                    retry_at: None,
-                    error: None,
-                    started: NOW,
-                })
-                .collect();
-            let plans = decide(&sessions, &runs, &[m.clone()], &actions, 7, NOW);
-            let mut once = std::collections::HashSet::new();
-            for p in &plans {
-                assert!(
-                    once.insert(&p.session_id),
-                    "case {case}: two plans for {}",
-                    p.session_id
-                );
-                assert!(fresh(&m, NOW), "case {case}: decided on stale facts");
-                assert!(
-                    !actions
-                        .iter()
-                        .any(|a| a.session_id.as_ref() == Some(&p.session_id)),
-                    "case {case}"
-                );
-                let s = sessions.iter().find(|s| s.id == p.session_id).unwrap();
-                let mine: Vec<&Run> = runs.iter().filter(|r| r.session_id == s.id).collect();
-                assert!(
-                    !mine.iter().any(|r| undecided(r, &m)),
-                    "case {case}: decided with a run undecided"
-                );
-                let alive: Vec<&&Run> = mine.iter().filter(|r| live(r, &m)).collect();
-                match &p.would {
-                    Would::Stop { run } | Would::Show { run } | Would::MoveHelper { run } => {
-                        let r = alive
-                            .iter()
-                            .find(|r| r.id == *run)
-                            .unwrap_or_else(|| panic!("case {case}: not a live run of it"));
-                        if let Would::Stop { .. } = p.would {
-                            assert!(
-                                s.intent == Intent::Closed
-                                    || (alive.len() > 1 && r.started_by != StartedBy::Outside),
-                                "case {case}: {p:?}"
-                            );
-                        }
-                    }
-                    Would::Resume | Would::OfferResume => {
-                        assert!(
-                            alive.is_empty() && s.intent == Intent::Open,
-                            "case {case}: {p:?}"
-                        );
-                    }
-                }
-            }
-            // Every open session with two live copies Sheepy started has a plan.
-            for s in sessions
-                .iter()
-                .filter(|s| s.intent == Intent::Open && fresh(&m, NOW))
-            {
-                let mine: Vec<&Run> = runs.iter().filter(|r| r.session_id == s.id).collect();
-                let held = actions.iter().any(|a| a.session_id.as_ref() == Some(&s.id))
-                    || mine.iter().any(|r| undecided(r, &m));
-                if !held && mine.iter().filter(|r| live(r, &m)).count() > 1 {
-                    assert!(
-                        plans.iter().any(|p| p.session_id == s.id),
-                        "case {case}: two copies left"
-                    );
-                }
-            }
-        }
+    fn a_second_copy_sheepy_started_is_stopped_one_outside_isnt() {
+        let a = terminal("t1", labelled("c1"), "live");
+        let mut b = terminal("t2", labelled("c1"), "live");
+        b["created_ms"] = json!(500);
+        let w = World::new(vec![a.clone(), b]).helper("k1", json!({"session": "c1", "state": "idle", "version": 8}));
+        assert_eq!(w.plans(), [Plan::StopCopy { address: "t2".into(), created_ms: Some(500) }]);
+        let mut outside = terminal("t2", json!({}), "live");
+        outside["argv"] = json!(["claude", "--resume", "c1c1c1c1-0"]);
+        outside["created_ms"] = json!(500);
+        let mut a = a;
+        a["labels"]["sheepy.agent_session_id"] = json!("c1c1c1c1-0");
+        let w = World::new(vec![a, outside]).helper("k1", json!({"session": "c1c1c1c1-0", "state": "idle", "version": 8}));
+        assert!(w.plans().is_empty());
+    }
+
+    #[test]
+    fn an_idle_session_on_an_older_helper_is_moved() {
+        let w = World::new(vec![terminal("t1", labelled("c1"), "live")])
+            .helper("k1", json!({"session": "c1", "state": "idle", "version": 7}));
+        assert_eq!(w.plans(), [Plan::MoveHelper { address: "t1".into(), created_ms: Some(100) }]);
+        let w = World::new(vec![terminal("t1", labelled("c1"), "live")])
+            .helper("k1", json!({"session": "c1", "state": "working", "version": 7}));
+        assert!(w.plans().is_empty(), "only once it's idle");
+    }
+
+    #[test]
+    fn the_words_for_each_reason() {
+        assert_eq!(why_words("exited", Some(2), None), "its agent stopped with code 2");
+        assert_eq!(why_words("exited", Some(1), Some("boom")), "its agent stopped with code 1: boom");
+        assert_eq!(why_words("server_stop", None, None), "herdr-core was stopped");
+        assert_eq!(why_words("something_new", None, None), "something new");
     }
 }

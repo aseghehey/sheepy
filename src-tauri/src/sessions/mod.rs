@@ -14,4 +14,5 @@ pub(crate) mod record;
 #[cfg(test)]
 mod scenarios;
 pub(crate) mod uuid7;
+pub(crate) mod view;
 pub(crate) mod watch;
