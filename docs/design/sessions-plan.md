@@ -1,8 +1,99 @@
 # Sessions: the plan to finish
 
-The work on branch `session-truth`, and what's left. Read
-`docs/design/sessions.md` first (the design), then this. Everything here
-is agreed with the maintainer; ask before changing a decision.
+You're finishing the work on branch `session-truth`. This file says what
+to build, how to judge it, and when it's done. Read it all before
+starting. `docs/design/sessions.md` is background (it still describes an
+older model); where the two differ, this file wins.
+
+## Tenets
+
+Every change is judged by these three, in this order. When two pull
+apart, the earlier one wins.
+
+1. **Truthful.** What Sheepy shows is what herdr-core and the agents say,
+   right now, or it says plainly that it doesn't know yet ("checking…",
+   "devdesk isn't answering"). Never guess, never show something stale as
+   current, never hide a failure or a check violation. herdr-core is the
+   source of truth for anything with a terminal; Sheepy keeps no copy of
+   it that could disagree.
+   *Test:* for any field on screen, can you name the one place it comes
+   from? If two places could each answer, delete one.
+2. **Reliable.** A session is never lost, never duplicated, never
+   revived after a close, and never ended without the person's say,
+   whatever crashes, restarts, drops or reorders. Every action re-reads
+   what it depends on just before acting, is safe to retry, and leaves the
+   world as it was if it fails partway. One slow machine never holds up
+   another.
+   *Test:* kill any process at any line of the action; is every session
+   still where it was or where it was going?
+3. **Simple.** The smallest design that's truthful and reliable. Use
+   what herdr-core already does (labels, `--keep`, statuses, the events
+   stream, finished-terminal records) instead of rebuilding it. Delete
+   more than you add: no Sheepy ids, no copied state, no table or column
+   nobody reads, no option where one behaviour is right.
+   *Test:* could this be removed and the first two tenets still hold?
+   Then remove it.
+
+## Your task
+
+Get `session-truth` to the model below, working end to end against an
+isolated real herdr-core, with every check passing. Work through the
+steps in order; each ends in one or more tested commits, pushed. A step
+is done only when its "done when" holds.
+
+0. **Make it build.** Start from the WIP commit (see "State at
+   hand-off"): port `act.rs`, `check.rs`, `cli.rs`, `watch.rs`,
+   `migrate.rs`, `scenarios.rs`, `person.rs` and `lib.rs` to the new
+   record and view; delete `observe.rs` and `uuid7.rs`.
+   *Done when* all checks in "Rules" pass.
+1. **The model** (decisions 1–6, 16, 17, 23): labels as truth, archive,
+   forks table, the per-conversation table; nothing left that copies
+   herdr-core's state; migration from today's files.
+   *Done when* a grep finds no Sheepy id and no stored copy of a
+   terminal's state, and migration tests cover both old databases.
+2. **The helper** (3, 18): OSC 7501 status, OSC 7577 resume, `--keep`,
+   `HELPER_VERSION` 8; restart, effort and model through the helper.
+   *Done when* a real herdr-core test kills the holder, herdr-core brings
+   the helper back on the same conversation, and Sheepy doesn't also
+   resume it.
+3. **Per-machine loops and fast start** (8, 9, 20).
+   *Done when* a test with one machine stalled shows the other machines
+   live and the stalled one's error on its own sessions; start times are
+   measured and written in the commit.
+4. **Acting safely** (10–13, 19, 21, 22): re-read before acting, crash
+   retries, end notifications with Resume, backups, the lock, the check on
+   every pass.
+   *Done when* failure-injection tests (27) drop, delay and reorder
+   herdr-core's answers at each step of close, resume and fork, and the
+   check stays empty.
+5. **Outside sessions and Move to chat** (7).
+   *Done when* `claude` started over plain ssh outside herdr-core, in a
+   test folder, shows read-only; Move to chat brings it in with the same
+   conversation; a failure at any step leaves the old copy running.
+6. **herdr-core updates and new machines** (14, 24, 25).
+   *Done when* `scripts/real-update.sh` passes with the before/after
+   terminal comparison, and adding a machine from scratch installs
+   herdr-core.
+7. **The window** (1, 6): Fork disabled before the first message, end
+   notifications, outside sessions in the sidebar, no id in any rendered
+   text (fix `resume_in_terminal`).
+   *Done when* component tests cover each.
+8. **Soak** (27): `scripts/soak.sh`, refusing to run against anything but
+   a test setup: kill helpers, restart the test core, drop a test
+   machine's connection, `check` after each, log to a file.
+   *Done when* an hour's run logs an empty check every time.
+9. **Docs:** rewrite `docs/design/sessions.md` to this model, with a
+   table of what Sheepy stores now against before, and herdr-core gaps as
+   upstream proposals; update `docs/testing-sessions.md`.
+
+**When you're unsure:** don't change an agreed decision and don't stop.
+Write the question, what you'd suggest and why in
+`docs/design/sessions-questions.md`, take the choice that best fits the
+tenets, say so in the commit, and carry on.
+
+**When you finish** (or stop): push, and write `HANDOFF.md` at the
+branch root: what's done per step, what isn't, every test that fails and
+why, anything macOS-only to try on a Mac, and the open questions.
 
 ## The model, in one paragraph
 
@@ -15,7 +106,7 @@ can't: the archive (sessions with no terminal any more), forks (links
 between conversations, forever), room for per-conversation features, a
 journal for multi-step actions, history, and backups.
 
-## Decisions (agreed)
+## Decisions (agreed; the step list cites them by number)
 
 1. **No ids of Sheepy's own.** A live session is its terminal: address,
    plus herdr-core's `identity` and `created_ms` (an address can be
@@ -140,29 +231,6 @@ journal for multi-step actions, history, and backups.
   `scripts/real-machine.sh`, `scripts/real-update.sh`: real herdr-core,
   isolated, two homes, one as a machine (work on Linux; run in CI).
 - The latest commit (`WIP: …`) says what's done, half-done and failing.
-
-## What's left
-
-See the WIP commit's body for the exact state. In order:
-
-1. Finish the model change (decisions 1–6): remove what it makes
-   unnecessary (runs and machines tables, UUIDv7, intent/fact
-   duplication), labels as truth, archive, forks table, the extensible
-   per-conversation table.
-2. Helper: OSC 7501 status, OSC 7577 resume, `--keep` (decision 3), with
-   a real herdr-core test: kill the holder, herdr-core brings the helper
-   back on the same conversation, Sheepy doesn't also resume it.
-3. Per-machine loops on the event stream, fast start (8, 9), with the
-   start times measured.
-4. Re-read before acting, crash retries, notifications, backups (10–12).
-5. Outside sessions and Move to chat (7), tested on Linux with `claude`
-   started over plain ssh outside herdr-core, in a test folder.
-6. Updates as in 14, with the before/after terminal comparison.
-7. Forks disabled before the first message (6); no id in any text the
-   window renders (1).
-8. A soak script (`scripts/soak.sh`) that only ever touches a test setup
-   (refuse otherwise): kill helpers, restart the test core, drop a test
-   machine's connection, `check` after each; log to a file.
 
 ## Out of scope here
 
