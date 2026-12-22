@@ -73,6 +73,7 @@ test("the real herdr-core check runs a pinned release in a job of its own: no to
   const script = read("scripts/real-machine.sh");
   assert.match(script, /cargo test --locked real_machine_open_and_not_open -- --ignored/);
   assert.match(script, /cargo test --locked real_machine_not_answering -- --ignored/);
+  assert.match(script, /cargo test --locked real_machine_observed -- --ignored/, "the session record's observer, too");
   assert.match(script, /env -i HOME=/, "a home of its own, none of the caller's HC_ variables");
   // 0.1.23 by default, the release's tarball checked against the sha256 kept in the script; no manifest or installer.
   assert.match(script, /^version=\$\{1:-0\.1\.23\}$/m);
