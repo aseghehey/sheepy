@@ -87,6 +87,49 @@ journal for multi-step actions, history, and backups.
     helper ignores if seen).
 15. **No fork of herdr-core.** Anything missing goes in
     `docs/design/sessions.md` as an upstream proposal, with a workaround.
+16. **One record for every Sheepy on a Mac**, development builds
+    included: the same database, the same state; only automatic actions
+    are gated (decision 13).
+17. **Schema:** only what something reads; names say what they are
+    (`agent_session_id`, `…_id` for references); values from elsewhere
+    aren't constrained (`agent` is any agent, not only claude or codex;
+    a machine's state is whatever herdr-core says); values Sheepy defines
+    are checked.
+18. **Restart, effort and model changes stay in the chat:** they go
+    through the helper, never into a plain terminal (a restart from the
+    chat once moved a session out of its helper without saying so).
+19. **A blocked status from an error, not a question:** a terminal agent
+    (not under the helper) shown `blocked` with kind `auth` gets the
+    person's message anyway (`send --force`); never for a question or a
+    permission dialog. Expired credentials on a machine: one notice for the
+    machine, not one per session.
+20. **A budget per machine:** at most 4 calls at once to a machine;
+    herdr-core's "16 execs are running already" means try again shortly,
+    never "failed".
+21. **Second copies:** one Sheepy started after the first is stopped; one
+    started outside Sheepy is shown, not stopped.
+22. **A check on every pass:** one copy per conversation, closed stays
+    closed, nothing open without a terminal or archive row, no stuck
+    action, fork links match; a violation is recorded and shown, never
+    silently fixed.
+23. **Migration from today's files** (`~/.sheepy/sheepy.db`,
+    `sheepy-dev.db`, read only, never changed): every session goes to the
+    archive (closed if closed in either after it was last opened; sessions
+    only the development build knew, closed); none is resumed on its own;
+    forks are the union; history kept as events.
+24. **Adding a machine** installs herdr-core there (`machine add
+    --install`, the latest release, checksum-checked); test it from
+    scratch.
+25. **herdr-core protocol generation changes** are never applied on their
+    own (herdr-core refuses them); if one comes, it's a planned move of
+    each idle session, one at a time.
+26. **Rollout in three releases:** watching only (compare with today's
+    behaviour on real sessions), then acting behind a setting, then the
+    only path, with today's deciding code (`src/lib/revive.js` and the
+    window's effects that act) removed.
+27. **Tests that break things on purpose:** the stand-in drops, delays
+    and reorders herdr-core's answers; the isolated real herdr-core in CI;
+    a soak run that must keep the check empty.
 
 ## Where the code is
 
@@ -120,6 +163,26 @@ See the WIP commit's body for the exact state. In order:
 8. A soak script (`scripts/soak.sh`) that only ever touches a test setup
    (refuse otherwise): kill helpers, restart the test core, drop a test
    machine's connection, `check` after each; log to a file.
+
+## Out of scope here
+
+Pinning the herdr-core version in the release and app workflows, and a fix
+to the helper's shell environment, are on a separate branch that isn't
+pushed. Don't redo them; `core_update.rs` reads `src-tauri/herdr-core.json`
+as it is.
+
+## What can and can't be done on Linux
+
+Everything but running the macOS app: the Rust side and its tests, the
+window's code and its tests (vitest, jsdom), the helper, and real
+herdr-core tests (`scripts/real-machine.sh`, `scripts/real-update.sh`, two
+isolated homes, one as a machine) all run on Linux, as CI does. The
+window's behaviour is tested through its component tests; the app itself
+(`scripts/sheepy-test.sh`, macOS only) is built and tried by the
+maintainer's agent on a Mac, which also covers macOS-only paths (`ps` and
+`lsof` instead of `/proc`, notifications). Write for both: where a path
+differs on macOS, test it with the stand-in, and note it in the commit for
+the Mac review.
 
 ## Rules
 
