@@ -1,0 +1,14 @@
+//! One record of every session, whatever runs it (docs/design/sessions.md).
+//! Phase 1, "Watching": the record is kept from today's files and from what
+//! runs; what the reconciler would do, and what isn't as it should be, is
+//! written down. Nothing is acted on.
+
+pub(crate) mod check;
+pub(crate) mod decide;
+pub(crate) mod migrate;
+pub(crate) mod observe;
+pub(crate) mod record;
+#[cfg(test)]
+mod scenarios;
+pub(crate) mod uuid7;
+pub(crate) mod watch;

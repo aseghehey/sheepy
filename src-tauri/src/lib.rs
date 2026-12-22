@@ -8,6 +8,7 @@ mod hc;
 mod logs;
 mod notify;
 mod pty;
+pub mod sessions;
 mod settings;
 mod setup;
 mod stay;
@@ -64,6 +65,7 @@ async fn follow_events<R: Runtime>(app: &AppHandle<R>, quiet: std::time::Duratio
             while let Ok(Ok(Some(line))) = tokio::time::timeout(quiet, lines.next_line()).await {
                 if let Ok(v) = serde_json::from_str::<Value>(&line) {
                     let _ = app.emit("terminals", keep_if_full(app, &v).unwrap_or(v));
+                    sessions::watch::poke();
                 }
             }
             let _ = app.emit("core", serde_json::json!({ "state": "disconnected" }));
@@ -4607,6 +4609,7 @@ pub fn run() {
             notify::init(app.handle());
             watch_terminals(app.handle().clone());
             refresh_terminals(app.handle().clone());
+            sessions::watch::start(cfg!(debug_assertions));
             #[cfg(debug_assertions)]
             watch_snapshot_requests(app.handle().clone());
             let _ = app.get_webview_window("main");
