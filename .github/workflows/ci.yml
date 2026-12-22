@@ -81,8 +81,31 @@ jobs:
       - working-directory: src-tauri
         run: cargo llvm-cov --locked --no-default-ignore-filename-regex --lcov --output-path target/rust.lcov
       - run: node scripts/rust-coverage.mjs src-tauri/target/rust.lcov
-      # Sheepy's questions to a machine, asked of a real herdr-core (the
-      # latest release) with a machine of its own: the stand-in can't say
-      # what a release refuses (an `ls --on` only herdr-core's main had).
+  # Sheepy's questions to a machine, asked of a real herdr-core with a
+  # machine of its own: the stand-in can't say what a release refuses (an
+  # `ls --on` only herdr-core's main had). The release is pinned in the
+  # script, with its sha256. A job of its own, because it runs a program
+  # downloaded from releases.herdr.dev: no token rights, and no cache, so
+  # nothing it leaves behind reaches the jobs or runs after it. On pull
+  # requests and pushes only: a release's run of these checks
+  # (workflow_call) skips it, so an outage there can't hold up a release.
+  # Not a required check, but a pull request passes it before it merges.
+  real-machine:
+    if: github.event_name == 'pull_request' || github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      # What Tauri needs to compile on Linux: the webview and its GTK.
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev libssl-dev
+      # The app embeds the built window, which these tests never show: a
+      # page stands in for it, so no npm install runs here.
+      - run: mkdir -p dist && echo '<!doctype html>' > dist/index.html
+      # The rust job's toolchain, pinned the same way.
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-10; installs rust 1.100.1
+        with:
+          toolchain: 1.100.1
       - name: Check against a real herdr-core and machine
         run: sh scripts/real-machine.sh

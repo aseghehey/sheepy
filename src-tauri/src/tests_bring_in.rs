@@ -1691,6 +1691,41 @@ async fn slow_to_list(ls_on: bool) {
     assert_eq!(starts(&herdr).len(), 1, "nothing else started");
 }
 
+/// A machine whose herdr-core's `ls` has no `--on` (0.1.23) is listed by
+/// its own herdr-core, found by that name: herdr-core's installer adds
+/// `hc` beside it only where no other `hc` is on the PATH (install.sh), so
+/// the stand-in machine has none. The list has its live terminals alone:
+/// not one that finished there, nor this computer's.
+#[tokio::test]
+async fn a_machine_listed_by_its_own_herdr_core_gives_its_live_terminals_only() {
+    let _home = Home::new();
+    let _herdr = Herdr::with_terminals("");
+    async fn start(on: &[&str], program: &[&str]) -> String {
+        let mut args = vec!["run", "--bg", "--json"];
+        args.extend(on);
+        args.push("--");
+        args.extend(program);
+        let out = hc::run(&args).await.unwrap();
+        let started: Value = serde_json::from_str(&out.stdout).unwrap();
+        started["address"].as_str().unwrap().to_string()
+    }
+    let ended = start(&["--on", "vps"], &["sh", "-c", "exit 0"]).await;
+    let live = start(&["--on", "vps"], &["sleep", "30"]).await;
+    let here = start(&[], &["sleep", "30"]).await;
+    assert_eq!(
+        record_until(&ended, |t| t["state"] != "live").await["state"],
+        "finished"
+    );
+    assert_eq!(record_of(&here).await["state"], "live");
+    let listed = list_alone(Some("vps")).await.map(|out| out.stdout);
+    let listed: Value = serde_json::from_str(listed.as_deref().unwrap_or("null")).unwrap();
+    let addresses: Vec<&str> = listed["terminals"]
+        .as_array()
+        .map(|all| all.iter().filter_map(|t| t["address"].as_str()).collect())
+        .unwrap_or_default();
+    assert_eq!(addresses, [live.as_str()], "{listed}");
+}
+
 /// Kills (SIGKILL) the agent of Sheepy's terminal `t` (a crash, or as a
 /// restart of its machine or herdr-core leaves it): herdr-core keeps the
 /// terminal, live, with a shell in the agent's place, its argv the shell's
