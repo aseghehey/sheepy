@@ -4,6 +4,8 @@ version = "0.1.0"
 description = "A chat for Claude Code sessions kept alive by herdr-core"
 authors = ["Sheepy contributors"]
 edition = "2024"
+# Two binaries (src/bin/sheepy-sessions.rs too): the app is the one run.
+default-run = "sheepy"
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 

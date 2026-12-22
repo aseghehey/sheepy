@@ -4,6 +4,7 @@
 //! written down. Nothing is acted on.
 
 pub(crate) mod check;
+pub mod cli;
 pub(crate) mod decide;
 pub(crate) mod migrate;
 pub(crate) mod observe;
