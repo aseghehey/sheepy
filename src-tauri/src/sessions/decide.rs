@@ -11,6 +11,9 @@
 //!     again after `/clear`), so the next Sheepy reads it from herdr-core;
 //!   - `Fork`: a fork's link to its parent, into the record once it has
 //!     its own conversation;
+//!   - `LabelFork`: the record's link, mirrored on a fork's terminal that
+//!     hasn't its labels (one started again from the archive, or before
+//!     Sheepy labelled forks);
 //!   - `Archive`: a final end that wasn't a close, archived and told once,
 //!     with Resume;
 //!   - `Retry`: a helper that failed (not `/exit`, not a close), started
@@ -83,6 +86,14 @@ pub enum Plan {
         address: String,
         fork: ForkOf,
     },
+    /// A fork's terminal of Sheepy's without its link's labels: the
+    /// record's link, mirrored there (decision 6).
+    LabelFork {
+        address: String,
+        created_ms: Option<i64>,
+        parent: String,
+        at: Option<String>,
+    },
     Archive {
         address: String,
         created_ms: Option<i64>,
@@ -134,6 +145,7 @@ impl Plan {
         match self {
             Plan::Label { address, .. }
             | Plan::Fork { address, .. }
+            | Plan::LabelFork { address, .. }
             | Plan::Archive { address, .. }
             | Plan::Retry { address, .. }
             | Plan::StopCopy { address, .. }
@@ -227,11 +239,11 @@ pub fn decide(
         .filter(|a| a.machine == name)
         .map(|a| ((a.agent.as_str(), a.agent_session_id.as_str()), a))
         .collect();
-    let forked: HashSet<(&str, &str)> = known
+    let forked: HashMap<(&str, &str), &Fork> = known
         .forks
         .iter()
         .filter(|f| f.machine == name)
-        .map(|f| (f.agent.as_str(), f.agent_session_id.as_str()))
+        .map(|f| ((f.agent.as_str(), f.agent_session_id.as_str()), f))
         .collect();
     let mut plans = vec![];
     // Every terminal of a conversation, for Tidy.
@@ -269,12 +281,26 @@ pub fn decide(
                     });
                     continue;
                 }
+                let labelled_parent = picture.terminals[&address]["labels"][FORKED_FROM_LABEL]
+                    .as_str()
+                    .filter(|p| !p.is_empty());
+                if s.sheepys
+                    && labelled_parent.is_none()
+                    && let Some(c) = &asid
+                    && let Some(f) = forked.get(&(s.agent.as_str(), c.as_str()))
+                {
+                    plans.push(Plan::LabelFork {
+                        address: address.clone(),
+                        created_ms: s.created_ms,
+                        parent: f.parent.clone(),
+                        at: f.at.clone(),
+                    });
+                    continue;
+                }
                 if let Some(c) = &asid
-                    && let Some(parent) =
-                        picture.terminals[&address]["labels"][FORKED_FROM_LABEL].as_str()
-                    && !parent.is_empty()
+                    && let Some(parent) = labelled_parent
                     && parent != c
-                    && !forked.contains(&(s.agent.as_str(), c.as_str()))
+                    && !forked.contains_key(&(s.agent.as_str(), c.as_str()))
                 {
                     plans.push(Plan::Fork {
                         address: address.clone(),

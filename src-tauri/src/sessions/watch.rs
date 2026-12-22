@@ -588,9 +588,17 @@ async fn watch(
     if record.read_only {
         return Err("sessions.db is a newer Sheepy's: only read".into());
     }
-    match migrate::once(
+    let acting = act::acting();
+    if acting {
+        log::info!("the reconciler acts (SHEEPY_RECONCILE=1)");
+    }
+    // Until this Sheepy acts, today's window keeps today's files: what's
+    // new there is taken in at each start, and for the last time once it
+    // acts (migrate.rs).
+    match migrate::catch_up(
         &mut record,
         &migrate::old_files(&dir),
+        acting,
         super::record::now_ms(),
     ) {
         Ok(Some(s)) => log::info!("today's session files migrated: {s:?}"),
@@ -598,10 +606,6 @@ async fn watch(
         Err(e) => log::warn!("migrating today's session files: {e}"),
     }
     let since = super::record::now_ms();
-    let acting = act::acting();
-    if acting {
-        log::info!("the reconciler acts (SHEEPY_RECONCILE=1)");
-    }
     let tell: Tell = std::sync::Arc::new(Mutex::new(tell));
     let mut updates = Updates::new(std::env::var("SHEEPY_CORE_UPDATE").as_deref() == Ok("ask"));
     let mut loops: HashMap<String, tokio::task::JoinHandle<()>> = HashMap::new();

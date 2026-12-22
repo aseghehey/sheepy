@@ -2,14 +2,19 @@
 //! 23): `~/.sheepy/sheepy.db` (release builds) and `sheepy-dev.db`
 //! (development builds), each opened to read only and never changed.
 //!
-//! Every session in them goes to the archive, once: closed if it was
-//! closed in either after it was last opened (where the files disagree,
-//! the later change wins; the release's on a tie), and closed too when only
-//! the development build knew it. None is started again on its own: one
-//! that runs is its terminal (view.rs), and its archive row goes when the
-//! reconciler tidies. Forks are both files' links; each file's history
-//! becomes events by `migration`. A conversation the archive has already
-//! is left as it is.
+//! Every session in them goes to the archive: closed if it was closed in
+//! either after it was last opened in either (their rows and histories
+//! say when), and closed too when only the development build knew it.
+//! None is started again on its own: one that runs is its terminal
+//! (view.rs), and its archive row goes when the reconciler tidies. Forks
+//! are both files' links; each file's history becomes events by
+//! `migration`. A conversation the archive has already is left as it is.
+//!
+//! While the reconciler doesn't act, today's window still decides and
+//! keeps those files (store.rs, src/lib/revive.js; decision 26), so each
+//! start takes in what's new in them (`catch_up`). The first start that
+//! acts takes them in a last time and marks them done (`DONE`): from then
+//! on the record alone is kept, and they're never read again.
 
 use super::record::{Archived, By, Fork, Record, Result};
 use rusqlite::{Connection, OpenFlags};
@@ -26,8 +31,10 @@ pub fn old_files(dir: &Path) -> Vec<PathBuf> {
 const RELEASE: &str = "sheepy.db";
 const DEV: &str = "sheepy-dev.db";
 
-/// The event that says the files were migrated.
+/// The event that says the files were migrated for the last time.
 pub const DONE: &str = "migrated_files";
+/// The event of a start that took something new in from them, before.
+pub const TOOK: &str = "migrated_new";
 
 #[derive(Debug, Clone)]
 struct Old {
@@ -88,23 +95,50 @@ pub fn done(record: &Record) -> Result<bool> {
     Ok(!record.events(None, Some(DONE), 1)?.is_empty())
 }
 
-/// Migrates today's files (`files`; missing ones are passed over) into
-/// `record`, once: run again, it does nothing.
-pub fn once(record: &mut Record, files: &[PathBuf], now: i64) -> Result<Option<Summary>> {
+/// Takes what's new in today's files (`files`; missing ones are passed
+/// over) into `record`, unless they were migrated for the last time
+/// already (None). `last`: this Sheepy acts, so this is the last time.
+pub fn catch_up(
+    record: &mut Record,
+    files: &[PathBuf],
+    last: bool,
+    now: i64,
+) -> Result<Option<Summary>> {
     if done(record)? {
         return Ok(None);
     }
     let s = migrate(record, files)?;
-    record.note(
-        None,
-        "",
-        DONE,
-        &json!({"files": s.files, "unreadable": s.unreadable, "archived": s.archived,
-                "kept": s.kept, "forks": s.forks, "events": s.events}),
-        By::Migration,
-        now,
-    )?;
+    let took = s.archived + s.forks + s.events > 0;
+    if last || took {
+        record.note(
+            None,
+            "",
+            if last { DONE } else { TOOK },
+            &json!({"files": s.files, "unreadable": s.unreadable, "archived": s.archived,
+                    "kept": s.kept, "forks": s.forks, "events": s.events}),
+            By::Migration,
+            now,
+        )?;
+    }
     Ok(Some(s))
+}
+
+/// Today's states of a session closed in Sheepy.
+const CLOSED: [&str; 2] = ["closed", "closing"];
+
+/// When a conversation was closed after it was last opened, in either file
+/// (`rows`, its row in each; `history`, both files' changes of it), if it
+/// was: its last close.
+fn closed_since_opened(rows: &[&Old], history: &[&OldEvent]) -> Option<i64> {
+    let last = |is: &dyn Fn(&str) -> bool| {
+        rows.iter()
+            .filter(|r| is(&r.state))
+            .map(|r| r.changed)
+            .chain(history.iter().filter(|e| is(&e.to)).map(|e| e.at))
+            .max()
+    };
+    let opened = last(&|s| s == "open");
+    last(&|s| CLOSED.contains(&s)).filter(|c| opened.is_none_or(|o| *c > o))
 }
 
 /// Today's `state` and `why` in words for the archive.
@@ -145,24 +179,27 @@ pub fn migrate(record: &mut Record, files: &[PathBuf]) -> Result<Summary> {
             Err(e) => summary.unreadable.push(format!("{name}: {e}")),
         }
     }
-    // Per (machine, conversation): the later change, the release's on a
-    // tie (it's read first).
-    let mut latest: BTreeMap<(String, String), Old> = BTreeMap::new();
-    let mut in_release: HashSet<(String, String)> = HashSet::new();
+    // Per (machine, conversation): its rows, the release's first.
+    let mut conversations: BTreeMap<(String, String), Vec<&Old>> = BTreeMap::new();
     for s in &read.sessions {
-        let key = (s.machine.clone(), s.session.clone());
-        if s.file == RELEASE {
-            in_release.insert(key.clone());
-        }
-        match latest.get(&key) {
-            Some(have) if have.changed >= s.changed => {}
-            _ => {
-                latest.insert(key, s.clone());
-            }
-        }
+        conversations
+            .entry((s.machine.clone(), s.session.clone()))
+            .or_default()
+            .push(s);
     }
-    for (key, old) in &latest {
-        let agent = old.agent.clone().unwrap_or_else(|| "claude".into());
+    for rows in conversations.values() {
+        // The later change, the release's on a tie.
+        let old = rows
+            .iter()
+            .copied()
+            .reduce(|a, b| if b.changed > a.changed { b } else { a })
+            .expect("a row at least");
+        let field = |f: fn(&Old) -> &Option<String>| {
+            f(old)
+                .clone()
+                .or_else(|| rows.iter().find_map(|r| f(r).clone()))
+        };
+        let agent = field(|r| &r.agent).unwrap_or_else(|| "claude".into());
         if record
             .archived_conversation(&old.machine, &agent, &old.session)?
             .is_some()
@@ -170,31 +207,38 @@ pub fn migrate(record: &mut Record, files: &[PathBuf]) -> Result<Summary> {
             summary.kept += 1;
             continue;
         }
-        let closed =
-            matches!(old.state.as_str(), "closed" | "closing") || !in_release.contains(key);
+        let history: Vec<&OldEvent> = read
+            .events
+            .iter()
+            .filter(|e| e.machine == old.machine && e.session == old.session)
+            .collect();
+        let close = closed_since_opened(rows, &history);
+        let dev_only = rows.iter().all(|r| r.file != RELEASE);
+        let closed = close.is_some() || dev_only;
+        let why = match close {
+            Some(_) if !CLOSED.contains(&old.state.as_str()) => "closed in Sheepy".into(),
+            _ => why_of(old, closed),
+        };
+        let ended = close.unwrap_or(old.changed);
         record.archive_put(
             &Archived {
                 machine: old.machine.clone(),
                 agent: agent.clone(),
                 agent_session_id: old.session.clone(),
-                cwd: old.cwd.clone().unwrap_or_default(),
-                title: old.title.clone(),
-                grp: old.grp.clone(),
+                cwd: field(|r| &r.cwd).unwrap_or_default(),
+                title: field(|r| &r.title),
+                grp: field(|r| &r.grp),
                 closed,
-                why: why_of(old, closed),
-                ended: old.changed,
+                why,
+                ended,
             },
             By::Migration,
-            old.changed,
+            ended,
         )?;
         summary.archived += 1;
         // Its history, from both files, once.
         let mut seen = HashSet::new();
-        let mut history: Vec<&OldEvent> = read
-            .events
-            .iter()
-            .filter(|e| e.machine == old.machine && e.session == old.session)
-            .collect();
+        let mut history = history;
         history.sort_by_key(|e| e.at);
         for e in history {
             if !seen.insert((e.at, e.from.clone(), e.to.clone(), e.why.clone())) {
@@ -211,15 +255,22 @@ pub fn migrate(record: &mut Record, files: &[PathBuf]) -> Result<Summary> {
             summary.events += 1;
         }
     }
-    // Forks: both files' (the release's first); a link is written once.
+    // Forks: both files' (the release's first); a link is written once,
+    // and one the record has already stays as it is.
     let agent_of = |machine: &str, session: &str| {
-        latest
+        conversations
             .get(&(machine.to_string(), session.to_string()))
-            .and_then(|o| o.agent.clone())
+            .and_then(|rows| rows.iter().find_map(|o| o.agent.clone()))
     };
+    let have: HashSet<(String, String)> = record
+        .forks()?
+        .into_iter()
+        .map(|f| (f.machine, f.agent_session_id))
+        .collect();
     let mut linked = HashSet::new();
     for f in &read.forks {
-        if f.session == f.parent || !linked.insert((f.machine.clone(), f.session.clone())) {
+        let key = (f.machine.clone(), f.session.clone());
+        if f.session == f.parent || have.contains(&key) || !linked.insert(key) {
             continue;
         }
         let agent = f
@@ -363,6 +414,111 @@ mod tests {
         r.iter().find(|a| a.agent_session_id == asid).unwrap()
     }
 
+    /// More of a session's history in file `path` (on this computer): its
+    /// changes to state `to` at `at`.
+    fn add_history(path: &Path, changes: &[(&str, i64, &str)]) {
+        let conn = Connection::open(path).unwrap();
+        for (session, at, to) in changes {
+            conn.execute(
+                "INSERT INTO events (at, session, machine, from_state, to_state, why) VALUES (?1, ?2, '', NULL, ?3, NULL)",
+                rusqlite::params![at, session, to],
+            )
+            .unwrap();
+        }
+    }
+
+    /// Closed in the development build after the release last opened it,
+    /// though the release saw it lost later (its terminal had gone with the
+    /// close): closed, when the close was. Opened again after a close in
+    /// the other file, as only the history says: not closed. The later row
+    /// alone said otherwise both times.
+    #[test]
+    fn closed_after_it_was_last_opened_whichever_file_saw_what_last() {
+        let dir = tempdir();
+        let release = old_file(
+            &dir,
+            RELEASE,
+            &[("a1", "", "lost", 300), ("b2", "", "closed", 200)],
+            &[],
+        );
+        add_history(&release, &[("a1", 100, "open")]);
+        let dev = old_file(
+            &dir,
+            DEV,
+            &[("a1", "", "closed", 200), ("b2", "", "quit", 400)],
+            &[],
+        );
+        add_history(&dev, &[("a1", 50, "open"), ("b2", 300, "open")]);
+        let mut r = Record::in_memory("t").unwrap();
+        migrate(&mut r, &[release, dev]).unwrap();
+        let a = r.archived().unwrap();
+        let a1 = row(&a, "a1");
+        assert_eq!(
+            (a1.closed, a1.why.as_str(), a1.ended),
+            (true, "closed in Sheepy", 200)
+        );
+        let b2 = row(&a, "b2");
+        assert_eq!(
+            (b2.closed, b2.why.as_str(), b2.ended),
+            (false, "its agent quit", 400),
+            "reopened at 300, after the close at 200"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A close at the very moment of an open says nothing of which came
+    /// last: not closed, so it can be resumed (nothing starts on its own).
+    #[test]
+    fn a_close_no_later_than_the_last_open_isnt_one() {
+        let dir = tempdir();
+        let release = old_file(&dir, RELEASE, &[("a1", "", "closed", 100)], &[]);
+        add_history(&release, &[("a1", 100, "open")]);
+        let mut r = Record::in_memory("t").unwrap();
+        migrate(&mut r, &[release]).unwrap();
+        assert!(!row(&r.archived().unwrap(), "a1").closed);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Before Sheepy acts, today's window still writes today's files: each
+    /// start takes in what's new there (a session and a fork made since),
+    /// once; the first start that acts does it a last time, then never.
+    #[test]
+    fn until_it_acts_each_start_takes_in_whats_new_then_never_again() {
+        let dir = tempdir();
+        let release = old_file(&dir, RELEASE, &[("a1", "", "open", 100)], &[]);
+        let files = std::slice::from_ref(&release);
+        let mut r = Record::in_memory("t").unwrap();
+        let first = catch_up(&mut r, files, false, 1_000).unwrap().unwrap();
+        assert_eq!((first.archived, first.forks), (1, 0));
+        let again = catch_up(&mut r, files, false, 2_000).unwrap().unwrap();
+        assert_eq!(
+            (again.archived, again.kept, again.forks, again.events),
+            (0, 1, 0, 0),
+            "nothing new"
+        );
+        assert_eq!(r.events(None, Some(TOOK), 10).unwrap().len(), 1);
+        {
+            let conn = Connection::open(&release).unwrap();
+            conn.execute_batch(
+                "INSERT INTO sessions (session, machine, agent, cwd, state, changed)
+                   VALUES ('c3', '', 'claude', '/srv/shop', 'quit', 3000);
+                 INSERT INTO forks (session, machine, parent, at, made) VALUES ('c3', '', 'a1', NULL, 3000);",
+            )
+            .unwrap();
+        }
+        let then = catch_up(&mut r, files, false, 4_000).unwrap().unwrap();
+        assert_eq!((then.archived, then.kept, then.forks), (1, 1, 1));
+        assert!(!done(&r).unwrap());
+        let last = catch_up(&mut r, files, true, 5_000).unwrap().unwrap();
+        assert_eq!((last.archived, last.kept), (0, 2));
+        assert!(done(&r).unwrap());
+        assert_eq!(catch_up(&mut r, files, false, 6_000).unwrap(), None);
+        assert_eq!(catch_up(&mut r, files, true, 7_000).unwrap(), None);
+        assert_eq!(r.events(None, Some(TOOK), 10).unwrap().len(), 2);
+        assert_eq!(r.forks().unwrap().len(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn both_files_go_to_the_archive_the_later_change_winning() {
         let dir = tempdir();
@@ -448,7 +604,7 @@ mod tests {
     }
 
     #[test]
-    fn it_runs_once_and_leaves_what_the_archive_has() {
+    fn the_last_time_is_once_and_leaves_what_the_archive_has() {
         let dir = tempdir();
         let release = old_file(
             &dir,
@@ -467,7 +623,7 @@ mod tests {
             900,
         )
         .unwrap();
-        let s = once(&mut r, std::slice::from_ref(&release), 1_000)
+        let s = catch_up(&mut r, std::slice::from_ref(&release), true, 1_000)
             .unwrap()
             .unwrap();
         assert_eq!((s.archived, s.kept), (1, 1));
@@ -476,7 +632,7 @@ mod tests {
             "the record's word stays"
         );
         assert!(done(&r).unwrap());
-        assert_eq!(once(&mut r, &[release], 2_000).unwrap(), None);
+        assert_eq!(catch_up(&mut r, &[release], true, 2_000).unwrap(), None);
         assert_eq!(r.archived().unwrap().len(), 2);
         std::fs::remove_dir_all(&dir).unwrap();
     }

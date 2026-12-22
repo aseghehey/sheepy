@@ -83,3 +83,57 @@ is, so nothing acts on what was. To propose upstream: a connection's start in
 The reconciler's notices now carry the conversation, the machine and whether
 the session can be resumed from it (`resume`), so an end's notice can offer
 Resume. The window shows them as before until step 7.
+
+## 9. Today's window store and step 1's "no stored copy" check
+
+`src-tauri/src/store.rs` (`~/.sheepy/sheepy.db`) is the window's store
+today: each session's state, address, holder and when it was last seen,
+which `src/lib/revive.js` decides from. That is a stored copy of herdr-core's
+state, the thing step 1 removes. Decision 26 keeps today's deciding code
+through releases 1 and 2 and removes it in release 3, and the window reads
+that store until then.
+
+**Chosen:** the store stays until release 3, with `revive.js`. Step 1's check
+covers the new model: `sessions/`, `person.rs` and the labels Sheepy writes.
+In those, a grep finds no Sheepy id and no column that copies a terminal's
+state. The commit lists the greps.
+
+## 10. What the new record misses while Sheepy only watches
+
+In release 1 the reconciler doesn't act, so it doesn't write the archive row
+of a final end or a new fork's link. Today's window keeps both in today's
+files. The migration ran once, at the first start, so a session that ended
+or a fork made after that would be missing from the record by release 3.
+
+**Chosen:** until a Sheepy acts, each start takes in whatever is new in
+today's files (`migrate::catch_up`): conversations the archive doesn't have
+yet, links the record doesn't have, and their history. Nothing in the record
+is changed. The first start that acts takes them in one last time and marks
+them done; after that they're never read again. Release 1 stays
+watching-only (nothing touches herdr-core) and nothing is lost by release 3.
+A development build started once with `SHEEPY_RECONCILE=1` on the same home
+marks the files done too; the test setup has a home of its own.
+
+## 11. Fork labels on every terminal of a fork
+
+Decision 1 puts `sheepy.forked_from` and `sheepy.forked_at` on each terminal
+Sheepy starts. A fork's own start has them now, and so does a restart, which
+carries the old terminal's labels. A fork resumed from the archive or moved
+between the chat and a terminal starts from arguments that don't include the
+link.
+
+**Chosen:** the record is the truth (decision 6) and the view reads it first.
+The reconciler writes the record's link onto a terminal of Sheepy's that
+lacks it (`LabelFork`, read again first), rather than adding the link to
+every start path. A label that names another parent is never overwritten:
+it's the check's `fork_mismatch`. Until the reconciler acts, such a terminal
+just has no mirror, which the view doesn't need.
+
+## 12. When "closed after it was last opened" is a tie
+
+Decision 23 archives a session as closed when either file closed it after it
+was last opened. The files' rows and histories give those times. A close at
+the same millisecond as an open doesn't say which came last.
+
+**Chosen:** not closed. It shows as ended with Resume, and nothing starts on
+its own.

@@ -490,8 +490,12 @@ async fn carry_out<H: Hands>(
                         && live(&t)
                         && t["labels"][CONVERSATION_LABEL].as_str() == before.as_deref() =>
                 {
-                    let pair = [(CONVERSATION_LABEL.to_string(), conversation.clone())];
-                    match hands.label(address, &pair).await {
+                    // The label Sheepy wrote before goes with it: one says.
+                    let mut pairs = vec![(CONVERSATION_LABEL.to_string(), conversation.clone())];
+                    if t["labels"][view::OLD_CONVERSATION_LABEL].is_string() {
+                        pairs.push((view::OLD_CONVERSATION_LABEL.to_string(), String::new()));
+                    }
+                    match hands.label(address, &pairs).await {
                         Ok(()) => record.note(
                             Some(conversation),
                             machine,
@@ -524,6 +528,41 @@ async fn carry_out<H: Hands>(
                 if let Err(e) = record.fork_put(&f, By::Reconciler, now()) {
                     log::warn!("a fork's link: {e}");
                 }
+            }
+            Ok(None)
+        }
+        Plan::LabelFork {
+            address,
+            created_ms,
+            parent,
+            at,
+        } => {
+            match hands.get(address).await {
+                Ok(Some(t))
+                    if same(&t, *created_ms)
+                        && live(&t)
+                        && t["labels"][view::FORKED_FROM_LABEL]
+                            .as_str()
+                            .is_none_or(str::is_empty) =>
+                {
+                    let mut pairs = vec![(view::FORKED_FROM_LABEL.to_string(), parent.clone())];
+                    if let Some(at) = at {
+                        pairs.push((view::FORKED_AT_LABEL.to_string(), at.clone()));
+                    }
+                    match hands.label(address, &pairs).await {
+                        Ok(()) => record.note(
+                            conversation_in(&t).as_deref(),
+                            machine,
+                            "labelled_fork",
+                            &json!({"address": address, "parent": parent, "at": at}),
+                            By::Reconciler,
+                            now(),
+                        )?,
+                        Err(e) => log::info!("labelling {address}'s fork link: {e}"),
+                    }
+                }
+                Ok(_) => {}
+                Err(e) => log::info!("{address} couldn't be read again: {e}"),
             }
             Ok(None)
         }

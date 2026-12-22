@@ -22,6 +22,10 @@ mod timing;
 
 use serde_json::Value;
 use sessions::act;
+use sessions::view::{
+    CONVERSATION_LABEL, FORKED_AT_LABEL, FORKED_FROM_LABEL, GROUP_LABEL, OLD_CONVERSATION_LABEL,
+    TITLE_LABEL,
+};
 use std::sync::Mutex;
 use tauri::{AppHandle, Emitter, Manager, Runtime, State};
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -1073,19 +1077,7 @@ async fn restart_timed(
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
-    // The labels that place it: its group, and the window it's in.
-    let labels: Vec<String> = t
-        .get("labels")
-        .and_then(Value::as_object)
-        .map(|m| {
-            m.iter()
-                .filter(|(k, _)| {
-                    k.as_str() == "sheepy.group" || k.as_str() == "where" || k.starts_with("herdr.")
-                })
-                .filter_map(|(k, v)| v.as_str().map(|v| format!("{k}={v}")))
-                .collect()
-        })
-        .unwrap_or_default();
+    let labels = carried_labels(&t);
     // Before anything ends: a refusal then leaves it running as it was. A
     // Codex started again as it was rejoins the conversation Codex's
     // shared background server runs; with another model or effort it
@@ -1122,7 +1114,7 @@ async fn restart_timed(
     for l in labels {
         args.extend(["--label".into(), l]);
     }
-    args.extend(["--label".into(), format!("{SESSION_LABEL}={session}")]);
+    args.extend(["--label".into(), format!("{CONVERSATION_LABEL}={session}")]);
     args.push("--".into());
     args.extend(agent_argv(machine.as_deref(), agent).await);
     args.extend(agent.resume_args(&session));
@@ -1160,11 +1152,12 @@ async fn restart_in_helper(
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
-    let label = |k: &str| t.pointer(&format!("/labels/{k}")).and_then(Value::as_str);
-    let group = label("sheepy.group").map(String::from);
-    let title = label("sheepy.title")
+    let label = |k: &str| t["labels"][k].as_str();
+    let group = label(GROUP_LABEL).map(String::from);
+    let title = label(TITLE_LABEL)
         .map(String::from)
         .or_else(|| t["title"].as_str().map(String::from));
+    let link = Link::of(t);
     // Nothing else runs the conversation on its machine: checked before
     // anything ends.
     before_ending(machine, session, address).await?;
@@ -1181,6 +1174,7 @@ async fn restart_in_helper(
         session,
         title.as_deref(),
         None,
+        link.as_ref(),
         flags,
     )
     .await
@@ -1241,7 +1235,7 @@ async fn fork_timed(
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
-    let group = t.pointer("/labels/sheepy.group").and_then(Value::as_str);
+    let group = t["labels"][GROUP_LABEL].as_str();
     let name = session_name(&title);
     clock.step("look");
     let (new, key) = start_helper(
@@ -1252,6 +1246,7 @@ async fn fork_timed(
         &session,
         name.as_deref(),
         Some(at.as_deref().unwrap_or("")),
+        None,
         (None, None),
     )
     .await?;
@@ -1994,11 +1989,11 @@ fn in_codex_server(machine: Option<&str>, then: &Then) -> String {
     )
 }
 
-/// The label Sheepy puts on every terminal it starts on a conversation
-/// (a chat's helper, or the agent's own screen): the conversation's id.
-/// herdr-core keeps labels for a terminal's life, also once a shell took
-/// its program's place, which changes its argv (kept.rs:116-123).
-const SESSION_LABEL: &str = "sheepy.session";
+// Sheepy labels every terminal it starts on a conversation (a chat's
+// helper, or the agent's own screen) with the conversation's id
+// (`CONVERSATION_LABEL`; before, `OLD_CONVERSATION_LABEL`, still read).
+// herdr-core keeps labels for a terminal's life, also once a shell took
+// its program's place, which changes its argv (kept.rs:116-123).
 
 /// Why `open_in` couldn't say whether a conversation is open.
 enum NotKnown {
@@ -2158,7 +2153,7 @@ fn holds(t: &Value, session: &str) -> Holds {
             resumes(&words, session)
         })
     };
-    let sheepys = t["labels"][SESSION_LABEL] == session;
+    let sheepys = sessions::view::labelled_conversation(t) == Some(session);
     if resumes_it(&t["argv"]) || resumes_it(&front["argv"]) || (sheepys && agent_in_front(front)) {
         return Holds::Open;
     }
@@ -3427,14 +3422,16 @@ fn runs_already(machine: Option<&str>, elsewhere: Elsewhere, then: &Then) -> Str
 }
 
 /// The label a terminal Sheepy untied (`untie`) gets: the conversation it
-/// was on. It ties it to nothing (`holds` reads only `SESSION_LABEL`); the
+/// was on. It ties it to nothing (`holds` reads only the conversation's
+/// labels); the
 /// window lists it as a shell, in its group, for the person to close once
 /// its work is done (src/lib/sessions.js `windows`).
 const LEFT_LABEL: &str = "sheepy.left";
 
 /// Unties each terminal in `leftovers` on `machine` (Sheepy's on
 /// conversation `session`, that only a shell runs now) from it: its
-/// `sheepy.session` label goes, the only thing that ties a terminal to a
+/// conversation's labels go (today's and the one before), the only thing
+/// that ties a terminal to a
 /// conversation (`holds`; the window ties none without an agent in front,
 /// src/lib/sessions.js `agentOf`), and it's marked as left (`LEFT_LABEL`).
 /// Nothing is ended or changed in what runs there, keep included (off, the
@@ -3449,10 +3446,11 @@ async fn untie(
     leftovers: &[String],
     then: &Then,
 ) -> Result<(), String> {
-    let remove = format!("{SESSION_LABEL}=");
+    let remove = format!("{CONVERSATION_LABEL}=");
+    let remove_old = format!("{OLD_CONVERSATION_LABEL}=");
     let left = format!("{LEFT_LABEL}={session}");
     for address in leftovers {
-        let out = hc::run(&["label", address, &remove, &left]).await;
+        let out = hc::run(&["label", address, &remove, &remove_old, &left]).await;
         let place = machine.unwrap_or("this computer");
         let (e, way) = match &out {
             Ok(out) if out.ok() || is_not_found(out) => {
@@ -3484,7 +3482,8 @@ async fn untie(
                     // Refused: the person unties it, with the herdr-core
                     // Sheepy runs (`hc` may not be on their PATH).
                     _ => format!(
-                        "untie it with `{} label {address} {remove}` in a terminal, then {}",
+                        "untie it with `{} label {address} {remove} {remove_old}` in a \
+                         terminal, then {}",
                         shell_word(&hc::bin().to_string_lossy()),
                         then.again
                     ),
@@ -3733,6 +3732,7 @@ async fn chat_else_terminal(
             session,
             label,
             None,
+            None,
             (None, None),
         )
         .await
@@ -3807,6 +3807,27 @@ async fn chat_else_terminal(
     Ok(address)
 }
 
+/// The labels a session's terminal started again carries over from
+/// terminal record `t`: Sheepy's own that say what the session is (its
+/// name, group and fork link: decision 1; its conversation is written
+/// afresh), and those that place it in Herdr (`where`, `herdr.*`).
+fn carried_labels(t: &Value) -> Vec<String> {
+    const SHEEPYS: [&str; 4] = [TITLE_LABEL, GROUP_LABEL, FORKED_FROM_LABEL, FORKED_AT_LABEL];
+    t["labels"]
+        .as_object()
+        .map(|m| {
+            m.iter()
+                .filter(|(k, _)| {
+                    SHEEPYS.contains(&k.as_str())
+                        || k.as_str() == "where"
+                        || k.starts_with("herdr.")
+                })
+                .filter_map(|(k, v)| v.as_str().map(|v| format!("{k}={v}")))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// A conversation's id as the agents make them: letters, digits, dashes.
 fn valid_session_id(s: &str) -> bool {
     !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
@@ -3834,9 +3855,12 @@ async fn resume_in_terminal(
     {
         return Err("not a session id".into());
     }
+    let title = title.filter(|t| !t.trim().is_empty());
     let where_label = format!(
         "where=Resumed / {}",
-        title.unwrap_or_else(|| session[..8.min(session.len())].to_string())
+        title
+            .clone()
+            .unwrap_or_else(|| session[..8.min(session.len())].to_string())
     );
     let mut args: Vec<String> = vec![
         "run".into(),
@@ -3851,11 +3875,11 @@ async fn resume_in_terminal(
     if let Some(m) = &machine {
         args.extend(["--on".into(), m.clone()]);
     }
+    args.extend(["--label".into(), where_label]);
+    args.extend(name_labels(title.as_deref(), None));
     args.extend([
         "--label".into(),
-        where_label,
-        "--label".into(),
-        format!("{SESSION_LABEL}={session}"),
+        format!("{CONVERSATION_LABEL}={session}"),
         "--".into(),
     ]);
     args.extend(agent_argv(machine.as_deref(), agent).await);
@@ -3882,14 +3906,7 @@ async fn resume_in_terminal(
 /// back in its Herdr window with an empty name.
 #[tauri::command]
 async fn set_group(address: String, group: String) -> Result<(), String> {
-    let group: String = group
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .chars()
-        .take(60)
-        .collect();
-    let pair = format!("sheepy.group={group}");
+    let pair = format!("{GROUP_LABEL}={}", group_name(&group));
     let out = hc::run(&["label", &address, &pair]).await?;
     if out.ok() {
         Ok(())
@@ -4034,18 +4051,7 @@ async fn start_session(
     if let Some(m) = &machine {
         args.extend(["--on".into(), m.clone()]);
     }
-    if let Some(g) = group
-        .map(|g| g.split_whitespace().collect::<Vec<_>>().join(" "))
-        .filter(|g| !g.is_empty())
-    {
-        args.extend([
-            "--label".into(),
-            format!("sheepy.group={}", g.chars().take(60).collect::<String>()),
-        ]);
-    }
-    if let Some(n) = &name {
-        args.extend(["--label".into(), format!("sheepy.title={n}")]);
-    }
+    args.extend(name_labels(name.as_deref(), group.as_deref()));
     let mut terminal_args = args.clone();
     terminal_args.push("--".into());
     terminal_args.extend(program.clone());
@@ -4210,8 +4216,75 @@ mod ready_watch {
     }
 }
 
+/// A fork's link to the conversation it came from (decision 6): its
+/// parent's id, and the point it was forked at (a message's or a turn's
+/// id; None: all of it). The record keeps it; a fork's terminals mirror it
+/// in their labels.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Link {
+    parent: String,
+    at: Option<String>,
+}
+
+impl Link {
+    /// The link terminal record `t`'s labels mirror, if it's a fork's.
+    fn of(t: &Value) -> Option<Link> {
+        let label = |k: &str| {
+            t["labels"][k]
+                .as_str()
+                .filter(|v| !v.is_empty())
+                .map(String::from)
+        };
+        Some(Link {
+            parent: label(FORKED_FROM_LABEL)?,
+            at: label(FORKED_AT_LABEL),
+        })
+    }
+
+    /// The `--label`s that mirror it.
+    fn labels(&self) -> Vec<String> {
+        let mut out = vec![
+            "--label".into(),
+            format!("{FORKED_FROM_LABEL}={}", self.parent),
+        ];
+        if let Some(at) = &self.at {
+            out.extend(["--label".into(), format!("{FORKED_AT_LABEL}={at}")]);
+        }
+        out
+    }
+}
+
+/// A group's name as Sheepy labels it: its words, 60 characters at most.
+fn group_name(group: &str) -> String {
+    group
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(60)
+        .collect()
+}
+
+/// The `--label`s that name a session's terminal (decision 1): its group
+/// and its title (90 characters at most), those given.
+fn name_labels(title: Option<&str>, group: Option<&str>) -> Vec<String> {
+    let mut out = vec![];
+    if let Some(g) = group.map(group_name).filter(|g| !g.is_empty()) {
+        out.extend(["--label".into(), format!("{GROUP_LABEL}={g}")]);
+    }
+    if let Some(t) = title.map(str::trim).filter(|t| !t.is_empty()) {
+        out.extend([
+            "--label".into(),
+            format!("{TITLE_LABEL}={}", t.chars().take(90).collect::<String>()),
+        ]);
+    }
+    out
+}
+
 /// Starts a helper resuming `session` in `cwd` on `machine` (in `group`
 /// when given): a conversation from a terminal, carried on in Sheepy's chat.
+/// `link`: the session's own fork link, when it's a fork (a fork made now
+/// links to `session`).
 #[allow(clippy::too_many_arguments)] // what places and starts it, each one
 async fn start_helper(
     machine: Option<&str>,
@@ -4222,6 +4295,7 @@ async fn start_helper(
     title: Option<&str>,
     // A fork (Some): of the whole conversation (""), or through a point in it.
     fork: Option<&str>,
+    link: Option<&Link>,
     // The model and effort it starts with (None: the agent's own).
     (model, effort): (Option<&str>, Option<&str>),
 ) -> Result<(String, String), String> {
@@ -4239,22 +4313,22 @@ async fn start_helper(
     if let Some(m) = machine {
         args.extend(["--on".into(), m.into()]);
     }
-    if let Some(g) = group.map(str::trim).filter(|g| !g.is_empty()) {
-        args.extend([
-            "--label".into(),
-            format!("sheepy.group={}", g.chars().take(60).collect::<String>()),
-        ]);
-    }
-    if let Some(t) = title.map(str::trim).filter(|t| !t.is_empty()) {
-        args.extend([
-            "--label".into(),
-            format!("sheepy.title={}", t.chars().take(90).collect::<String>()),
-        ]);
-    }
+    args.extend(name_labels(title, group));
     args.extend(helper_labels(&key, agent));
-    // A fork is a conversation of its own.
-    if fork.is_none() {
-        args.extend(["--label".into(), format!("{SESSION_LABEL}={session}")]);
+    match fork {
+        // A fork is a conversation of its own, its id the agent's to give
+        // (labelled once known): linked to the one it's made from.
+        Some(at) => args.extend(
+            Link {
+                parent: session.into(),
+                at: (!at.is_empty()).then(|| at.into()),
+            }
+            .labels(),
+        ),
+        None => {
+            args.extend(["--label".into(), format!("{CONVERSATION_LABEL}={session}")]);
+            args.extend(link.map(Link::labels).unwrap_or_default());
+        }
     }
     args.push("--".into());
     args.extend(agentd::helper_argv(
@@ -6418,7 +6492,7 @@ echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --
 
     /// The `--label` that ties a terminal to conversation `session`.
     fn session_label(session: &str) -> Vec<String> {
-        argv(&["--label", &format!("{SESSION_LABEL}={session}")])
+        argv(&["--label", &format!("{CONVERSATION_LABEL}={session}")])
     }
 
     /// keep, kill and rm as herdr-core answers them, and get: live until
@@ -6528,10 +6602,18 @@ echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --
         "/home/me/.claude/projects/-srv-shop/0412402d-2239-43de-b2a4-2e360538da88.jsonl";
     const CLAUDE_SESSION: &str = "0412402d-2239-43de-b2a4-2e360538da88";
 
+    /// Its labels go with it: what places it in Herdr, and Sheepy's own
+    /// that say what the session is (its name, group and fork link). Its
+    /// conversation's is written afresh, as today's label (the one Sheepy
+    /// wrote before isn't carried).
     #[tokio::test]
     async fn a_restart_resumes_the_conversation_in_its_folder_with_its_labels() {
         let placed = labels(&[
             ("sheepy.group", "Shop"),
+            ("sheepy.title", "Brie"),
+            ("sheepy.forked_from", "0f1e2d3c"),
+            ("sheepy.forked_at", "m7"),
+            ("sheepy.session", CLAUDE_SESSION),
             ("where", "Resumed / Brie"),
             ("herdr.window", "2"),
             ("sheepy.helper", "abc12345"),
@@ -6564,7 +6646,13 @@ echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --
             "--label",
             "herdr.window=2",
             "--label",
+            "sheepy.forked_at=m7",
+            "--label",
+            "sheepy.forked_from=0f1e2d3c",
+            "--label",
             "sheepy.group=Shop",
+            "--label",
+            "sheepy.title=Brie",
             "--label",
             "where=Resumed / Brie",
         ]);
@@ -6617,7 +6705,7 @@ echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --
             "--on",
             "rx",
             "--label",
-            "sheepy.session=01a23391-ddb5-7183-a25d-c6052d8c7d86",
+            "sheepy.agent_session_id=01a23391-ddb5-7183-a25d-c6052d8c7d86",
             "--",
             "/home/me/.local/bin/codex",
             "resume",
@@ -6884,6 +6972,12 @@ echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --
             &format!("sheepy.helper={key}"),
             "--label",
             "sheepy.agent=claude",
+            // Its link, mirrored (decision 6); its own conversation's id is
+            // the agent's to give, labelled once known.
+            "--label",
+            &format!("sheepy.forked_from={CLAUDE_SESSION}"),
+            "--label",
+            &format!("sheepy.forked_at={FORK_AT}"),
             "--",
         ]);
         run.extend(agentd::helper_argv(
@@ -6981,6 +7075,9 @@ echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --
             &format!("sheepy.helper={key}"),
             "--label",
             "sheepy.agent=claude",
+            // Of all of it: no point to mirror.
+            "--label",
+            &format!("sheepy.forked_from={CLAUDE_SESSION}"),
             "--",
         ]);
         run.extend(agentd::helper_argv(
@@ -7154,6 +7251,8 @@ echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --
             "rt",
             "--label",
             "where=Resumed / Brie Otter",
+            "--label",
+            "sheepy.title=Brie Otter",
         ]);
         terminal.extend(session_label(CLAUDE_SESSION));
         terminal.push("--".into());
@@ -7217,7 +7316,7 @@ echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --
             "--label",
             "where=Resumed / 01a23391",
             "--label",
-            &format!("sheepy.session={codex_id}"),
+            &format!("sheepy.agent_session_id={codex_id}"),
             "--",
             "/home/me/.local/bin/codex",
             "resume",
@@ -7519,7 +7618,9 @@ echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --
             "--label",
             "where=Resumed / Gouda",
             "--label",
-            &format!("sheepy.session={codex_id}"),
+            "sheepy.title=Gouda",
+            "--label",
+            &format!("sheepy.agent_session_id={codex_id}"),
             "--",
             "/home/me/.local/bin/codex",
             "resume",
@@ -7844,6 +7945,48 @@ echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --
     /// reads a way on that works for each, the command by the herdr-core
     /// Sheepy runs (`hc` needn't be on their PATH). One gone already is
     /// untied. Untying marks it as left (`LEFT_LABEL`).
+    /// A terminal of Sheepy's is tied to a conversation by today's label,
+    /// or by the one Sheepy wrote before (terminals it started then): with
+    /// an agent in front, it holds it; with only its shell, it's a leftover.
+    /// Relabelled since, it has both, and today's says.
+    #[test]
+    fn either_conversation_label_ties_a_terminal_today_s_saying_which() {
+        let terminal = |labels: &[(&str, &str)], front: &str| {
+            json!({
+                "pid": 9,
+                "argv": ["sh"],
+                "labels": Value::Object(
+                    labels.iter().map(|(k, v)| (k.to_string(), json!(v))).collect()
+                ),
+                "foreground": {"pid": if front == "sh" { 9 } else { 10 }, "name": front, "argv": [front]},
+            })
+        };
+        let what = |t: &Value| match holds(t, "c1") {
+            Holds::Open => "open",
+            Holds::Leftover => "leftover",
+            Holds::Nothing => "nothing",
+        };
+        for (labels, front, want) in [
+            (&[("sheepy.agent_session_id", "c1")][..], "claude", "open"),
+            (&[("sheepy.session", "c1")][..], "claude", "open"),
+            (&[("sheepy.session", "c1")][..], "sh", "leftover"),
+            (&[("sheepy.agent_session_id", "c1")][..], "sh", "leftover"),
+            (
+                &[("sheepy.agent_session_id", "c2"), ("sheepy.session", "c1")][..],
+                "claude",
+                "nothing",
+            ),
+            (
+                &[("sheepy.agent_session_id", ""), ("sheepy.session", "c1")][..],
+                "sh",
+                "leftover",
+            ),
+            (&[("sheepy.left", "c1")][..], "sh", "nothing"),
+        ] {
+            assert_eq!(what(&terminal(labels, front)), want, "{labels:?} {front}");
+        }
+    }
+
     #[tokio::test]
     async fn a_leftover_that_cant_be_untied_says_how_to_go_on() {
         let refused = Answer::error(Kind::Denied, "stream access lost", "").script();
@@ -7865,7 +8008,7 @@ echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --
                 &refused,
                 &RESUMING,
                 Err(
-                    "(stream access lost), so nothing was started: untie it with `BIN label un/t1 sheepy.session=` in a terminal, then resume it again.",
+                    "(stream access lost), so nothing was started: untie it with `BIN label un/t1 sheepy.agent_session_id= sheepy.session=` in a terminal, then resume it again.",
                 ),
             ),
             (
@@ -7895,6 +8038,7 @@ echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --
                 [argv(&[
                     "label",
                     "un/t1",
+                    "sheepy.agent_session_id=",
                     "sheepy.session=",
                     "sheepy.left=abc"
                 ])]
@@ -9523,6 +9667,8 @@ echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --
             "ot",
             "--label",
             "where=Resumed / Brie",
+            "--label",
+            "sheepy.title=Brie",
         ]);
         terminal.extend(session_label(CLAUDE_SESSION));
         terminal.push("--".into());

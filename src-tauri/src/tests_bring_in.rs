@@ -323,7 +323,7 @@ fn helper_run(
         "--label".into(),
         format!("sheepy.agent={agent}"),
         "--label".into(),
-        format!("sheepy.session={session}"),
+        format!("sheepy.agent_session_id={session}"),
         "--".into(),
     ]);
     call.extend(agentd::helper_argv(
@@ -1270,6 +1270,7 @@ async fn a_terminal_that_cant_be_closed_starts_nothing_else() {
             SID,
             None,
             None,
+            None,
             (None, None),
         )
         .await
@@ -1379,6 +1380,7 @@ async fn a_helper_restarted_whose_chat_cant_start_goes_on_in_a_terminal() {
         None,
         Agent::Claude,
         SID,
+        None,
         None,
         None,
         (None, None),
@@ -1497,6 +1499,7 @@ async fn moved_once(moved: &str) {
         None,
         Agent::Claude,
         SID,
+        None,
         None,
         None,
         (None, None),
@@ -1737,7 +1740,7 @@ async fn a_machine_listed_by_its_own_herdr_core_gives_its_live_terminals_only() 
 async fn lose_the_agent_of(t: &str, pid: u64) -> Value {
     let labels = record_of(t).await["labels"].clone();
     assert!(
-        labels[SESSION_LABEL].is_string(),
+        labels[CONVERSATION_LABEL].is_string() || labels[OLD_CONVERSATION_LABEL].is_string(),
         "a terminal of Sheepy's on a conversation: {labels}"
     );
     let killed = fake::command("kill")
@@ -1826,16 +1829,23 @@ async fn left_running(t: &str, before: &Value, labels: Value) {
 fn untied(labels: &Value) -> Value {
     let mut labels = labels.clone();
     let all = labels.as_object_mut().unwrap();
-    let session = all.remove(SESSION_LABEL).unwrap();
-    all.insert(LEFT_LABEL.into(), session);
+    let new = all.remove(CONVERSATION_LABEL);
+    let old = all.remove(OLD_CONVERSATION_LABEL);
+    all.insert(LEFT_LABEL.into(), new.or(old).unwrap());
     labels
 }
 
 /// The `label` call that unties terminal `t` from SID (`untie`).
 fn untying(t: &str) -> Vec<String> {
-    ["label", t, "sheepy.session=", &format!("sheepy.left={SID}")]
-        .map(String::from)
-        .to_vec()
+    [
+        "label",
+        t,
+        "sheepy.agent_session_id=",
+        "sheepy.session=",
+        &format!("sheepy.left={SID}"),
+    ]
+    .map(String::from)
+    .to_vec()
 }
 
 /// Resumes SID on `machine` from `w`, as Archived and the reopen after a
@@ -1856,8 +1866,9 @@ async fn resume_sid(machine: Option<&str>, w: &Path) -> Result<String, String> {
 /// its prompt: the window doesn't show it, and nothing runs the conversation
 /// there. But the shell may run the person's work (jobs stopped or in the
 /// background), which ending it would end (runtime.rs:484-522). So it's
-/// only untied from the conversation, its `sheepy.session` label removed
-/// (`label t1 sheepy.session=`, cli.rs:59) and marked as left on it
+/// only untied from the conversation, its conversation's labels removed
+/// (`label t1 sheepy.agent_session_id= sheepy.session=`, cli.rs:59) and
+/// marked as left on it
 /// (`sheepy.left`, for the window to list it), and left running as it is,
 /// kept, named and placed as it was; then the conversation goes on.
 #[tokio::test]
@@ -2016,7 +2027,7 @@ async fn a_shell_left_on_another_conversation_is_left_tied_to_it() {
     assert!(screen_says(&herdr, &t, "resumed").await.contains(TID));
     let pid = seen_in_front(&t).await;
     let shell = lose_the_agent_of(&t, pid).await;
-    assert_eq!(shell["labels"][SESSION_LABEL], TID);
+    assert_eq!(shell["labels"][CONVERSATION_LABEL], TID);
     assert_eq!(resume_sid(None, &w).await.as_deref(), Ok("t2"));
     left_running(&t, &shell, shell["labels"].clone()).await;
     assert_eq!(labels_asked(&herdr), Vec::<Vec<String>>::new());
@@ -2319,7 +2330,7 @@ async fn a_terminal_just_started_with_nothing_in_front_yet_has_it_open() {
     assert!(screen_says(&herdr, &t, "resumed").await.contains(SID));
     let before = record_of(&t).await;
     assert_eq!(
-        (&before["foreground"], &before["labels"][SESSION_LABEL]),
+        (&before["foreground"], &before["labels"][CONVERSATION_LABEL]),
         (&Value::Null, &Value::from(SID)),
         "nothing in front yet"
     );
@@ -2421,6 +2432,7 @@ async fn a_restart_whose_fallback_cant_untie_a_leftover_says_what_to_do() {
         None,
         Agent::Claude,
         SID,
+        None,
         None,
         None,
         (None, None),
@@ -2964,7 +2976,7 @@ async fn a_take_over_beside_another_copy_ends_nothing() {
 /// on it, beside any there already. Its address and record.
 async fn another_shell_left(home: &Path, machine: Option<&str>) -> (String, Value) {
     let claude = home.join("bin/claude");
-    let label = format!("{SESSION_LABEL}={SID}");
+    let label = format!("{CONVERSATION_LABEL}={SID}");
     let mut run = vec!["run", "--bg", "--json", "--keep", "--label", &label];
     if let Some(m) = machine {
         run.extend(["--on", m]);

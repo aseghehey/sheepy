@@ -292,6 +292,15 @@ pub fn agent_of_program(p: &str) -> Option<&'static str> {
 /// The helpers' last states, by (machine, key).
 pub type Helpers = HashMap<(String, String), Value>;
 
+/// The conversation terminal record `t`'s labels tie it to: today's label,
+/// else the one Sheepy wrote before (a terminal relabelled since has both,
+/// and today's says).
+pub fn labelled_conversation(t: &Value) -> Option<&str> {
+    [CONVERSATION_LABEL, OLD_CONVERSATION_LABEL]
+        .iter()
+        .find_map(|k| t["labels"][*k].as_str().filter(|s| !s.is_empty()))
+}
+
 /// The session in terminal record `t`, if it's one: a terminal Sheepy
 /// started (its labels), or one an agent runs in.
 pub fn session_of(t: &Value, helpers: &Helpers) -> Option<Session> {
@@ -326,13 +335,7 @@ pub fn session_of(t: &Value, helpers: &Helpers) -> Option<Session> {
     // A terminal that isn't Sheepy's and runs no agent isn't a session.
     let agent = match agent {
         Some(a) => a,
-        None if sheepys
-            && label(CONVERSATION_LABEL)
-                .or(label(OLD_CONVERSATION_LABEL))
-                .is_some() =>
-        {
-            "claude".into()
-        }
+        None if sheepys && labelled_conversation(t).is_some() => "claude".into(),
         None => return None,
     };
     let labelled = label(CONVERSATION_LABEL);
@@ -342,8 +345,7 @@ pub fn session_of(t: &Value, helpers: &Helpers) -> Option<Session> {
         .map(String::from);
     let agent_session_id = from_helper
         .clone()
-        .or_else(|| labelled.clone())
-        .or_else(|| label(OLD_CONVERSATION_LABEL))
+        .or_else(|| labelled_conversation(t).map(String::from))
         .or_else(|| resumed(&argv))
         .or_else(|| resumed(&front));
     let cwd = t["cwd"]

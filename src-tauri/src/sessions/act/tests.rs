@@ -113,8 +113,15 @@ impl Hands for Fake {
         self.call(format!("label {address}"))?;
         let mut ts = self.terminals.borrow_mut();
         let t = ts.get_mut(address).ok_or("not_found")?;
+        // As herdr-core does: an empty value removes the label
+        // (terminals.rs:375-389).
         for (k, v) in pairs {
-            t["labels"][k] = json!(v);
+            match t["labels"].as_object_mut() {
+                Some(labels) if v.is_empty() => {
+                    labels.remove(k);
+                }
+                _ => t["labels"][k] = json!(v),
+            }
         }
         Ok(())
     }
@@ -482,6 +489,27 @@ async fn a_label_goes_on_the_terminal_it_was_planned_for() {
     );
 }
 
+/// A terminal Sheepy started before today's label has the old one: it
+/// gets today's, and the old one goes, so one label says.
+#[tokio::test]
+async fn an_old_label_gives_way_to_today_s() {
+    let mut w = World::new();
+    let mut t = chat("vps/t1", None, None);
+    t["labels"][view::OLD_CONVERSATION_LABEL] = json!("c1");
+    w.hands.add(t);
+    let (plans, _) = w.pass("vps").await;
+    assert!(
+        matches!(&plans[..], [Plan::Label { conversation, before: None, .. }] if conversation == "c1"),
+        "{plans:?}"
+    );
+    let labels = &w.hands.terminal("vps/t1").unwrap()["labels"];
+    assert_eq!(labels[CONVERSATION_LABEL], "c1");
+    assert!(labels[view::OLD_CONVERSATION_LABEL].is_null(), "{labels}");
+    // Labelled: nothing more to do.
+    w.now += HOLD_MS + 1;
+    assert!(w.pass("vps").await.0.is_empty());
+}
+
 #[tokio::test]
 async fn a_label_isnt_put_on_a_terminal_that_changed_since() {
     for (why, change) in [
@@ -559,6 +587,86 @@ async fn a_fork_link_is_written_once_from_the_terminal_read_again() {
     w.hands.add(t);
     w.act("vps", &[plan]).await;
     assert!(w.r.forks().unwrap().is_empty());
+}
+
+/// A fork's terminal of Sheepy's without its link's labels (started again
+/// from the archive, or before Sheepy labelled forks) gets the record's
+/// link mirrored, read again first; one that has a label, or isn't
+/// Sheepy's, or changed meanwhile, is left as it is.
+#[tokio::test]
+async fn a_forks_link_is_mirrored_on_its_terminal_from_the_record() {
+    let link = |w: &mut World| {
+        w.r.fork_put(
+            &Fork {
+                machine: "vps".into(),
+                agent: "claude".into(),
+                agent_session_id: "child".into(),
+                parent: "parent".into(),
+                at: Some("m3".into()),
+                made: 1,
+            },
+            By::Reconciler,
+            1,
+        )
+        .unwrap();
+    };
+    let mut w = World::new();
+    link(&mut w);
+    w.hands.add(chat("vps/t1", Some("child"), None));
+    let (plans, _) = w.pass("vps").await;
+    assert!(
+        matches!(&plans[..], [Plan::LabelFork { parent, at: Some(at), .. }] if parent == "parent" && at == "m3"),
+        "{plans:?}"
+    );
+    let labels = &w.hands.terminal("vps/t1").unwrap()["labels"];
+    assert_eq!(
+        (
+            &labels[view::FORKED_FROM_LABEL],
+            &labels[view::FORKED_AT_LABEL]
+        ),
+        (&json!("parent"), &json!("m3"))
+    );
+    assert_eq!(w.events("labelled_fork").len(), 1);
+    w.now += HOLD_MS + 1;
+    assert!(w.pass("vps").await.0.is_empty(), "mirrored: nothing more");
+    // A label of another parent is the check's to show, never rewritten.
+    let mut w = World::new();
+    link(&mut w);
+    let mut t = chat("vps/t1", Some("child"), None);
+    t["labels"][view::FORKED_FROM_LABEL] = json!("other");
+    w.hands.add(t);
+    let (plans, _) = w.pass("vps").await;
+    assert!(
+        !plans.iter().any(|p| matches!(p, Plan::LabelFork { .. })),
+        "{plans:?}"
+    );
+    // Not Sheepy's terminal (the person's own agent in herdr-core): left alone.
+    let mut w = World::new();
+    link(&mut w);
+    let mut t = chat("vps/t1", None, None);
+    t["labels"] = json!({});
+    t["argv"] = json!(["claude", "--resume", "child"]);
+    t["agent"] = json!("claude");
+    w.hands.add(t);
+    assert!(w.pass("vps").await.0.is_empty());
+    // Labelled meanwhile: not written over.
+    let mut w = World::new();
+    w.hands.add(chat("vps/t1", Some("child"), None));
+    let mut t = chat("vps/t1", Some("child"), None);
+    t["labels"][view::FORKED_FROM_LABEL] = json!("parent2");
+    let before = w.hands.picture();
+    w.hands.add(t);
+    let plan = Plan::LabelFork {
+        address: "vps/t1".into(),
+        created_ms: Some(100),
+        parent: "parent".into(),
+        at: None,
+    };
+    w.act_from("vps", &[plan], &before).await;
+    assert_eq!(
+        w.hands.terminal("vps/t1").unwrap()["labels"][view::FORKED_FROM_LABEL],
+        "parent2"
+    );
 }
 
 #[tokio::test]

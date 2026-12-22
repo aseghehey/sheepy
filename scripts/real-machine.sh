@@ -102,7 +102,7 @@ in_home "$b" "$b/.local/bin/herdr-core" server start >/dev/null
 via="env -i HOME=$b PATH=$b/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin TMPDIR=$b/.tmp HC_SOCKET=$b/core.sock SHELL=/bin/sh LANG=C.UTF-8 sh -c"
 "$top/hc" machine add --json --name vps --via "$via" >/dev/null
 id=11111111-2222-4333-8444-555555555555
-at=$("$top/hc" run --on vps --bg --json --no-parent --cwd "$b/work" --label "sheepy.session=$id" -- claude --resume "$id" \
+at=$("$top/hc" run --on vps --bg --json --no-parent --cwd "$b/work" --label "sheepy.agent_session_id=$id" -- claude --resume "$id" \
   | sed -n 's/.*"address":"\([^"]*\)".*/\1/p')
 [ -n "$at" ] || { echo "the stand-in agent didn't start on vps" >&2; exit 1; }
 # herdr-core reads what's in front of a terminal about twice a second

@@ -127,7 +127,9 @@ fn run(args: &[String]) -> Result<String, String> {
     let e = |e: super::record::Error| e.to_string();
     match a.command.as_str() {
         "migrate" => {
-            let s = migrate::once(&mut record, &migrate::old_files(&a.old), now).map_err(e)?;
+            // As the first Sheepy that acts migrates them: for the last time.
+            let s = migrate::catch_up(&mut record, &migrate::old_files(&a.old), true, now)
+                .map_err(e)?;
             Ok(match s {
                 Some(s) => format!("{s:#?}\n"),
                 None => "migrated already\n".into(),

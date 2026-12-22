@@ -107,8 +107,8 @@ there_id=11111111-2222-4333-8444-555555555552
 start() {
   "$top/hc" run "$@" --bg --json --no-parent --keep -- claude --resume "$id" | sed -n 's/.*"address":"\([^"]*\)".*/\1/p'
 }
-id=$here_id; here_at=$(start --cwd "$a/work" --label "sheepy.session=$id")
-id=$there_id; there_at=$(start --on vps --cwd "$b/work" --label "sheepy.session=$id")
+id=$here_id; here_at=$(start --cwd "$a/work" --label "sheepy.agent_session_id=$id")
+id=$there_id; there_at=$(start --on vps --cwd "$b/work" --label "sheepy.agent_session_id=$id")
 [ -n "$here_at" ] && [ -n "$there_at" ] || { echo "the stand-in agents didn't start" >&2; exit 1; }
 in_front() {
   "$top/hc" get "$1" --json | tr -d '\n ' | sed -n 's/.*"foreground":{\([^}]*\)}.*/\1/p' | grep -qF "\"--resume\",\"$2\""
