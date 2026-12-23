@@ -1,17 +1,21 @@
 //! `sheepy-sessions`: the sessions from a terminal, to look at them and try
 //! the record on copies. It reads herdr-core (a snapshot of its picture,
 //! its machines) and the helpers' states, and writes only the record it's
-//! given; only `close` changes anything, as closing in Sheepy does.
+//! given; only `close` changes anything, as closing in Sheepy does. In a
+//! test setup (SHEEPY_DIR names one, `hc::test_setup`), `resume` and `run`
+//! act too, for the soak (scripts/soak.sh): `resume` as the window's
+//! Resume, `run` the reconciler itself, without a window.
 //!
 //! ```text
-//! sheepy-sessions [--db FILE] [--old DIR] migrate | show | would | check | events [CONVERSATION] | close ADDRESS
+//! sheepy-sessions [--db FILE] [--old DIR] migrate | show | would | check | events [CONVERSATION] | close ADDRESS | resume [--on MACHINE] FOLDER CONVERSATION | run
 //! ```
 //!
 //! `show`, `would` and `check` take each connected machine as settled: they
 //! say what the reconciler would find, not what it did (`events`).
 //!
 //! `--db`: the record (`~/.sheepy/sessions.db`); `--old`: where today's
-//! files are (`~/.sheepy`).
+//! files are (`~/.sheepy`). `run` keeps its record where Sheepy does, in
+//! its folder.
 
 use super::decide::{self, MachineNow};
 use super::record::{Record, now_ms};
@@ -21,9 +25,18 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-const USAGE: &str = "usage: sheepy-sessions [--db FILE] [--old DIR] migrate | show | would | check | events [CONVERSATION] | close ADDRESS";
+const USAGE: &str = "usage: sheepy-sessions [--db FILE] [--old DIR] migrate | show | would | check | events [CONVERSATION] | close ADDRESS | resume [--on MACHINE] FOLDER CONVERSATION | run";
 
-const COMMANDS: [&str; 6] = ["migrate", "show", "would", "check", "events", "close"];
+const COMMANDS: [&str; 8] = [
+    "migrate", "show", "would", "check", "events", "close", "resume", "run",
+];
+
+/// Why `resume` and `run` don't start outside a test setup: they act on
+/// sessions as Sheepy does, and the person's are Sheepy's own.
+const TEST_SETUP_ONLY: &str =
+    "resume and run act on sessions: only in a test setup (SHEEPY_DIR=.sheepy-<name>)";
+
+const RESUME_USAGE: &str = "usage: sheepy-sessions resume [--on MACHINE] FOLDER CONVERSATION";
 
 #[derive(Debug)]
 struct Args {
@@ -117,6 +130,9 @@ fn rt() -> Result<tokio::runtime::Runtime, String> {
 
 fn run(args: &[String]) -> Result<String, String> {
     let a = parse(args, crate::hc::home())?;
+    if matches!(a.command.as_str(), "resume" | "run") {
+        return acting(&a, crate::hc::test_setup());
+    }
     let mut record = Record::open(
         &a.db,
         &format!("sheepy-sessions {}", env!("CARGO_PKG_VERSION")),
@@ -211,6 +227,78 @@ fn run(args: &[String]) -> Result<String, String> {
         }
         _ => Err(USAGE.into()),
     }
+}
+
+/// `resume` and `run`, only in a test setup (`test_setup`).
+fn acting(a: &Args, test_setup: bool) -> Result<String, String> {
+    if !test_setup {
+        return Err(TEST_SETUP_ONLY.into());
+    }
+    if a.command == "resume" {
+        let (machine, folder, conversation) = resume_words(&a.rest)?;
+        let address = rt()?.block_on(crate::reopen(
+            &mut crate::timing::Clock::new(),
+            machine,
+            folder,
+            conversation,
+            None,
+            None,
+        ))?;
+        return Ok(format!("{address}\n"));
+    }
+    let dir = crate::hc::sheepy_dir().ok_or("no home folder")?;
+    if a.db != dir.join("sessions.db") || !a.rest.is_empty() {
+        return Err(format!(
+            "usage: sheepy-sessions run (its record is Sheepy's, {})",
+            dir.join("sessions.db").display()
+        ));
+    }
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())?
+        .block_on(reconcile(dir))?;
+    Ok(String::new())
+}
+
+/// `resume`'s words: `[--on MACHINE] FOLDER CONVERSATION`.
+fn resume_words(rest: &[String]) -> Result<(Option<String>, String, String), String> {
+    let (machine, rest) = match rest {
+        [on, machine, rest @ ..] if on == "--on" => (Some(machine.clone()), rest),
+        _ => (None, rest),
+    };
+    match rest {
+        [folder, conversation] => Ok((machine, folder.clone(), conversation.clone())),
+        _ => Err(RESUME_USAGE.into()),
+    }
+}
+
+/// The reconciler without a window, in Sheepy's folder `dir`: herdr-core's
+/// events into its picture, as the window's follower puts them
+/// (`crate::follow_core`), and its loops as Sheepy runs them, acting with
+/// SHEEPY_RECONCILE=1. Each notice it would show is printed, a line of
+/// JSON. Until it's stopped.
+async fn reconcile(dir: PathBuf) -> Result<(), String> {
+    eprintln!(
+        "the reconciler {}, in {}",
+        if act::acting() {
+            "acts"
+        } else {
+            "only watches (SHEEPY_RECONCILE isn't 1)"
+        },
+        dir.display()
+    );
+    tokio::spawn(async {
+        loop {
+            if let Err(e) = crate::follow_core(crate::EVENTS_QUIET, |_| {}).await {
+                eprintln!("herdr-core's events: {e}");
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        }
+    });
+    let app = format!("sheepy-sessions {}", env!("CARGO_PKG_VERSION"));
+    let tell = |n: act::Notice| println!("{}", json!(n));
+    watch::watch(dir, app, tell, watch::global()).await
 }
 
 /// Each machine, then its sessions (a fork under its parent), then the
@@ -340,6 +428,62 @@ mod tests {
             parse(&words("--old"), Some("/h".into())).unwrap_err(),
             "--old needs a folder"
         );
+    }
+
+    /// `resume` and `run` act on sessions as Sheepy does: never outside a
+    /// test setup, which a test build never is (`hc::dir_name`).
+    #[test]
+    fn resume_and_run_act_only_in_a_test_setup() {
+        for w in ["run", "resume /srv/shop c1", "resume --on vps /srv/shop c1"] {
+            let a = parse(&words(w), Some("/h".into())).unwrap();
+            assert_eq!(acting(&a, false).unwrap_err(), TEST_SETUP_ONLY, "{w}");
+            let mut given = words("--db /x/sessions.db --old /x");
+            given.extend(words(w));
+            assert_eq!(run(&given).unwrap_err(), TEST_SETUP_ONLY, "{w}");
+        }
+    }
+
+    #[test]
+    fn resumes_words_are_read() {
+        let read = |s: &str| resume_words(&words(s));
+        assert_eq!(
+            read("--on vps /srv/shop c1"),
+            Ok((Some("vps".into()), "/srv/shop".into(), "c1".into()))
+        );
+        assert_eq!(
+            read("/srv/shop c1"),
+            Ok((None, "/srv/shop".into(), "c1".into()))
+        );
+        for bad in [
+            "",
+            "/srv/shop",
+            "--on",
+            "--on vps /srv/shop",
+            "/srv/shop c1 c2",
+            "--on vps /srv/shop c1 c2",
+        ] {
+            assert_eq!(read(bad), Err(RESUME_USAGE.into()), "{bad:?}");
+        }
+    }
+
+    /// `run` keeps its record where Sheepy keeps it, so the window and
+    /// `show` read what it did: another record, or more words, are refused
+    /// before anything runs.
+    #[test]
+    fn run_keeps_its_record_in_sheepys_folder() {
+        let home = crate::hc::fake::Home::new();
+        let mine = home.join(".sheepy/sessions.db");
+        let wanted = format!(
+            "usage: sheepy-sessions run (its record is Sheepy's, {})",
+            mine.display()
+        );
+        for w in [
+            "--db /x/sessions.db run".to_string(),
+            format!("--db {} run now", mine.display()),
+        ] {
+            let a = parse(&words(&w), crate::hc::home()).unwrap();
+            assert_eq!(acting(&a, true).unwrap_err(), wanted, "{w}");
+        }
     }
 
     #[test]

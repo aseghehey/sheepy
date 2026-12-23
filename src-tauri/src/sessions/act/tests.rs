@@ -305,7 +305,7 @@ impl World {
         let archive = self.r.archived().unwrap();
         let forks = self.r.forks().unwrap();
         let actions = self.r.actions().unwrap();
-        let retries = HashMap::new();
+        let retries = super::super::watch::retries(&self.r, machine).unwrap();
         let known = decide::Known {
             archive: &archive,
             forks: &forks,
@@ -745,8 +745,12 @@ async fn an_end_isnt_archived_when_it_runs_again_by_then() {
     assert!(w.told.is_empty());
 }
 
+/// A helper herdr-core put a shell in place of (as it does for one killed
+/// by a signal) failed: its shell is read again and ended, and it's
+/// started again on its conversation (decision 11), nothing archived or
+/// told.
 #[tokio::test]
-async fn a_helper_back_as_a_shell_is_ended_archived_and_removed() {
+async fn a_helper_back_as_a_shell_is_ended_and_started_again() {
     let mut w = World::new();
     w.hands.add(view::tests::back_as_a_shell(chat(
         "vps/t1",
@@ -755,9 +759,91 @@ async fn a_helper_back_as_a_shell_is_ended_archived_and_removed() {
     )));
     let (plans, d) = w.pass("vps").await;
     assert!(
-        matches!(plans[..], [Plan::Archive { stop: true, .. }]),
+        matches!(plans[..], [Plan::Retry { stop: true, .. }]),
         "{plans:?}"
     );
+    assert_eq!(d.acted, 1);
+    assert_eq!(
+        w.hands.calls(),
+        ["get vps/t1", "end vps/t1", "start"],
+        "read again, ended, then started again"
+    );
+    assert_eq!(w.hands.runs("vps", "c1").as_deref(), Some("vps/n1"));
+    assert_eq!(w.events("retried").len(), 1, "counted toward the limit");
+    assert!(w.r.archived().unwrap().is_empty());
+    assert!(w.r.actions().unwrap().is_empty());
+    assert!(w.told.is_empty());
+}
+
+/// A helper back as a shell whose start fails once its shell was ended:
+/// that end, Sheepy's own (`killed`), is the helper's still. The next pass
+/// starts it again; its retries spent, it's archived, told and removed in
+/// the helper's words, never "it was stopped outside Sheepy".
+#[tokio::test]
+async fn a_helper_back_as_a_shell_whose_start_fails_is_retried_then_told_in_its_words() {
+    let mut w = World::new();
+    w.hands.add(view::tests::back_as_a_shell(chat(
+        "vps/t1",
+        Some("c1"),
+        None,
+    )));
+    w.hands.fail("start", "python3: not found");
+    w.hands.fail("start", "python3: not found");
+    let (plans, _) = w.pass("vps").await;
+    assert!(
+        matches!(
+            plans[..],
+            [Plan::Retry {
+                attempt: 0,
+                stop: true,
+                ..
+            }]
+        ),
+        "{plans:?}"
+    );
+    assert_eq!(
+        w.hands.terminal("vps/t1").unwrap()["reason"],
+        "killed",
+        "its shell ended by Sheepy"
+    );
+    // 30 s after that end (and past the hold), started again.
+    w.now += 31_000;
+    let (plans, _) = w.pass("vps").await;
+    assert!(
+        matches!(
+            plans[..],
+            [Plan::Retry {
+                attempt: 1,
+                stop: true,
+                ..
+            }]
+        ),
+        "{plans:?}"
+    );
+    w.now += 31_000;
+    let (plans, d) = w.pass("vps").await;
+    assert!(
+        matches!(&plans[..], [Plan::Archive { stop: true, why, .. }] if why == SPENT),
+        "{plans:?}"
+    );
+    assert_eq!(d.acted, 1);
+    assert_eq!(w.r.archived().unwrap()[0].why, SPENT);
+    assert_eq!(w.told.len(), 1, "told once, at the end");
+    assert!(w.hands.terminal("vps/t1").is_none(), "removed");
+    assert_eq!(w.events("retried").len(), 2);
+}
+
+/// Its retries spent (decide.rs), a helper back as a shell is ended,
+/// archived, told and removed.
+#[tokio::test]
+async fn a_helper_back_as_a_shell_after_its_retries_is_ended_archived_and_removed() {
+    let mut w = World::new();
+    w.hands.add(view::tests::back_as_a_shell(chat(
+        "vps/t1",
+        Some("c1"),
+        None,
+    )));
+    let d = w.act("vps", &[spent("vps/t1")]).await;
     assert_eq!(d.acted, 1);
     assert_eq!(
         w.hands.calls(),
@@ -766,9 +852,80 @@ async fn a_helper_back_as_a_shell_is_ended_archived_and_removed() {
     );
     assert!(w.hands.terminal("vps/t1").is_none());
     let a = w.r.archived().unwrap();
-    assert_eq!(a[0].why, "herdr-core couldn't start it again");
+    assert_eq!(a[0].why, SPENT);
     assert!(w.r.actions().unwrap().is_empty());
     assert_eq!(w.told.len(), 1);
+}
+
+/// What decide plans for a helper back as a shell once its retries are
+/// spent.
+const SPENT: &str = "its helper stopped and didn't come back; it was started again 2 times";
+
+fn spent(address: &str) -> Plan {
+    Plan::Archive {
+        address: address.into(),
+        created_ms: Some(100),
+        why: SPENT.into(),
+        stop: true,
+    }
+}
+
+/// A shell the person has started something in since the plan was made
+/// isn't ended: neither to start the helper again nor to archive it.
+#[tokio::test]
+async fn a_shell_that_runs_something_now_is_left_as_it_is() {
+    for plan in [
+        Plan::Retry {
+            address: "vps/t1".into(),
+            created_ms: Some(100),
+            attempt: 0,
+            stop: true,
+        },
+        spent("vps/t1"),
+    ] {
+        let mut w = World::new();
+        w.hands.add(view::tests::back_as_a_shell(chat(
+            "vps/t1",
+            Some("c1"),
+            None,
+        )));
+        let before = w.hands.picture();
+        w.hands.terminals.borrow_mut().get_mut("vps/t1").unwrap()["foreground"] =
+            json!({"pid": 77, "name": "vim", "argv": ["vim", "notes"], "cwd": "/srv/shop"});
+        let d = w
+            .act_from("vps", std::slice::from_ref(&plan), &before)
+            .await;
+        assert_eq!(d.dropped, 1, "{plan:?}");
+        assert_eq!(w.hands.calls(), ["get vps/t1"], "{plan:?}");
+        assert!(w.r.archived().unwrap().is_empty(), "{plan:?}");
+        assert!(w.hands.terminal("vps/t1").is_some(), "{plan:?}");
+    }
+}
+
+/// A retry of a helper back as a shell left part way (Sheepy ended before
+/// it ended the shell): finished, the shell goes first, then it starts.
+#[tokio::test]
+async fn a_retry_of_a_shell_left_part_way_ends_it_then_starts() {
+    let mut w = World::new();
+    w.hands.add(view::tests::back_as_a_shell(chat(
+        "vps/t1",
+        Some("c1"),
+        None,
+    )));
+    let c = conversation("vps", "c1");
+    let gone = Owner {
+        pid: u32::MAX,
+        since: 1,
+    };
+    let mut d = detail(gone, Some("vps/t1"), Some(100), Some(&c));
+    d["stop"] = json!(true);
+    w.r.action_begin(Some("c1"), "vps", RETRY, &d, By::Reconciler, NOW)
+        .unwrap();
+    let done = w.act("vps", &[]).await;
+    assert_eq!(done.acted, 1);
+    assert_eq!(w.hands.calls(), ["get vps/t1", "end vps/t1", "start"]);
+    assert_eq!(w.hands.runs("vps", "c1").as_deref(), Some("vps/n1"));
+    assert!(w.r.actions().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -780,7 +937,7 @@ async fn a_failed_end_waits_and_is_told_once_per_error() {
         None,
     )));
     w.hands.fail("end vps/t1", "permission denied");
-    let (_, d) = w.pass("vps").await;
+    let d = w.act("vps", &[spent("vps/t1")]).await;
     assert_eq!(d.waiting, 1);
     let a = w.r.actions().unwrap();
     assert_eq!(a[0].state, "waiting");
@@ -841,6 +998,7 @@ async fn a_failed_helper_is_started_again_and_counted() {
         address: "vps/t1".into(),
         created_ms: Some(100),
         attempt: 0,
+        stop: false,
     };
     let d = w.act("vps", &[plan]).await;
     assert_eq!(d.acted, 1);
@@ -860,6 +1018,7 @@ async fn a_retry_that_doesnt_start_is_counted_and_dropped() {
         address: "vps/t1".into(),
         created_ms: Some(100),
         attempt: 0,
+        stop: false,
     };
     let d = w.act("vps", &[plan]).await;
     assert_eq!(d.dropped, 1);
@@ -880,6 +1039,7 @@ async fn a_retry_finds_it_running_already_and_starts_nothing() {
         address: "vps/t1".into(),
         created_ms: Some(100),
         attempt: 0,
+        stop: false,
     };
     let d = w.act_from("vps", &[plan], &before).await;
     assert_eq!(d.acted, 1);
@@ -896,6 +1056,7 @@ async fn a_retry_of_a_terminal_that_changed_is_dropped() {
         address: "vps/t1".into(),
         created_ms: Some(100),
         attempt: 0,
+        stop: false,
     };
     let d = w.act("vps", &[plan]).await;
     assert_eq!(d.dropped, 1);

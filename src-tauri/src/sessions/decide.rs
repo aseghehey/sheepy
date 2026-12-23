@@ -16,8 +16,10 @@
 //!     Sheepy labelled forks);
 //!   - `Archive`: a final end that wasn't a close, archived and told once,
 //!     with Resume;
-//!   - `Retry`: a helper that failed (not `/exit`, not a close), started
-//!     again after 5 s, then 30 s; after `RETRIES` it's archived and told;
+//!   - `Retry`: a helper that failed (not `/exit`, not a close; or one
+//!     herdr-core put a shell in place of, as it does for a kept helper
+//!     killed by a signal), started again after 5 s, then 30 s; after
+//!     `RETRIES` it's archived and told;
 //!   - `Tidy`: a conversation running again: out of the archive (an end's
 //!     row; a close's is the check's: closed stays closed), its old
 //!     finished terminals removed;
@@ -110,6 +112,9 @@ pub enum Plan {
         address: String,
         created_ms: Option<i64>,
         attempt: usize,
+        /// Its terminal is live still (a shell where a helper was): ended
+        /// first.
+        stop: bool,
     },
     Tidy {
         machine: String,
@@ -173,7 +178,7 @@ pub fn why_words(reason: &str, exit_code: Option<i64>, error: Option<&str>) -> S
         "host_shutdown" => "the computer shut down".into(),
         "server_stop" => "herdr-core was stopped".into(),
         "stopped_by_restart" => "herdr-core restarted".into(),
-        "not_recovered" => "herdr-core couldn't start it again".into(),
+        "not_recovered" => "its helper stopped and didn't come back".into(),
         "spawn_pending" => "it didn't start".into(),
         other => other.replace('_', " "),
     };
@@ -185,7 +190,9 @@ pub fn why_words(reason: &str, exit_code: Option<i64>, error: Option<&str>) -> S
 
 /// Whether a session ended because its helper failed: Sheepy's chat, a
 /// finished terminal, its agent ended with an error (not `/exit`, not a
-/// stop).
+/// stop); or a kept one herdr-core put a shell in place of
+/// (`not_recovered`: herdr-core does so for a helper killed by a signal,
+/// one lost again at once, or one whose folder is gone).
 pub fn crashed(s: &Session) -> bool {
     match &s.now {
         Now::Ended {
@@ -195,8 +202,11 @@ pub fn crashed(s: &Session) -> bool {
             ..
         } => {
             s.helper_key.is_some()
-                && matches!(reason.as_str(), "exited" | "signaled")
-                && (error.is_some() || exit_code.is_some_and(|c| c != 0) || reason == "signaled")
+                && (reason == "not_recovered"
+                    || matches!(reason.as_str(), "exited" | "signaled")
+                        && (error.is_some()
+                            || exit_code.is_some_and(|c| c != 0)
+                            || reason == "signaled"))
         }
         _ => false,
     }
@@ -207,9 +217,18 @@ pub struct Known<'a> {
     pub archive: &'a [Archived],
     pub forks: &'a [Fork],
     pub actions: &'a [Action],
-    /// Each conversation's retries, when (from the events).
-    pub retries: &'a HashMap<String, Vec<i64>>,
+    /// Each conversation's retries (from the events).
+    pub retries: &'a HashMap<String, Vec<Retried>>,
     pub helper_version: i64,
+}
+
+/// A retry of a conversation, from its `retried` event.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Retried {
+    pub at: i64,
+    /// The terminal Sheepy ended first, by its address and `created_ms`:
+    /// the shell herdr-core put where its helper was.
+    pub ended: Option<(String, Option<i64>)>,
 }
 
 /// What to do on machine `machine` now: nothing unless it's `settled`.
@@ -362,23 +381,28 @@ pub fn decide(
                 {
                     continue;
                 }
-                if crashed(s) {
-                    let tries: Vec<i64> = known
-                        .retries
-                        .get(c)
-                        .map(|v| {
-                            v.iter()
-                                .copied()
-                                .filter(|t| now - t <= RETRY_WINDOW_MS)
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    if tries.len() < RETRIES {
-                        if now >= at + retry_after_ms(tries.len()) {
+                let retried = known.retries.get(c).map(Vec::as_slice).unwrap_or_default();
+                // Sheepy ended this shell to start its helper again, and the
+                // start failed: the end is the helper's still, not a stop.
+                let this = Some((address.clone(), s.created_ms));
+                let reason = if retried.iter().any(|r| r.ended == this) {
+                    "not_recovered"
+                } else {
+                    reason.as_str()
+                };
+                let crashed = reason == "not_recovered" || crashed(s);
+                if crashed {
+                    let tries = retried
+                        .iter()
+                        .filter(|r| now - r.at <= RETRY_WINDOW_MS)
+                        .count();
+                    if tries < RETRIES {
+                        if now >= at + retry_after_ms(tries) {
                             plans.push(Plan::Retry {
                                 address,
                                 created_ms: s.created_ms,
-                                attempt: tries.len(),
+                                attempt: tries,
+                                stop: reason == "not_recovered",
                             });
                         }
                         continue;
@@ -391,7 +415,7 @@ pub fn decide(
                     _ => (None, None),
                 };
                 let mut why = why_words(reason, code, error.as_deref());
-                if crashed(s) {
+                if crashed {
                     why = format!("{why}; it was started again {RETRIES} times");
                 }
                 plans.push(Plan::Archive {
@@ -462,7 +486,7 @@ pub(crate) mod tests {
         archive: Vec<Archived>,
         forks: Vec<Fork>,
         actions: Vec<Action>,
-        retries: HashMap<String, Vec<i64>>,
+        retries: HashMap<String, Vec<Retried>>,
     }
 
     impl World {
@@ -505,6 +529,11 @@ pub(crate) mod tests {
             machine: String::new(),
             ..a
         }
+    }
+
+    /// Retries at `at`, of a helper that failed (no shell ended).
+    fn tried(at: &[i64]) -> Vec<Retried> {
+        at.iter().map(|&at| Retried { at, ended: None }).collect()
     }
 
     fn ended(mut t: Value, reason: &str, code: Option<i64>) -> Value {
@@ -655,17 +684,19 @@ pub(crate) mod tests {
             [Plan::Retry {
                 address: "t1".into(),
                 created_ms: Some(100),
-                attempt: 0
+                attempt: 0,
+                stop: false
             }]
         );
         // The second, 30 s after it ended.
-        w.retries.insert("c1".into(), vec![NOW - 50_000]);
+        w.retries.insert("c1".into(), tried(&[NOW - 50_000]));
         assert_eq!(
             w.plans(),
             [Plan::Retry {
                 address: "t1".into(),
                 created_ms: Some(100),
-                attempt: 1
+                attempt: 1,
+                stop: false
             }]
         );
         assert!(
@@ -673,7 +704,7 @@ pub(crate) mod tests {
             "not due yet"
         );
         w.retries
-            .insert("c1".into(), vec![NOW - 50_000, NOW - 20_000]);
+            .insert("c1".into(), tried(&[NOW - 50_000, NOW - 20_000]));
         let plans = w.plans();
         assert!(
             matches!(&plans[..], [Plan::Archive { why, .. }] if why.contains("boom") && why.contains("2 times")),
@@ -692,13 +723,129 @@ pub(crate) mod tests {
         assert!(matches!(&w.plans()[..], [Plan::Archive { .. }]));
     }
 
+    /// herdr-core puts a shell in place of a kept helper it doesn't start
+    /// again: one killed by a signal (it doesn't use the helper's OSC 7577
+    /// command then), lost again at once, or whose folder is gone. That's
+    /// the helper failing (decision 11): its shell ended and it's started
+    /// again, twice, as a failed helper is; then it's stopped and told.
     #[test]
-    fn a_helper_that_couldnt_be_recovered_is_stopped_and_told() {
-        let t = super::super::view::tests::back_as_a_shell(terminal("t1", labelled("c1"), "live"));
+    fn a_helper_back_as_a_shell_is_started_again_twice_then_stopped_and_told() {
+        let mut t =
+            super::super::view::tests::back_as_a_shell(terminal("t1", labelled("c1"), "live"));
+        // The shell came 40 s ago (herdr-core's status time for it).
+        t["status_ms"] = json!(NOW - 40_000);
+        let mut w = World::new(vec![t]);
+        let retry = |attempt| Plan::Retry {
+            address: "t1".into(),
+            created_ms: Some(100),
+            attempt,
+            stop: true,
+        };
+        assert_eq!(w.plans(), [retry(0)]);
+        assert!(
+            w.plans_on(&machine(""), NOW - 36_000).is_empty(),
+            "5 s after the shell came, not before"
+        );
+        w.retries.insert("c1".into(), tried(&[NOW - 50_000]));
+        assert_eq!(w.plans(), [retry(1)]);
+        w.retries
+            .insert("c1".into(), tried(&[NOW - 50_000, NOW - 20_000]));
+        let plans = w.plans();
+        assert!(
+            matches!(&plans[..], [Plan::Archive { stop: true, why, .. }]
+                if why == "its helper stopped and didn't come back; it was started again 2 times"),
+            "{plans:?}"
+        );
+        // Not a helper's: a terminal agent's shell is the person's.
+        let mut t =
+            super::super::view::tests::back_as_a_shell(terminal("t1", labelled("c1"), "live"));
+        t["labels"]
+            .as_object_mut()
+            .unwrap()
+            .remove(super::super::view::HELPER_LABEL);
         let w = World::new(vec![t]);
         assert!(
-            matches!(&w.plans()[..], [Plan::Archive { stop: true, why, .. }] if why == "herdr-core couldn't start it again")
+            !w.plans()
+                .iter()
+                .any(|p| matches!(p, Plan::Retry { .. } | Plan::Archive { .. })),
+            "{:?}",
+            w.plans()
         );
+    }
+
+    /// A shell Sheepy ended to start its helper again, the start failing,
+    /// finished `killed` by Sheepy's own end: still the helper's end. It's
+    /// started again once more, then stopped and told in the helper's
+    /// words, never "stopped outside Sheepy". A terminal killed outside
+    /// Sheepy (no retry ended it, or one ended another terminal, or the
+    /// one at this address before) is a stop, as ever.
+    #[test]
+    fn a_shell_sheepy_ended_to_start_its_helper_again_is_still_the_helpers_end() {
+        let t = super::super::view::tests::back_as_a_shell(terminal("t1", labelled("c1"), "live"));
+        let killed = ended(t, "killed", None);
+        let ended_shell = |at, address: &str, created_ms| Retried {
+            at,
+            ended: Some((address.into(), created_ms)),
+        };
+        let mut w = World::new(vec![killed]);
+        w.retries.insert(
+            "c1".into(),
+            vec![ended_shell(NOW - 55_000, "t1", Some(100))],
+        );
+        assert_eq!(
+            w.plans(),
+            [Plan::Retry {
+                address: "t1".into(),
+                created_ms: Some(100),
+                attempt: 1,
+                stop: true
+            }]
+        );
+        w.retries.insert(
+            "c1".into(),
+            vec![
+                ended_shell(NOW - 55_000, "t1", Some(100)),
+                ended_shell(NOW - 20_000, "t1", Some(100)),
+            ],
+        );
+        let plans = w.plans();
+        assert!(
+            matches!(&plans[..], [Plan::Archive { stop: true, why, .. }]
+                if why == "its helper stopped and didn't come back; it was started again 2 times"),
+            "{plans:?}"
+        );
+        // Older than the retries' window, the end is Sheepy's still: it's
+        // started again afresh.
+        w.retries.insert(
+            "c1".into(),
+            vec![ended_shell(NOW - RETRY_WINDOW_MS - 1, "t1", Some(100))],
+        );
+        assert!(
+            matches!(
+                &w.plans()[..],
+                [Plan::Retry {
+                    attempt: 0,
+                    stop: true,
+                    ..
+                }]
+            ),
+            "{:?}",
+            w.plans()
+        );
+        for other in [
+            vec![],
+            tried(&[NOW - 55_000]),
+            vec![ended_shell(NOW - 55_000, "t2", Some(100))],
+            vec![ended_shell(NOW - 55_000, "t1", Some(99))],
+        ] {
+            w.retries.insert("c1".into(), other.clone());
+            let plans = w.plans();
+            assert!(
+                matches!(&plans[..], [Plan::Archive { stop: false, why, .. }]
+                    if why == "it was stopped outside Sheepy"),
+                "{other:?}: {plans:?}"
+            );
+        }
     }
 
     #[test]

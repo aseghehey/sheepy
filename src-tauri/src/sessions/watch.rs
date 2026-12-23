@@ -342,14 +342,25 @@ pub struct Pass {
     pub done: Option<act::Done>,
 }
 
-/// Each conversation's retries on `machine`, when, from the record.
-fn retries(record: &Record, machine: &str) -> Result<HashMap<String, Vec<i64>>> {
-    let mut out: HashMap<String, Vec<i64>> = HashMap::new();
+/// Each conversation's retries on `machine`, from the record: when, and
+/// the shell each ended first (act.rs).
+pub(super) fn retries(
+    record: &Record,
+    machine: &str,
+) -> Result<HashMap<String, Vec<decide::Retried>>> {
+    let mut out: HashMap<String, Vec<decide::Retried>> = HashMap::new();
     for e in record.events(None, Some("retried"), 500)? {
         if e.machine == machine
             && let Some(s) = e.session
         {
-            out.entry(s).or_default().push(e.at);
+            let d = &e.detail;
+            let ended = d["from"]
+                .as_str()
+                .filter(|_| d["stop"] == true)
+                .map(|from| (from.to_string(), d["created_ms"].as_i64()));
+            out.entry(s)
+                .or_default()
+                .push(decide::Retried { at: e.at, ended });
         }
     }
     Ok(out)

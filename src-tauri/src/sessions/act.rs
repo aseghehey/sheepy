@@ -628,28 +628,35 @@ async fn carry_out<H: Hands>(
             address,
             created_ms,
             attempt,
+            stop,
         } => {
             let Some(a) = journal(
                 record,
                 RETRY,
                 address,
                 *created_ms,
-                json!({"attempt": attempt}),
+                json!({"attempt": attempt, "stop": stop}),
             )?
             else {
                 return Ok(None);
             };
             let outcome = match hands.get(address).await {
-                Ok(Some(t)) if same(&t, *created_ms) && !live(&t) => {
+                Ok(Some(t)) if same(&t, *created_ms) && (*stop || !live(&t)) => {
                     match conversation_of(&a) {
                         None => Outcome::Dropped("it has no conversation to go on with".into()),
                         Some(c) => {
+                            if let Err(o) = end_shell(hands, address, &t).await {
+                                return Ok(Some((a, o)));
+                            }
                             let r = hands.start(&c).await;
+                            // `stop`: its shell was ended first, so the
+                            // next pass knows that end for Sheepy's own.
                             record.note(
                                 Some(&c.agent_session_id),
                                 machine,
                                 "retried",
-                                &json!({"attempt": attempt, "from": address, "to": r}),
+                                &json!({"attempt": attempt, "from": address,
+                                    "created_ms": created_ms, "stop": stop, "to": r}),
                                 By::Reconciler,
                                 now(),
                             )?;
@@ -850,16 +857,11 @@ async fn end_then_archive<H: Hands>(
     let address = a.detail["address"].as_str().unwrap_or_default();
     let created_ms = a.detail["created_ms"].as_i64();
     match hands.get(address).await {
-        Ok(Some(t)) if same(&t, created_ms) && live(&t) => {
-            if let Err(e) = hands.end(address).await {
-                return if busy(&e) {
-                    Outcome::Wait(e)
-                } else {
-                    Outcome::Failed(e)
-                };
+        Ok(Some(t)) if same(&t, created_ms) => {
+            if let Err(o) = end_shell(hands, address, &t).await {
+                return o;
             }
         }
-        Ok(Some(t)) if same(&t, created_ms) => {}
         Ok(Some(_)) => return Outcome::Dropped("its terminal is another now".into()),
         Ok(None) => {}
         Err(e) => return Outcome::Wait(e),
@@ -875,6 +877,31 @@ async fn end_then_archive<H: Hands>(
         log::info!("removing {address}: {e}");
     }
     Outcome::Acted(json!({"why": why}))
+}
+
+/// Ends terminal `t` at `address`, just read again, if it's live: only
+/// while it's still the shell herdr-core put where a helper was, at its
+/// prompt, so nothing the person runs there ends with it.
+async fn end_shell<H: Hands>(
+    hands: &H,
+    address: &str,
+    t: &Value,
+) -> std::result::Result<(), Outcome> {
+    if !live(t) {
+        return Ok(());
+    }
+    if !view::at_its_shell(t) {
+        return Err(Outcome::Dropped(
+            "its terminal runs something now: left as it is".into(),
+        ));
+    }
+    hands.end(address).await.map_err(|e| {
+        if busy(&e) {
+            Outcome::Wait(e)
+        } else {
+            Outcome::Failed(e)
+        }
+    })
 }
 
 /// An unfinished action from the journal, finished: what it does now
@@ -933,7 +960,7 @@ async fn finish<H: Hands>(
         ARCHIVE => {
             let why = a.detail["why"]
                 .as_str()
-                .unwrap_or("herdr-core couldn't start it again")
+                .unwrap_or("its helper stopped and didn't come back")
                 .to_string();
             let mut quiet = |_n: Notice| {};
             end_then_archive(record, a, hands, &c, &why, now, &mut quiet).await
@@ -957,6 +984,14 @@ async fn finish<H: Hands>(
                 return Outcome::Dropped(
                     "it still runs in its terminal: moved once it's idle".into(),
                 );
+            }
+            // A retry of a helper back as a shell: its shell goes first.
+            if a.kind == RETRY
+                && a.detail["stop"] == true
+                && let (Some(at), Some(t)) = (&address, &t)
+                && let Err(o) = end_shell(hands, at, t).await
+            {
+                return o;
             }
             // A move to the chat goes on only once the copy it moves from
             // has ended: one that still runs is never moved unasked

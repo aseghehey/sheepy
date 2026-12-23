@@ -380,3 +380,29 @@ in herdr-core's words, and saying it twice would be noise. The sessions
 stay listed as herdr-core has them. The window looks at the record every
 5 s, and every second while a machine is still being checked.
 
+
+## 29. A helper killed by a signal
+
+The soak (step 8) found it: herdr-core 0.1.23 doesn't start a kept helper
+killed by a signal again from the command the helper reported (OSC 7577),
+as it does when the helper's holder is lost. It opens a shell in the
+helper's place, in the same terminal, labels and all. Sheepy's view calls
+that `not_recovered`, and until now the reconciler ended the shell and
+archived the session at once ("herdr-core couldn't start it again"), with
+Resume. That's a session ended without the person's say for a crash, against
+tenet 2 and decision 11 (a helper that fails is started again with backoff,
+then told).
+
+**Chosen:** a kept helper herdr-core put a shell in place of counts as a
+helper that failed. The reconciler ends the shell (read again first: only
+while it's still a shell at its prompt, so nothing the person started in it
+ends) and starts the conversation again, after 5 s, then 30 s. Once two
+retries in 30 minutes are spent, it's ended, archived and told, as a failed
+helper is: "its helper stopped and didn't come back; it was started again 2
+times". The same check guards the archive's end of a shell. When the start
+fails once the shell was ended, that end (Sheepy's own, which herdr-core
+reports as `killed`) is still the helper's: the `retried` event names the
+terminal, and the next pass starts it again rather than taking it for a
+stop outside Sheepy. herdr-core's
+part is an upstream proposal (sessions.md): start a kept program killed by a
+signal again from its OSC 7577 command, with a limit on how often.

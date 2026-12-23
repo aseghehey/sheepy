@@ -62,32 +62,42 @@ const EVENTS_QUIET: std::time::Duration = std::time::Duration::from_secs(300);
 /// says it disconnected. "core" says herdr-core is missing when it can't be
 /// run.
 async fn follow_events<R: Runtime>(app: &AppHandle<R>, quiet: std::time::Duration) {
-    let child = hc::core_command()
+    let followed = follow_core(quiet, |v| {
+        let _ = app.emit("terminals", keep_if_full(app, &v).unwrap_or(v));
+    })
+    .await;
+    let core = match followed {
+        Ok(()) => serde_json::json!({ "state": "disconnected" }),
+        Err(e) => serde_json::json!({ "state": "missing", "error": e }),
+    };
+    let _ = app.emit("core", core);
+}
+
+/// One run of `herdr-core events --json`, until it ends or says nothing for
+/// `quiet`: each line that's JSON into the sessions' picture
+/// (`sessions::watch::seen`), then to `each`; at its end the picture isn't
+/// current (`unseen`). Why, when herdr-core can't be run.
+async fn follow_core(
+    quiet: std::time::Duration,
+    mut each: impl FnMut(Value),
+) -> Result<(), String> {
+    let mut child = hc::core_command()
         .args(["events", "--json"])
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .stdin(std::process::Stdio::null())
         .kill_on_drop(true)
-        .spawn();
-    match child {
-        Ok(mut child) => {
-            let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
-            while let Ok(Ok(Some(line))) = tokio::time::timeout(quiet, lines.next_line()).await {
-                if let Ok(v) = serde_json::from_str::<Value>(&line) {
-                    sessions::watch::seen(&v);
-                    let _ = app.emit("terminals", keep_if_full(app, &v).unwrap_or(v));
-                }
-            }
-            sessions::watch::unseen();
-            let _ = app.emit("core", serde_json::json!({ "state": "disconnected" }));
-        }
-        Err(e) => {
-            let _ = app.emit(
-                "core",
-                serde_json::json!({ "state": "missing", "error": e.to_string() }),
-            );
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    while let Ok(Ok(Some(line))) = tokio::time::timeout(quiet, lines.next_line()).await {
+        if let Ok(v) = serde_json::from_str::<Value>(&line) {
+            sessions::watch::seen(&v);
+            each(v);
         }
     }
+    sessions::watch::unseen();
+    Ok(())
 }
 
 /// The full picture (it has the terminals) a line of `events --json`

@@ -25,30 +25,10 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 from=${1:-0.1.22}
 to=$(sed -n 's/.*"version": *"\([^"]*\)".*/\1/p' "$root/src-tauri/herdr-core.json")
 
-case "$(uname -s)" in
-  Linux) os=linux ;;
-  Darwin) os=macos ;;
-  *) echo "herdr-core has no build for $(uname -s)" >&2; exit 1 ;;
-esac
-case "$(uname -m)" in
-  x86_64 | amd64) arch=x86_64 ;;
-  arm64 | aarch64) arch=aarch64 ;;
-  *) echo "herdr-core has no build for $(uname -m)" >&2; exit 1 ;;
-esac
-target="$os-$arch"
-# Each tarball's sha256, from its release's manifest
-# (https://releases.herdr.dev/core/<version>/manifest.json).
-case "$from/$target" in
-  0.1.22/linux-x86_64) want=3054ec3992ce80c5715d721caa9dcefa6056721d15dc113f4750afce763ba5df ;;
-  0.1.22/linux-aarch64) want=98757985245d45f8d73dd85e68b139b7f167c28488bb89edd9834c3f5a5cf4cf ;;
-  0.1.22/macos-aarch64) want=90798daadefa8d126b90ef0bcdbe9c7dda9c6cfbf011a247065ab5da348f350e ;;
-  0.1.22/macos-x86_64) want=35144041969e870ddb4edcd2fd08fd26dfe5cee7d18e6b48adb276f90a48aa19 ;;
-  *) echo "no pinned sha256 for herdr-core $from on $target: add it from that release's manifest" >&2; exit 1 ;;
-esac
-sha256() {
-  if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | cut -d' ' -f1
-  else shasum -a 256 "$1" | cut -d' ' -f1; fi
-}
+# Only a release with a pinned sha256 (scripts/herdr-release.sh), checked
+# before anything is made.
+. "$root/scripts/herdr-release.sh"
+pinned_or_exit "$from"
 
 # /tmp, not $TMPDIR: a socket path has at most 103 bytes on macOS.
 top=$(mktemp -d /tmp/sheepy-ru.XXXXXX)
@@ -76,11 +56,7 @@ outside_stop() {
 }
 trap 'stop; outside_stop; rm -rf "$top"' EXIT
 
-tarball="herdr-core-$target.tar.gz"
-curl -fsSL --retry 3 "https://releases.herdr.dev/core/$from/$tarball" -o "$top/$tarball"
-got=$(sha256 "$top/$tarball")
-[ "$got" = "$want" ] || { echo "$tarball of herdr-core $from: sha256 $got, not the pinned $want" >&2; exit 1; }
-tar -xzf "$top/$tarball" -C "$top/release"
+release_into "$from" "$top/release"
 # Here: a bare binary outside its home's ~/.local, as Sheepy Test's. The
 # machine: the test setup's in ~/.sheepy-test/bin, and its own in
 # ~/.local/bin, which must not change.
