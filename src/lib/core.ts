@@ -1,6 +1,7 @@
 // The window's side of Sheepy's Rust commands (src-tauri/src/lib.rs).
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { loopsOf } from "./reconciler.js";
 
 export interface Foreground { argv?: string[]; cwd?: string; name?: string; pid?: number }
 export interface Terminal {
@@ -116,9 +117,10 @@ export const core = {
     invoke<{ state: "dir" | "missing" | "file" | "denied"; path: string; dirs: string[] }>("list_dirs", { machine, folder }),
   sshHosts: () => invoke<string[]>("ssh_hosts"),
   closeSession: (address: string) => invoke<void>("close_session", { address }),
-  // Whether the session reconciler acts (src-tauri/src/sessions/act.rs): the
-  // window then decides nothing about sessions on its own.
-  sessionsActing: () => invoke<boolean | null>("sessions_acting").then((x) => x === true),
+  // Who runs the session loops on this Sheepy's folder, and whether that
+  // one acts (src-tauri/src/sessions/watch.rs `loops`; lib/reconciler.js
+  // loopsOf, windowRole); null: not known.
+  sessionsActing: () => invoke<unknown>("sessions_acting").then(loopsOf),
   // The reconciler as the window shows it (src/lib/reconciler.js).
   sessionsState: () => invoke<any>("sessions_state"),
   // Each session's record and state, kept in SQLite (src-tauri/src/store.rs).

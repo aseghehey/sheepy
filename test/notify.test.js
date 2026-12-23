@@ -488,14 +488,39 @@ test("expired credentials: in the window when Sheepy is in front, by name; once 
   assert.deepEqual(decide(memo, terms, ctx({ muted: terms.map(muteKey) })).out, [], "all muted: nothing");
 });
 
-test("expired credentials: the notice stands while any session it names waits on a sign-in", () => {
-  const memo = prime({}, ["vps/t1", "vps/t2"].map(atWork));
+test("expired credentials: the notice stands while any session on its machine waits on a sign-in", () => {
+  const memo = prime({}, ["vps/t1", "vps/t2", "vps/t4", "devdesk/t1"].map(atWork));
   const terms = [blocked("vps/t1", "auth"), blocked("vps/t2", "auth")];
   const n = decide(memo, terms, ctx()).out[0];
   assert.deepEqual(stillSigningIn(n, terms), ["vps/t1", "vps/t2"]);
   assert.deepEqual(stillSigningIn(n, [atWork("vps/t1"), terms[1]]), ["vps/t2"], "signed in there");
   assert.deepEqual(stillSigningIn(n, [atWork("vps/t1"), { ...terms[1], state: "finished" }]), [], "ended");
   assert.deepEqual(stillSigningIn(n, []), [], "gone");
+  // One blocked after the notice was told: it's about that one too, so the
+  // notice isn't taken back while it waits.
+  const later = [atWork("vps/t1"), atWork("vps/t2"), blocked("vps/t4", "auth", { status_ms: T0 + 4000 })];
+  assert.deepEqual(stillSigningIn(n, later), ["vps/t4"], "a session blocked later on the same machine");
+  assert.deepEqual(stillSigningIn(n, [blocked("devdesk/t1", "auth")]), [], "another machine's isn't");
+  assert.deepEqual(stillSigningIn(n, terms, [muteKey(terms[0])]), ["vps/t2"], "a muted one isn't");
+});
+
+test("expired credentials: the window's notice names who waits now, as that changes, without a sound", () => {
+  const memo = prime({}, ["vps/t1", "vps/t2", "vps/t4"].map(atWork));
+  const first = decide(memo, [blocked("vps/t1", "auth")], ctx({ focused: true }));
+  assert.deepEqual(first.out.map((n) => [n.to, n.body, n.about]), [["app", "Plain vps/t1 waits for it", ["vps/t1"]]]);
+  const terms = [blocked("vps/t1", "auth"), blocked("vps/t4", "auth", { status_ms: T0 + 4000 })];
+  const more = decide(first.memo, terms, ctx({ focused: true, now: T0 + 5000 }));
+  assert.deepEqual(more.out.map((n) => [n.to, n.body, n.about, n.sound, n.machine]), [["app", "Plain vps/t1, Plain vps/t4 wait for it", ["vps/t1", "vps/t4"], false, "vps"]], "one more waits");
+  const same = decide(more.memo, terms, ctx({ focused: true, now: T0 + 6000 }));
+  assert.deepEqual(same.out, [], "nothing changed: nothing told");
+  const fewer = decide(same.memo, [atWork("vps/t1"), terms[1]], ctx({ focused: true, now: T0 + 7000 }));
+  assert.deepEqual(fewer.out.map((n) => [n.body, n.about]), [["Plain vps/t4 waits for it", ["vps/t4"]]], "one signed in: no longer named");
+  // Through prime, as the window calls it before each decide.
+  const primed = prime(fewer.memo, [atWork("vps/t1"), terms[1]], { now: T0 + 8000 });
+  assert.deepEqual(decide(primed, [atWork("vps/t1"), terms[1]], ctx({ focused: true, now: T0 + 8000 })).out, [], "prime keeps who it named");
+  // Dismissed: not told again because who waits changed.
+  const seen = dismissed(more.memo, more.out[0]);
+  assert.deepEqual(decide(seen, [atWork("vps/t1"), terms[1]], ctx({ focused: true, now: T0 + 7000 })).out, [], "dismissed stays dismissed");
 });
 
 test("a session that ended without a close: on the Mac in the background, its name and where, never why", () => {

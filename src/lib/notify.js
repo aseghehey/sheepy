@@ -76,8 +76,15 @@ export function asksOf(t) {
  */
 export const needsSignIn = (t) => !t?.helper && typeof t?.status === "object" && t?.status?.state === "blocked" && t?.status?.kind === "auth";
 
-/** Of the sessions sign-in notice `n` names (`about`), those still waiting on a new sign-in: none, and it's taken back. */
-export const stillSigningIn = (n, terms) => (n?.about ?? []).filter((a) => (terms ?? []).some((t) => t?.address === a && t.state === "live" && needsSignIn(t)));
+/**
+ * The sessions sign-in notice `n` is about now: every one on its machine
+ * still waiting on a new sign-in, not muted (`muted`: mute keys), whether
+ * or not it waited when the notice was told; none, and it's taken back.
+ */
+export const stillSigningIn = (n, terms, muted = []) => {
+  const off = new Set(muted);
+  return (terms ?? []).filter((t) => t?.address && t.state === "live" && needsSignIn(t) && !off.has(muteKey(t)) && machineOf(t.address) === n?.machine).map((t) => t.address);
+};
 
 /** The number of sessions that need the person, for the dock's badge. */
 export function waitingCount(terms, muted = []) {
@@ -120,7 +127,7 @@ export const stillAsks = (t, id) => asksOf(t).some((q) => askId(t.address, q.id)
  * before Sheepy started, old; since, news, even in Sheepy's first STARTUP.
  */
 export function prime(memo, terms, { now = 0, started = 0 } = {}) {
-  const out = { asks: { ...(memo?.asks ?? {}) }, done: { ...(memo?.done ?? {}) }, failed: { ...(memo?.failed ?? {}) }, signIn: { ...(memo?.signIn ?? {}) }, lastDone: memo?.lastDone ?? 0 };
+  const out = { asks: { ...(memo?.asks ?? {}) }, done: { ...(memo?.done ?? {}) }, failed: { ...(memo?.failed ?? {}) }, signIn: { ...(memo?.signIn ?? {}) }, signInAbout: { ...(memo?.signInAbout ?? {}) }, lastDone: memo?.lastDone ?? 0 };
   const there = now - started < STARTUP;
   const isOld = (at) => there || !Number.isFinite(at) || at < started;
   for (const t of terms ?? []) {
@@ -271,12 +278,22 @@ export function decide(memo, terms, ctx) {
   // leaves Sheepy with it unread, as a question is.
   const waiting = signInsOf(terms, muted);
   m.signIn = Object.fromEntries(Object.entries(memo?.signIn ?? {}).filter(([machine]) => waiting[machine]));
+  // Who each machine's notice in the window names: when that changes (one
+  // more waits, or one signed in), the notice is told again, without a
+  // sound, so it never names a session that no longer waits or leaves one
+  // out.
+  m.signInAbout = Object.fromEntries(Object.entries(waiting).map(([machine, ts]) => [machine, ts.map((t) => t.address).join(" ")]));
+  const named = memo?.signInAbout ?? {};
   for (const [machine, told] of Object.entries(signingIn)) {
     const to = told.some((n) => n.to === "mac") ? "mac" : "app";
     const was = m.signIn[machine];
     if (was && !(was === "app" && to === "mac")) continue;
     m.signIn[machine] = to;
     out.push(signInNotice(machine, waiting[machine], to, told.some((n) => n.sound), ctx.now));
+  }
+  for (const [machine, ts] of Object.entries(waiting)) {
+    if (m.signIn[machine] !== "app" || out.some((n) => n.machine === machine) || named[machine] === m.signInAbout[machine]) continue;
+    out.push(signInNotice(machine, ts, "app", false, ctx.now));
   }
   if (later.length) {
     m.lastDone = ctx.now;
@@ -350,6 +367,9 @@ export function offerOf({ status, settings, declined }) {
   return null;
 }
 
+/** The Mac notification id of conversation `c`'s end. */
+export const endedId = (c) => `ended:${c?.machine ?? ""}:${c?.agent_session_id}`;
+
 /**
  * The Mac notification of a session that ended without a close (the
  * reconciler's notice `n`, with its conversation), or null: none while
@@ -361,7 +381,7 @@ export function endedNote(n, { focused, settings }) {
   const c = n?.conversation;
   if (!n?.resume || !c?.agent_session_id || focused || settings?.ended?.how !== "both") return null;
   return {
-    kind: "ended", to: "mac", address: null, id: `ended:${c.machine ?? ""}:${c.agent_session_id}`,
+    kind: "ended", to: "mac", address: null, id: endedId(c),
     title: conversationName(c), body: `It ended on ${c.machine || "this computer"}: Sheepy no longer runs it.`,
     sound: Boolean(settings.ended.sound),
   };

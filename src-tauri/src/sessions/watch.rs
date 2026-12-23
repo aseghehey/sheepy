@@ -86,6 +86,102 @@ fn lock(k: Shared) -> MutexGuard<'static, Known> {
     k.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// Who runs the loops on a Sheepy folder, for the window (decision 13):
+/// whether any Sheepy holds its `reconciler.lock` (`held`), whether this
+/// one does (`here`: its loops run, so what it knows of herdr-core is
+/// real), whether that holder acts (`acts`), and whether this one's loops
+/// wait for the lock (`waits`: it'll be this one's once no other has it).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct Loops {
+    pub held: bool,
+    pub here: bool,
+    pub acts: bool,
+    pub waits: bool,
+}
+
+/// The folders whose lock this process holds, and those whose loops wait
+/// for it.
+fn holding() -> MutexGuard<'static, (HashSet<PathBuf>, HashSet<PathBuf>)> {
+    static HELD: OnceLock<Mutex<(HashSet<PathBuf>, HashSet<PathBuf>)>> = OnceLock::new();
+    HELD.get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// What the lock's holder writes in it: whether it acts.
+const ACTS: &str = "acts";
+const WATCHES: &str = "watches";
+
+/// While this process holds `dir`'s lock (or waits for it): noted, and
+/// let go of when the loops end.
+struct Holding {
+    dir: PathBuf,
+    held: bool,
+}
+
+impl Holding {
+    fn waits(dir: &Path) -> Self {
+        holding().1.insert(dir.to_path_buf());
+        Self {
+            dir: dir.to_path_buf(),
+            held: false,
+        }
+    }
+    /// The lock is this process's: `f`, written with whether it acts.
+    fn got(&mut self, f: &mut File, acts: bool) {
+        use std::io::{Seek, Write};
+        let _ = f
+            .set_len(0)
+            .and_then(|()| f.rewind())
+            .and_then(|()| f.write_all(if acts { ACTS } else { WATCHES }.as_bytes()));
+        let mut h = holding();
+        h.1.remove(&self.dir);
+        h.0.insert(self.dir.clone());
+        self.held = true;
+    }
+}
+
+impl Drop for Holding {
+    fn drop(&mut self) {
+        let mut h = holding();
+        h.0.remove(&self.dir);
+        h.1.remove(&self.dir);
+    }
+}
+
+/// Who runs the loops on `dir` now. Another process's lock is tried (and
+/// let go at once, as it would be) and, if held, read for whether its
+/// holder acts.
+pub fn loops(dir: &Path) -> Loops {
+    let (here, waits) = {
+        let h = holding();
+        (h.0.contains(dir), h.1.contains(dir))
+    };
+    if here {
+        return Loops {
+            held: true,
+            here,
+            acts: act::acting(),
+            waits: false,
+        };
+    }
+    let path = dir.join("reconciler.lock");
+    if !path.exists() {
+        return Loops {
+            waits,
+            ..Loops::default()
+        };
+    }
+    let held = matches!(try_lock(&path), Ok(None));
+    let acts = held && std::fs::read_to_string(&path).is_ok_and(|s| s.trim() == ACTS);
+    Loops {
+        held,
+        here: false,
+        acts,
+        waits,
+    }
+}
+
 /// What Sheepy can say of a machine's sessions now (decisions 8 and 9):
 /// they're as herdr-core and their helpers say, or it doesn't know yet,
 /// or why it can't know.
@@ -887,13 +983,15 @@ pub(crate) async fn watch(
     known: Shared,
 ) -> std::result::Result<(), String> {
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let _lock = loop {
+    let mut holding = Holding::waits(&dir);
+    let mut _lock = loop {
         match try_lock(&dir.join("reconciler.lock")) {
             Ok(Some(f)) => break f,
             Ok(None) => tokio::time::sleep(LOCK_RETRY).await,
             Err(e) => return Err(format!("its lock: {e}")),
         }
     };
+    holding.got(&mut _lock, act::acting());
     let path = dir.join("sessions.db");
     let mut record = Record::open(&path, &app).map_err(|e| e.to_string())?;
     if record.read_only {
@@ -1108,6 +1206,94 @@ mod tests {
     fn a_machine_is_tried_again_after_5_15_30_s_then_every_minute() {
         let secs: Vec<u64> = (1..=6).map(|n| retry_after(n).as_secs()).collect();
         assert_eq!(secs, [5, 15, 30, 60, 60, 60]);
+    }
+
+    /// The window's question (decision 13): who runs the loops on this
+    /// folder, and does that one act? Another Sheepy is played by a second
+    /// open, which the system's lock treats as another process's.
+    #[test]
+    fn the_window_learns_who_runs_the_loops_and_whether_it_acts() {
+        use std::io::Write;
+        let dir = tempdir();
+        let path = dir.join("reconciler.lock");
+        assert_eq!(
+            loops(&dir),
+            Loops::default(),
+            "no Sheepy has run its loops here"
+        );
+        // Another Sheepy holds it, and acts.
+        let mut other = try_lock(&path).unwrap().expect("free");
+        other.write_all(ACTS.as_bytes()).unwrap();
+        assert_eq!(
+            loops(&dir),
+            Loops {
+                held: true,
+                here: false,
+                acts: true,
+                waits: false
+            }
+        );
+        assert!(loops(&dir).held, "asking doesn't take it");
+        // Another that only watches.
+        other.set_len(0).unwrap();
+        std::fs::write(&path, WATCHES).unwrap();
+        assert_eq!(
+            loops(&dir),
+            Loops {
+                held: true,
+                here: false,
+                acts: false,
+                waits: false
+            }
+        );
+        // It ended without a word: what it wrote doesn't count once the lock is free.
+        std::fs::write(&path, ACTS).unwrap();
+        drop(other);
+        assert_eq!(loops(&dir), Loops::default(), "a lock nobody holds");
+        // This process's loops wait for it, then hold it; it's said in the lock.
+        std::fs::write(&path, WATCHES).unwrap();
+        let blocker = try_lock(&path).unwrap().expect("free");
+        let mut mine = Holding::waits(&dir);
+        assert_eq!(
+            loops(&dir),
+            Loops {
+                held: true,
+                here: false,
+                acts: false,
+                waits: true
+            }
+        );
+        drop(blocker);
+        let mut f = try_lock(&path).unwrap().expect("free");
+        mine.got(&mut f, true);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            ACTS,
+            "the holder says it acts"
+        );
+        assert_eq!(
+            loops(&dir),
+            Loops {
+                held: true,
+                here: true,
+                acts: act::acting(),
+                waits: false
+            },
+            "never acting in tests"
+        );
+        mine.got(&mut f, false);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            WATCHES,
+            "rewritten whole"
+        );
+        drop(mine);
+        drop(f);
+        assert_eq!(
+            loops(&dir),
+            Loops::default(),
+            "let go of once the loops end"
+        );
     }
 
     /// Two Sheepys (two processes in life; two opens here, which the

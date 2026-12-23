@@ -87,6 +87,21 @@ describe("sessions running elsewhere", () => {
     expect(callsOf("take_over")).toEqual([]);
   });
 
+  it("once it's no longer in the machine's latest look, says so, not what it said when it was opened", async () => {
+    serve();
+    render(<App />);
+    await side().findByText("Sessions outside Sheepy");
+    fireEvent.click(side().getByText("API work"));
+    expect(await screen.findByText("It's working there: move it to the chat once it's idle.")).toBeTruthy();
+    // It started again there, as another process, now idle: the one opened is gone.
+    handlers.discover = () => ({ sessions: [{ ...outside[0], pid: 909, status: "idle" }, outside[1]] });
+    fireEvent.focus(window);
+    expect(await screen.findByText(/isn't running there as it was any more/)).toBeTruthy();
+    expect(screen.queryByText(/It's working there/)).toBeNull();
+    expect((screen.getByText("Move to chat") as HTMLButtonElement).disabled).toBe(true);
+    expect(callsOf("take_over")).toEqual([]);
+  });
+
   it("say why the move didn't work, and stay read-only", async () => {
     serveIdle();
     handlers.take_over = () => { throw "it didn't stop: quit it where it runs, then try again"; };

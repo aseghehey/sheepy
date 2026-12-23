@@ -161,7 +161,8 @@ export function subagentRow(s) {
   return {
     id: s.id,
     file: s.file,
-    title: (typeof m.description === "string" && m.description.trim()) || `Agent ${s.id.slice(0, 7)}`,
+    // Never its id (decision 1): what it was asked, else its type.
+    title: (typeof m.description === "string" && m.description.trim()) || (typeof m.agentType === "string" && m.agentType.trim() ? `${m.agentType.trim()} agent` : "A sub-agent"),
     type: typeof m.agentType === "string" ? m.agentType : null,
     finished: m.finished === true,
     toolUseId: typeof m.toolUseId === "string" ? m.toolUseId : null,

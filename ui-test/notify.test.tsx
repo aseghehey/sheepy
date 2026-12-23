@@ -123,6 +123,34 @@ describe("notifications", READS, () => {
     expect(takenBack()).toHaveLength(1);
   });
 
+  it("a machine's sign-in on the Mac: kept while any of its sessions waits, even one blocked after it was sent", async () => {
+    stubFocus();
+    const plain = (n: number, status: any) => ({ address: `t${n}`, state: "live", agent: "claude", title: `Plain ${n}`, labels: {},
+      status, status_ms: status?.state === "blocked" ? Date.now() : NOW - 60000, foreground: { name: "claude", pid: 80 + n, cwd: "/srv/shop" } });
+    const auth = { state: "blocked", kind: "auth", msg: "Please run /login" };
+    const working = { state: "working" };
+    serve([base(1)]);
+    handlers.terminals = () => ({ terminals: [term(1, "Fix checkout"), plain(3, working), plain(4, working)] });
+    handlers.notify_send = () => true;
+    render(<App />);
+    await side().findByText("Fix checkout");
+    await reads();
+    act(() => { emit("terminals", { terminals: [term(1, "Fix checkout"), plain(3, auth), plain(4, working)] }); });
+    await waitFor(() => expect(callsOf("notify_send").map((c: any) => c.note.title)).toEqual(["Sign in again on this computer"]), SLOW);
+    const sent = callsOf("notify_send")[0].note;
+    const takenBack = () => callsOf("notify_withdraw").filter((c: any) => c.sent.some((x: any) => x.id === sent.id));
+    // Another blocked later, then the first signs in: one still waits.
+    act(() => { emit("terminals", { terminals: [term(1, "Fix checkout"), plain(3, auth), plain(4, auth)] }); });
+    await reads();
+    act(() => { emit("terminals", { terminals: [term(1, "Fix checkout"), plain(3, working), plain(4, auth)] }); });
+    await reads();
+    expect(takenBack()).toEqual([]);
+    expect(callsOf("notify_send")).toHaveLength(1);
+    // None waits: it goes.
+    act(() => { emit("terminals", { terminals: [term(1, "Fix checkout"), plain(3, working), plain(4, working)] }); });
+    await waitFor(() => expect(takenBack()).toHaveLength(1), SLOW);
+  });
+
   it("a fold is taken back once the sessions it names are opened or closed", async () => {
     stubFocus();
     serve([base(1), base(2)]);

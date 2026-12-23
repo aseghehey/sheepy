@@ -181,3 +181,53 @@ export function endedIn(state, machine, id) {
   return { session: id, machine: machine || null, agent: s.agent, cwd: s.cwd ?? null, title: s.title ?? null, group: s.grp ?? null,
     state: s.closed ? "closed" : "ended", why: s.why ?? null };
 }
+
+/**
+ * Whether conversation `c` ({ machine, agent_session_id }) runs again
+ * somewhere Sheepy can see: a row of the record that runs or is being
+ * recovered (not one that ended or is archived), or a live terminal labelled with it or whose helper runs it. Its "ended"
+ * notice is then no longer so (tenet 1).
+ */
+export function runsAgain(c, state, terms) {
+  const id = c?.agent_session_id;
+  if (!id) return false;
+  const machine = c.machine || "";
+  if ((state?.sessions ?? []).some((s) => s && (s.machine || "") === machine && s.agent_session_id === id && (s.now === "running" || s.now === "recovering"))) return true;
+  return (terms ?? []).some((t) => {
+    if (!t?.address || t.state !== "live") return false;
+    const there = t.address.includes("/") ? t.address.split("/")[0] : "";
+    return there === machine && (t.labels?.["sheepy.agent_session_id"] === id || t.helper?.session === id);
+  });
+}
+
+/**
+ * Who runs the loops on this Sheepy's folder, as `sessions_acting` says it
+ * (src-tauri/src/sessions/watch.rs `Loops`): { held, here, acts, waits }.
+ * A bare boolean (an older answer) is this Sheepy holding it, acting or
+ * not; anything else, not known.
+ * @returns {{ held: boolean, here: boolean, acts: boolean, waits: boolean } | null}
+ */
+export function loopsOf(x) {
+  if (typeof x === "boolean") return { held: true, here: true, acts: x, waits: false };
+  if (!x || typeof x !== "object") return null;
+  return { held: x.held === true, here: x.here === true, acts: x.acts === true, waits: x.waits === true };
+}
+
+/**
+ * What the window does, given who runs the loops (`loopsOf`), so two
+ * Sheepys on one home never both decide (decision 13):
+ * - `decides`: the window reopens, settles and moves sessions on its own
+ *   (src/lib/revive.js). Only while no Sheepy acts, and only in the one
+ *   that holds the lock, or when none holds it and this one's loops don't
+ *   wait for it. Not until it's known.
+ * - `fromRecord`: what the window shows of ends and forks is the record's,
+ *   whose live part only this Sheepy's loops know: while this one holds
+ *   the lock and acts.
+ */
+export function windowRole(loops) {
+  if (!loops) return { decides: false, fromRecord: false };
+  return {
+    decides: !loops.acts && (loops.here || (!loops.held && !loops.waits)),
+    fromRecord: loops.here && loops.acts,
+  };
+}

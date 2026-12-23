@@ -93,6 +93,26 @@ describe("before a session's first message", () => {
     await waitFor(() => expect(callsOf("fork_session")).toEqual([{ address: "t3", log: FRESH_LOG, title: A_NAME, at: "a1" }]));
   });
 
+  it("a session whose log can't be read: Fork says that, not that nothing was said", async () => {
+    localStorage.removeItem("target");
+    const CODEX_LOG = "/h/.codex/sessions/2026/12/23/rollout-2026-12-23T04-00-00-01a23391-ddb5-7183-a25d-c6052d8c7d86.jsonl";
+    handlers.terminals = () => ({ terminals: [{ address: "t4", state: "live", title: null, labels: {},
+      foreground: { name: "codex", pid: 41, cwd: "/srv/api" }, status: { app: "codex", state: "idle" } }] });
+    handlers.machines = () => ({ machines: [] });
+    handlers.ssh_hosts = () => [];
+    handlers.models = () => [];
+    handlers.discover = () => ({ sessions: [] });
+    handlers.locate = () => CODEX_LOG;
+    handlers.fork_session = () => "t9";
+    render(<App />);
+    fireEvent.click(await side().findByText("api", { selector: ".row .label" }));
+    await following("t4");
+    emit("log", { id: "session:t4", error: "permission denied" });
+    await waitFor(async () => expect((await forkButton()).title).toBe("Its conversation couldn't be read, so it can't be forked: permission denied"));
+    expect((await forkButton()).getAttribute("aria-disabled")).toBe("true");
+    expect(callsOf("fork_session")).toEqual([]);
+  });
+
   it("a Codex session whose log has nothing said in it yet can't be forked either", async () => {
     localStorage.removeItem("target");
     const CODEX_LOG = "/h/.codex/sessions/2026/12/23/rollout-2026-12-23T04-00-00-01a23391-ddb5-7183-a25d-c6052d8c7d86.jsonl";

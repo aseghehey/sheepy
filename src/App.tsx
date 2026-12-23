@@ -27,7 +27,7 @@ import { ShellPanel } from "./components/ShellPanel";
 import { EMPTY_HISTORY, navigate, goBack, goForward, forget, moved } from "./lib/history.js";
 import { newLinks, forkOf, forkedAddresses, forkParents, parentAddress, sessionOf, linksOf, recordsIn } from "./lib/forks.js";
 import { checkDue, UPDATE_EVERY } from "./lib/update.js";
-import { reconcilerLines, conversationName, endedIn, reachOf, checking, violationsOf } from "./lib/reconciler.js";
+import { reconcilerLines, conversationName, endedIn, reachOf, checking, violationsOf, runsAgain, loopsOf, windowRole } from "./lib/reconciler.js";
 import { plainError } from "./lib/errors.js";
 import type { Machine } from "./lib/core";
 
@@ -46,7 +46,7 @@ export default function App() {
   const [logs, setLogs] = useState<Record<string, string>>({});
 
   useEffect(() => {
-    core.terminals().then((f) => setFacts((p) => mergeFacts(p, f))).catch((e) => setCoreError(String(e)));
+    core.terminals().then((f) => setFacts((p) => mergeFacts(p, f))).catch((e) => setCoreError(plainError(e)));
     const off = core.onTerminals((f) => { setFacts((p) => mergeFacts(p, f)); setCoreError(null); });
     return () => { off.then((u) => u()); };
   }, []);
@@ -157,7 +157,7 @@ export default function App() {
   const update = async () => {
     if (!release) return;
     setRelease({ ...release, state: "updating" });
-    try { await core.updateInstall(); } catch (e) { setRelease({ ...release, state: "failed", error: String(e) }); }
+    try { await core.updateInstall(); } catch (e) { setRelease({ ...release, state: "failed", error: plainError(e) }); }
   };
   const reachable = useMemo(() => [null, ...machines.filter((m) => m.state === "connected").map((m) => m.name)], [machines]);
 
@@ -196,10 +196,18 @@ export default function App() {
   // then it reopens, stops and moves sessions, and the window decides
   // nothing on its own (`decides`), only writing what the person does.
   // Until it's known, nothing is decided.
-  const actingNow = useMemo(() => core.sessionsActing().catch(() => false), []);
-  const [acting, setActing] = useState<boolean | null>(null);
-  useEffect(() => { actingNow.then(setActing); }, []);
-  const decides = acting === false;
+  // Who runs the loops can change (one Sheepy quits, another takes the
+  // lock): asked again every 5 s.
+  const actingNow = useMemo(() => core.sessionsActing().catch(() => null), []);
+  const [loops, setLoops] = useState<ReturnType<typeof loopsOf>>(null);
+  useEffect(() => {
+    let alive = true;
+    const keep = (l: ReturnType<typeof loopsOf>) => { if (alive) setLoops((p) => (JSON.stringify(p) === JSON.stringify(l) ? p : l)); };
+    actingNow.then(keep);
+    const t = setInterval(() => core.sessionsActing().then(keep).catch(() => {}), 5000);
+    return () => { alive = false; clearInterval(t); };
+  }, []);
+  const { decides, fromRecord: acting } = windowRole(loops);
   // Once per machine: the folders of helpers that ended are cleared.
   const cleaned = useRef(new Set<string>());
   useEffect(() => {
@@ -302,7 +310,7 @@ export default function App() {
           setNotices((n) => [...n, { id: `e:${key}`, text: done, failed: false }]);
           setTimeout(() => setNotices((n) => n.filter((x) => x.id !== `e:${key}`)), 6000);
         })
-        .catch((e) => setNotices((n) => [...n, { id: `e:${key}`, text: String(e), failed: true }]));
+        .catch((e) => setNotices((n) => [...n, { id: `e:${key}`, text: plainError(e), failed: true }]));
     }
   }, [reachable.join(","), setup]);
 
@@ -335,7 +343,7 @@ export default function App() {
     core.storeApply(changes).catch((e) => console.warn("couldn't keep the sessions' states", e));
   };
   useEffect(() => {
-    Promise.all([core.storeSessions(), actingNow]).then(([list, isActing]) => {
+    Promise.all([core.storeSessions(), actingNow.then((l) => Boolean(l?.acts))]).then(([list, isActing]) => {
       recordsNow.current = Object.fromEntries((list ?? []).map((r: any) => [r.session, r]));
       setRecords(recordsNow.current);
       // What Sheepy remembered before it kept records.
@@ -517,11 +525,21 @@ export default function App() {
       if (c.grp) await core.setGroup(address, c.grp).catch(() => {});
       core.refreshNow().catch(() => {});
       setNotices((x) => x.filter((y) => y.id !== id));
+      notifyNow.current.endedOver(c);
       go({ kind: "session", address, title: conversationName(c) });
     } catch (e) {
       mark({ resuming: false, error: plainError(e) });
     }
   };
+  // An "ended" notice whose conversation runs again (resumed from Archived,
+  // the chat's banner, a fork's parent link, or elsewhere): no longer so,
+  // here or on the Mac.
+  useEffect(() => {
+    const over = notices.filter((n) => n.resume && !n.resuming && runsAgain(n.resume, record, terms));
+    if (!over.length) return;
+    for (const n of over) notifyNow.current.endedOver(n.resume!);
+    setNotices((x) => x.filter((y) => !over.some((n) => n.id === y.id)));
+  }, [notices, record, terms]);
   const outside = useMemo(() => {
     const out: Record<string, any[]> = {};
     for (const [m, list] of Object.entries(found)) out[m] = elsewhere(list, m || null, terms);
@@ -722,7 +740,7 @@ export default function App() {
             shell={shell}
             model={models.shown(target.address)}
             onModelChanged={(c) => { models.changed(target.address, c); setTimeout(models.read, 1500); }}
-            outside={(outside[target.kind === "external" ? target.machine ?? "" : (target.address.includes("/") ? target.address.split("/")[0] : "")] ?? [])}
+            outside={(outside[target.kind === "external" ? target.machine ?? "" : (target.address.includes("/") ? target.address.split("/")[0] : "")] ?? null)}
             // A session that's no longer running there (its terminal gone, or a
             // shell now): what Sheepy remembered of it, to resume it. Not a
             // shell Sheepy left, whose conversation it moved on.
