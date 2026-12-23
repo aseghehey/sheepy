@@ -623,6 +623,19 @@ async fn carry_out<H: Hands>(
                     return Ok(None);
                 }
             }
+            // The conversation runs again elsewhere on its machine (the
+            // person resumed it, and the picture hasn't its new terminal
+            // yet): it didn't end, so nothing is archived or told; the
+            // finished terminal goes once the picture shows the new one
+            // (`Plan::Tidy`).
+            match hands.runs(&c).await {
+                Ok(Runs::Nowhere) => {}
+                Ok(_) => return Ok(None),
+                Err(e) => {
+                    log::info!("whether {address}'s conversation runs couldn't be read: {e}");
+                    return Ok(None);
+                }
+            }
             let at = match &s.now {
                 view::Now::Ended { at, .. } if *at > 0 => *at,
                 _ => now(),

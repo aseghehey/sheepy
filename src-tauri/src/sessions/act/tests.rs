@@ -777,6 +777,28 @@ async fn an_end_isnt_archived_when_it_runs_again_by_then() {
     assert!(w.told.is_empty());
 }
 
+/// An end whose conversation the person resumed meanwhile, in a terminal
+/// the picture doesn't have yet: it runs, so nothing is archived and
+/// nobody is told it ended.
+#[tokio::test]
+async fn an_end_resumed_elsewhere_before_the_picture_shows_it_isnt_told() {
+    let mut w = World::new();
+    w.hands.add(chat("vps/t1", Some("c1"), Some("exited")));
+    let before = w.hands.picture();
+    // The person's Resume: a new terminal on the same conversation, not
+    // in the picture the plan came from.
+    w.hands.add(chat("vps/t2", Some("c1"), None));
+    let plan = Plan::Archive {
+        address: "vps/t1".into(),
+        created_ms: Some(100),
+        why: "its agent quit".into(),
+        stop: false,
+    };
+    w.act_from("vps", &[plan], &before).await;
+    assert!(w.r.archived().unwrap().is_empty(), "it runs: not archived");
+    assert!(w.told.is_empty(), "nobody is told it ended");
+}
+
 /// A helper herdr-core put a shell in place of (as it does for one killed
 /// by a signal) failed: its shell is read again and ended, and it's
 /// started again on its conversation (decision 11), nothing archived or
