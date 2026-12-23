@@ -166,7 +166,7 @@ const readLines = (file) => (existsSync(file) ? jsonLines(readFileSync(file, "ut
  * run as Sheepy runs it, with `env` besides; its folder is removed when
  * test `t` is done. `terminal()`: what it wrote on its terminal so far.
  */
-function chat(t, agent, plan, { args = [], home, cwd, env = {} } = {}) {
+function chat(t, agent, plan, { args = [], home, cwd, env = {}, folder: inFolder } = {}) {
   const root = mkdtempSync(join(tmpdir(), `sheepy-chat-${agent}-`));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const program = join(root, agent);
@@ -177,7 +177,7 @@ function chat(t, agent, plan, { args = [], home, cwd, env = {} } = {}) {
     home = join(root, "home");
     mkdirSync(home);
   }
-  const folder = join(root, "agent");
+  const folder = inFolder ?? join(root, "agent");
   const p = spawn("python3", helperArgs(HELPER, [folder, agent, cwd ?? root, program, ...args]), {
     stdio: ["ignore", "pipe", "ignore"],
     env: { ...without(process.env, IN_HERDR), HOME: home, SHEEPY_SHELL_ENV: "0", PYTHONDONTWRITEBYTECODE: "1", ...PATIENCE_ENV, ...env },
@@ -486,6 +486,27 @@ test("Claude Code: a command Sheepy sends again under its name (it couldn't tell
   assert.deepEqual(sent, [{ type: "user", message: { role: "user", content: "Add rate limits" } }], "sent once");
   assert.equal(s.requests().filter((r) => r.request?.subtype === "set_permission_mode").length, 1);
   assert.deepEqual(s.events("error"), [], "nothing said of the second");
+});
+
+test("Claude Code: a command sent again after herdr-core started the helper again is passed over: the one before took it", async (t) => {
+  const first = chat(t, "claude", { answers: READY });
+  await first.event("the MCP servers", (e) => e.t === "mcp");
+  await first.command({ c: "send", text: "Add rate limits" }, "000000000000001-000001.json");
+  await first.request("the message", (r) => r.type === "user");
+  // Ended without a word (its holder died), then started again in its
+  // folder, as herdr-core does from OSC 7577; Sheepy, its answer lost,
+  // sends the message again under its name.
+  process.kill(first.pid, "SIGKILL");
+  await first.exited;
+  const again = chat(t, "claude", { answers: READY }, { folder: first.folder });
+  await again.event("the MCP servers again", (e) => e.t === "mcp" && again.state()?.pid === again.pid);
+  await again.command({ c: "send", text: "Add rate limits" }, "000000000000001-000001.json");
+  await again.command({ c: "mode", mode: "plan" }, "000000000000002-000002.json");
+  assert.equal(await again.stop(), 0);
+  assert.deepEqual(again.requests().filter((r) => r.type === "user"), [], "not sent a second time");
+  assert.equal(again.requests().filter((r) => r.request?.subtype === "set_permission_mode").length, 1, "the next is taken as ever");
+  assert.equal(statSync(join(first.folder, "taken")).mode & 0o777, 0o600, "the names are the person's alone");
+  assert.equal(statSync(first.folder).mode & 0o777, 0o700, "as is its folder: messages, questions and answers");
 });
 
 test("Claude Code: its questions answered as the window answers them: allowed with its answers and rules, or denied", async (t) => {

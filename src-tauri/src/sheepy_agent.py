@@ -232,8 +232,32 @@ class Helper:
         self.told = None
         # In a terminal of herdr-core's: its status goes there too (OSC 7501).
         self.in_herdr = bool(os.environ.get("HC_TERMINAL_ID"))
-        # The names of the commands taken, the last TAKEN, oldest first.
-        self.taken = {}
+        # The names of the commands taken, the last TAKEN, oldest first:
+        # kept in its folder, so a helper herdr-core started again (OSC 7577)
+        # passes over a command the one before it took.
+        self.taken = self.taken_before()
+
+    def taken_before(self):
+        """The names of the commands the helpers in this folder took, as
+        `remember_taken` kept them, oldest first."""
+        try:
+            with open(os.path.join(self.dir, "taken")) as f:
+                names = [line.strip() for line in f if line.strip()]
+        except (OSError, ValueError):
+            names = []
+        return dict.fromkeys(names[-TAKEN:])
+
+    def remember_taken(self):
+        """Keeps the names taken (`taken_before`), written whole."""
+        path = os.path.join(self.dir, "taken")
+        tmp = path + ".tmp"
+        try:
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w") as f:
+                f.write("".join(name + "\n" for name in self.taken))
+            os.replace(tmp, path)
+        except OSError as e:
+            self.emit("error", text="couldn't keep the commands taken: %s" % e)
 
     def resumable(self, script, program, cwd, start):
         """From now on, tells herdr-core how to start this helper again in
@@ -354,6 +378,9 @@ class Helper:
                 self.taken[name] = None
                 while len(self.taken) > TAKEN:
                     del self.taken[next(iter(self.taken))]
+                # Before it's acted on: a helper started again after this
+                # one acted passes over it when Sheepy sends it again.
+                self.remember_taken()
                 if cmd:
                     yield cmd
             time.sleep(POLL)
