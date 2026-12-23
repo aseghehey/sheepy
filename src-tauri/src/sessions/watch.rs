@@ -21,9 +21,10 @@
 use super::act::{self, Hands};
 use super::check::{self, Violation};
 use super::decide::{self, MachineNow, Plan};
-use super::record::{By, Record, Result};
+use super::record::{Archived, By, Fork, Record, Result};
 use super::view::{self, Change, Helpers, Picture};
 use super::{budget, migrate};
+use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
@@ -67,17 +68,102 @@ pub struct Known {
     pub updating: HashSet<String>,
 }
 
-fn known() -> MutexGuard<'static, Known> {
+/// What's known, shared by the loops and the window: Sheepy's own
+/// (`global`), or a test's.
+pub type Shared = &'static Mutex<Known>;
+
+/// Sheepy's own.
+pub fn global() -> Shared {
     static KNOWN: OnceLock<Mutex<Known>> = OnceLock::new();
-    KNOWN
-        .get_or_init(Default::default)
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    KNOWN.get_or_init(Default::default)
+}
+
+fn lock(k: Shared) -> MutexGuard<'static, Known> {
+    k.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn known() -> MutexGuard<'static, Known> {
+    lock(global())
+}
+
+/// What Sheepy can say of a machine's sessions now (decisions 8 and 9):
+/// they're as herdr-core and their helpers say, or it doesn't know yet,
+/// or why it can't know.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "now", rename_all = "snake_case")]
+pub enum Reach {
+    /// As herdr-core and their helpers say now: herdr-core's picture has
+    /// come, and its helpers were read in its current connection.
+    Live,
+    /// Not known yet ("checking…"): Sheepy has just started, or the
+    /// machine's connection is new.
+    Checking,
+    /// Its last look failed, or herdr-core can't reach it: `why`, and when
+    /// it's looked at again (`retry_at`), if Sheepy knows.
+    Down { why: String, retry_at: Option<i64> },
+}
+
+/// What `k` says of machine `name`'s sessions now.
+pub fn reach(k: &Known, name: &str) -> Reach {
+    let Some(m) = k.machines.get(name) else {
+        return Reach::Checking;
+    };
+    match m.state.as_str() {
+        "connected" => {}
+        // herdr-core is dialing it: its sessions aren't known yet.
+        "connecting" => return Reach::Checking,
+        state => {
+            return Reach::Down {
+                why: m.why.clone().unwrap_or_else(|| state.to_string()),
+                retry_at: None,
+            };
+        }
+    }
+    if let Some(e) = &m.error {
+        return Reach::Down {
+            why: e.clone(),
+            retry_at: m.retry_at,
+        };
+    }
+    let read = m
+        .since
+        .is_some_and(|s| m.helpers_at.is_some_and(|h| h >= s));
+    if k.pictured.is_some() && read {
+        Reach::Live
+    } else {
+        Reach::Checking
+    }
+}
+
+/// A session as the window shows it: as the view has it, and what's
+/// known of its machine now (only `Live` makes its state current).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Shown {
+    #[serde(flatten)]
+    pub session: view::Session,
+    pub reach: Reach,
+}
+
+/// Every session `k` and the record (`archive`, `forks`) know, each with
+/// what's known of its machine.
+pub fn shown(k: &Known, archive: &[Archived], forks: &[Fork]) -> Vec<Shown> {
+    view::sessions(&k.picture, &k.helpers, archive, forks)
+        .into_iter()
+        .map(|session| Shown {
+            reach: reach(k, &session.machine),
+            session,
+        })
+        .collect()
 }
 
 /// A copy of what's known now.
 pub fn now_known() -> Known {
-    known().clone()
+    now_in(global())
+}
+
+/// A copy of what `known` says now.
+pub fn now_in(known: Shared) -> Known {
+    lock(known).clone()
 }
 
 fn pokes() -> &'static Mutex<HashMap<String, &'static Notify>> {
@@ -117,11 +203,22 @@ pub fn poke() {
     poke_machine(None);
 }
 
+/// herdr-core's stream ended: its picture isn't current until the next
+/// snapshot comes.
+pub fn unseen() {
+    known().pictured = None;
+}
+
 /// A line of herdr-core's `events --json` (or a full picture): into the
 /// picture, and the machine it's about passed soon.
 pub fn seen(v: &Value) {
+    seen_in(global(), v);
+}
+
+/// `seen`, into `known`.
+pub fn seen_in(known: Shared, v: &Value) {
     let change = {
-        let mut k = known();
+        let mut k = lock(known);
         let c = k.picture.apply(v);
         if c == Change::Whole && k.pictured.is_none() {
             k.pictured = Some(super::record::now_ms());
@@ -145,13 +242,15 @@ pub fn machines_now(
     now: i64,
 ) -> BTreeMap<String, MachineNow> {
     let mut out = BTreeMap::new();
-    let mut put = |name: &str, state: &str, error: Option<String>| {
+    let mut put = |name: &str, state: &str, why: Option<String>| {
         let was = before.get(name);
         let connected = state == "connected";
-        let since = match was {
-            Some(w) if connected && w.state == "connected" => w.since,
-            _ if connected => Some(now),
-            _ => None,
+        // Still the connection it was in.
+        let same = was.filter(|w| connected && w.state == "connected");
+        let since = match same {
+            Some(w) => w.since,
+            None if connected => Some(now),
+            None => None,
         };
         out.insert(
             name.to_string(),
@@ -163,8 +262,10 @@ pub fn machines_now(
                 helpers_at: was
                     .and_then(|w| w.helpers_at)
                     .filter(|h| since.is_some_and(|s| *h >= s)),
-                error,
-                retry_at: was.and_then(|w| w.retry_at),
+                why,
+                // Its loop's last look holds while the connection does.
+                error: same.and_then(|w| w.error.clone()),
+                retry_at: same.and_then(|w| w.retry_at),
             },
         );
     };
@@ -381,8 +482,8 @@ const UPDATE_EVERY: Duration = Duration::from_secs(3600);
 pub const UPDATE_ASKED: &str = "update-herdr-core";
 
 /// Machine `machine` (None: every one) settles again from now.
-fn unsettle(machine: Option<&str>) {
-    let mut k = known();
+fn unsettle(known: Shared, machine: Option<&str>) {
+    let mut k = lock(known);
     for (name, m) in k.machines.iter_mut() {
         if machine.is_none_or(|x| x == name) {
             m.since = None;
@@ -407,6 +508,7 @@ impl Updates {
         &mut self,
         dir: &Path,
         record: &mut Record,
+        known: Shared,
         tell: &mut (dyn FnMut(act::Notice) + Send),
     ) {
         let now = super::record::now_ms();
@@ -417,7 +519,7 @@ impl Updates {
             let Some(task) = self.running.take() else {
                 return;
             };
-            known().updating.clear();
+            lock(known).updating.clear();
             let (steps, mut queue) = match task.await {
                 Ok(done) => done,
                 Err(e) => (vec![], {
@@ -428,7 +530,7 @@ impl Updates {
             // Each machine updated settles again from now; this computer's
             // takes every machine with it.
             for s in &steps {
-                unsettle(s.on.as_deref());
+                unsettle(known, s.on.as_deref());
                 let _ = record.note(
                     None,
                     s.on.as_deref().unwrap_or(""),
@@ -519,12 +621,12 @@ impl Updates {
             let _ = record.action_again(id);
         }
         {
-            let mut k = known();
+            let mut k = lock(known);
             let all: Vec<String> = k.machines.keys().cloned().collect();
             k.updating.extend(all);
             k.updating.insert(String::new());
         }
-        unsettle(None);
+        unsettle(known, None);
         let mut queue = self.queue.take().unwrap_or_default();
         self.running = Some(tokio::spawn(async move {
             let steps =
@@ -534,10 +636,50 @@ impl Updates {
     }
 }
 
-/// The helpers' states on `machine`, within its budget.
-async fn read_helpers(machine: &str) -> std::result::Result<Vec<Value>, String> {
+/// How soon a machine is looked at again when herdr-core was running all
+/// the commands it runs there at once.
+pub const BUSY_AGAIN: Duration = Duration::from_secs(1);
+
+/// What a failed look at machine `m`'s helpers (`e`) leaves on it, with
+/// its `failures` in a row: how long until it's looked at again. herdr-core
+/// busy there is soon again, not a failure (decision 20).
+fn looked_and_failed(
+    m: Option<&mut MachineNow>,
+    failures: &mut u32,
+    e: String,
+    now: i64,
+) -> Duration {
+    if act::busy(&e) {
+        return BUSY_AGAIN;
+    }
+    *failures += 1;
+    let wait = retry_after(*failures);
+    if let Some(m) = m {
+        m.error = Some(e);
+        m.retry_at = Some(now + wait.as_millis() as i64);
+    }
+    wait
+}
+
+/// The longest a machine's helpers are waited for (herdr-core's own limit
+/// on the command is 20 s): one that doesn't answer has its error on its
+/// sessions, and its loop goes on.
+pub const HELPERS_WAIT: Duration = Duration::from_secs(30);
+
+/// The helpers' states on `machine`, within its budget, waiting at most
+/// `wait`.
+async fn read_helpers(machine: &str, wait: Duration) -> std::result::Result<Vec<Value>, String> {
     let on = (!machine.is_empty()).then_some(machine);
-    budget::within(machine, || crate::agentd::states(on)).await
+    let read = budget::within(machine, || crate::agentd::states(on));
+    tokio::time::timeout(crate::hc::patience(wait), read)
+        .await
+        .unwrap_or_else(|_| {
+            Err(format!(
+                "{} didn't answer within {} s",
+                decide::place(machine),
+                wait.as_secs()
+            ))
+        })
 }
 
 /// Runs the loops for as long as Sheepy runs (in the background, from its
@@ -561,7 +703,7 @@ pub fn start<R: tauri::Runtime>(dev: bool, handle: tauri::AppHandle<R>) {
             log::info!("the reconciler: {}", n.text);
             let _ = handle.emit("reconciler", &n);
         };
-        if let Err(e) = watch(dir, app, tell).await {
+        if let Err(e) = watch(dir, app, tell, global()).await {
             log::error!("the session record stopped: {e}");
         }
     });
@@ -570,10 +712,13 @@ pub fn start<R: tauri::Runtime>(dev: bool, handle: tauri::AppHandle<R>) {
 /// The window's notices, shared by every loop.
 type Tell = std::sync::Arc<Mutex<dyn FnMut(act::Notice) + Send>>;
 
-async fn watch(
+/// The loops, on `known`, with the record in `dir`, as Sheepy `app`:
+/// for as long as Sheepy runs.
+pub(crate) async fn watch(
     dir: PathBuf,
     app: String,
     tell: impl FnMut(act::Notice) + Send + 'static,
+    known: Shared,
 ) -> std::result::Result<(), String> {
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let _lock = loop {
@@ -627,24 +772,28 @@ async fn watch(
             Err(e) => (Value::Null, Err(e)),
         };
         {
-            let mut k = known();
+            let mut k = lock(known);
             let next = machines_now(&k.machines, &machines, here, now);
             k.machines = next;
         }
-        let names: Vec<String> = known().machines.keys().cloned().collect();
+        let names: Vec<String> = lock(known).machines.keys().cloned().collect();
         for name in names {
             if loops.get(&name).is_none_or(|h| h.is_finished()) {
                 let (path, app, tell) = (path.clone(), app.clone(), tell.clone());
                 let n = name.clone();
                 loops.insert(
                     name,
-                    tokio::spawn(async move { machine_loop(n, path, app, acting, tell).await }),
+                    tokio::spawn(
+                        async move { machine_loop(n, path, app, acting, tell, known).await },
+                    ),
                 );
             }
         }
         if acting {
             let mut told = vec![];
-            updates.step(&dir, &mut record, &mut |n| told.push(n)).await;
+            updates
+                .step(&dir, &mut record, known, &mut |n| told.push(n))
+                .await;
             let mut t = tell
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -657,7 +806,14 @@ async fn watch(
 }
 
 /// One machine's loop, while it's known.
-async fn machine_loop(name: String, path: PathBuf, app: String, acting: bool, tell: Tell) {
+async fn machine_loop(
+    name: String,
+    path: PathBuf,
+    app: String,
+    acting: bool,
+    tell: Tell,
+    known: Shared,
+) {
     let mut record = match Record::open(&path, &app) {
         Ok(r) => r,
         Err(e) => {
@@ -671,18 +827,18 @@ async fn machine_loop(name: String, path: PathBuf, app: String, acting: bool, te
     loop {
         let started = tokio::time::Instant::now();
         let (m, updating) = {
-            let k = known();
+            let k = lock(known);
             (k.machines.get(&name).cloned(), k.updating.contains(&name))
         };
         let Some(m) = m else { return };
         let mut wait = EVERY;
         if m.state == "connected" && !updating {
-            match read_helpers(&name).await {
+            match read_helpers(&name, HELPERS_WAIT).await {
                 Ok(list) => {
                     failures = 0;
                     let now = super::record::now_ms();
                     let picture = {
-                        let mut k = known();
+                        let mut k = lock(known);
                         k.helpers.retain(|(machine, _), _| machine != &name);
                         for h in list {
                             if let Some(key) = h["key"].as_str() {
@@ -697,7 +853,7 @@ async fn machine_loop(name: String, path: PathBuf, app: String, acting: bool, te
                         k.picture.clone()
                     };
                     let (m, helpers) = {
-                        let k = known();
+                        let k = lock(known);
                         (
                             k.machines.get(&name).cloned().unwrap_or(m),
                             k.helpers.clone(),
@@ -734,13 +890,13 @@ async fn machine_loop(name: String, path: PathBuf, app: String, acting: bool, te
                     }
                 }
                 Err(e) => {
-                    failures += 1;
-                    wait = retry_after(failures);
-                    let mut k = known();
-                    if let Some(x) = k.machines.get_mut(&name) {
-                        x.error = Some(e);
-                        x.retry_at = Some(super::record::now_ms() + wait.as_millis() as i64);
-                    }
+                    let mut k = lock(known);
+                    wait = looked_and_failed(
+                        k.machines.get_mut(&name),
+                        &mut failures,
+                        e,
+                        super::record::now_ms(),
+                    );
                 }
             }
         }
@@ -807,7 +963,7 @@ mod tests {
         assert_eq!(first[""].since, Some(100));
         assert_eq!(first["vps"].since, Some(100));
         assert_eq!(first["devdesk"].since, None);
-        assert_eq!(first["devdesk"].error.as_deref(), Some("no route to host"));
+        assert_eq!(first["devdesk"].why.as_deref(), Some("no route to host"));
         let mut with_helpers = first.clone();
         with_helpers.get_mut("vps").unwrap().helpers_at = Some(150);
         let later = machines_now(&with_helpers, &listed, Ok(()), 200);
@@ -824,6 +980,30 @@ mod tests {
         let none = machines_now(&back, &Value::Null, Err("can't run herdr-core".into()), 500);
         assert_eq!(none[""].state, "unreachable");
         assert_eq!(none.len(), 1);
+    }
+
+    /// A look at a machine that failed holds until one works, while its
+    /// connection lasts: the next `machine ls` doesn't take it away. A
+    /// new connection is looked at afresh.
+    #[test]
+    fn a_failed_look_holds_while_its_connection_does() {
+        let listed = json!({"machines": [{"name": "vps", "state": "connected"}]});
+        let mut first = machines_now(&BTreeMap::new(), &listed, Ok(()), 100);
+        let vps = first.get_mut("vps").unwrap();
+        vps.error = Some("took longer than 20s on vps".into());
+        vps.retry_at = Some(5_100);
+        let later = machines_now(&first, &listed, Ok(()), 200);
+        assert_eq!(
+            (later["vps"].error.as_deref(), later["vps"].retry_at),
+            (Some("took longer than 20s on vps"), Some(5_100))
+        );
+        let away = json!({"machines": [{"name": "vps", "state": "connecting"}]});
+        let dropped = machines_now(&later, &away, Ok(()), 300);
+        let back = machines_now(&dropped, &listed, Ok(()), 400);
+        assert_eq!(
+            (back["vps"].error.as_deref(), back["vps"].retry_at),
+            (None, None)
+        );
     }
 
     fn settled(name: &str) -> MachineNow {
@@ -996,13 +1176,242 @@ mod tests {
         assert!(r.archived().unwrap().is_empty());
     }
 
+    /// What's known, a test's own.
+    fn own() -> Shared {
+        Box::leak(Box::default())
+    }
+
     #[test]
     fn the_stream_feeds_the_picture_and_wakes_its_machine() {
-        seen(&json!({"seq": 1, "terminals": [chat("watch-test/t1", Some("c1"), None)]}));
-        assert!(now_known().pictured.is_some());
-        assert!(now_known().picture.terminals.contains_key("watch-test/t1"));
-        seen(&json!({"jsonrpc": "2.0", "method": "event", "params": {
-            "type": "removed", "terminal": "watch-test/t1", "seq": 2, "data": {}}}));
-        assert!(!now_known().picture.terminals.contains_key("watch-test/t1"));
+        let known = own();
+        seen_in(
+            known,
+            &json!({"seq": 1, "terminals": [chat("watch-test/t1", Some("c1"), None)]}),
+        );
+        assert!(lock(known).pictured.is_some());
+        assert!(lock(known).picture.terminals.contains_key("watch-test/t1"));
+        seen_in(
+            known,
+            &json!({"jsonrpc": "2.0", "method": "event", "params": {
+            "type": "removed", "terminal": "watch-test/t1", "seq": 2, "data": {}}}),
+        );
+        assert!(!lock(known).picture.terminals.contains_key("watch-test/t1"));
+    }
+
+    /// Live only once herdr-core's picture has come and the machine's
+    /// helpers were read in its current connection; checking while that's
+    /// still to come (or herdr-core is dialing it); else why not.
+    #[test]
+    fn a_machine_is_live_checking_or_down_with_why() {
+        let mut k = Known::default();
+        assert_eq!(reach(&k, "vps"), Reach::Checking, "not listed yet");
+        let connected = MachineNow {
+            name: "vps".into(),
+            state: "connected".into(),
+            since: Some(10),
+            helpers_at: Some(20),
+            ..Default::default()
+        };
+        k.machines.insert("vps".into(), connected.clone());
+        assert_eq!(reach(&k, "vps"), Reach::Checking, "no picture yet");
+        k.pictured = Some(5);
+        assert_eq!(reach(&k, "vps"), Reach::Live);
+        let set = |k: &mut Known, m: MachineNow| {
+            k.machines.insert("vps".into(), m);
+        };
+        set(
+            &mut k,
+            MachineNow {
+                helpers_at: Some(9),
+                ..connected.clone()
+            },
+        );
+        assert_eq!(
+            reach(&k, "vps"),
+            Reach::Checking,
+            "its helpers were read in an earlier connection"
+        );
+        set(
+            &mut k,
+            MachineNow {
+                state: "connecting".into(),
+                since: None,
+                ..connected.clone()
+            },
+        );
+        assert_eq!(
+            reach(&k, "vps"),
+            Reach::Checking,
+            "herdr-core is dialing it"
+        );
+        let listed = json!({"machines": [
+            {"name": "vps", "state": "unreachable", "why": "ssh: connection refused"},
+            {"name": "devdesk", "state": "needs_login"}]});
+        k.machines = machines_now(&k.machines, &listed, Ok(()), 30);
+        assert_eq!(
+            [reach(&k, "vps"), reach(&k, "devdesk"), reach(&k, "")],
+            [
+                Reach::Down {
+                    why: "ssh: connection refused".into(),
+                    retry_at: None
+                },
+                Reach::Down {
+                    why: "needs_login".into(),
+                    retry_at: None
+                },
+                Reach::Checking,
+            ]
+        );
+        set(
+            &mut k,
+            MachineNow {
+                error: Some("took longer than 20s on vps".into()),
+                retry_at: Some(35),
+                ..connected
+            },
+        );
+        let down = Reach::Down {
+            why: "took longer than 20s on vps".into(),
+            retry_at: Some(35),
+        };
+        assert_eq!(reach(&k, "vps"), down, "its last look failed");
+        let still = json!({"machines": [{"name": "vps", "state": "connected"}]});
+        k.machines = machines_now(&k.machines, &still, Ok(()), 40);
+        assert_eq!(
+            reach(&k, "vps"),
+            down,
+            "until a look works, in this connection"
+        );
+        let dropped = json!({"machines": [{"name": "vps", "state": "connecting"}]});
+        k.machines = machines_now(&k.machines, &dropped, Ok(()), 50);
+        k.machines = machines_now(&k.machines, &still, Ok(()), 60);
+        assert_eq!(reach(&k, "vps"), Reach::Checking, "a new connection");
+    }
+
+    /// One machine stalls (herdr-core takes 5 s to say its command ran out
+    /// of time): this computer and vps are live meanwhile, with their
+    /// helpers' states; then devdesk's sessions carry its error, and
+    /// theirs stay live.
+    #[tokio::test]
+    async fn a_stalled_machine_holds_up_no_other_and_its_error_is_on_its_sessions() {
+        use crate::hc::fake::answer::Exec;
+        use crate::hc::fake::{self, Herdr};
+        let _home = fake::Home::new();
+        let vps = Exec::exited(
+            0,
+            "bbbb2222\t{\"agent\": \"claude\", \"state\": \"idle\", \"pid\": 42, \"version\": 8}\n",
+            "",
+        );
+        let _herdr = Herdr::new(&format!(
+            r#"case "$1" in
+  machine) printf '%s\n' '{{"machines":[{{"name":"vps","state":"connected"}},{{"name":"devdesk","state":"connected"}}]}}' ;;
+  exec) case "$4" in
+    vps) {} ;;
+    devdesk) sleep 5; {} ;;
+  esac ;;
+esac"#,
+            vps.answer().script(),
+            Exec::timed_out(20_000).answer().script()
+        ));
+        let known = own();
+        let terminal = |address: &str, key: &str| {
+            let mut t = chat(address, Some(&format!("c-{key}")), None);
+            t["labels"][crate::agentd::KEY_LABEL] = json!(key);
+            t
+        };
+        seen_in(
+            known,
+            &json!({"seq": 1, "terminals": [
+                terminal("t1", "aaaa1111"),
+                terminal("vps/t1", "bbbb2222"),
+                terminal("devdesk/t1", "cccc3333"),
+            ]}),
+        );
+        let dir = crate::hc::sheepy_dir().unwrap();
+        let started = std::time::Instant::now();
+        let watching = tokio::spawn(watch(dir, "test".into(), |_| {}, known));
+        let reaches = || {
+            let k = lock(known);
+            ["", "vps", "devdesk"].map(|m| reach(&k, m))
+        };
+        loop {
+            let [here, vps, devdesk] = reaches();
+            if here == Reach::Live && vps == Reach::Live {
+                assert_eq!(devdesk, Reach::Checking, "devdesk's look still runs");
+                break;
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "live before devdesk's look ends: {:?}",
+                reaches()
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        while !matches!(reaches()[2], Reach::Down { .. }) {
+            assert!(
+                started.elapsed() < Duration::from_secs(60),
+                "{:?}",
+                reaches()
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let shown = shown(&lock(known), &[], &[]);
+        let on = |m: &str| -> Vec<(Option<String>, Reach)> {
+            shown
+                .iter()
+                .filter(|s| s.session.machine == m)
+                .map(|s| (s.session.helper_state.clone(), s.reach.clone()))
+                .collect()
+        };
+        assert_eq!(on(""), [(None, Reach::Live)]);
+        assert_eq!(on("vps"), [(Some("idle".into()), Reach::Live)]);
+        let devdesk = on("devdesk");
+        assert!(
+            matches!(&devdesk[..], [(None, Reach::Down { why, retry_at: Some(_) })]
+                if why == "took longer than 20s on devdesk"),
+            "{devdesk:?}"
+        );
+        watching.abort();
+    }
+
+    /// herdr-core running all it runs there at once is soon again, and
+    /// says nothing on its sessions; a failure is told, and tried again
+    /// after 5 s, then 15 s.
+    #[test]
+    fn a_busy_machine_is_looked_at_again_soon_and_a_failure_later() {
+        let mut m = MachineNow::default();
+        let mut failures = 0;
+        let busy = "16 execs are running already on devdesk".to_string();
+        let wait = looked_and_failed(Some(&mut m), &mut failures, busy, 1_000);
+        assert_eq!((wait, failures, &m.error), (BUSY_AGAIN, 0, &None));
+        let down = || "cannot reach devdesk: timed out".to_string();
+        let wait = looked_and_failed(Some(&mut m), &mut failures, down(), 1_000);
+        assert_eq!(
+            (wait, failures, m.error.as_deref(), m.retry_at),
+            (
+                Duration::from_secs(5),
+                1,
+                Some(down().as_str()),
+                Some(6_000)
+            )
+        );
+        let wait = looked_and_failed(Some(&mut m), &mut failures, down(), 7_000);
+        assert_eq!((wait, m.retry_at), (Duration::from_secs(15), Some(22_000)));
+    }
+
+    /// A machine whose command never ends: an error once its wait is up,
+    /// not a loop that waits for good.
+    #[tokio::test]
+    async fn a_machine_that_never_answers_is_an_error_once_its_wait_is_up() {
+        use crate::hc::fake::{self, Herdr};
+        let _home = fake::Home::new();
+        let _herdr = Herdr::new("sleep 30");
+        let _impatient = fake::impatient();
+        let started = std::time::Instant::now();
+        assert_eq!(
+            read_helpers("devdesk", Duration::from_secs(1)).await,
+            Err("devdesk didn't answer within 1 s".to_string())
+        );
+        assert!(started.elapsed() < Duration::from_secs(10));
     }
 }

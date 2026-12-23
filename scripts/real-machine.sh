@@ -10,7 +10,8 @@
 # chat Sheepy starts on vps (its helper, on a stand-in Claude Code that
 # speaks its protocol) comes back on its conversation when vps's holder is
 # killed, herdr-core starting it again as the helper said (OSC 7577), with
-# nothing for Sheepy to do meanwhile. Nothing of the computer's own
+# nothing for Sheepy to do meanwhile. It measures a start too: the window's
+# first look, then each machine live. Nothing of the computer's own
 # herdr-core is touched: each core has only its home, its own socket and
 # none of the caller's HC_ variables.
 #
@@ -158,6 +159,8 @@ EOF
 chmod +x "$top/hc-vps"
 SHEEPY_REAL_MACHINE_HC="$top/hc-vps" SHEEPY_REAL_MACHINE_HOME="$b" SHEEPY_REAL_WORK="$b/work" \
   cargo test --locked real_helper_lost_with_its_holder -- --ignored --test-threads=1 --nocapture
+# How long a start takes: the window's first look, then each machine live.
+cargo test --locked real_start_times -- --ignored --test-threads=1 --nocapture
 # The machine stops answering: its herdr-core can't be started there again.
 in_home "$b" "$b/.local/bin/herdr-core" server stop >/dev/null
 mv "$b/.local/bin" "$b/.local/bin.off"

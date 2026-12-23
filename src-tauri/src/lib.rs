@@ -75,6 +75,7 @@ async fn follow_events<R: Runtime>(app: &AppHandle<R>, quiet: std::time::Duratio
                     let _ = app.emit("terminals", keep_if_full(app, &v).unwrap_or(v));
                 }
             }
+            sessions::watch::unseen();
             let _ = app.emit("core", serde_json::json!({ "state": "disconnected" }));
         }
         Err(e) => {
@@ -4520,29 +4521,44 @@ fn sessions_acting() -> bool {
 
 /// The reconciler as the window shows it: whether it acts, its heartbeat
 /// (which Sheepy, since when, its last beat), each machine as its loop
-/// last found it, and its unfinished actions, each with its session's
-/// name (never its id).
+/// last found it (with what's known of its sessions: `reach`), its
+/// unfinished actions, each with its session's name (never its id), and
+/// every session, each with its machine's `reach`. Nothing waits on
+/// herdr-core: what's known now, and the record, read as it is.
 #[tauri::command]
 fn sessions_state() -> Result<Value, String> {
-    let known = sessions::watch::now_known();
+    sessions_state_of(&sessions::watch::now_known())
+}
+
+/// `sessions_state`, from what `known` says.
+pub(crate) fn sessions_state_of(known: &sessions::watch::Known) -> Result<Value, String> {
     let machines: Vec<Value> = known
         .machines
         .values()
         .map(|m| {
             serde_json::json!({
-                "machine": m.name, "state": m.state, "error": m.error, "retry_at": m.retry_at,
+                "machine": m.name, "state": m.state, "why": m.why, "error": m.error,
+                "retry_at": m.retry_at,
                 "settled": sessions::decide::settled(m, sessions::record::now_ms()),
+                "reach": sessions::watch::reach(known, &m.name),
             })
         })
         .collect();
-    let Some(dir) = hc::sheepy_dir() else {
-        return Ok(serde_json::json!({ "acting": act::acting(), "machines": machines }));
+    let path = hc::sheepy_dir().map(|d| d.join("sessions.db"));
+    let Some(r) = path
+        .filter(|p| p.exists())
+        .map(|p| sessions::record::Record::reader(&p))
+        .transpose()
+        .map_err(|e| e.to_string())?
+    else {
+        let sessions = sessions::watch::shown(known, &[], &[]);
+        return Ok(serde_json::json!({
+            "acting": act::acting(), "machines": machines, "sessions": sessions,
+        }));
     };
-    let path = dir.join("sessions.db");
-    if !path.exists() {
-        return Ok(serde_json::json!({ "acting": act::acting(), "machines": machines }));
-    }
-    let r = sessions::record::Record::open(&path, "sheepy").map_err(|e| e.to_string())?;
+    let archive = r.archived().map_err(|e| e.to_string())?;
+    let forks = r.forks().map_err(|e| e.to_string())?;
+    let sessions = sessions::watch::shown(known, &archive, &forks);
     let actions: Vec<Value> = r
         .actions()
         .map_err(|e| e.to_string())?
@@ -4561,6 +4577,7 @@ fn sessions_state() -> Result<Value, String> {
         "beat": r.heartbeat().map_err(|e| e.to_string())?,
         "machines": machines,
         "actions": actions,
+        "sessions": sessions,
     }))
 }
 

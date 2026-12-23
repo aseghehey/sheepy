@@ -60,7 +60,11 @@ pub struct MachineNow {
     pub since: Option<i64>,
     /// When its helpers' states were last read.
     pub helpers_at: Option<i64>,
-    /// Why its last look failed, and when it's looked at again.
+    /// herdr-core's words for why it can't reach it (`machine ls`'s
+    /// `why`; this computer's: why its herdr-core didn't answer).
+    pub why: Option<String>,
+    /// Why Sheepy's last look at it failed in this connection, and when
+    /// it's looked at again.
     pub error: Option<String>,
     pub retry_at: Option<i64>,
 }

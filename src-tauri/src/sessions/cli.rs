@@ -223,6 +223,7 @@ fn show(
             m.state,
             m.error
                 .as_deref()
+                .or(m.why.as_deref())
                 .map(|e| format!(" ({e})"))
                 .unwrap_or_default()
         );

@@ -338,6 +338,20 @@ impl Record {
         Record::ready(conn, app)
     }
 
+    /// The record at `path` to read only, as it is: nothing made, checked
+    /// or put back (the reconciler's `open` does those). For the window,
+    /// which reads it often, beside the Sheepy that writes it.
+    pub fn reader(path: &Path) -> Result<Record> {
+        let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        Ok(Record {
+            conn,
+            read_only: true,
+            app: String::new(),
+            restored: None,
+        })
+    }
+
     /// A record in memory (tests; trying things out).
     #[cfg(test)]
     pub fn in_memory(app: &str) -> Result<Record> {

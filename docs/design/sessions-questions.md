@@ -189,3 +189,32 @@ stopped.
 
 **Chosen for now:** unchanged in step 2. Step 7 (the window) shows the view's
 `not_recovered` as ended, with Resume.
+
+## 17. What the window says of a machine it can't vouch for
+
+herdr-core keeps a machine's last-known terminals while it can't reach the
+machine, and herdr-core's own words for the machine's state are connected,
+connecting, needs_login, needs_update and unreachable.
+
+**Chosen:** every session comes with what's known of its machine (`reach`).
+`live`: herdr-core's picture is in, and the machine's helpers were read in
+its current connection. `checking`: not known yet, which covers Sheepy just
+started, herdr-core still dialing, or the first read still to come. `down`:
+herdr-core can't reach it (its own words), or Sheepy's last look failed
+(that error, and when it's tried again). A session's state counts as
+current only when its machine is `live`; otherwise the window shows the
+machine's word ("checking…", "vps isn't answering") on it. When herdr-core
+is busy with all it runs there at once, Sheepy tries again in a second and
+doesn't show a failure.
+
+## 18. How start times are measured
+
+Decision 9's targets are the window under 0.5 s and this computer live in
+about 1 s.
+
+**Chosen:** the measurement covers Sheepy's side: the window's first read
+of sessions (the record plus what's known) and each machine until it's
+live, against a real herdr-core and machine, with 500 ended sessions in the
+record. Two runs on Linux gave 9 ms for the first read, 53–55 ms for this
+computer and 114–116 ms for the machine. The app's own start and the
+window's paint aren't in it; a Mac review can time those.

@@ -456,10 +456,13 @@ async fn real_helper_lost_with_its_holder_comes_back_on_its_conversation() {
         }
         let t = &p.terminals[&at];
         let state = helpers.get(&("vps".into(), key.clone()));
+        // herdr-core reads what's in front about twice a second: once it
+        // has, too.
         if t["state"] == "live"
             && t["pid"].as_i64().is_some_and(|p| p != old_pid)
             && state.is_some_and(|h| h["state"] == "idle" && h["pid"] == t["pid"])
             && t["status"]["state"] == "idle"
+            && t["foreground"]["pid"] == t["pid"]
         {
             break t.clone();
         }
@@ -533,4 +536,98 @@ async fn real_helper_lost_with_its_holder_comes_back_on_its_conversation() {
     assert!(!plans.iter().any(|plan| about(plan, &at, id)), "{plans:?}");
     crate::hc::run(&["kill", &at]).await.unwrap();
     crate::hc::run(&["rm", &at]).await.unwrap();
+}
+
+/// How long Sheepy takes to start, against a real herdr-core and machine
+/// (scripts/real-machine.sh), with a record of 500 sessions that ended:
+/// the window's first look (decision 9: under 0.5 s; every session there
+/// with its machine "checking…"), then each machine live (this computer in
+/// about 1 s), as Sheepy's setup starts herdr-core's stream and the loops.
+/// Printed for the commit.
+#[tokio::test]
+#[ignore]
+async fn real_start_times() {
+    use super::record::{Archived, By};
+    use super::watch;
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let hc =
+        std::env::var("SHEEPY_REAL_HC").expect("SHEEPY_REAL_HC: run by scripts/real-machine.sh");
+    let _home = fake::Home::new();
+    let _herdr = Herdr::new(&format!("exec '{hc}' \"$@\""));
+    let dir = crate::hc::sheepy_dir().unwrap();
+    const ENDED: i64 = 500;
+    {
+        let mut r = Record::open(&dir.join("sessions.db"), "test").unwrap();
+        for n in 0..ENDED {
+            let a = Archived {
+                machine: if n % 2 == 0 { "" } else { "vps" }.into(),
+                agent: "claude".into(),
+                agent_session_id: format!("{n:08x}-0000-4000-8000-000000000000"),
+                cwd: "/srv/shop".into(),
+                title: Some(format!("Session {n}")),
+                grp: None,
+                closed: n % 3 == 0,
+                why: "its agent quit".into(),
+                ended: 1_790_000_000_000 + n,
+            };
+            r.archive_put(&a, By::Reconciler, a.ended).unwrap();
+        }
+    }
+    let known: watch::Shared = Box::leak(Box::default());
+    let start = std::time::Instant::now();
+    let stream = tokio::spawn(async move {
+        let mut child = crate::hc::core_command()
+            .args(["events", "--json"])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .stdin(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            if let Ok(v) = serde_json::from_str::<Value>(&line) {
+                watch::seen_in(known, &v);
+            }
+        }
+    });
+    let loops = tokio::spawn(watch::watch(dir, "test".into(), |_| {}, known));
+    let first = crate::sessions_state_of(&watch::now_in(known)).unwrap();
+    let window = start.elapsed();
+    let shown = first["sessions"].as_array().unwrap();
+    assert!(shown.len() as i64 >= ENDED, "{}", shown.len());
+    assert!(
+        shown.iter().all(|s| s["reach"]["now"] == "checking"),
+        "nothing is known of any machine yet: {first}"
+    );
+    let mut live: Vec<(&str, std::time::Duration)> = vec![];
+    while live.len() < 2 {
+        let k = watch::now_in(known);
+        for m in ["", "vps"] {
+            if !live.iter().any(|(x, _)| *x == m) && watch::reach(&k, m) == watch::Reach::Live {
+                live.push((m, start.elapsed()));
+            }
+        }
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(30),
+            "{:?}",
+            k.machines
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    let at = |m: &str| live.iter().find(|(x, _)| *x == m).unwrap().1;
+    println!(
+        "start: the window's first look {window:?} ({} sessions), this computer live {:?}, vps live {:?}",
+        shown.len(),
+        at(""),
+        at("vps")
+    );
+    assert!(window < std::time::Duration::from_millis(500), "{window:?}");
+    assert!(
+        at("") < std::time::Duration::from_millis(1500),
+        "{:?}",
+        at("")
+    );
+    loops.abort();
+    stream.abort();
 }
