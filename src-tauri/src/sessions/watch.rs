@@ -86,10 +86,6 @@ fn lock(k: Shared) -> MutexGuard<'static, Known> {
     k.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-fn known() -> MutexGuard<'static, Known> {
-    lock(global())
-}
-
 /// What Sheepy can say of a machine's sessions now (decisions 8 and 9):
 /// they're as herdr-core and their helpers say, or it doesn't know yet,
 /// or why it can't know.
