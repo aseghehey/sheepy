@@ -120,7 +120,7 @@ pub fn check(
     }
     for a in actions
         .iter()
-        .filter(|a| a.machine == machine && now - a.started > GRACE_MS)
+        .filter(|a| a.machine == machine && stuck(a, now))
     {
         out.push(v(
             "action_stuck",
@@ -138,6 +138,19 @@ pub fn check(
         }
     }
     out
+}
+
+/// Whether action `a` is stuck at `now`: one waiting has been due for
+/// longer than `GRACE_MS` and nothing carried it out (one waiting to try
+/// again later, as it was told, isn't); a conversation's running for
+/// longer than that. A machine's own while it runs (a herdr-core update,
+/// which takes as long as its machines do, each step with its own limit)
+/// is judged only once it waits.
+fn stuck(a: &Action, now: i64) -> bool {
+    match a.state.as_str() {
+        "waiting" => now - a.retry_at.unwrap_or(a.started) > GRACE_MS,
+        _ => a.session.is_some() && now - a.started > GRACE_MS,
+    }
 }
 
 #[cfg(test)]
@@ -386,6 +399,63 @@ mod tests {
                 NOW
             ),
             []
+        );
+    }
+
+    /// One waiting to try again later, as it was told, isn't stuck,
+    /// however long ago it began; one due long ago that nothing carried
+    /// out is. A machine's own (a herdr-core update) isn't while it runs.
+    #[test]
+    fn only_an_action_overdue_or_running_too_long_is_stuck() {
+        let p = picture(vec![]);
+        let none = HashSet::new();
+        let judge = |a: Action| {
+            kinds(&check(
+                "vps",
+                &p,
+                &Helpers::new(),
+                &[],
+                &[],
+                &[a],
+                &HashSet::new(),
+                &none,
+                NOW,
+            ))
+        };
+        let waiting = |retry_at: i64| Action {
+            state: "waiting".into(),
+            retry_at: Some(retry_at),
+            ..action("c1", NOW - 3 * GRACE_MS)
+        };
+        assert!(judge(waiting(NOW + 60_000)).is_empty(), "due later");
+        assert!(
+            judge(waiting(NOW - GRACE_MS)).is_empty(),
+            "due, within its grace"
+        );
+        assert_eq!(judge(waiting(NOW - GRACE_MS - 1)), ["action_stuck"]);
+        let update = Action {
+            session: None,
+            kind: "core_update".into(),
+            ..action("c1", NOW - 3 * GRACE_MS)
+        };
+        assert!(judge(update.clone()).is_empty(), "an update running");
+        assert!(
+            judge(Action {
+                state: "waiting".into(),
+                retry_at: Some(NOW + 60_000),
+                ..update.clone()
+            })
+            .is_empty(),
+            "waiting for a machine to come back"
+        );
+        assert_eq!(
+            judge(Action {
+                state: "waiting".into(),
+                retry_at: Some(NOW - GRACE_MS - 1),
+                ..update
+            }),
+            ["action_stuck"],
+            "due long ago: nothing carries it out"
         );
     }
 
