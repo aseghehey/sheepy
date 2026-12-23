@@ -1419,6 +1419,10 @@ for real in /bin/ps /usr/bin/ps; do [ -x "$real" ] && break; done
 /// there (or a ps that lists nothing for it) is. $3, when given, is the
 /// start time (/proc/<pid>/stat field 22) the look for copies saw it with:
 /// another start is another process that got the pid since (exit 3).
+/// The agent itself ended, what it started that's left after the 10 s is
+/// ended outright (SIGKILL): the conversation runs nowhere then, and a
+/// tool that ignored SIGTERM would otherwise make it look as though it ran
+/// on.
 /// Never Codex's shared background server or its helpers (`app_servers`:
 /// `shared` and `daemon`), nor anything below one, whichever move ends a
 /// process it's under: the server runs other terminals' conversations, its
@@ -1486,7 +1490,14 @@ done
 any() { for p in $all; do alive "$p" && return 0; done; return 1; }
 kill -TERM $all 2>/dev/null
 i=0; while any && [ $i -lt 40 ]; do sleep 0.25; i=$((i+1)); done
-any && { echo running; exit 4; }
+if any; then
+  alive "$pid" && { echo running; exit 4; }
+  # The agent has ended: what it started and that ignored the polite end
+  # (a tool, an MCP server) is ended outright, or it would run on alone.
+  for p in $all; do alive "$p" && kill -KILL "$p" 2>/dev/null; done
+  i=0; while any && [ $i -lt 20 ]; do sleep 0.25; i=$((i+1)); done
+  any && { echo running; exit 4; }
+fi
 echo stopped"#
 );
 
@@ -13093,6 +13104,36 @@ esac
     }
 
     use super::*;
+
+    /// The agent ends, but something it started ignores the polite end (a
+    /// tool, an MCP server): once the agent itself is gone, that's ended
+    /// outright, and STOP says stopped. Before, it said "running", and a
+    /// move told the person the conversation ran on there when nothing ran
+    /// it at all.
+    #[tokio::test]
+    async fn stop_ends_outright_what_the_agent_left_ignoring_the_end() {
+        let _home = hc::fake::Home::new();
+        let mut child = hc::spawn_local(
+            hc::local_command("sh")
+                .args(["-c", "sh -c 'trap \"\" TERM; sleep 3600' & echo $! ; wait"])
+                .stdout(std::process::Stdio::piped()),
+        )
+        .unwrap();
+        let pid = child.id().unwrap().to_string();
+        let mut out = tokio::io::BufReader::new(child.stdout().unwrap());
+        let mut kid = String::new();
+        tokio::io::AsyncBufReadExt::read_line(&mut out, &mut kid)
+            .await
+            .unwrap();
+        let kid = kid.trim().to_string();
+        // The child has set its trap.
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let r = hc::sh(None, STOP, &[&pid, "sh"], 30).await.unwrap();
+        assert_eq!((r.code, r.stdout.trim()), (0, "stopped"), "{}", r.stderr);
+        let _ = child.wait().await;
+        let left = hc::sh(None, r#"kill -0 "$1" 2>/dev/null && case "$(ps -o stat= -p "$1")" in Z*) echo gone ;; *) echo running ;; esac || echo gone"#, &[&kid], 10).await.unwrap();
+        assert_eq!(left.stdout.trim(), "gone", "what ignored the end ended too");
+    }
 
     #[tokio::test]
     async fn stop_ends_what_the_process_started_too() {
