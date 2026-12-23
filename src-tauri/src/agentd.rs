@@ -104,8 +104,9 @@ pub fn helper_argv(
 }
 
 // A command into the inbox, written whole before it's named .json, so the
-// helper never reads half of one.
-pub(crate) const SEND: &str = r#"d="$HOME/.sheepy/agents/$1/inbox"; mkdir -p "$d" && cat > "$d/.$2" && mv "$d/.$2" "$d/$2.json""#;
+// helper never reads half of one; the person's alone (umask 077), as all of
+// a helper's folder is.
+pub(crate) const SEND: &str = r#"umask 077; d="$HOME/.sheepy/agents/$1/inbox"; mkdir -p "$d" && cat > "$d/.$2" && mv "$d/.$2" "$d/$2.json""#;
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -243,7 +244,7 @@ pub fn parse_states(text: &str) -> Vec<Value> {
 
 // The events file, made if it isn't there yet (the helper may not have
 // started): a log that isn't there can't be followed. Its path.
-pub(crate) const ENSURE: &str = r#"d="$HOME/.sheepy/agents/$1"; mkdir -p "$d" && touch "$d/events.jsonl" && printf '%s' "$d/events.jsonl""#;
+pub(crate) const ENSURE: &str = r#"umask 077; d="$HOME/.sheepy/agents/$1"; mkdir -p "$d" && touch "$d/events.jsonl" && printf '%s' "$d/events.jsonl""#;
 
 /// The events file of `key` on `machine`, as a path there (followed like a log).
 pub async fn events_file(machine: Option<&str>, key: &str) -> Result<String, String> {
@@ -748,6 +749,34 @@ mod tests {
         assert!(
             home.join(".sheepy/agents/aaaa0003").exists(),
             "running: kept"
+        );
+    }
+
+    /// A command's folder and file are the person's alone (SEND): a
+    /// message's text is no one else's to read on a shared machine.
+    #[test]
+    fn a_command_is_written_for_the_person_alone() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = hc::fake::Home::new();
+        let mut send = local("sh")
+            .args(["-c", SEND, "sh", "cccc0001", "000000000000001-000001"])
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        std::io::Write::write_all(&mut send.stdin.take().unwrap(), b"{\"c\":\"stop\"}").unwrap();
+        assert!(send.wait().unwrap().success());
+        let mode = |p: &str| {
+            std::fs::metadata(home.join(p))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777
+        };
+        assert_eq!(mode(".sheepy/agents/cccc0001"), 0o700);
+        assert_eq!(mode(".sheepy/agents/cccc0001/inbox"), 0o700);
+        assert_eq!(
+            mode(".sheepy/agents/cccc0001/inbox/000000000000001-000001.json"),
+            0o600
         );
     }
 

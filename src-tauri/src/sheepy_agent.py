@@ -217,7 +217,15 @@ class Helper:
                 self.state["turns"] = turns
         except (OSError, ValueError, AttributeError):
             pass
-        os.makedirs(os.path.join(folder, "inbox"), exist_ok=True)
+        # The person's alone: what's in it (their messages, the agent's
+        # questions and answers) is no one else's to read on a shared
+        # machine. The folder itself, so the agent's own files keep the
+        # umask they had.
+        os.makedirs(os.path.join(folder, "inbox"), mode=0o700, exist_ok=True)
+        try:
+            os.chmod(folder, 0o700)
+        except OSError:
+            pass
         open(os.path.join(folder, "events.jsonl"), "a").close()
         # How herdr-core starts it again (resumable), and its status told last.
         self.resume = None
