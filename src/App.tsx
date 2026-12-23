@@ -740,7 +740,7 @@ export default function App() {
             shell={shell}
             model={models.shown(target.address)}
             onModelChanged={(c) => { models.changed(target.address, c); setTimeout(models.read, 1500); }}
-            outside={(outside[target.kind === "external" ? target.machine ?? "" : (target.address.includes("/") ? target.address.split("/")[0] : "")] ?? [])}
+            outside={(outside[target.kind === "external" ? target.machine ?? "" : (target.address.includes("/") ? target.address.split("/")[0] : "")] ?? null)}
             // A session that's no longer running there (its terminal gone, or a
             // shell now): what Sheepy remembered of it, to resume it. Not a
             // shell Sheepy left, whose conversation it moved on.

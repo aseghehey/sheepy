@@ -49,6 +49,7 @@ test("a session moves to the chat only while its agent is idle, as its record sa
   assert.equal(notYet({ status: "idle" }), null);
   assert.equal(notYet({ status: null }), null, "Codex keeps no record: Sheepy checks its log");
   assert.equal(notYet(null), null);
+  assert.match(notYet({ status: "gone" }), /isn't running there as it was any more/, "not in the latest look");
   assert.match(notYet({ status: "busy" }), /working there: move it to the chat once it's idle/);
   assert.match(notYet({ status: "waiting" }), /waiting for an answer there: answer it, then move it/);
 });

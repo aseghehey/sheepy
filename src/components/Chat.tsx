@@ -312,14 +312,16 @@ const LIST_PARTS = {
   Footer: ({ context }: { context?: ListParts }) => <>{context?.footer}</>,
 };
 
-export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForward, view, setView, shell = false, model, onModelChanged, outside = [], ended = null, forkOf = null, onOpenParent, names = [] }: {
+export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForward, view, setView, shell = false, model, onModelChanged, outside: looked = [], ended = null, forkOf = null, onOpenParent, names = [] }: {
   target: Target; terminal: Terminal | null;
   // The names sessions have now: a fork's random name is one that isn't taken.
   names?: string[];
   // The session this one was forked from (lib/forks.js), and a way to open it.
   forkOf?: { parent: string; at: string | null; title: string | null } | null;
   onOpenParent?: () => Promise<void>;
-  outside?: any[];
+  // The sessions running outside Sheepy on its machine, as the latest look
+  // found them; null until that machine has been looked at.
+  outside?: any[] | null;
   ended?: { session: string; machine: string | null; agent: "claude" | "codex"; cwd: string | null; title: string | null; group: string | null; state?: string; why?: string | null } | null;
   model: Shown; onModelChanged: (c: { model?: string; effort?: string }) => void;
   onLog: (address: string, file: string) => void; onOpenSubagent: (t: Target) => void;
@@ -331,9 +333,12 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
 }) {
   // A session running outside Sheepy ("elsewhere"): read-only, from its log.
   const ext = target.kind === "external" ? target : null;
-  // What the machine's latest look says of it (busy or idle), else what it
-  // said when it was opened.
-  const extNow = ext ? outside.find((x) => x.pid === ext.pid && (x.session ?? "") === ext.session) ?? ext : null;
+  // What the machine's latest look says of it (busy or idle); not in that
+  // look, it no longer runs as it did (it ended, or started again as
+  // another process): what it said when it was opened is no longer so.
+  // Until the machine is looked at, what it said then.
+  const outside = looked ?? [];
+  const extNow = ext ? outside.find((x) => x.pid === ext.pid && (x.session ?? "") === ext.session) ?? (looked ? { ...ext, status: "gone" } : ext) : null;
   const machine = ext ? ext.machine : machineOf(target.address);
   const isSub = target.kind === "subagent";
   const pid = terminal?.foreground?.pid ?? null;
@@ -572,9 +577,12 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
   const forkable = !isSub && !ext && Boolean(terminal) && (agent === "claude" || agent === "codex");
   const begun = Boolean(file) && (loading || entries.length > 0);
   const canFork = forkable && begun;
+  // Why Fork is dimmed: no first message yet, or its log couldn't be read
+  // (then there may be one: it's not known).
+  const forkNot = !file || entries.length > 0 || loading || !error ? FORK_FIRST : `Its conversation couldn't be read, so it can't be forked: ${error}`;
   const doFork = async (from: { at: string | null; draft: string | null } | null = null) => {
     if (!canFork || !file || forking) {
-      if (!canFork) setRenameError(isSub ? "Fork the session itself, not one of its sub-agents." : forkable ? FORK_FIRST : "Only a running session in Sheepy can be forked.");
+      if (!canFork) setRenameError(isSub ? "Fork the session itself, not one of its sub-agents." : forkable ? forkNot : "Only a running session in Sheepy can be forked.");
       return;
     }
     setForking(true);
@@ -873,7 +881,7 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
         {moving && !helper && !ended && <span className="chat-sub" role="status">{moving}</span>}
         {forkable && (
           <button className="head-btn" aria-label="Fork this session" disabled={forking} aria-disabled={!canFork}
-            title={canFork ? "Fork: a new session with this conversation so far; this one goes on as it is. To fork from earlier, use Fork on a message." : FORK_FIRST}
+            title={canFork ? "Fork: a new session with this conversation so far; this one goes on as it is. To fork from earlier, use Fork on a message." : forkNot}
             onClick={() => doFork()}>
             <ForkIcon />
           </button>
