@@ -1318,7 +1318,7 @@ async fn a_reopen_left_part_way_starts_and_leaves_the_archive() {
 
 /// A person's action they were told Sheepy can't tell the end of
 /// (`UNSURE`), waiting in the journal: herdr-core's answer decides it.
-fn unsure(r: &mut Record, kind: &str, address: Option<&str>, c: &Conversation) {
+pub(crate) fn unsure(r: &mut Record, kind: &str, address: Option<&str>, c: &Conversation) {
     let id = r
         .action_begin(
             Some(&c.agent_session_id),

@@ -489,6 +489,11 @@ pub async fn pass<H: Hands>(
         );
     }
     match hands {
+        // Nothing is carried out on a machine whose connection hasn't
+        // settled, the journal's actions included: what they re-read there
+        // may be herdr-core's last-known record from before the line
+        // dropped (decision 10). decide plans nothing then either.
+        Some(_) if !decide::settled(m, t) => out.done = Some(act::Done::default()),
         Some(h) => {
             out.done = Some(
                 act::act(
@@ -1472,6 +1477,53 @@ mod tests {
         assert!(p.plans.is_empty() && p.violations.is_none());
         assert!(hands.calls().is_empty());
         assert!(r.archived().unwrap().is_empty());
+    }
+
+    /// A close left unsure in the journal isn't finished while its
+    /// machine's connection hasn't settled: what it would read there may be
+    /// from before the line dropped. Once settled, it is.
+    #[tokio::test]
+    async fn the_journal_waits_for_its_machine_to_settle() {
+        let mut r = Record::in_memory("t").unwrap();
+        let hands = Fake::default();
+        hands.add(chat("vps/t1", Some("c1"), Some("killed")));
+        let c = crate::sessions::act::tests::conversation("vps", "c1");
+        crate::sessions::act::tests::unsure(&mut r, act::CLOSE, Some("vps/t1"), &c);
+        let mut lp = Loop::default();
+        let mut m = settled("vps");
+        m.since = Some(NOW - 1_000);
+        let p = pass(
+            &mut r,
+            &m,
+            &hands.picture(),
+            &Helpers::new(),
+            Some(&hands),
+            &mut lp,
+            8,
+            &|| NOW,
+            &mut |_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(p.done, Some(act::Done::default()));
+        assert!(hands.calls().is_empty(), "{:?}", hands.calls());
+        assert_eq!(r.actions().unwrap().len(), 1, "still in the journal");
+        let p = pass(
+            &mut r,
+            &settled("vps"),
+            &hands.picture(),
+            &Helpers::new(),
+            Some(&hands),
+            &mut lp,
+            8,
+            &|| NOW,
+            &mut |_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(p.done.unwrap().acted, 1);
+        assert!(r.actions().unwrap().is_empty());
+        assert!(r.archived().unwrap()[0].closed);
     }
 
     /// What's known, a test's own.
