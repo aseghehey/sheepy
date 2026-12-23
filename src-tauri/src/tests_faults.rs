@@ -1,5 +1,6 @@
 //! herdr-core's answers broken on purpose (docs/design/sessions-plan.md,
-//! decision 27) at each step of the person's close, reopen and fork: on
+//! decision 27) at each step of the person's close, reopen, fork and move
+//! to the chat: on
 //! herdr-core's stand-in with terminals (`fake::Herdr::with_terminals`),
 //! with Sheepy's helper and a stand-in Claude Code (tests_bring_in.rs) on
 //! machine `vps`. Each call the action makes, in turn, is broken one way:
@@ -26,7 +27,7 @@ use crate::sessions::decide::{self, MachineNow};
 use crate::sessions::record::{self, By, Record};
 use crate::sessions::view::{self, Helpers, Picture};
 use crate::sessions::watch;
-use crate::tests_bring_in::{SID, agents_in, agents_on};
+use crate::tests_bring_in::{Outside, SID, agents_in, agents_on};
 use std::cell::Cell;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -633,4 +634,98 @@ async fn a_fork_whose_reply_is_lost_at_any_step_is_as_told() {
 #[tokio::test]
 async fn a_fork_with_a_late_reply_at_any_step_is_as_told() {
     fork_with(Fault::Late).await;
+}
+
+// ------------------------------------------------------------ move to chat
+
+/// The person moves SID, running on vps outside Sheepy (a terminal app's
+/// Claude Code), to the chat as `case` says (decision 7). Told Ok: it runs
+/// once, in Sheepy, the copy there gone. Told it was left running there, or
+/// that nothing was moved: it runs there, and nothing of it here. Told it
+/// ended there, or may have: once the machine is back, it runs once, here
+/// or there. Never twice, and the check finds nothing. How many calls the
+/// move made.
+async fn take_over_as(case: &Case) -> (Vec<String>, String) {
+    let m = Machine::new();
+    let mut outside = Outside::start(&m.home, &m.home.join("bin/claude"), &["--resume", SID]);
+    let mut rc = Reconciler::new();
+    let stale = picture().await;
+    rc.pass(Some(&stale)).await.unwrap();
+    let start = m.calls();
+    let (told, call) = broken(
+        &m,
+        &mut rc,
+        case,
+        take_over_noted(
+            &mut timing::Clock::new(),
+            Some(MACHINE.into()),
+            outside.pid(),
+            "claude".into(),
+            SID.into(),
+            m.folder(),
+            Some(TITLE.into()),
+        ),
+    )
+    .await;
+    let steps = m.steps(start);
+    rc.settle(&stale).await;
+    let ctx = format!("{call}: told {told:?}; {}", rc.left());
+    eprintln!("{:?} settled. {ctx}", m.begun.elapsed());
+    let (there, here) = (outside.running(), m.running().await);
+    match &told {
+        Ok(_) => assert_eq!((there, here), (false, 1), "{ctx}"),
+        Err(e) if e.contains("so it was left running there") || e.contains("nothing was moved") => {
+            assert_eq!((there, here), (true, 0), "{ctx}");
+        }
+        Err(e) if e.starts_with("It ended there") || e.starts_with("It may have ended there") => {
+            assert!(
+                (there, here) == (false, 1) || (there, here) == (true, 0),
+                "once, here or there: {ctx}"
+            );
+        }
+        Err(e) => panic!("words the person can act on, not {e:?}: {ctx}"),
+    }
+    assert_eq!(rc.violations, vec![], "{ctx}");
+    assert!(rc.record.actions().unwrap().is_empty(), "{ctx}");
+    (steps, call)
+}
+
+/// Each move case for `fault`, after one with nothing broken: its look for
+/// copies, its held start, its end there, the label it begins with and its
+/// wait for the chat among the calls broken.
+async fn take_over_with(fault: Fault) {
+    let (steps, _) = take_over_as(&Case::default()).await;
+    let mut broken = vec![];
+    for case in cases(fault, &steps) {
+        broken.push(take_over_as(&case).await.1);
+    }
+    covers(
+        &broken,
+        &[
+            "ls --json --on vps",
+            "exec --json --on vps",
+            "run --bg",
+            "label vps/t1",
+        ],
+    );
+}
+
+#[tokio::test]
+async fn a_move_to_chat_whose_machine_drops_at_any_step_is_as_told() {
+    take_over_with(Fault::Drop).await;
+}
+
+#[tokio::test]
+async fn a_move_to_chat_with_a_blip_at_any_step_is_as_told() {
+    take_over_with(Fault::Blip).await;
+}
+
+#[tokio::test]
+async fn a_move_to_chat_whose_reply_is_lost_at_any_step_is_as_told() {
+    take_over_with(Fault::Lost).await;
+}
+
+#[tokio::test]
+async fn a_move_to_chat_with_a_late_reply_at_any_step_is_as_told() {
+    take_over_with(Fault::Late).await;
 }

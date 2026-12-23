@@ -17,7 +17,7 @@ import { PlusIcon, CloseIcon, SearchIcon, SidebarIcon, SlidersIcon, MailIcon, Ma
 export type Target =
   | { kind: "session"; address: string; title: string; jump?: { offset: number; words: string }; resumed?: boolean }
   | { kind: "subagent"; address: string; id: string; file: string; title: string; parentTitle: string }
-  | { kind: "external"; address: string; machine: string | null; pid: number; file: string; agent: string; title: string; app: string | null; cwd: string; session: string; duplicate?: boolean };
+  | { kind: "external"; address: string; machine: string | null; pid: number; file: string; agent: string; title: string; app: string | null; cwd: string; session: string; duplicate?: boolean; status?: string | null };
 
 // `shell`: a shell Sheepy left when it moved the conversation on (lib/sessions.js isLeftShell).
 interface Session { address: string; title: string; status: string; activity: string | null; machine: string | null; cwd?: string | null; terminal?: any; agent?: string | null; shell?: boolean }

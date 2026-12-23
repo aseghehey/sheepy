@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { elsewhere, elsewhereTarget } from "../src/lib/elsewhere.js";
+import { elsewhere, elsewhereTarget, notYet } from "../src/lib/elsewhere.js";
 
 const found = [
   { agent: "claude", pid: 101, ancestors: [100, 50, 1], cwd: "/w/shop", session: "s1", log: "/l/s1.jsonl", title: "Fix checkout", status: "idle", app: "iTerm" },
@@ -34,8 +34,16 @@ test("opening one: a read-only target with what continuing it needs", () => {
   const [s] = elsewhere([found[0]], "vps", []);
   assert.deepEqual(elsewhereTarget(s), {
     kind: "external", address: "elsewhere:vps:101", machine: "vps", pid: 101, file: "/l/s1.jsonl", agent: "claude",
-    title: "Fix checkout", app: "iTerm", cwd: "/w/shop", session: "s1", duplicate: false,
+    title: "Fix checkout", app: "iTerm", cwd: "/w/shop", session: "s1", duplicate: false, status: "idle",
   });
+});
+
+test("a session moves to the chat only while its agent is idle, as its record says", () => {
+  assert.equal(notYet({ status: "idle" }), null);
+  assert.equal(notYet({ status: null }), null, "Codex keeps no record: Sheepy checks its log");
+  assert.equal(notYet(null), null);
+  assert.match(notYet({ status: "busy" }), /working there: move it to the chat once it's idle/);
+  assert.match(notYet({ status: "waiting" }), /waiting for an answer there: answer it, then move it/);
 });
 
 test("a conversation running outside and in Sheepy at once is marked, and listed first", () => {

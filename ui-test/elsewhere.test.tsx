@@ -19,6 +19,11 @@ function serve() {
   handlers.locate = () => null;
   handlers.discover = () => ({ sessions: outside });
 }
+// The same, with "API work" idle: it can be moved to the chat.
+function serveIdle() {
+  serve();
+  handlers.discover = () => ({ sessions: [{ ...outside[0], status: "idle" }, outside[1]] });
+}
 const side = () => within(document.querySelector("aside.sidebar") as HTMLElement);
 
 describe("sessions running elsewhere", () => {
@@ -43,8 +48,8 @@ describe("sessions running elsewhere", () => {
     expect(callsOf("discover").length).toBeGreaterThan(before);
   });
 
-  it("open read-only from their log, and continue here after asking", async () => {
-    serve();
+  it("open read-only from their log, and move to the chat after asking", async () => {
+    serveIdle();
     handlers.take_over = () => "t7";
     render(<App />);
     await side().findByText("Sessions outside Sheepy");
@@ -56,41 +61,61 @@ describe("sessions running elsewhere", () => {
     expect(await screen.findByText("Add rate limits")).toBeTruthy();
     expect(screen.getByText(/Running in iTerm\. Read-only here\./)).toBeTruthy();
     expect(screen.queryByPlaceholderText(/Message/)).toBeNull();
-    fireEvent.click(screen.getByText("Continue in Sheepy"));
-    expect(screen.getByText(/Continue “API work” in Sheepy\?/)).toBeTruthy();
-    fireEvent.click(screen.getByText("Continue here"));
+    fireEvent.click(screen.getByText("Move to chat"));
+    expect(screen.getByText(/Move “API work” to the chat\?/)).toBeTruthy();
+    expect(screen.getByText(/readies its chat here first, while it runs in iTerm/)).toBeTruthy();
+    fireEvent.click(within(screen.getByRole("alertdialog")).getByText("Move to chat"));
     await waitFor(() => expect(callsOf("take_over")).toEqual([{ machine: null, pid: 101, agent: "claude", session: "s-api", cwd: "/srv/api", title: "API work" }]));
   });
 
-  it("say why continuing didn't work, and stay read-only", async () => {
+  it("wait while the agent works there, and move once it's idle", async () => {
     serve();
+    render(<App />);
+    await side().findByText("Sessions outside Sheepy");
+    fireEvent.click(side().getByText("API work"));
+    const move = await screen.findByText("Move to chat");
+    expect((move as HTMLButtonElement).disabled).toBe(true);
+    expect(screen.getByText("It's working there: move it to the chat once it's idle.")).toBeTruthy();
+    handlers.discover = () => ({ sessions: [{ ...outside[0], status: "waiting" }, outside[1]] });
+    fireEvent.focus(window);
+    expect(await screen.findByText("It's waiting for an answer there: answer it, then move it to the chat.")).toBeTruthy();
+    expect((screen.getByText("Move to chat") as HTMLButtonElement).disabled).toBe(true);
+    serveIdle();
+    fireEvent.focus(window);
+    await waitFor(() => expect((screen.getByText("Move to chat") as HTMLButtonElement).disabled).toBe(false));
+    expect(screen.queryByText(/It's working there/)).toBeNull();
+    expect(callsOf("take_over")).toEqual([]);
+  });
+
+  it("say why the move didn't work, and stay read-only", async () => {
+    serveIdle();
     handlers.take_over = () => { throw "it didn't stop: quit it where it runs, then try again"; };
     render(<App />);
     await side().findByText("Sessions outside Sheepy");
     fireEvent.click(side().getByText("API work"));
-    fireEvent.click(await screen.findByText("Continue in Sheepy"));
-    fireEvent.click(screen.getByText("Continue here"));
+    fireEvent.click(await screen.findByText("Move to chat"));
+    fireEvent.click(within(screen.getByRole("alertdialog")).getByText("Move to chat"));
     expect(await screen.findByText(/it didn't stop/)).toBeTruthy();
-    expect(screen.getByText("Continue in Sheepy")).toBeTruthy();
+    expect(screen.getByText("Move to chat")).toBeTruthy();
   });
 
-  it("are continued once however often it's clicked, and say where it was left when it fails", async () => {
-    serve();
+  it("are moved once however often it's clicked, and say where it was left when it fails", async () => {
+    serveIdle();
     let fail: (why: string) => void = () => {};
     handlers.take_over = () => new Promise((_, reject) => { fail = reject; });
     render(<App />);
     await side().findByText("Sessions outside Sheepy");
     fireEvent.click(side().getByText("API work"));
-    fireEvent.click(await screen.findByText("Continue in Sheepy"));
-    fireEvent.click(screen.getByText("Continue here"));
-    const busy = await screen.findByText("Continuing…");
+    fireEvent.click(await screen.findByText("Move to chat"));
+    fireEvent.click(within(screen.getByRole("alertdialog")).getByText("Move to chat"));
+    const busy = await screen.findByText("Moving…");
     expect((busy as HTMLButtonElement).disabled).toBe(true);
     fireEvent.click(busy);
     expect(screen.queryByRole("alertdialog")).toBeNull();
     expect(callsOf("take_over")).toHaveLength(1);
     fail("It ended there, but couldn't start here: no folder /srv/api. The conversation is kept: resume it from Archived (⌘⇧F).");
     expect(await screen.findByText(/It ended there, but couldn't start here: no folder \/srv\/api\. .*Archived \(⌘⇧F\)/)).toBeTruthy();
-    expect((screen.getByText("Continue in Sheepy") as HTMLButtonElement).disabled).toBe(false);
+    expect((screen.getByText("Move to chat") as HTMLButtonElement).disabled).toBe(false);
     expect(callsOf("take_over")).toHaveLength(1);
   });
 
@@ -143,7 +168,7 @@ describe("a conversation running twice", () => {
     expect(await side().findByText("Also open in Sheepy")).toBeTruthy();
     fireEvent.click(side().getByText("api"));
     expect(await screen.findByText(/A second copy of a conversation/)).toBeTruthy();
-    expect(screen.queryByText("Continue in Sheepy")).toBeNull();
+    expect(screen.queryByText("Move to chat")).toBeNull();
     fireEvent.click(screen.getByText("End this copy"));
     fireEvent.click(within(screen.getByRole("alertdialog")).getByText("End this copy"));
     await waitFor(() => expect(callsOf("end_outside")).toEqual([{ machine: null, pid: 10, agent: "codex", session: "c1" }]));

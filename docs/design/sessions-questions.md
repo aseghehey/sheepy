@@ -257,3 +257,53 @@ passes run every 300 ms. The passes' answers then come before the
 action's own, and in a reopen, the calls it makes at once answer in
 another order. Random reordering over a long run is left to the soak
 (step 8).
+
+## 22. The exact command, and ids never shown
+
+Decision 1 says ids are never shown to the person. Decision 7 says that
+when Move to chat has ended the old copy but can't resume the
+conversation, Sheepy shows the exact `claude --resume …` command. That
+command contains the conversation's id.
+
+**Chosen:** decision 7, for that one message. It covers that case, and
+the command is the only way on that doesn't depend on Sheepy. The id
+appears only inside a command to copy ("run `cd /srv/shop && claude
+--resume …` on vps"), never as a name or a label. The same goes for the
+move whose end can't be confirmed ("It may have ended there …").
+
+## 23. Idle, for an agent that keeps no record
+
+Move to chat waits until the agent is idle (decision 7). Claude Code's
+own record says so (`~/.claude/sessions/<pid>.json`, `status`: busy,
+waiting, idle). Codex keeps no record like it.
+
+**Chosen:** for Codex, the last turn event in its log decides. If the
+last one is `task_started`, with no `task_complete` or `turn_aborted`
+after it, a turn is running and the move waits. A Codex that crashed in
+the middle of a turn, then was resumed, looks busy until its next turn
+ends. The person can quit it and resume it from Archived. A Claude Code
+whose record Sheepy can't tie to its process (no record, or one written
+before the process started, on macOS) can't be told apart from an idle
+one, so it moves. The window disables the button while the record says
+busy or waiting. Sheepy checks again just before it ends anything.
+
+## 24. A move whose chat can't begin once the old copy has ended
+
+Decision 7 says: once the old copy has ended, resume at once, and if
+that fails, retry and show the exact command. The chat was readied held,
+so it begins in two calls: a label that makes it the conversation's
+terminal, then the helper's "begin". When the machine drops between or
+during them, the chat can be neither begun nor removed. Labelled, it is
+in the sidebar but holds (its agent never started), and it ends on its
+own after 5 minutes.
+
+**Chosen:** the chat that holds is the one to go on in. A chat that was
+started held, is labelled with the conversation, and whose helper has no
+conversation in its state yet hasn't begun: it runs nothing of the
+conversation. Resuming the conversation (from Archived, or the
+reconciler finishing the move) begins that chat instead of starting
+another one, and begin is safe to send twice. The person is told: "It
+ended there. Its chat here couldn't begin (…). Once vps answers, resume
+it from Archived (⌘⇧F), or run `cd /srv/shop && claude --resume …` on
+vps." An unlabelled one is never the conversation's, so a resume starts
+a new chat and the held one ends on its own.

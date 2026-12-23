@@ -278,6 +278,119 @@ async fn real_close_ends_a_kept_chat_for_good() {
     assert!(!calls.iter().any(|c| c.starts_with("keep ")), "{calls:?}");
 }
 
+/// Against a real herdr-core and machine (scripts/real-machine.sh): a
+/// Claude Code started on vps outside herdr-core (as over plain ssh, in a
+/// test folder, with its own record of what it runs and its conversation's
+/// log) is found there, as the window lists it, read-only; and Move to
+/// chat (decision 7) brings it in on the same conversation. A failure
+/// before its end leaves it running: while it works; while its chat can't
+/// get ready (its program fails there). Then it moves: the process there is
+/// gone, and Sheepy's chat on vps is the conversation's, its Claude Code
+/// resuming it.
+#[tokio::test]
+#[ignore]
+async fn real_outside_session_moves_to_chat() {
+    let var = |k: &str| std::env::var(k).unwrap_or_else(|_| panic!("{k}"));
+    let (hc, home, id, cwd) = (
+        var("SHEEPY_REAL_HC"),
+        std::path::PathBuf::from(var("SHEEPY_REAL_MACHINE_HOME")),
+        var("SHEEPY_REAL_OUTSIDE_ID"),
+        var("SHEEPY_REAL_OUTSIDE_CWD"),
+    );
+    let pid: u64 = var("SHEEPY_REAL_OUTSIDE_PID").parse().unwrap();
+    let _home = fake::Home::new();
+    let _herdr = Herdr::new(&format!("exec '{hc}' \"$@\""));
+    // Running, not a zombie waiting to be reaped (ps, as on macOS too):
+    // the system's own, as the harness's sees only the test's processes.
+    let alive = || {
+        let ps = fake::command("/bin/ps")
+            .args(["-o", "stat=", "-p", &pid.to_string()])
+            .output()
+            .unwrap();
+        let stat = String::from_utf8_lossy(&ps.stdout).trim().to_string();
+        !stat.is_empty() && !stat.starts_with('Z')
+    };
+    let found = crate::logs::discover(Some("vps")).await.unwrap();
+    let s = found["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["pid"] == pid)
+        .unwrap_or_else(|| panic!("found on vps: {found}"))
+        .clone();
+    assert_eq!(
+        (
+            s["agent"].as_str(),
+            s["session"].as_str(),
+            s["status"].as_str()
+        ),
+        (Some("claude"), Some(id.as_str()), Some("idle")),
+        "{s}"
+    );
+    assert!(s["log"].as_str().is_some(), "with a log to show: {s}");
+    let record = home.join(format!(".claude/sessions/{pid}.json"));
+    let status = |now: &str| {
+        let r = serde_json::json!({
+            "pid": pid, "sessionId": id, "cwd": cwd, "kind": "interactive", "status": now,
+        });
+        std::fs::write(&record, r.to_string()).unwrap();
+    };
+    let move_it = || async {
+        crate::take_over_timed(
+            &mut crate::timing::Clock::new(),
+            Some("vps".into()),
+            pid,
+            "claude".into(),
+            id.clone(),
+            cwd.clone(),
+            Some("Outside".into()),
+        )
+        .await
+    };
+    status("busy");
+    assert_eq!(
+        move_it().await,
+        Err("It's working on vps now, so it was left running there: move it to the chat once it's idle.".into())
+    );
+    assert!(alive(), "left running while it works");
+    status("idle");
+    let broken = home.join("claude-broken");
+    std::fs::write(&broken, "").unwrap();
+    let r = move_it().await;
+    assert!(
+        r.as_ref()
+            .is_err_and(|e| e.starts_with("Its chat couldn't get ready on vps (")
+                && e.ends_with("), so it was left running there.")),
+        "{r:?}"
+    );
+    assert!(alive(), "left running when its chat can't get ready");
+    std::fs::remove_file(&broken).unwrap();
+    let starts = || std::fs::read_to_string(home.join("claude-starts")).unwrap_or_default();
+    let before = starts().lines().count();
+    let began = std::time::Instant::now();
+    let at = move_it().await.expect("moved to the chat");
+    eprintln!("moved to {at} in {:?}", began.elapsed());
+    assert!(!alive(), "it ended there");
+    let t = crate::Hands.get(&at).await.unwrap().expect("its chat");
+    assert_eq!(t["state"], "live");
+    assert_eq!(t["labels"][view::CONVERSATION_LABEL], id.as_str());
+    // The chat's agent, among what started since (the helper may ask
+    // `claude -p` for a title too).
+    let since: Vec<Vec<String>> = starts()
+        .lines()
+        .skip(before)
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert!(
+        since
+            .iter()
+            .any(|a| a.windows(2).any(|w| w[0] == "--resume" && w[1] == id)
+                && a.iter().any(|w| w == "stream-json")),
+        "{since:?}"
+    );
+    crate::end_and_remove(&at).await.unwrap();
+}
+
 /// Against a real herdr-core and machine (scripts/real-update.sh sets them
 /// up, both at SHEEPY_REAL_FROM, a stand-in agent running on each): the
 /// reconciler's update (core_update.rs) brings this computer, then the
@@ -445,7 +558,7 @@ async fn real_helper_lost_with_its_holder_comes_back_on_its_conversation() {
         crate::Agent::Claude,
         id,
         Some("Kept"),
-        None,
+        crate::Start::Resume,
         None,
         (None, None),
     )
@@ -528,12 +641,15 @@ async fn real_helper_lost_with_its_holder_comes_back_on_its_conversation() {
         let t = &p.terminals[&at];
         let state = helpers.get(&("vps".into(), key.clone()));
         // herdr-core reads what's in front about twice a second: once it
-        // has, too.
+        // has, too. Its own resume step (`herdr-core __resume`) runs as that
+        // process first, then becomes the helper: what's in front is read
+        // again after that.
         if t["state"] == "live"
             && t["pid"].as_i64().is_some_and(|p| p != old_pid)
             && state.is_some_and(|h| h["state"] == "idle" && h["pid"] == t["pid"])
             && t["status"]["state"] == "idle"
             && t["foreground"]["pid"] == t["pid"]
+            && t["foreground"]["argv"][0] == "python3"
         {
             break t.clone();
         }

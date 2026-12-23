@@ -34,6 +34,7 @@ import { AskCard } from "./AskCard";
 import { StatusCard, contextText } from "./StatusCard";
 import { TerminalView } from "./TerminalView";
 import { useDraftMirror } from "./draftMirror";
+import { notYet } from "../lib/elsewhere.js";
 
 type Entry = any;
 
@@ -327,6 +328,9 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
 }) {
   // A session running outside Sheepy ("elsewhere"): read-only, from its log.
   const ext = target.kind === "external" ? target : null;
+  // What the machine's latest look says of it (busy or idle), else what it
+  // said when it was opened.
+  const extNow = ext ? outside.find((x) => x.pid === ext.pid && (x.session ?? "") === ext.session) ?? ext : null;
   const machine = ext ? ext.machine : machineOf(target.address);
   const isSub = target.kind === "subagent";
   const pid = terminal?.foreground?.pid ?? null;
@@ -1046,10 +1050,10 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
                 catch (e) { setTakeError(String(e)); } finally { setContinuing(false); }
               },
             })}>{continuing ? "Ending…" : "End this copy"}</button>
-          ) : <button className="primary" disabled={continuing} onClick={() => setConfirmTake({
-            title: `Continue “${title}” in Sheepy?`,
-            body: `Sheepy ends it in ${ext.app ?? "the app it runs in"} (anything unsent there is lost), then resumes the same conversation here, in ${ext.cwd || "its folder"}.`,
-            action: "Continue here",
+          ) : <button className="primary" disabled={continuing || Boolean(notYet(extNow))} title={notYet(extNow) ?? undefined} onClick={() => setConfirmTake({
+            title: `Move “${title}” to the chat?`,
+            body: `Sheepy readies its chat here first, while it runs in ${ext.app ?? "the app it runs in"}. Then it ends it there (anything unsent there is lost) and resumes the same conversation in the chat, in ${ext.cwd || "its folder"}. If anything fails before it ends, it goes on running there.`,
+            action: "Move to chat",
             run: async () => {
               setContinuing(true);
               setTakeError(null);
@@ -1059,7 +1063,8 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
                 onOpenSubagent({ kind: "session", address, title, resumed: true });
               } catch (e) { setTakeError(String(e)); } finally { setContinuing(false); }
             },
-          })}>{continuing ? "Continuing…" : "Continue in Sheepy"}</button>}
+          })}>{continuing ? "Moving…" : "Move to chat"}</button>}
+          {!ext.duplicate && !continuing && notYet(extNow) && <span className="hint">{notYet(extNow)}</span>}
           {takeError && <span className="banner">{takeError}</span>}
           <Confirm request={confirmTake} onClose={() => setConfirmTake(null)} />
         </div>

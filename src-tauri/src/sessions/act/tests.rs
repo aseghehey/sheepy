@@ -24,6 +24,8 @@ pub(crate) struct Fake {
     /// Calls named so are answered, then the terminal changes as given
     /// (an answer that arrives after something else happened).
     pub after: RefCell<HashMap<String, Value>>,
+    /// The conversations that run outside Sheepy (another terminal's).
+    pub outside: RefCell<std::collections::HashSet<String>>,
     made: Cell<u32>,
 }
 
@@ -156,6 +158,9 @@ impl Hands for Fake {
         if let Some(at) = self.runs(&c.machine, &c.agent_session_id) {
             return Err(format!("It's open in Sheepy already ({at})."));
         }
+        if self.outside.borrow().contains(&c.agent_session_id) {
+            return Err("Another copy of it runs there already, as process 4242.".into());
+        }
         let n = self.made.get() + 1;
         self.made.set(n);
         let address = match c.machine.as_str() {
@@ -178,9 +183,15 @@ impl Hands for Fake {
         Ok(address)
     }
 
-    async fn runs(&self, c: &Conversation) -> std::result::Result<bool, String> {
+    async fn runs(&self, c: &Conversation) -> std::result::Result<Runs, String> {
         self.call("runs".into())?;
-        Ok(self.runs(&c.machine, &c.agent_session_id).is_some())
+        Ok(if self.runs(&c.machine, &c.agent_session_id).is_some() {
+            Runs::InSheepy
+        } else if self.outside.borrow().contains(&c.agent_session_id) {
+            Runs::Outside
+        } else {
+            Runs::Nowhere
+        })
     }
 
     async fn helper(&self, machine: &str, key: &str) -> std::result::Result<Option<Value>, String> {
@@ -1182,6 +1193,52 @@ async fn a_reopen_left_part_way_that_runs_already_leaves_the_archive() {
     let d = w.act("vps", &[]).await;
     assert_eq!(d.acted, 1);
     assert!(w.r.archived().unwrap().is_empty());
+    assert_eq!(w.hands.terminals.borrow().len(), 1, "nothing else started");
+}
+
+/// A move to the chat its Sheepy left part way (decision 7): the copy it
+/// moved from still running there, nothing more is done (never moved
+/// unasked); ended, the conversation goes on here; open in Sheepy already,
+/// it's done.
+#[tokio::test]
+async fn a_move_to_chat_left_part_way_goes_on_only_once_the_copy_there_ended() {
+    let gone = Owner {
+        pid: u32::MAX,
+        since: 1,
+    };
+    let c = conversation("vps", "c1");
+    let left = |w: &mut World| {
+        w.r.action_begin(
+            Some("c1"),
+            "vps",
+            TAKE_OVER,
+            &detail(gone, None, None, Some(&c)),
+            By::Person,
+            NOW,
+        )
+        .unwrap();
+    };
+
+    let mut w = World::new();
+    w.hands.outside.borrow_mut().insert("c1".into());
+    left(&mut w);
+    let d = w.act("vps", &[]).await;
+    assert_eq!(d.dropped, 1, "it still runs there");
+    assert!(!w.hands.calls().contains(&"start".to_string()));
+    assert!(w.r.actions().unwrap().is_empty());
+
+    let mut w = World::new();
+    left(&mut w);
+    let d = w.act("vps", &[]).await;
+    assert_eq!(d.acted, 1, "it ended there: on here");
+    assert!(w.hands.runs("vps", "c1").is_some());
+
+    let mut w = World::new();
+    w.hands.add(chat("vps/t3", Some("c1"), None));
+    left(&mut w);
+    let d = w.act("vps", &[]).await;
+    assert_eq!(d.acted, 1, "the move went through");
+    assert!(!w.hands.calls().contains(&"start".to_string()));
     assert_eq!(w.hands.terminals.borrow().len(), 1, "nothing else started");
 }
 

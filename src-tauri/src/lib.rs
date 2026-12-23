@@ -1155,7 +1155,7 @@ async fn restart_in_helper(
         agent,
         session,
         title.as_deref(),
-        None,
+        Start::Resume,
         link.as_ref(),
         (flags.0.or(model.as_deref()), flags.1.or(effort.as_deref())),
     )
@@ -1228,7 +1228,7 @@ async fn fork_timed(
         agent,
         &session,
         name.as_deref(),
-        Some(at.as_deref().unwrap_or("")),
+        Start::Fork(at.as_deref().unwrap_or("")),
         None,
         (None, None),
     )
@@ -1720,11 +1720,16 @@ async fn codex_tasks(machine: Option<String>) -> Result<Value, String> {
     logs::codex_tasks(machine.as_deref()).await
 }
 
-/// Continues a session that runs outside Sheepy here. First checks it can
-/// (`can_take_over`), leaving it running when not; then ends its process
-/// there (a polite SIGTERM, only if it's still that agent), waits for it to
-/// go, and resumes the same conversation in its folder, in Sheepy's chat or
-/// else a terminal (`chat_else_terminal`). The new address.
+/// Moves a session that runs outside Sheepy to Sheepy's chat (decision 7),
+/// only when the person asks, and only while its agent is idle. Nothing
+/// ends until everything is ready: it checks it can (`can_take_over`), and
+/// readies the chat, held, while the copy there runs (its terminal, helper,
+/// agent's program and sign-in: `ready_held`); any failure stops there,
+/// the copy as it was. Then it ends that copy (a polite SIGTERM, only if
+/// it's still that agent: `end_there`) and begins the chat on the same
+/// conversation at once (`begin`); if that fails, it starts it again
+/// (`chat_else_terminal`), and else says the exact command that goes on
+/// with it. The new address.
 #[tauri::command]
 async fn take_over<R: Runtime>(
     app: AppHandle<R>,
@@ -1737,6 +1742,23 @@ async fn take_over<R: Runtime>(
 ) -> Result<String, String> {
     let mut clock = timing::Clock::new();
     let on = machine.clone();
+    let r = take_over_noted(&mut clock, machine, pid, agent, session, cwd, title).await;
+    timing::timed(&app, "resume", on.as_deref(), &r, &clock);
+    r
+}
+
+/// `take_over_timed`, written to the session record's journal while it
+/// runs (person.rs): one that ended the copy there and couldn't go on stays
+/// in it, for the reconciler to finish.
+async fn take_over_noted(
+    clock: &mut timing::Clock,
+    machine: Option<String>,
+    pid: u64,
+    agent: String,
+    session: String,
+    cwd: String,
+    title: Option<String>,
+) -> Result<String, String> {
     let doing = person::conversation(
         act::TAKE_OVER,
         &act::Conversation {
@@ -1748,17 +1770,18 @@ async fn take_over<R: Runtime>(
             grp: None,
         },
     );
-    let r = take_over_timed(&mut clock, machine, pid, agent, session, cwd, title).await;
+    let r = take_over_timed(clock, machine, pid, agent, session, cwd, title).await;
     person::ended(doing, &r, ended_there(&r));
-    timing::timed(&app, "resume", on.as_deref(), &r, &clock);
     r
 }
 
-/// Whether a move that failed (`r`) had ended the copy it moved from
-/// (`after_it_ended`, `not_closed`): the session is then stopped, and the
-/// reconciler starts it again.
+/// Whether a move that failed (`r`) had ended the copy it moved from, or
+/// may have (`after_it_ended`, `not_closed`, `end_there`): the session is
+/// then stopped, and the reconciler starts it again once nothing runs it.
 fn ended_there<T>(r: &Result<T, String>) -> bool {
-    r.as_ref().err().is_some_and(|e| e.starts_with("It ended"))
+    r.as_ref()
+        .err()
+        .is_some_and(|e| e.starts_with("It ended") || e.starts_with("It may have ended"))
 }
 
 /// Whether herdr-core's error `e` leaves open whether its call happened
@@ -1794,49 +1817,190 @@ async fn take_over_timed(
     if !valid_session_id(&session) {
         return Err("not a session".into());
     }
-    let _moving = Moving::start(machine.as_deref(), &session)?;
-    let taking = can_take_over(machine.as_deref(), kind, &session, &cwd, pid).await?;
+    let machine = machine.as_deref();
+    let _moving = Moving::start(machine, &session)?;
+    let taking = can_take_over(machine, kind, &session, &cwd, pid).await?;
     // It goes ahead: before it ends anything there.
-    untie(
-        machine.as_deref(),
-        &session,
-        &taking.leftovers,
-        &TAKING_OVER,
-    )
-    .await?;
+    untie(machine, &session, &taking.leftovers, &TAKING_OVER).await?;
     clock.step("look");
-    let place = machine.as_deref().unwrap_or("this computer");
-    let args = stop_args(pid, kind, taking.started.as_deref());
-    let out = hc::sh(
-        machine.as_deref(),
-        STOP,
-        &args.each_ref().map(String::as_str),
-        30,
-    )
-    .await
-    .map_err(|e| {
-        format!(
-            "Sheepy lost touch with {place} while ending it, so it may have ended there or \
-             still be running: {e}"
-        )
-    })?;
-    stop_said(&out, pid, kind, "quit it where it runs, then try again")?;
+    let (address, key) = ready_held(clock, machine, &cwd, kind, &session).await?;
+    if let Err(e) = end_there(machine, pid, kind, &session, &cwd, &taking).await {
+        call_off(&address).await;
+        return Err(e);
+    }
     clock.step("stop");
     log::info!("took over {} {pid} ({session})", kind.program());
-    chat_else_terminal(
-        clock,
-        machine.as_deref(),
-        &cwd,
+    let Err(e) = begin(clock, machine, &key, &address, &session).await else {
+        return Ok(address);
+    };
+    // It ended there: it goes on here all the same, started again.
+    log::warn!("{address}: {e}; starting it again");
+    let place = machine.unwrap_or("this computer");
+    let again = match remove_terminal(&address).await {
+        Ok(()) => {
+            chat_else_terminal(
+                clock,
+                machine,
+                &cwd,
+                None,
+                kind,
+                &session,
+                Chat::Unnamed,
+                title,
+                &taking.left_out,
+                (None, None),
+            )
+            .await
+        }
+        // Neither begun nor removed, it holds (it ends on its own): resuming
+        // it begins it, once the machine answers (`resume_grouped`), as the
+        // reconciler does (act.rs, a take-over left part way).
+        Err(r) => {
+            log::warn!("{address}, readied for a move, couldn't be removed: {r}");
+            Err(NotStarted::Held(format!(
+                "Its chat here couldn't begin ({e}). Once {place} answers, resume it from \
+                 Archived (⌘⇧F), or run `{}` on {place}.",
+                resume_command(&cwd, kind, &session)
+            )))
+        }
+    };
+    again.map_err(|e| match e {
+        NotStarted::Failed(e) => format!(
+            "It ended there, but couldn't start here. {} To go on with it, resume it from \
+             Archived (⌘⇧F), or run `{}` on {place}.",
+            sentence(&e),
+            resume_command(&cwd, kind, &session)
+        ),
+        held => after_it_ended(held),
+    })
+}
+
+/// A chat on conversation `session` in `cwd` on `machine`, readied while
+/// the copy it moves from still runs: started held (`Start::Held`), and
+/// ready to begin (`agentd::wait_held`: its agent's program runs there, and
+/// the agent is signed in). Its address and helper's key. Else why not,
+/// the copy left as it was, and nothing of the chat running (one that
+/// can't be removed ends on its own: nothing comes to begin it).
+async fn ready_held(
+    clock: &mut timing::Clock,
+    machine: Option<&str>,
+    cwd: &str,
+    agent: Agent,
+    session: &str,
+) -> Result<(String, String), String> {
+    let place = machine.unwrap_or("this computer");
+    let left = |e: &str| {
+        format!("Its chat couldn't get ready on {place} ({e}), so it was left running there.")
+    };
+    let (address, key) = start_helper(
+        machine,
+        cwd,
         None,
-        kind,
-        &session,
-        Chat::Unnamed,
-        title,
-        &taking.left_out,
+        agent,
+        session,
+        None,
+        Start::Held,
+        None,
         (None, None),
     )
     .await
-    .map_err(after_it_ended)
+    .map_err(|e| left(&e))?;
+    clock.step("start");
+    let r = agentd::wait_held(machine, &key, &address, ready_secs()).await;
+    clock.step("held");
+    if let Err(e) = r {
+        gave_up(&e);
+        call_off(&address).await;
+        return Err(left(&e));
+    }
+    Ok((address, key))
+}
+
+/// Calls off a chat readied for a move (`ready_held`): removed, else it
+/// ends on its own, as nothing comes to begin it; it started nothing of
+/// its conversation either way.
+async fn call_off(address: &str) {
+    if let Err(e) = remove_terminal(address).await {
+        log::warn!("{address}, readied for a move, ends on its own: {e}");
+    }
+}
+
+/// Ends the copy of conversation `session` (in `cwd`) that a move takes
+/// over, process `pid` (STOP, only if it's still `agent`): Ok once it has
+/// ended. Else why not: it runs there still; or, its answer lost and a
+/// look again unable to tell, an error that begins "It may have ended
+/// there", with the command that goes on with it if it has.
+async fn end_there(
+    machine: Option<&str>,
+    pid: u64,
+    agent: Agent,
+    session: &str,
+    cwd: &str,
+    taking: &TakingOver,
+) -> Result<(), String> {
+    let place = machine.unwrap_or("this computer");
+    let args = stop_args(pid, agent, taking.started.as_deref());
+    let e = match hc::sh(machine, STOP, &args.each_ref().map(String::as_str), 30).await {
+        Ok(out) => return stop_said(&out, pid, agent, "quit it where it runs, then try again"),
+        Err(e) if !may_have_happened(&e) => {
+            return Err(format!(
+                "Sheepy couldn't reach {place} to end it ({e}), so it was left running there."
+            ));
+        }
+        Err(e) => e,
+    };
+    // STOP may have ended it: a look again says.
+    match look_for_copies(machine, session, &[pid]).await {
+        Ok(copies) if copies.held.iter().any(|h| h.pid == pid) || copies.found.is_some() => {
+            Err(format!(
+                "Sheepy lost touch with {place} while ending it ({e}), and it still runs there: \
+                 nothing was moved."
+            ))
+        }
+        Ok(_) => Ok(()),
+        Err(not_known) => Err(format!(
+            "It may have ended there: Sheepy lost touch with {place} while ending it ({e}), and \
+             can't tell ({}). If it no longer runs there, run `{}` on {place} to go on with it.",
+            not_known.why(),
+            resume_command(cwd, agent, session)
+        )),
+    }
+}
+
+/// Begins held chat `key` in `address` on conversation `session`, the copy
+/// it moves from ended: labelled with it first, so it's the conversation's
+/// terminal from then on (`sessions::view::unbegun`), then told to resume
+/// it, then waited for (`ready`).
+async fn begin(
+    clock: &mut timing::Clock,
+    machine: Option<&str>,
+    key: &str,
+    address: &str,
+    session: &str,
+) -> Result<(), String> {
+    let pair = format!("{CONVERSATION_LABEL}={session}");
+    let out = hc::run(&["label", address, &pair]).await?;
+    if !out.ok() {
+        return Err(core_error(&out));
+    }
+    agentd::begin(machine, key).await?;
+    ready(clock, machine, key, address).await
+}
+
+/// The command that goes on with conversation `session` of `agent` in a
+/// terminal in its folder `cwd`: what the person runs when Sheepy couldn't
+/// (decision 7).
+fn resume_command(cwd: &str, agent: Agent, session: &str) -> String {
+    let resume = std::iter::once(agent.program().to_string())
+        .chain(agent.resume_args(session))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let plain = |c: char| c.is_ascii_alphanumeric() || "/._-+".contains(c);
+    match cwd {
+        "" => resume,
+        dir if dir.chars().all(plain) => format!("cd {dir} && {resume}"),
+        dir => format!("cd {} && {resume}", pty::shell_quote(dir)),
+    }
 }
 
 /// Whether conversation `session` of `agent`, running outside Sheepy in
@@ -1855,7 +2019,7 @@ async fn can_take_over(
     let place = machine.unwrap_or("this computer");
     forget_program(machine, agent);
     let taken_over = [pid];
-    let (found, folder, program) = tokio::join!(
+    let (found, folder, program, turn) = tokio::join!(
         open_in(machine, session, &taken_over),
         async {
             match cwd {
@@ -1863,10 +2027,18 @@ async fn can_take_over(
                 f => Some(folder_state_on(machine, f).await),
             }
         },
-        agent_argv(machine, agent)
+        agent_argv(machine, agent),
+        async {
+            match agent {
+                Agent::Codex => Some(codex_turn(machine, session).await),
+                Agent::Claude => None,
+            }
+        }
     );
     let found = found.map_err(|e| cant_tell(machine, &e, &TAKING_OVER))?;
-    if let Some(at) = found.open {
+    // A chat that holds for it is in the sidebar too (a move before this
+    // one that didn't begin).
+    if let Some(at) = found.open.or(found.held.map(|(at, _)| format!("in {at}"))) {
         return Err(format!(
             "It's open in Sheepy already ({at}), so it was left running there."
         ));
@@ -1875,8 +2047,26 @@ async fn can_take_over(
         return Err(runs_already(machine, elsewhere, &TAKING_OVER));
     }
     let held = still_runs_it(machine, &found.copies, pid, agent, &TAKING_OVER)?;
+    // Only while it's idle (decision 7): what it's doing, as its own
+    // record says (Claude Code), or its log's last turn (Codex).
+    let doing = match turn {
+        Some(t) => t
+            .map_err(|e| {
+                format!(
+                    "Sheepy can't tell whether it's working on {place} ({e}), so it was left \
+                     running there."
+                )
+            })?
+            .map(String::from),
+        None => held.status.clone(),
+    };
+    if let Some(why) = not_idle(doing.as_deref(), place) {
+        return Err(why);
+    }
     if let Some(state) = folder {
-        let (state, path) = state.map_err(|e| format!("couldn't check {cwd} on {place}: {e}"))?;
+        let (state, path) = state.map_err(|e| {
+            format!("Sheepy couldn't check {cwd} on {place} ({e}), so it was left running there.")
+        })?;
         if state != "dir" {
             return Err(format!(
                 "There's no folder {path} on {place}, so it was left running there."
@@ -1895,6 +2085,46 @@ async fn can_take_over(
         leftovers: found.leftovers,
         left_out: found.copies.left_out,
     })
+}
+
+/// Why a session can't be moved to the chat now, by what it's doing
+/// (`Held::status`, `codex_turn`): it's working, or waiting for the person
+/// to answer it there (decision 7: only while it's idle). None: it's idle,
+/// or nothing says.
+fn not_idle(doing: Option<&str>, place: &str) -> Option<String> {
+    match doing? {
+        "busy" => Some(format!(
+            "It's working on {place} now, so it was left running there: move it to the chat \
+             once it's idle."
+        )),
+        "waiting" => Some(format!(
+            "It's waiting for an answer on {place}, so it was left running there: answer it \
+             there, then move it to the chat."
+        )),
+        _ => None,
+    }
+}
+
+// The last turn event in the newest log of Codex conversation $1
+// (rollout-<time>-<id>.jsonl, or after an edited prompt
+// rollout-<time>-<id>_<rollout>.jsonl: codex-rs
+// rollout/src/rollout_file_name.rs): task_started, task_complete or
+// turn_aborted (protocol/src/protocol.rs EventMsg), as src/lib/parse.js
+// reads them; nothing when it has none, or no log.
+const CODEX_TURN: &str = r#"f=$(ls -t "$HOME"/.codex/sessions/*/*/*/rollout-*-"$1".jsonl "$HOME"/.codex/sessions/*/*/*/rollout-*-"$1"_*.jsonl 2>/dev/null | sed -n 1p)
+[ -n "$f" ] || exit 0
+grep -o -E '"type":"(task_started|task_complete|turn_aborted)"' "$f" | sed -n '$s/.*:"\(.*\)"/\1/p'"#;
+
+/// What Codex conversation `session` is doing on `machine`, as its log's
+/// last turn says (`CODEX_TURN`): "busy" while one runs (started, not
+/// complete or aborted); else None.
+async fn codex_turn(machine: Option<&str>, session: &str) -> Result<Option<&'static str>, String> {
+    let out = hc::sh(machine, CODEX_TURN, &[session], 20).await?;
+    if !out.ok() {
+        let said = out.stderr.trim().lines().last().unwrap_or("it failed");
+        return Err(format!("its log couldn't be read: {said}"));
+    }
+    Ok((out.stdout.trim() == "task_started").then_some("busy"))
 }
 
 /// What a take-over that can go ahead (`can_take_over`) knows.
@@ -2030,6 +2260,19 @@ enum NotKnown {
     FilesUnread(String),
 }
 
+impl NotKnown {
+    /// Why it can't be told, as said.
+    fn why(&self) -> &str {
+        match self {
+            NotKnown::Unanswered(e)
+            | NotKnown::Unreadable(e)
+            | NotKnown::Unlisted(e)
+            | NotKnown::NoXargs(e)
+            | NotKnown::FilesUnread(e) => e,
+        }
+    }
+}
+
 /// How a move that stopped short says what it left, and how to go on.
 struct Then {
     /// What it didn't do ("nothing was started").
@@ -2160,7 +2403,8 @@ enum Holds {
 /// (kept.rs:116-123). What's in front is the foreground process group's
 /// leader, read about twice a second (foreground.rs:1-20, 225-231), so
 /// there's none in a terminal's first moments (terminals.rs:321) or just
-/// after a loss (terminals.rs:375): then only `argv` says.
+/// after a loss (terminals.rs:375): then only `argv` says. A chat readied
+/// for a move, not begun, holds nothing (`sessions::view::unbegun`).
 fn holds(t: &Value, session: &str) -> Holds {
     let front = &t["foreground"];
     let resumes_it = |argv: &Value| {
@@ -2169,6 +2413,9 @@ fn holds(t: &Value, session: &str) -> Holds {
             resumes(&words, session)
         })
     };
+    if sessions::view::unbegun(t) {
+        return Holds::Nothing;
+    }
     let sheepys = sessions::view::labelled_conversation(t) == Some(session);
     if resumes_it(&t["argv"]) || resumes_it(&front["argv"]) || (sheepys && agent_in_front(front)) {
         return Holds::Open;
@@ -2284,6 +2531,11 @@ fn runs_under(t: &Value, agent: Agent, address: &str) -> String {
 struct Found {
     /// Where it's open, if it is.
     open: Option<String>,
+    /// A chat readied for a move of it and labelled with it, whose helper
+    /// holds yet (the move's begin didn't come): its address and helper's
+    /// key. It runs nothing of it, and isn't `open`: what goes on with it
+    /// begins this one (`begin`), not another.
+    held: Option<(String, String)>,
     /// Sheepy's terminals on it that only a shell runs now
     /// (`Holds::Leftover`), in the list's order: to untie (`untie`) once a
     /// move of it goes ahead, and not before.
@@ -2333,7 +2585,7 @@ async fn open_in(machine: Option<&str>, session: &str, except: &[u64]) -> Result
     for (i, address) in live.iter().cloned().enumerate() {
         records.spawn(async move { (i, hc::run(&["get", &address, "--json"]).await) });
     }
-    let (mut open, mut leftovers) = (None, vec![]);
+    let (mut opens, mut leftovers) = (vec![], vec![]);
     while let Some(got) = records.join_next().await {
         let (i, got) = got.map_err(|e| NotKnown::Unanswered(e.to_string()))?;
         let got = got.map_err(NotKnown::Unanswered)?;
@@ -2355,8 +2607,10 @@ async fn open_in(machine: Option<&str>, session: &str, except: &[u64]) -> Result
             .iter()
             .any(|p| p.as_u64().is_some_and(|p| except.contains(&p)));
         match holds(&t, session) {
-            // The first listed, whichever answered first.
-            Holds::Open if !theirs => open = Some(open.map_or(i, |o: usize| o.min(i))),
+            Holds::Open if !theirs => {
+                let key = t["labels"][agentd::KEY_LABEL].as_str().map(String::from);
+                opens.push((i, sessions::view::started_held(&t), key));
+            }
             Holds::Leftover => leftovers.push(i),
             Holds::Open | Holds::Nothing => {}
         }
@@ -2364,11 +2618,22 @@ async fn open_in(machine: Option<&str>, session: &str, except: &[u64]) -> Result
     let helper = helper.map_err(NotKnown::Unanswered)?;
     let copies = elsewhere?;
     leftovers.sort_unstable();
+    // The first listed, whichever answered first. A chat started held runs
+    // it once it has begun: its helper's state has the conversation then
+    // (`agentd::running_with`).
+    opens.sort_unstable();
+    let begun = |(_, held, key): &&(usize, bool, Option<String>)| !held || *key == helper;
+    let open = opens.iter().find(begun).map(|o| o.0);
+    let held = opens
+        .iter()
+        .find(|o| !begun(o))
+        .and_then(|(i, _, key)| Some((live[*i].clone(), key.clone()?)));
     Ok(Found {
         open: match open {
             Some(i) => Some(format!("in {}", live[i])),
             None => helper.map(|_| "in a chat".into()),
         },
+        held,
         leftovers: leftovers.into_iter().map(|i| live[i].clone()).collect(),
         copies,
     })
@@ -2810,6 +3075,10 @@ struct Held {
     /// Its start time (/proc/<pid>/stat field 22), where the system tells
     /// (Linux): for STOP to check it's still that process.
     started: Option<String>,
+    /// What it's doing, as its own record says, where it keeps one it's
+    /// proven to have written (Claude Code's `status`: "busy", "waiting"
+    /// or "idle"); else None.
+    status: Option<String>,
 }
 
 /// The copies of `session` in `RESUMERS`' `listing`: this account's
@@ -2952,6 +3221,9 @@ fn copies_in(listing: &str, session: &str, except: &[u64]) -> Copies {
                 pid,
                 agent,
                 started: start.get(&pid).cloned(),
+                status: trusted(pid)
+                    .and_then(|r| r["status"].as_str())
+                    .map(String::from),
             })
         })
         .collect();
@@ -3634,6 +3906,11 @@ async fn resume_grouped(
     if let Some(elsewhere) = found.copies.elsewhere() {
         return Err(runs_already(machine.as_deref(), elsewhere, &RESUMING));
     }
+    // A move of it whose begin didn't come: it goes on in that chat.
+    if let Some((at, key)) = found.held {
+        begin(clock, machine.as_deref(), &key, &at, &session).await?;
+        return Ok(at);
+    }
     untie(machine.as_deref(), &session, &found.leftovers, &RESUMING).await?;
     Ok(chat_else_terminal(
         clock,
@@ -3704,7 +3981,15 @@ async fn chat_else_terminal(
     if valid_session_id(session) {
         let label = title.as_deref().filter(|_| chat == Chat::Named);
         match start_helper(
-            machine, cwd, group, agent, session, label, None, None, settings,
+            machine,
+            cwd,
+            group,
+            agent,
+            session,
+            label,
+            Start::Resume,
+            None,
+            settings,
         )
         .await
         {
@@ -3735,6 +4020,15 @@ async fn chat_else_terminal(
             return Err(NotStarted::Held(format!(
                 "Its chat may still be starting on {place} ({at}), so nothing else was started: \
                  look for it in the sidebar."
+            )));
+        }
+        Ok(Found {
+            held: Some((at, _)),
+            ..
+        }) => {
+            return Err(NotStarted::Held(format!(
+                "Its chat may still be starting on {place} (in {at}), so nothing else was \
+                 started: look for it in the sidebar."
             )));
         }
         Ok(found) => {
@@ -4160,20 +4454,33 @@ async fn ready(
     key: &str,
     address: &str,
 ) -> Result<(), String> {
-    #[cfg(not(test))]
-    let secs = READY_SECS;
-    #[cfg(test)]
-    let secs = ready_watch::SECS.with(std::cell::Cell::get);
-    let r = agentd::wait_ready(machine, key, address, secs).await;
+    let r = agentd::wait_ready(machine, key, address, ready_secs()).await;
     clock.step("ready");
     if let Ok(Some(ms)) = r {
         clock.add("agent", ms);
     }
-    #[cfg(test)]
     if let Err(e) = &r {
-        ready_watch::GAVE_UP.with(|g| g.borrow_mut().push(e.clone()));
+        gave_up(e);
     }
     r.map(|_| ())
+}
+
+/// How long a chat starting is waited for (`ready`, `ready_held`): for
+/// tests, as the test says (`ready_watch`).
+fn ready_secs() -> u64 {
+    #[cfg(not(test))]
+    let secs = READY_SECS;
+    #[cfg(test)]
+    let secs = ready_watch::SECS.with(std::cell::Cell::get);
+    secs
+}
+
+/// A chat given up on, as `e` says why: for tests, noted (`ready_watch`).
+fn gave_up(e: &str) {
+    #[cfg(test)]
+    ready_watch::GAVE_UP.with(|g| g.borrow_mut().push(e.to_string()));
+    #[cfg(not(test))]
+    let _ = e;
 }
 
 /// For tests, on the test's thread: how long `ready` waits, and why it gave
@@ -4253,10 +4560,24 @@ fn name_labels(title: Option<&str>, group: Option<&str>) -> Vec<String> {
     out
 }
 
-/// Starts a helper resuming `session` in `cwd` on `machine` (in `group`
-/// when given): a conversation from a terminal, carried on in Sheepy's chat.
-/// `link`: the session's own fork link, when it's a fork (a fork made now
-/// links to `session`).
+/// How a helper starts on its conversation (`start_helper`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Start<'a> {
+    /// It resumes the conversation at once.
+    Resume,
+    /// It readies all it needs (its agent's program, the agent signed in),
+    /// then waits for the word to resume it (`begin`): a move to the chat
+    /// (decision 7), readied while the copy it moves from still runs. Not
+    /// the conversation's terminal until then (`sessions::view::unbegun`).
+    Held,
+    /// A fork of it: of the whole conversation (""), or through a point in it.
+    Fork(&'a str),
+}
+
+/// Starts a helper on `session` in `cwd` on `machine` (in `group` when
+/// given), as `start` says: a conversation from a terminal, carried on in
+/// Sheepy's chat. `link`: the session's own fork link, when it's a fork (a
+/// fork made now links to `session`).
 #[allow(clippy::too_many_arguments)] // what places and starts it, each one
 async fn start_helper(
     machine: Option<&str>,
@@ -4265,8 +4586,7 @@ async fn start_helper(
     agent: Agent,
     session: &str,
     title: Option<&str>,
-    // A fork (Some): of the whole conversation (""), or through a point in it.
-    fork: Option<&str>,
+    start: Start<'_>,
     link: Option<&Link>,
     // The model and effort it starts with (None: the agent's own).
     (model, effort): (Option<&str>, Option<&str>),
@@ -4290,22 +4610,29 @@ async fn start_helper(
     }
     args.extend(name_labels(title, group));
     args.extend(helper_labels(&key, agent));
-    match fork {
+    match start {
         // A fork is a conversation of its own, its id the agent's to give
         // (labelled once known): linked to the one it's made from.
-        Some(at) => args.extend(
+        Start::Fork(at) => args.extend(
             Link {
                 parent: session.into(),
                 at: (!at.is_empty()).then(|| at.into()),
             }
             .labels(),
         ),
-        None => {
+        // Labelled when it begins (`begin`), once the copy it moves from
+        // has ended: till then the conversation runs there, not here.
+        Start::Held => args.extend(link.map(Link::labels).unwrap_or_default()),
+        Start::Resume => {
             args.extend(["--label".into(), format!("{CONVERSATION_LABEL}={session}")]);
             args.extend(link.map(Link::labels).unwrap_or_default());
         }
     }
     args.push("--".into());
+    let fork = match start {
+        Start::Fork(at) => Some(at),
+        Start::Resume | Start::Held => None,
+    };
     args.extend(agentd::helper_argv(
         &key,
         agent.program(),
@@ -4321,6 +4648,9 @@ async fn start_helper(
         if !at.is_empty() {
             args.extend(["--fork-at".into(), at.into()]);
         }
+    }
+    if start == Start::Held {
+        args.extend(agentd::HOLD.map(String::from));
     }
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let out = hc::run(&refs).await?;
@@ -4519,12 +4849,18 @@ impl act::Hands for Hands {
         .await
     }
 
-    async fn runs(&self, c: &act::Conversation) -> Result<bool, String> {
+    async fn runs(&self, c: &act::Conversation) -> Result<act::Runs, String> {
         let on = machine_opt(&c.machine);
         let found = open_in(on.as_deref(), &c.agent_session_id, &[])
             .await
             .map_err(|e| cant_tell(on.as_deref(), &e, &RESUMING))?;
-        Ok(found.open.is_some() || found.copies.elsewhere().is_some())
+        Ok(if found.open.is_some() {
+            act::Runs::InSheepy
+        } else if found.copies.elsewhere().is_some() {
+            act::Runs::Outside
+        } else {
+            act::Runs::Nowhere
+        })
     }
 
     async fn helper(&self, machine: &str, key: &str) -> Result<Option<Value>, String> {
@@ -6500,7 +6836,131 @@ echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --
         let mut checks = looking_open(machine, session, &[pid]);
         checks.push(checking(machine, cwd));
         checks.push(look_for(machine, program));
+        if program == "codex" {
+            checks.push(reading_turn(machine, session));
+        }
         at_once(&checks)
+    }
+
+    /// CODEX_TURN's own words: it reads a Codex conversation's last turn.
+    const READS_A_TURN: &str = r#"*"rollout-"*"#;
+
+    /// CODEX_TURN's answer for a conversation whose last turn is over.
+    fn no_turn_runs() -> (&'static str, String) {
+        (
+            READS_A_TURN,
+            Exec::exited(0, "task_complete\n", "").answer().script(),
+        )
+    }
+
+    /// The read of Codex conversation `session`'s last turn on `machine`.
+    fn reading_turn(machine: &str, session: &str) -> Vec<String> {
+        argv(&[
+            "exec",
+            "--json",
+            "--on",
+            machine,
+            "--timeout",
+            "20",
+            "--",
+            "sh",
+            "-c",
+            CODEX_TURN,
+            "sh",
+            session,
+        ])
+    }
+
+    /// A chat readied for a move (`Start::Held`), as its helper answers:
+    /// "held" until a command comes to its inbox (exec -i: begin), then
+    /// `then`; and herdr-core taking the label that begins it.
+    fn holds_then(then: &str) -> Vec<(&'static str, String)> {
+        vec![
+            (
+                r#""exec -i "*"#,
+                format!(
+                    r#"touch "$HERDR_STAND_IN/begun"; {}"#,
+                    Exec::exited(0, "", "").raw().script()
+                ),
+            ),
+            (
+                READS_A_HELPERS_STATE,
+                format!(
+                    r#"if [ -e "$HERDR_STAND_IN/begun" ]; then {then}; else {}; fi"#,
+                    helper_said("held", "")
+                ),
+            ),
+            (r#""label "*"#, Answer::ok(&json!({})).script()),
+        ]
+    }
+
+    /// The `run` that readies helper `key`'s chat on `machine` for a move
+    /// of `session` (`Start::Held`): not labelled with the conversation
+    /// yet, and held.
+    fn held_start(
+        machine: &str,
+        cwd: &str,
+        key: &str,
+        agent: &str,
+        program: &str,
+        session: &str,
+    ) -> Vec<String> {
+        let mut run = argv(&[
+            "run",
+            "--bg",
+            "--json",
+            "--no-parent",
+            "--keep",
+            "--cwd",
+            cwd,
+            "--on",
+            machine,
+            "--label",
+            &format!("sheepy.helper={key}"),
+            "--label",
+            &format!("sheepy.agent={agent}"),
+            "--",
+        ]);
+        run.extend(agentd::helper_argv(
+            key,
+            agent,
+            program,
+            Some(session),
+            None,
+            None,
+            None,
+        ));
+        run.extend(agentd::HOLD.map(String::from));
+        run
+    }
+
+    /// How held chat `key` in `address` begins on `session`: labelled with
+    /// it, then told to (its command `sent`, as it was named).
+    fn beginning(
+        machine: &str,
+        address: &str,
+        session: &str,
+        key: &str,
+        sent: &[String],
+    ) -> Vec<Vec<String>> {
+        vec![
+            argv(&["label", address, &format!("{CONVERSATION_LABEL}={session}")]),
+            argv(&[
+                "exec",
+                "-i",
+                "--on",
+                machine,
+                "--timeout",
+                "30",
+                "--",
+                "sh",
+                "-c",
+                agentd::SEND,
+                "sh",
+                key,
+                sent.last().expect("a command's name"),
+            ]),
+        ]
     }
 
     /// The `--label` that ties a terminal to conversation `session`.
@@ -7672,7 +8132,8 @@ echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --
     }
 
     /// An agent that doesn't stop where it runs is left there, with
-    /// take_over's own advice; nothing is resumed.
+    /// take_over's own advice: the chat readied for it is called off, and
+    /// nothing begins.
     #[tokio::test]
     async fn taking_over_an_agent_that_wont_stop_says_to_quit_it_there() {
         let mut cases = nothing_open_but(300, Agent::Codex, CLAUDE_SESSION);
@@ -7680,7 +8141,11 @@ echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --
             (CHECKS_A_FOLDER, folder_is("dir", "/w")),
             (LOOKS_FOR_PROGRAM, program_found("codex")),
             (STOPS_A_PROCESS, stop_said(4, "running\n", "")),
+            no_turn_runs(),
+            (r#""run "*"#, started_as("tk/t1")),
         ]);
+        cases.extend(closes("tk/t1", "/w", labels(&[])));
+        cases.extend(holds_then(&helper_said("idle", "")));
         let herdr = core_answering(&cases);
         let (app, _) = mock_app_hearing("none");
         assert_eq!(
@@ -7697,25 +8162,42 @@ echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --
             Err("it didn't stop: quit it where it runs, then try again".to_string())
         );
         let got = herdr.calls();
+        let key = helper_key(&got);
         assert_eq!(
-            at_once(&got[..5]),
+            at_once(&got[..6]),
             take_over_checks("tk", CLAUDE_SESSION, "/w", "codex", 300)
         );
-        assert_eq!(
-            got[5..],
-            [stopping_started("tk", "300", "codex", "500")],
-            "nothing resumed"
-        );
+        let mut then = vec![
+            held_start(
+                "tk",
+                "/w",
+                &key,
+                "codex",
+                "/home/me/.local/bin/codex",
+                CLAUDE_SESSION,
+            ),
+            read_state("tk", &key),
+            stopping_started("tk", "300", "codex", "500"),
+        ];
+        then.extend(closing("tk/t1"));
+        assert_eq!(got[6..], then, "its chat called off, nothing begun");
         assert_eq!(
             timings_kept(&app),
-            [timing("resume", Some("tk"), false, &["look"])]
+            [timing(
+                "resume",
+                Some("tk"),
+                false,
+                &["look", "start", "held"]
+            )]
         );
     }
 
-    /// Taken over where the chat can't start, it goes on in a terminal
-    /// named by the title the window gave.
+    /// Taken over, its chat readied and the copy there ended, but the chat
+    /// stops as it begins (Codex can't resume it there), and can't start
+    /// again either: the conversation goes on in a terminal named by the
+    /// title the window gave.
     #[tokio::test]
-    async fn a_session_taken_over_whose_chat_cant_start_keeps_its_title() {
+    async fn a_session_taken_over_whose_chat_cant_begin_goes_on_in_a_terminal_by_its_title() {
         let spawn_failed = Answer::error(
             Kind::SpawnFailed,
             "cannot start \"python3\": No such file or directory (os error 2)",
@@ -7728,9 +8210,18 @@ echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --
             (CHECKS_A_FOLDER, folder_is("dir", "/srv/api")),
             (STOPS_A_PROCESS, stop_said(0, "stopped\n", "")),
             (LOOKS_FOR_PROGRAM, program_found("codex")),
+            no_turn_runs(),
+            // Held: its last words (the helper's source, an argument too,
+            // names the option).
+            (r#""run "*" --hold 1""#, started_as("tt/t4")),
             (r#""run "*" python3 "*"#, spawn_failed),
             (r#""run "*"#, started_as("tt/t5")),
         ]);
+        cases.extend(closes("tt/t4", "/srv/api", labels(&[])));
+        cases.extend(holds_then(&helper_said(
+            "exited",
+            r#", "error": "codex couldn't resume it""#,
+        )));
         let herdr = core_answering(&cases);
         let (app, _) = mock_app_hearing("none");
         let new = take_over(
@@ -7766,22 +8257,42 @@ echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --
             codex_id,
         ]);
         let got = herdr.calls();
+        let key = helper_key(&got);
         assert_eq!(
-            at_once(&got[..5]),
+            at_once(&got[..6]),
             take_over_checks("tt", codex_id, "/srv/api", "codex", 5150)
         );
-        assert_eq!(got[5], stopping_started("tt", "5150", "codex", "500"));
+        let mut then = vec![
+            held_start(
+                "tt",
+                "/srv/api",
+                &key,
+                "codex",
+                "/home/me/.local/bin/codex",
+                codex_id,
+            ),
+            read_state("tt", &key),
+            stopping_started("tt", "5150", "codex", "500"),
+        ];
+        then.extend(beginning("tt", "tt/t4", codex_id, &key, &got[10]));
+        then.push(read_state("tt", &key));
+        then.extend(closing("tt/t4"));
         assert_eq!(
-            got[6][..2],
-            ["run", "--bg"],
-            "the helper's, which can't start"
+            got[6..14],
+            then,
+            "readied, ended there, begun, stopped, removed"
         );
         assert_eq!(
-            at_once(&got[7..10]),
+            (&got[14][..2], got[14].contains(&"--hold".to_string())),
+            (&["run".to_string(), "--bg".to_string()][..], false),
+            "the chat's start again, which can't start"
+        );
+        assert_eq!(
+            at_once(&got[15..18]),
             at_once(&looking_open("tt", codex_id, &[5150])),
             "its chat isn't open"
         );
-        assert_eq!(got[10..], [terminal]);
+        assert_eq!(got[18..], [terminal]);
     }
 
     #[tokio::test]
@@ -8090,6 +8601,13 @@ echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --
         ] {
             assert_eq!(what(&terminal(labels, front)), want, "{labels:?} {front}");
         }
+        // A chat readied for a move holds nothing till it begins (labelled
+        // with the conversation), whatever its command line resumes.
+        let mut held = terminal(&[("sheepy.helper", "k4")], "python3");
+        held["argv"] = json!(["python3", "-I", "-c", "…", "--resume", "c1", "--hold", "1"]);
+        assert_eq!(what(&held), "nothing");
+        held["labels"]["sheepy.agent_session_id"] = json!("c1");
+        assert_eq!(what(&held), "open", "begun");
     }
 
     #[tokio::test]
@@ -8341,7 +8859,8 @@ echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --
                 held: vec![Held {
                     pid: 11,
                     agent: Agent::Claude,
-                    started: None
+                    started: None,
+                    status: None,
                 }],
                 busy: vec![],
                 unsent: vec![],
@@ -8678,6 +9197,7 @@ echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --
             pid: 90,
             agent: Agent::Codex,
             started: Some("1090".into()),
+            status: None,
         };
         assert_eq!(copies_in(&out, "SID", &[90]).held, [codex_with_its_log]);
         assert_eq!(copies_in(&out, "SID", &[20]).held, [], "it runs Y");
@@ -11630,12 +12150,10 @@ echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --
             (CHECKS_A_FOLDER, folder_is("dir", "/srv/api")),
             (STOPS_A_PROCESS, stop_said(0, "stopped\n", "")),
             (LOOKS_FOR_PROGRAM, program_found("codex")),
+            no_turn_runs(),
             (r#""run "*"#, started_as("tv/t6")),
-            (
-                READS_A_HELPERS_STATE,
-                helper_said("idle", r#", "ready_ms": 700"#),
-            ),
         ]);
+        cases.extend(holds_then(&helper_said("idle", r#", "ready_ms": 700"#)));
         let herdr = core_answering(&cases);
         let (app, _) = mock_app_hearing("none");
         let new = take_over(
@@ -11651,52 +12169,34 @@ echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --
         assert_eq!(new, Ok("tv/t6".to_string()));
         let got = herdr.calls();
         let key = helper_key(&got);
-        let mut run = argv(&[
-            "run",
-            "--bg",
-            "--json",
-            "--no-parent",
-            "--keep",
-            "--cwd",
-            "/srv/api",
-            "--on",
-            "tv",
-            "--label",
-            &format!("sheepy.helper={key}"),
-            "--label",
-            "sheepy.agent=codex",
-        ]);
-        run.extend(session_label(codex_id));
-        run.push("--".into());
-        run.extend(agentd::helper_argv(
-            &key,
-            "codex",
-            "/home/me/.local/bin/codex",
-            Some(codex_id),
-            None,
-            None,
-            None,
-        ));
-        // Its program was looked up again before ending it, and is kept.
+        // Its program was looked up again before anything started, and is
+        // kept.
         assert_eq!(
-            at_once(&got[..5]),
+            at_once(&got[..6]),
             take_over_checks("tv", codex_id, "/srv/api", "codex", 5150)
         );
-        assert_eq!(
-            got[5..],
-            [
-                stopping_started("tv", "5150", "codex", "500"),
-                run,
-                read_state("tv", &key)
-            ]
-        );
+        let mut then = vec![
+            held_start(
+                "tv",
+                "/srv/api",
+                &key,
+                "codex",
+                "/home/me/.local/bin/codex",
+                codex_id,
+            ),
+            read_state("tv", &key),
+            stopping_started("tv", "5150", "codex", "500"),
+        ];
+        then.extend(beginning("tv", "tv/t6", codex_id, &key, &got[10]));
+        then.push(read_state("tv", &key));
+        assert_eq!(got[6..], then, "readied, then ended there, then begun");
         assert_eq!(
             timings_kept(&app),
             [timing(
                 "resume",
                 Some("tv"),
                 true,
-                &["look", "stop", "start", "ready", "agent"]
+                &["look", "start", "held", "stop", "ready", "agent"]
             )]
         );
     }
@@ -11708,7 +12208,11 @@ echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --
             (CHECKS_A_FOLDER, folder_is("dir", "/w")),
             (LOOKS_FOR_PROGRAM, program_found("codex")),
             (STOPS_A_PROCESS, stop_said(3, "not codex\n", "")),
+            no_turn_runs(),
+            (r#""run "*"#, started_as("tw/t1")),
         ]);
+        cases.extend(closes("tw/t1", "/w", labels(&[])));
+        cases.extend(holds_then(&helper_said("idle", "")));
         let herdr = core_answering(&cases);
         let (app, _) = mock_app_hearing("none");
         let take = |pid, agent: &str| {
@@ -11732,19 +12236,29 @@ echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --
             Err("Sheepy doesn't start kiro sessions".to_string())
         );
         let got = herdr.calls();
+        let key = helper_key(&got);
         assert_eq!(
-            at_once(&got[..5]),
+            at_once(&got[..6]),
             take_over_checks("tw", CLAUDE_SESSION, "/w", "codex", 5150)
         );
-        assert_eq!(
-            got[5..],
-            [stopping_started("tw", "5150", "codex", "500")],
-            "nothing resumed"
-        );
+        let mut then = vec![
+            held_start(
+                "tw",
+                "/w",
+                &key,
+                "codex",
+                "/home/me/.local/bin/codex",
+                CLAUDE_SESSION,
+            ),
+            read_state("tw", &key),
+            stopping_started("tw", "5150", "codex", "500"),
+        ];
+        then.extend(closing("tw/t1"));
+        assert_eq!(got[6..], then, "its chat called off, nothing begun");
         assert_eq!(
             timings_kept(&app),
             [
-                timing("resume", Some("tw"), false, &["look"]),
+                timing("resume", Some("tw"), false, &["look", "start", "held"]),
                 timing("resume", Some("tw"), false, &[]),
                 timing("resume", Some("tw"), false, &[]),
             ]

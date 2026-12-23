@@ -38,5 +38,17 @@ export function elsewhereTarget(s) {
   return {
     kind: "external", address: s.address, machine: s.machine, pid: s.pid, file: s.log, agent: s.agent,
     title: s.label, app: s.app ?? null, cwd: s.cwd ?? "", session: s.session ?? "", duplicate: Boolean(s.duplicate),
+    status: s.status ?? null,
   };
+}
+
+/**
+ * Why session `s` can't be moved to the chat yet, as the agent's own record
+ * says (Claude Code's `status`), or null: only while it's idle (decision 7).
+ * Sheepy checks again before it ends anything (lib.rs `can_take_over`).
+ */
+export function notYet(s) {
+  if (s?.status === "busy") return "It's working there: move it to the chat once it's idle.";
+  if (s?.status === "waiting") return "It's waiting for an answer there: answer it, then move it to the chat.";
+  return null;
 }

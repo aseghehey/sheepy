@@ -134,6 +134,18 @@ impl Conversation {
     }
 }
 
+/// Where a conversation runs on its machine (`Hands::runs`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Runs {
+    /// Nothing runs it there. A chat readied for a move of it that hasn't
+    /// begun runs nothing of it: a start (`Hands::start`) begins that one.
+    Nowhere,
+    /// In one of Sheepy's terminals there.
+    InSheepy,
+    /// Outside Sheepy there: an agent started in another terminal or app.
+    Outside,
+}
+
 /// What starts, ends and moves sessions (lib.rs: the window's own
 /// commands, with their checks that a conversation runs nowhere else on
 /// its machine).
@@ -156,9 +168,9 @@ pub trait Hands {
     /// folder, with its labels: the new terminal's address. Refused when it
     /// runs anywhere there already ("It's open in Sheepy already").
     async fn start(&self, c: &Conversation) -> std::result::Result<String, String>;
-    /// Whether conversation `c` runs on its machine now, anywhere there
+    /// Where conversation `c` runs on its machine now, if anywhere there
     /// (the machine-wide copy check `start` makes).
-    async fn runs(&self, c: &Conversation) -> std::result::Result<bool, String>;
+    async fn runs(&self, c: &Conversation) -> std::result::Result<Runs, String>;
     /// Helper `key`'s state on `machine` now (None: it has none).
     async fn helper(&self, machine: &str, key: &str) -> std::result::Result<Option<Value>, String>;
     /// Moves live session `s` to the current helper: its new address.
@@ -929,8 +941,10 @@ async fn finish<H: Hands>(
         // conversation runs, else nothing is started.
         RETRY | MOVE_HELPER | REOPEN | TAKE_OVER if a.step.as_deref() == Some(UNSURE) => {
             match hands.runs(&c).await {
-                Ok(true) => reopened(record, a, &c, json!({"already": "it runs"}), now),
-                Ok(false) => Outcome::Dropped("it doesn't run: the start didn't happen".into()),
+                Ok(Runs::Nowhere) => {
+                    Outcome::Dropped("it doesn't run: the start didn't happen".into())
+                }
+                Ok(_) => reopened(record, a, &c, json!({"already": "it runs"}), now),
                 Err(e) => Outcome::Wait(e),
             }
         }
@@ -942,6 +956,23 @@ async fn finish<H: Hands>(
                 return Outcome::Dropped(
                     "it still runs in its terminal: moved once it's idle".into(),
                 );
+            }
+            // A move to the chat goes on only once the copy it moves from
+            // has ended: one that still runs is never moved unasked
+            // (decision 7).
+            if a.kind == TAKE_OVER {
+                match hands.runs(&c).await {
+                    Ok(Runs::Outside) => {
+                        return Outcome::Dropped(
+                            "it still runs outside Sheepy: nothing was moved".into(),
+                        );
+                    }
+                    Ok(Runs::InSheepy) => {
+                        return reopened(record, a, &c, json!({"already": "it runs"}), now);
+                    }
+                    Ok(Runs::Nowhere) => {}
+                    Err(e) => return Outcome::Wait(e),
+                }
             }
             match hands.start(&c).await {
                 Ok(to) => reopened(record, a, &c, json!({"started": to}), now),

@@ -255,6 +255,54 @@ pub async fn wait_ready(
     terminal: &str,
     secs: u64,
 ) -> Result<Option<u64>, String> {
+    wait_for(machine, key, terminal, secs, ready_of, "start").await
+}
+
+/// The words a helper's command line ends with to start held: it readies
+/// all its chat needs (its agent's program, the agent signed in), says so
+/// (its state `held`), and resumes the conversation only once it's told to
+/// (`begin`); else it ends, nothing of the conversation started
+/// (sheepy_agent.py `hold`).
+pub const HOLD: [&str; 2] = ["--hold", "1"];
+
+/// Waits, as `wait_ready` does, for the helper of `key`, started held
+/// (`HOLD`), to be ready to begin; an error as soon as it's known it won't
+/// (its agent's program doesn't run there, the agent isn't signed in).
+pub async fn wait_held(
+    machine: Option<&str>,
+    key: &str,
+    terminal: &str,
+    secs: u64,
+) -> Result<(), String> {
+    wait_for(machine, key, terminal, secs, held_of, "get ready")
+        .await
+        .map(|_| ())
+}
+
+/// Tells the held helper of `key` (`HOLD`) to resume its conversation.
+pub async fn begin(machine: Option<&str>, key: &str) -> Result<(), String> {
+    command(machine, key, &serde_json::json!({ "c": "begin" })).await
+}
+
+/// What a helper's state says of its start, as `ready_of` or `held_of`
+/// reads it: as wanted (with how long its agent took, when it says), why
+/// it won't be, or not yet (None).
+pub type Said = Option<Result<Option<u64>, String>>;
+
+/// How a wait reads a helper's state (`ready_of`, `held_of`).
+type ReadsState = fn(&str) -> Said;
+
+/// What `wait_ready` and `wait_held` share: the helper's state read until
+/// `of` says it's as wanted, or why it won't be; `doing`, what it waits
+/// for, as its error says ("the chat didn't {doing} in 9 s").
+async fn wait_for(
+    machine: Option<&str>,
+    key: &str,
+    terminal: &str,
+    secs: u64,
+    of: ReadsState,
+    doing: &str,
+) -> Result<Option<u64>, String> {
     if !valid_key(key) {
         return Err("not a helper's key".into());
     }
@@ -271,10 +319,10 @@ pub async fn wait_ready(
         };
         failed = None;
         let state = out.stdout.lines().next().unwrap_or("");
-        match start_of(&out.stdout) {
+        match said_of(&out.stdout, of) {
             Some(Ok(ms)) => return Ok(ms),
             // Its state's own reason.
-            Some(Err(e)) if ready_of(state).is_some() => return Err(e),
+            Some(Err(e)) if of(state).is_some() => return Err(e),
             // Its process is gone: its state is final now.
             Some(Err(e)) => return Err(last_word(machine, key, e).await),
             None => {}
@@ -287,8 +335,8 @@ pub async fn wait_ready(
         }
     }
     Err(match failed {
-        Some(e) => format!("the chat didn't start in {secs} s: {e}"),
-        None => format!("the chat didn't start in {secs} s"),
+        Some(e) => format!("the chat didn't {doing} in {secs} s: {e}"),
+        None => format!("the chat didn't {doing} in {secs} s"),
     })
 }
 
@@ -354,7 +402,7 @@ pub async fn running_with(machine: Option<&str>, session: &str) -> Result<Option
 
 /// What a helper's state says of its start: taking messages (with how long
 /// its agent took, when it says), stopped, or not yet (None).
-pub fn ready_of(state: &str) -> Option<Result<Option<u64>, String>> {
+pub fn ready_of(state: &str) -> Said {
     let v: Value = serde_json::from_str(state.trim()).ok()?;
     match v.get("state").and_then(Value::as_str)? {
         "idle" | "working" | "waiting" => Some(Ok(v.get("ready_ms").and_then(Value::as_u64))),
@@ -368,13 +416,27 @@ pub fn ready_of(state: &str) -> Option<Result<Option<u64>, String>> {
     }
 }
 
-/// What STATE_OF says of a start: its state's word (ready_of), else, when
-/// the helper's process is gone without saying, that it stopped.
-pub fn start_of(out: &str) -> Option<Result<Option<u64>, String>> {
+/// What a held helper's state says (`HOLD`): ready to begin, stopped, or
+/// not yet (None). One that went on with its conversation unasked isn't
+/// held: it's as good as stopped for a move, which can't begin it.
+pub fn held_of(state: &str) -> Said {
+    let v: Value = serde_json::from_str(state.trim()).ok()?;
+    match v.get("state").and_then(Value::as_str)? {
+        "held" => Some(Ok(None)),
+        "idle" | "working" | "waiting" => {
+            Some(Err("the chat went on with it before it was told to".into()))
+        }
+        _ => ready_of(state).filter(|r| r.is_err()),
+    }
+}
+
+/// What STATE_OF says, its state read by `of` (`ready_of`, `held_of`);
+/// else, when the helper's process is gone without saying, that it stopped.
+fn said_of(out: &str, of: ReadsState) -> Said {
     let mut lines = out.lines();
     let state = lines.next().unwrap_or("");
     let gone = lines.any(|l| l.trim() == "gone");
-    match ready_of(state) {
+    match of(state) {
         Some(r) => Some(r),
         None if gone => Some(Err("the chat's helper stopped as it started".into())),
         None => None,
@@ -425,28 +487,64 @@ mod tests {
 
     #[test]
     fn a_helper_gone_without_a_word_stops_the_wait() {
-        assert_eq!(start_of(""), None, "no state yet");
+        assert_eq!(said_of("", ready_of), None, "no state yet");
         assert_eq!(
-            start_of("{\"state\": \"starting\", \"pid\": 7}\n"),
+            said_of("{\"state\": \"starting\", \"pid\": 7}\n", ready_of),
             None,
             "still going"
         );
         assert_eq!(
-            start_of("{\"state\": \"starting\", \"pid\": 7}\ngone\n"),
+            said_of("{\"state\": \"starting\", \"pid\": 7}\ngone\n", ready_of),
             Some(Err("the chat's helper stopped as it started".into()))
         );
         assert_eq!(
-            start_of("{\"state\": \"idle\", \"ready_ms\": 900, \"pid\": 7}\ngone\n"),
+            said_of(
+                "{\"state\": \"idle\", \"ready_ms\": 900, \"pid\": 7}\ngone\n",
+                ready_of
+            ),
             Some(Ok(Some(900))),
             "it was ready: that's what counts"
         );
         assert!(
-            matches!(start_of("{\"state\": \"exited\"}\ngone\n"), Some(Err(e)) if !e.contains("helper"))
+            matches!(said_of("{\"state\": \"exited\"}\ngone\n", ready_of), Some(Err(e)) if !e.contains("helper"))
         );
         assert_eq!(
-            start_of("{\"state\": \"start\ngone"),
+            said_of("{\"state\": \"start\ngone", ready_of),
             Some(Err("the chat's helper stopped as it started".into())),
             "half written, and gone"
+        );
+    }
+
+    /// A held helper (`HOLD`) can begin once it says `held`; one that
+    /// stopped, or went on with its conversation unasked, won't; the rest
+    /// is not yet. A held one isn't ready: it takes no messages till then.
+    #[test]
+    fn a_held_helpers_word_read_from_its_state() {
+        assert_eq!(held_of(""), None, "no state yet");
+        assert_eq!(held_of(r#"{"state": "starting", "held": true}"#), None);
+        assert_eq!(
+            held_of(r#"{"state": "held", "held": true, "pid": 7}"#),
+            Some(Ok(None))
+        );
+        let signed_out = "Claude Code isn't signed in there: run `claude auth login` there";
+        assert_eq!(
+            held_of(&format!(
+                r#"{{"state": "exited", "held": true, "error": "{signed_out}"}}"#
+            )),
+            Some(Err(format!("the chat stopped as it started: {signed_out}")))
+        );
+        assert!(
+            matches!(held_of(r#"{"state": "idle"}"#), Some(Err(e)) if e.contains("before it was told"))
+        );
+        assert_eq!(ready_of(r#"{"state": "held", "held": true}"#), None);
+        assert_eq!(
+            said_of("{\"state\": \"held\", \"pid\": 7}\ngone\n", held_of),
+            Some(Ok(None)),
+            "it was held: that's what counts"
+        );
+        assert_eq!(
+            said_of("{\"state\": \"starting\", \"pid\": 7}\ngone\n", held_of),
+            Some(Err("the chat's helper stopped as it started".into()))
         );
     }
 
@@ -469,15 +567,15 @@ mod tests {
             std::process::id()
         ))
         .await;
-        assert_eq!(start_of(&live), None, "{live}");
+        assert_eq!(said_of(&live, ready_of), None, "{live}");
         let mut child = local("true").spawn().unwrap();
         let dead = child.id();
         child.wait().unwrap();
         let gone = run(format!("{{\"state\": \"starting\", \"pid\": {dead}}}")).await;
         assert!(gone.trim_end().ends_with("gone"), "{gone}");
-        assert!(matches!(start_of(&gone), Some(Err(_))));
+        assert!(matches!(said_of(&gone, ready_of), Some(Err(_))));
         let none = run("{\"state\": \"starting\"}".into()).await;
-        assert_eq!(start_of(&none), None, "no pid: wait as before");
+        assert_eq!(said_of(&none, ready_of), None, "no pid: wait as before");
         std::fs::remove_file(state).unwrap();
         let nothing = hc::sh(None, STATE_OF, &["aaaa1111bbbb"], 5).await.unwrap();
         assert_eq!(

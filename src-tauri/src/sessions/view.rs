@@ -296,6 +296,24 @@ pub fn labelled_conversation(t: &Value) -> Option<&str> {
         .find_map(|k| t["labels"][*k].as_str().filter(|s| !s.is_empty()))
 }
 
+/// Whether terminal record `t` is a chat readied for a move, not begun
+/// (its helper started held, `agentd::HOLD`; labelled with its
+/// conversation once it begins: lib.rs `begin`). The conversation still
+/// runs where it's moved from, so this is no session of its own, and holds
+/// nothing of it.
+pub fn unbegun(t: &Value) -> bool {
+    labelled_conversation(t).is_none() && started_held(t)
+}
+
+/// Whether terminal record `t`'s helper was started held, for a move
+/// (`agentd::HOLD`): herdr-core keeps the command it was started with, so
+/// this stays true once it has begun.
+pub fn started_held(t: &Value) -> bool {
+    words(&t["argv"])
+        .windows(2)
+        .any(|w| w == crate::agentd::HOLD)
+}
+
 /// herdr-core's own test that terminal `t` is at its shell's prompt
 /// (foreground.rs:246-247): what's in front is its own program (no job
 /// has the terminal), and that's a shell (`shell_root`). Where the
@@ -353,6 +371,9 @@ const SHELLS: [&str; 11] = [
 /// The session in terminal record `t`, if it's one: a terminal Sheepy
 /// started (its labels), or one an agent runs in.
 pub fn session_of(t: &Value, helpers: &Helpers) -> Option<Session> {
+    if unbegun(t) {
+        return None;
+    }
     let address = t["address"].as_str()?.to_string();
     let machine = machine_of(&address).to_string();
     let labels = &t["labels"];
@@ -794,6 +815,45 @@ pub(crate) mod tests {
             }
         );
         assert_eq!(s.name(), "Fix the build");
+    }
+
+    /// A chat readied for a move (its helper held, `agentd::HOLD`) is no
+    /// session till it begins, labelled with its conversation: that runs
+    /// where it's moved from meanwhile. Its helper's state doesn't make it
+    /// one, nor `--hold` anywhere but as its own two words.
+    #[test]
+    fn a_held_chat_is_no_session_till_it_begins() {
+        let mut held = terminal("vps/t4", helper_labels("k4"), "live");
+        held["argv"] = json!([
+            "python3",
+            "-I",
+            "-c",
+            "…",
+            "…",
+            "~/.sheepy/agents/k4",
+            "claude",
+            ".",
+            "/usr/bin/claude",
+            "--resume",
+            "c-1",
+            "--hold",
+            "1"
+        ]);
+        let h = helpers(
+            "vps",
+            "k4",
+            json!({"agent": "claude", "session": null, "state": "held", "held": true}),
+        );
+        assert!(unbegun(&held));
+        assert!(sessions(&picture(vec![held.clone()]), &h, &[], &[]).is_empty());
+        let mut begun = held.clone();
+        begun["labels"][CONVERSATION_LABEL] = json!("c-1");
+        assert!(!unbegun(&begun));
+        let s = &sessions(&picture(vec![begun]), &h, &[], &[])[0];
+        assert_eq!(s.agent_session_id.as_deref(), Some("c-1"));
+        let mut named = held;
+        named["argv"] = json!(["python3", "-I", "-c", "…", "--hold", "0", "--resume", "c-1"]);
+        assert!(!unbegun(&named), "not held");
     }
 
     #[test]

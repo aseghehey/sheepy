@@ -10,8 +10,11 @@
 # chat Sheepy starts on vps (its helper, on a stand-in Claude Code that
 # speaks its protocol) comes back on its conversation when vps's holder is
 # killed, herdr-core starting it again as the helper said (OSC 7577), with
-# nothing for Sheepy to do meanwhile. It measures a start too: the window's
-# first look, then each machine live. Nothing of the computer's own
+# nothing for Sheepy to do meanwhile. A Claude Code started on vps outside
+# herdr-core (as over plain ssh, in a test folder) is found there and moved
+# to Sheepy's chat on its conversation (Move to chat), left running at each
+# failure before its end. It measures a start too: the window's first
+# look, then each machine live. Nothing of the computer's own
 # herdr-core is touched: each core has only its home, its own socket and
 # none of the caller's HC_ variables.
 #
@@ -60,7 +63,15 @@ stop() {
   in_home "$a" "$a/.local/bin/herdr-core" server stop >/dev/null 2>&1 || true
   in_home "$b" "$b/.local/bin/herdr-core" server stop >/dev/null 2>&1 || true
 }
-trap 'stop; rm -rf "$top"' EXIT
+# The session started outside herdr-core, if it still runs: by its noted
+# pid, and only while that's still the stand-in.
+outside_stop() {
+  [ -s "$b/outside.pid" ] || return 0
+  p=$(cat "$b/outside.pid")
+  ps -o args= -p "$p" 2>/dev/null | grep -q '^claude -c sleep 600' && kill "$p" 2>/dev/null
+  return 0
+}
+trap 'stop; outside_stop; rm -rf "$top"' EXIT
 
 # The release's tarball, as herdr-core's installer fetches and unpacks it
 # (its binary, herdr-core, at the top), but checked against the hash above.
@@ -101,7 +112,11 @@ if [ "$os" = linux ]; then
   ln -s /proc "$b/.harness/proc"
 fi
 
-in_home "$b" "$b/.local/bin/herdr-core" server start >/dev/null
+# What B's herdr-core runs (exec: its own environment, platform/mod.rs
+# program_env) knows this script as the test's process: a test build's STOP
+# signals only processes under it (stop_root in lib.rs), so it can end the
+# session this script starts outside herdr-core, and nothing else.
+in_home "$b" env SHEEPY_TEST_PROCESS=$$ "$b/.local/bin/herdr-core" server start >/dev/null
 "$top/hc" server start >/dev/null
 via="env -i HOME=$b PATH=$b/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin TMPDIR=$b/.tmp HC_SOCKET=$b/core.sock SHELL=/bin/sh LANG=C.UTF-8 sh -c"
 "$top/hc" machine add --json --name vps --via "$via" >/dev/null
@@ -140,6 +155,17 @@ cat > "$b/.local/bin/claude" <<'EOF'
 #!/usr/bin/env python3
 import json, os, sys
 args = sys.argv[1:]
+# A held chat's checks before it begins: its version (failing while
+# ~/claude-broken is there), and its sign-in.
+if args == ["--version"]:
+    if os.path.exists(os.path.expanduser("~/claude-broken")):
+        sys.stderr.write("claude: Cannot find module '../lib/cli.js'\n")
+        sys.exit(1)
+    print("2.1.351 (Claude Code)")
+    sys.exit(0)
+if args == ["auth", "status"]:
+    print(json.dumps({"loggedIn": True, "authMethod": "claude.ai"}))
+    sys.exit(0)
 with open(os.path.expanduser("~/claude-starts"), "a") as f:
     f.write(json.dumps(args) + "\n")
 session = args[args.index("--resume") + 1] if "--resume" in args else "44444444-5555-4666-8777-888888888888"
@@ -161,6 +187,36 @@ EOF
 chmod +x "$top/hc-vps"
 SHEEPY_REAL_MACHINE_HC="$top/hc-vps" SHEEPY_REAL_MACHINE_HOME="$b" SHEEPY_REAL_WORK="$b/work" \
   cargo test --locked real_helper_lost_with_its_holder -- --ignored --test-threads=1 --nocapture
+# Move to chat (decision 7): a Claude Code started on vps outside
+# herdr-core, as over plain ssh, in a test folder, with its own record of
+# what it runs (~/.claude/sessions/<pid>.json, idle) and its conversation's
+# log. It's left to init, which reaps it once it ends; its pid is noted.
+outside_id=66666666-7777-4888-9999-000000000000
+mkdir -p "$b/outside" "$b/.claude/sessions" "$b/.claude/projects/-outside"
+printf '%s\n' '{"type":"user","message":{"role":"user","content":"Add rate limits"}}' \
+  > "$b/.claude/projects/-outside/$outside_id.jsonl"
+cat > "$top/outside-claude" <<'EOF'
+#!/bin/bash
+# $1: its conversation, $2: its folder. Its record, then the stand-in as
+# `claude --resume $1`, the same process.
+cd "$2" || exit 1
+printf '{"pid":%s,"sessionId":"%s","cwd":"%s","kind":"interactive","status":"idle"}' $$ "$1" "$2" \
+  > "$HOME/.claude/sessions/$$.json"
+echo $$ > "$HOME/outside.pid"
+exec -a claude /bin/sh -c 'sleep 600; exit' claude --resume "$1"
+EOF
+chmod +x "$top/outside-claude"
+# This script's own child, so it stays under SHEEPY_TEST_PROCESS.
+in_home "$b" "$top/outside-claude" "$outside_id" "$b/outside" </dev/null >/dev/null 2>&1 &
+waited=0
+until [ -s "$b/outside.pid" ]; do
+  [ "$waited" -lt 10 ] || { echo "the session outside herdr-core didn't start on vps" >&2; exit 1; }
+  sleep 1
+  waited=$((waited + 1))
+done
+SHEEPY_REAL_MACHINE_HOME="$b" SHEEPY_REAL_OUTSIDE_PID="$(cat "$b/outside.pid")" \
+  SHEEPY_REAL_OUTSIDE_ID="$outside_id" SHEEPY_REAL_OUTSIDE_CWD="$b/outside" \
+  cargo test --locked real_outside_session_moves_to_chat -- --ignored --test-threads=1 --nocapture
 # How long a start takes: the window's first look, then each machine live.
 cargo test --locked real_start_times -- --ignored --test-threads=1 --nocapture
 # The machine stops answering: its herdr-core can't be started there again.

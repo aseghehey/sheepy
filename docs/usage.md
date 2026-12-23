@@ -82,7 +82,9 @@ Everything Sheepy does, part by part. For a first look, see the [README](../READ
   the newest, or all.
 - **Sessions outside Sheepy**: Claude Code and Codex sessions running outside Sheepy (a
   terminal app, an editor, tmux) are listed under their host. Read one, or
-  *Continue in Sheepy*: it ends there and resumes here, same conversation.
+  *Move to chat* while it's idle: Sheepy readies its chat first, then ends
+  it there and resumes it here, same conversation. If anything fails before
+  it ends, it goes on running there.
 - **Search** (⇧⌘F): what was said in every session on every machine, and
   *Archived* to resume a finished one.
 - **Back and forward** (⌘[ and ⌘], the ‹ › at the top left of the
