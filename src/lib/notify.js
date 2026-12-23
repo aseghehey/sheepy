@@ -8,7 +8,9 @@
 // failed). Nothing else notifies. A Mac notification says only the
 // session's name and what happened (MAC_SAYS): Notification Center keeps
 // what it's shown, and an agent's words can hold a password or a key. A
-// notice in the window shows the words, as the chat does.
+// notice in the window shows the words, as the chat does. Expired
+// credentials on a machine are one notice for the machine, not one per
+// session (decision 19).
 
 import { sessionTitle } from "./sessions.js";
 
@@ -64,6 +66,16 @@ export function asksOf(t) {
   return [{ id: `blocked:${t.status_ms ?? 0}`, text: msg || "It's waiting for you" }];
 }
 
+/**
+ * Whether session `t` waits on a new sign-in: herdr-core's blocked, of the
+ * kind auth (its program's credentials expired; herdr-core status.rs), for
+ * one the helper doesn't run. A machine's are told as one (`decide`).
+ */
+export const needsSignIn = (t) => !t?.helper && typeof t?.status === "object" && t?.status?.state === "blocked" && t?.status?.kind === "auth";
+
+/** Of the sessions sign-in notice `n` names (`about`), those still waiting on a new sign-in: none, and it's taken back. */
+export const stillSigningIn = (n, terms) => (n?.about ?? []).filter((a) => (terms ?? []).some((t) => t?.address === a && t.state === "live" && needsSignIn(t)));
+
 /** The number of sessions that need the person, for the dock's badge. */
 export function waitingCount(terms, muted = []) {
   const off = new Set(muted);
@@ -105,7 +117,7 @@ export const stillAsks = (t, id) => asksOf(t).some((q) => askId(t.address, q.id)
  * before Sheepy started, old; since, news, even in Sheepy's first STARTUP.
  */
 export function prime(memo, terms, { now = 0, started = 0 } = {}) {
-  const out = { asks: { ...(memo?.asks ?? {}) }, done: { ...(memo?.done ?? {}) }, failed: { ...(memo?.failed ?? {}) }, lastDone: memo?.lastDone ?? 0 };
+  const out = { asks: { ...(memo?.asks ?? {}) }, done: { ...(memo?.done ?? {}) }, failed: { ...(memo?.failed ?? {}) }, signIn: { ...(memo?.signIn ?? {}) }, lastDone: memo?.lastDone ?? 0 };
   const there = now - started < STARTUP;
   const isOld = (at) => there || !Number.isFinite(at) || at < started;
   for (const t of terms ?? []) {
@@ -148,8 +160,11 @@ export function adoptShown(shown, terms) {
   return out;
 }
 
-/** The memo once the person has dismissed notice `n`: a question in it isn't sent to the Mac when they leave Sheepy. */
+/** The memo once the person has dismissed notice `n`: a question in it, or a machine's sign-in, isn't sent to the Mac when they leave Sheepy. */
 export function dismissed(memo, n) {
+  if (n?.kind === "needs" && typeof n.machine === "string" && memo?.signIn?.[n.machine]) {
+    return { ...memo, signIn: { ...memo.signIn, [n.machine]: "seen" } };
+  }
   const asks = memo?.asks?.[n?.address];
   if (n?.kind !== "needs" || !asks) return memo;
   const now = Object.fromEntries(Object.entries(asks).map(([id, was]) => [id, was === "app" && askId(n.address, id) === n.id ? "seen" : was]));
@@ -194,10 +209,12 @@ export function doneState(t, memo, ctx) {
  * its full name and the agent's words.
  */
 export function decide(memo, terms, ctx) {
-  const m = { asks: { ...(memo?.asks ?? {}) }, done: { ...(memo?.done ?? {}) }, failed: { ...(memo?.failed ?? {}) }, lastDone: memo?.lastDone ?? 0 };
+  const m = { asks: { ...(memo?.asks ?? {}) }, done: { ...(memo?.done ?? {}) }, failed: { ...(memo?.failed ?? {}) }, signIn: {}, lastDone: memo?.lastDone ?? 0 };
   const muted = new Set(ctx.muted ?? []);
   const out = [];
   const later = [];
+  // Needs you for a new sign-in, by machine: told as one notice each, below.
+  const signingIn = {};
   // Done and Stopped for the Mac this soon after the last are held: told on a later look, folded.
   const held = ctx.now - m.lastDone < FOLD;
   for (const t of terms ?? []) {
@@ -210,6 +227,7 @@ export function decide(memo, terms, ctx) {
     const before = m.asks[t.address] ?? {};
     const now = {};
     const needs = (to, q) => ({ kind: "needs", to, address: t.address, title: `${titleFor(to)} needs you`, body: to === "mac" ? MAC_SAYS.needs : q.text, sound: ctx.settings.needs.sound, id: askId(t.address, q.id) });
+    const tell = needsSignIn(t) ? (n) => (signingIn[machineOf(t.address)] ??= []).push(n) : (n) => out.push(n);
     for (const q of asksOf(t)) {
       let was = before[q.id];
       // Shown in the window, then read there (its session opened): not sent again on leaving.
@@ -218,13 +236,13 @@ export function decide(memo, terms, ctx) {
         now[q.id] = was;
         if (was === "app" && !ctx.focused && !off && ctx.settings.needs.how === "both") {
           now[q.id] = "mac";
-          out.push(needs("mac", q));
+          tell(needs("mac", q));
         }
         continue;
       }
       const to = off || looking(ctx, t) ? null : where(ctx.settings.needs.how, ctx);
       now[q.id] = to ?? "seen";
-      if (to) out.push(needs(to, q));
+      if (to) tell(needs(to, q));
     }
     m.asks[t.address] = now;
     // Stopped: a turn that failed, unless the person stopped it.
@@ -245,11 +263,50 @@ export function decide(memo, terms, ctx) {
       if (to) (to === "mac" ? later : out).push({ kind: "done", to, address: t.address, title: `${titleFor(to)} is done`, body: to === "mac" ? MAC_SAYS.done : t.helper.reply || MAC_SAYS.done, sound: ctx.settings.done.sound, id: `${t.address}:done:${t.helper.inputAt}` });
     }
   }
+  // Expired credentials: one notice for the machine, kept while any of its
+  // sessions waits on a new sign-in; once more on the Mac when the person
+  // leaves Sheepy with it unread, as a question is.
+  const waiting = signInsOf(terms, muted);
+  m.signIn = Object.fromEntries(Object.entries(memo?.signIn ?? {}).filter(([machine]) => waiting[machine]));
+  for (const [machine, told] of Object.entries(signingIn)) {
+    const to = told.some((n) => n.to === "mac") ? "mac" : "app";
+    const was = m.signIn[machine];
+    if (was && !(was === "app" && to === "mac")) continue;
+    m.signIn[machine] = to;
+    out.push(signInNotice(machine, waiting[machine], to, told.some((n) => n.sound), ctx.now));
+  }
   if (later.length) {
     m.lastDone = ctx.now;
     out.push(...fold(later));
   }
   return { memo: m, out };
+}
+
+/** The live sessions waiting on a new sign-in, not muted, by machine. */
+function signInsOf(terms, muted) {
+  const by = {};
+  for (const t of terms ?? []) {
+    if (t?.address && t.state === "live" && needsSignIn(t) && !muted.has(muteKey(t))) (by[machineOf(t.address)] ??= []).push(t);
+  }
+  return by;
+}
+
+/**
+ * The one notice for `machine`'s sessions waiting on a new sign-in
+ * (`waiting`): on the Mac, how many; in the window, their names. It opens
+ * no one session (`address` null); `about` names them, and it's taken back
+ * once none still waits (stillSigningIn).
+ */
+function signInNotice(machine, waiting, to, sound, now) {
+  const place = machine || "this computer";
+  const wait = waiting.length === 1 ? "waits" : "wait";
+  const body = to === "mac" ? `${waiting.length} session${waiting.length === 1 ? "" : "s"} ${wait} for it` : `${listed(waiting.map((t) => sessionTitle(t) || "A session"))} ${wait} for it`;
+  return { kind: "needs", to, address: null, machine, title: `Sign in again on ${place}`, body, sound, id: `${place}:sign-in:${now}`, about: waiting.map((t) => t.address) };
+}
+
+/** Names in a notification's body: three at most, then how many more. */
+function listed(names) {
+  return names.length > 3 ? `${names.slice(0, 3).join(", ")} and ${names.length - 3} more` : names.join(", ");
 }
 
 /** Several Done and Stopped for the Mac at once: one notification, naming them (`about`: their addresses). */
@@ -261,7 +318,7 @@ export function fold(list) {
   const names = list.map((n) => n.title.replace(/ (is done|stopped)$/, ""));
   return [{
     kind: stopped ? "stopped" : "done", to: "mac", address: null, title: parts.join(", "),
-    body: names.length > 3 ? `${names.slice(0, 3).join(", ")} and ${names.length - 3} more` : names.join(", "),
+    body: listed(names),
     sound: list.some((n) => n.sound), id: list.map((n) => n.id).join(","), about: list.map((n) => n.address),
   }];
 }

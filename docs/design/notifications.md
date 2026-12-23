@@ -70,7 +70,7 @@ A Notifications panel (from ⌘K), with one row per signal:
 
 "How" is one of: macOS and in-app, in-app only, off. The 30 s minimum work time stays fixed; it isn't a setting. Each session can also be muted from ⌘K while it's open. macOS's own settings (Focus modes, Sheepy's entry in Notifications) apply on top. Sheepy asks for macOS permission the first time a signal is sent, not at launch.
 
-Sessions not run by the helper (a plain `claude` in a terminal) get Needs you from herdr-core's `blocked` status and nothing else.
+Sessions not run by the helper (a plain `claude` in a terminal) get Needs you from herdr-core's `blocked` status and nothing else. When that status says the program's credentials expired (herdr-core's kind `auth`), a machine's sessions get one notice for the machine, "Sign in again on vps", not one each: on the Mac how many wait, in the window their names. It isn't sent again while any of them waits, goes once more to the Mac when the person leaves Sheepy with it unread, and is taken back once none waits.
 
 ## Changes
 

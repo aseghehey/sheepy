@@ -1,7 +1,7 @@
 // Notifications' rules (src/lib/notify.js): signals, not noise.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { adoptShown, decide, prime, dismissed, parseSettings, asksOf, waitingCount, doneState, fold, releaseNote, muteKey, offerOf, DEFAULTS, MIN_WORK, COMMAND_HOLD, FOLD, STARTUP } from "../src/lib/notify.js";
+import { adoptShown, decide, prime, dismissed, parseSettings, asksOf, waitingCount, doneState, fold, releaseNote, muteKey, offerOf, needsSignIn, stillSigningIn, DEFAULTS, MIN_WORK, COMMAND_HOLD, FOLD, STARTUP } from "../src/lib/notify.js";
 import { withHelperStates } from "../src/lib/helper.js";
 
 const T0 = 1_000_000;
@@ -431,4 +431,67 @@ test("stopped: nothing for the session the person is looking at; told once they 
   assert.deepEqual(seen.out, [], "they see it in the conversation");
   assert.deepEqual(decide(seen.memo, [s("a", { failed })], ctx({ focused: false })).out, [], "and it isn't told later");
   assert.deepEqual(kinds(decide(memo, [s("a", { failed })], ctx({ focused: true, open: "b" })).out), ["stopped:app:a"], "another session in view: a notice");
+});
+
+// A session the helper doesn't run, as herdr-core shows it: blocked, of
+// `kind` (the program's own report: permission, question or auth), or at
+// work.
+const blocked = (address, kind, more = {}) => ({
+  address, state: "live", title: `Plain ${address}`, agent: "claude", cwd: "/srv/shop", labels: {},
+  status: { state: "blocked", kind, msg: kind === "auth" ? "Please run /login" : "Approve the edit?" }, status_ms: T0, ...more,
+});
+const atWork = (address) => ({ ...blocked(address, null), status: { state: "working" } });
+
+test("expired credentials on a machine: one notice for the machine, naming its sessions, not one each", () => {
+  const all = ["vps/t1", "vps/t2", "vps/t3", "vps/t4", "devdesk/t1", "t9"];
+  const memo = prime({}, all.map(atWork));
+  const terms = [blocked("vps/t1", "auth"), blocked("vps/t2", "auth"), blocked("vps/t3", "question"), blocked("devdesk/t1", "auth"), blocked("t9", "auth"), atWork("vps/t4")];
+  const got = decide(memo, terms, ctx());
+  assert.deepEqual(got.out.map((n) => [n.kind, n.to, n.title, n.body, n.address]), [
+    ["needs", "mac", "shop needs you", "It asks a question", "vps/t3"],
+    ["needs", "mac", "Sign in again on vps", "2 sessions wait for it", null],
+    ["needs", "mac", "Sign in again on devdesk", "1 session waits for it", null],
+    ["needs", "mac", "Sign in again on this computer", "1 session waits for it", null],
+  ], "a question is still the session's own");
+  assert.deepEqual(got.out[1].about, ["vps/t1", "vps/t2"]);
+  assert.equal(got.out[1].sound, true);
+  assert.equal(new Set(got.out.map((n) => n.id)).size, 4, "ids differ");
+  assert.equal(waitingCount(terms), 5, "the badge still counts each session");
+  // Another session there blocked later: still the one notice.
+  const later = [...terms.slice(0, 5), blocked("vps/t4", "auth", { status_ms: T0 + 4000 })];
+  const more = decide(got.memo, later, ctx({ now: T0 + 5000 }));
+  assert.deepEqual(more.out, [], "told once while any of its sessions waits");
+  // Signed in again everywhere, then expired again: news again.
+  const back = decide(more.memo, all.map(atWork), ctx({ now: T0 + 6000 }));
+  assert.deepEqual(back.out, []);
+  const again = decide(back.memo, [blocked("vps/t1", "auth", { status_ms: T0 + 7000 })], ctx({ now: T0 + 7000 }));
+  assert.deepEqual(again.out.map((n) => [n.title, n.about]), [["Sign in again on vps", ["vps/t1"]]]);
+  // A session the helper runs isn't one: its own failure says it.
+  assert.equal(needsSignIn({ ...blocked("vps/t1", "auth"), helper: { key: "k" } }), false);
+  assert.equal(needsSignIn(blocked("vps/t1", "permission")), false);
+});
+
+test("expired credentials: in the window when Sheepy is in front, by name; once on the Mac on leaving; not if dismissed or muted", () => {
+  const memo = prime({}, ["vps/t1", "vps/t2"].map(atWork));
+  const terms = [blocked("vps/t1", "auth"), blocked("vps/t2", "auth")];
+  const front = decide(memo, terms, ctx({ focused: true }));
+  assert.deepEqual(front.out.map((n) => [n.to, n.title, n.body, n.machine]), [["app", "Sign in again on vps", "Plain vps/t1, Plain vps/t2 wait for it", "vps"]]);
+  const away = decide(front.memo, terms, ctx());
+  assert.deepEqual(away.out.map((n) => [n.to, n.title, n.body]), [["mac", "Sign in again on vps", "2 sessions wait for it"]], "once on the Mac, not once per session");
+  assert.deepEqual(decide(away.memo, terms, ctx()).out, [], "and only once");
+  const seen = dismissed(front.memo, front.out[0]);
+  assert.deepEqual(decide(seen, terms, ctx()).out, [], "dismissed in the window: not sent on leaving");
+  const one = decide(memo, terms, ctx({ muted: [muteKey(terms[0])] }));
+  assert.deepEqual(one.out.map((n) => [n.body, n.about]), [["1 session waits for it", ["vps/t2"]]], "a muted session isn't told or named");
+  assert.deepEqual(decide(memo, terms, ctx({ muted: terms.map(muteKey) })).out, [], "all muted: nothing");
+});
+
+test("expired credentials: the notice stands while any session it names waits on a sign-in", () => {
+  const memo = prime({}, ["vps/t1", "vps/t2"].map(atWork));
+  const terms = [blocked("vps/t1", "auth"), blocked("vps/t2", "auth")];
+  const n = decide(memo, terms, ctx()).out[0];
+  assert.deepEqual(stillSigningIn(n, terms), ["vps/t1", "vps/t2"]);
+  assert.deepEqual(stillSigningIn(n, [atWork("vps/t1"), terms[1]]), ["vps/t2"], "signed in there");
+  assert.deepEqual(stillSigningIn(n, [atWork("vps/t1"), { ...terms[1], state: "finished" }]), [], "ended");
+  assert.deepEqual(stillSigningIn(n, []), [], "gone");
 });
