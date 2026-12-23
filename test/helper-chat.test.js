@@ -8,11 +8,12 @@
 // state), and everything is checked once the helper has stopped and exited.
 import { test as nodeTest, after } from "node:test";
 import assert from "node:assert/strict";
-import { spawn, spawnSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, renameSync, chmodSync, existsSync, readdirSync, rmSync } from "node:fs";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, renameSync, chmodSync, existsSync, readdirSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { pythonArgs } from "./python.js";
+import { helperArgs } from "./python.js";
 import { PATIENCE_ENV, PATIENT, jsonLines, until } from "./patience.js";
 
 const HELPER = new URL("../src-tauri/src/sheepy_agent.py", import.meta.url).pathname;
@@ -67,6 +68,7 @@ if "--no-session-persistence" in sys.argv:
     sys.stdout.write(open(base + ".title").read() if os.path.exists(base + ".title") else "")
     sys.exit(0)
 json.dump(sys.argv[1:], open(base + ".args", "w"))
+open(base + ".token", "w").write(os.environ.get("OSC7577_TOKEN", ""))
 plan = json.load(open(base + ".plan"))
 answers, reactions = plan.get("answers", {}), plan.get("reactions", [])
 says_state = os.environ.get("CLAUDE_CODE_SDK_READS_SESSION_STATE") == "1" and not plan.get("older")
@@ -161,9 +163,10 @@ const readLines = (file) => (existsSync(file) ? jsonLines(readFileSync(file, "ut
 /**
  * The helper started on a stand-in `agent` that follows `plan`, in a
  * temporary home (`home`, or a new one) with the shell's environment off,
- * run as Sheepy runs it; its folder is removed when test `t` is done.
+ * run as Sheepy runs it, with `env` besides; its folder is removed when
+ * test `t` is done. `terminal()`: what it wrote on its terminal so far.
  */
-function chat(t, agent, plan, { args = [], home, cwd } = {}) {
+function chat(t, agent, plan, { args = [], home, cwd, env = {} } = {}) {
   const root = mkdtempSync(join(tmpdir(), `sheepy-chat-${agent}-`));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const program = join(root, agent);
@@ -175,10 +178,13 @@ function chat(t, agent, plan, { args = [], home, cwd } = {}) {
     mkdirSync(home);
   }
   const folder = join(root, "agent");
-  const p = spawn("python3", pythonArgs(HELPER, [folder, agent, cwd ?? root, program, ...args]), {
-    stdio: "ignore",
-    env: { ...process.env, HOME: home, SHEEPY_SHELL_ENV: "0", PYTHONDONTWRITEBYTECODE: "1", ...PATIENCE_ENV },
+  const p = spawn("python3", helperArgs(HELPER, [folder, agent, cwd ?? root, program, ...args]), {
+    stdio: ["ignore", "pipe", "ignore"],
+    env: { ...without(process.env, IN_HERDR), HOME: home, SHEEPY_SHELL_ENV: "0", PYTHONDONTWRITEBYTECODE: "1", ...PATIENCE_ENV, ...env },
   });
+  const written = [];
+  p.stdout.on("data", (d) => written.push(d));
+  const terminal = () => Buffer.concat(written).toString("utf8");
   running.add(p);
   const exited = new Promise((resolve) => p.on("exit", (code) => {
     running.delete(p);
@@ -207,8 +213,13 @@ function chat(t, agent, plan, { args = [], home, cwd } = {}) {
     await command({ c: "stop" });
     return exit;
   };
-  return { root, home, folder, program, events, state, requests, command, event, request, stop, exited };
+  return { root, home, folder, program, events, state, requests, command, event, request, stop, exited, terminal, pid: p.pid };
 }
+
+// What herdr-core gives each of its terminals: the helper reports to it
+// only there. A test's own run (in a herdr-core terminal, say) gives none.
+const IN_HERDR = ["HC_TERMINAL_ID", "OSC7577_TOKEN"];
+const without = (env, keys) => Object.fromEntries(Object.entries(env).filter(([k]) => !keys.includes(k)));
 
 // What the tests compare of a state: the fields a test is about; its
 // questions without when each was asked (asked below), which varies.
@@ -486,10 +497,10 @@ test("Claude Code: its questions answered as the window answers them: allowed wi
   await s.command({ c: "send", text: "Ship it" });
   await until("the questions in the state", () => s.state()?.asks.length === 3);
   assert.ok(asked(s.state(), s.state().input_at), JSON.stringify(s.state().asks));
-  const open = { r2: { id: "r2", text: "Write: /srv/shop/CHANGELOG.md" }, r3: { id: "r3", text: "Which registry should it publish to?" } };
+  const open = { r2: { id: "r2", text: "Write: /srv/shop/CHANGELOG.md", kind: "permission" }, r3: { id: "r3", text: "Which registry should it publish to?", kind: "question" } };
   // The helper writes the questions and "waiting" into the state together (and the send's
   // "working" before the message goes), so this is the state once they're listed.
-  assert.deepEqual(pick(s.state(), ["state", "asks"]), { state: "waiting", asks: [{ id: "r1", text: "Wants to run npm publish" }, open.r2, open.r3] });
+  assert.deepEqual(pick(s.state(), ["state", "asks"]), { state: "waiting", asks: [{ id: "r1", text: "Wants to run npm publish", kind: "permission" }, open.r2, open.r3] });
   // The window's answers (src/lib/helper.js answerFor): "always" adds the rules Claude Code
   // suggested; an AskUserQuestion's choices go in its input; a deny is just that.
   await s.command({ c: "answer", id: "r1", behavior: "allow", updatedPermissions: rule });
@@ -634,15 +645,15 @@ test("Codex: its questions answered in the shape each kind takes; one answered o
   assert.ok(asked(s.state(), s.state().input_at), JSON.stringify(s.state().asks));
   // Written into the state together with "waiting" (and the send's "working" before the turn is asked for).
   assert.deepEqual(pick(s.state(), ["state", "asks"]), { state: "waiting", asks: [
-    { id: 90, text: "Edit: cart.js, README.md" },
-    { id: 91, text: "Wants to run make deploy" },
-    { id: 92, text: "Which team should own it?" },
-    { id: 93, text: "Which size?" },
+    { id: 90, text: "Edit: cart.js, README.md", kind: "permission" },
+    { id: 91, text: "Wants to run make deploy", kind: "permission" },
+    { id: 92, text: "Which team should own it?", kind: "question" },
+    { id: 93, text: "Which size?", kind: "question" },
   ] });
   await s.command({ c: "answer", id: 90, behavior: "allow", decision: "acceptForSession" });
   await until("the answer's state", () => s.state()?.asks.length === 3);
   assert.deepEqual(pick(s.state(), ["state", "asks"]), { state: "waiting", asks: [
-    { id: 91, text: "Wants to run make deploy" }, { id: 92, text: "Which team should own it?" }, { id: 93, text: "Which size?" },
+    { id: 91, text: "Wants to run make deploy", kind: "permission" }, { id: 92, text: "Which team should own it?", kind: "question" }, { id: 93, text: "Which size?", kind: "question" },
   ] }, "one answered, three still open: waiting");
   await s.command({ c: "answer", id: 91, behavior: "deny", decision: "decline" });
   await s.command({ c: "answer", id: 92, behavior: "allow", result: { action: "accept", content: { team: "Payments" } } });
@@ -788,7 +799,7 @@ test("both agents: an MCP server still starting is asked about again, on its own
 test("the helper's usage, when it's started without what it needs", (t) => {
   const root = mkdtempSync(join(tmpdir(), "sheepy-chat-usage-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
-  const done = spawnSync("python3", pythonArgs(HELPER, [join(root, "agent"), "gemini", root, "gemini"]),
+  const done = spawnSync("python3", helperArgs(HELPER, [join(root, "agent"), "gemini", root, "gemini"]),
     { encoding: "utf8", timeout: RUN_LIMIT, env: { ...process.env, HOME: root, SHEEPY_SHELL_ENV: "0" } });
   assert.equal(done.status, 2);
   assert.deepEqual(readdirSync(root), [], "nothing made");
@@ -805,4 +816,159 @@ test("a session folder that isn't a folder: exited at once, saying why", async (
   const why = `the helper stopped: [Errno 20] Not a directory: '${notFolder}'`;
   assert.deepEqual(s.events("error"), [{ t: "error", text: why }]);
   assert.deepEqual(pick(s.state(), ["state", "error"]), { state: "exited", error: why });
+});
+
+// ---------------------------------------------------------------- herdr-core
+
+// What the helper tells herdr-core on its terminal (sheepy_agent.py:
+// resume_report, status_report), read as herdr-core reads it: OSC 7577,
+// `pid=..:time=..:argv=<base64>,..[:cwd=<base64>]:mac=..`, the mac the
+// sha256 of what comes before it, ":" and the terminal's token (herdr-core's
+// resume/protocol.rs); and OSC 7501, `state=..[:kind=..]:app=..`.
+const TOKEN = "a-terminal-token";
+const HERDR = { HC_TERMINAL_ID: "t7", OSC7577_TOKEN: TOKEN };
+
+/** The OSC 7577 reports in `text`, each { pid, time, argv, cwd }, once its mac is checked. */
+function resumeReports(text) {
+  return [...text.matchAll(/\x1b\]7577;([^\x1b\x07]*)\x1b\\/g)].map(([, body]) => {
+    const [, signed, mac] = body.match(/^(.*):mac=([0-9a-f]{64})$/);
+    assert.equal(createHash("sha256").update(`${signed}:${TOKEN}`).digest("hex"), mac, "signed with the terminal's token");
+    const f = Object.fromEntries(signed.split(":").map((kv) => kv.split(/=(.*)/s).slice(0, 2)));
+    const words = (b) => Buffer.from(b, "base64").toString("utf8");
+    return { pid: Number(f.pid), time: Number(f.time), argv: f.argv.split(",").map(words), cwd: f.cwd === undefined ? null : words(f.cwd) };
+  });
+}
+/** The OSC 7501 reports in `text`. */
+const statusReports = (text) => [...text.matchAll(/\x1b\]7501;([^\x1b\x07]*)\x1b\\/g)].map(([, body]) => body);
+/** The latest report, once one says `word` in its command. */
+const reportWith = (s, word) => until(`a report with ${word}`, () => resumeReports(s.terminal()).findLast((r) => r.argv.includes(word)));
+
+test("herdr-core: the helper keeps a copy of itself and says how to start it again, as it started, then on its conversation with its model", async (t) => {
+  const s = chat(t, "claude", { answers: READY, reactions: [{ on: { type: "user" }, say: [init(), reply("Found it."), result()] }] },
+    { args: ["--effort", "high"], env: HERDR });
+  await s.event("the MCP servers", (e) => e.t === "mcp");
+  const copy = join(s.folder, "helper.py");
+  assert.equal(readFileSync(copy, "utf8"), readFileSync(HELPER, "utf8"), "its own source");
+  assert.equal(statSync(copy).mode & 0o777, 0o600, "the person's alone");
+  const start = ["python3", "-I", copy, s.folder, "claude", ".", s.program];
+  const [first] = resumeReports(s.terminal());
+  assert.ok(Math.abs(first.time - Date.now() / 1000) < 60, "its time is now");
+  assert.deepEqual({ ...first, time: 0 }, { pid: s.pid, time: 0, argv: [...start, "--effort", "high"], cwd: s.root },
+    "before its first message there's no conversation: started again, it's a new session, as it was");
+  await s.command({ c: "send", text: "hi" });
+  const later = await reportWith(s, SESSION);
+  assert.deepEqual(later.argv, [...start, "--resume", SESSION, "--model", "claude-opus-5-5", "--effort", "high"],
+    "its conversation, on the model Claude Code says it runs");
+  assert.equal(readFileSync(s.program + ".token", "utf8"), "", "its agent doesn't get the token");
+  await until("its turn's end", () => s.state()?.turns === 1);
+  assert.equal(await s.stop(), 0);
+  assert.deepEqual(statusReports(s.terminal()), ["state=working:app=claude", "state=idle:app=claude", "state=working:app=claude", "state=idle:app=claude"],
+    "starting, ready, the message's turn, its end; nothing once it has stopped");
+});
+
+test("herdr-core: waiting on the person is blocked, for a question or for leave to do something", async (t) => {
+  const s = chat(t, "claude", { answers: READY, reactions: [
+    { on: { type: "user" }, say: [init(), askOf("q1", "AskUserQuestion", { questions: [{ question: "Which one?" }] })] },
+    { on: { type: "control_response", "response.request_id": "q1" }, say: [askOf("p1", "Bash", { command: "ls" })] },
+    { on: { type: "control_response", "response.request_id": "p1" }, say: [result()] },
+  ] }, { env: HERDR });
+  await s.event("the MCP servers", (e) => e.t === "mcp");
+  await s.command({ c: "send", text: "go" });
+  await s.event("its question", (e) => e.t === "ask" && e.id === "q1");
+  await s.command({ c: "answer", id: "q1", behavior: "allow", updatedInput: { answers: { "Which one?": "A" } } });
+  await s.event("its ask to run a command", (e) => e.t === "ask" && e.id === "p1");
+  await s.command({ c: "answer", id: "p1", behavior: "allow" });
+  await until("its turn's end", () => s.state()?.turns === 1);
+  assert.equal(await s.stop(), 0);
+  assert.deepEqual(statusReports(s.terminal()), [
+    "state=working:app=claude", "state=idle:app=claude", "state=working:app=claude",
+    "state=blocked:kind=question:app=claude", "state=working:app=claude",
+    "state=blocked:kind=permission:app=claude", "state=working:app=claude", "state=idle:app=claude",
+  ]);
+});
+
+test("herdr-core: started again as it said, from its copy, it goes on with the same conversation and counts its turns on", async (t) => {
+  const plan = { answers: READY, reactions: [{ on: { type: "user" }, say: [init(), reply("Found it."), result()] }] };
+  const s = chat(t, "claude", plan, { env: HERDR });
+  await s.event("the MCP servers", (e) => e.t === "mcp");
+  await s.command({ c: "send", text: "hi" });
+  await until("its first turn", () => s.state()?.turns === 1);
+  const said = await reportWith(s, SESSION);
+  // Lost as herdr-core loses it (its holder gone, its terminal hung up): then
+  // herdr-core starts what it said, in its folder, in the same terminal.
+  process.kill(s.pid, "SIGHUP");
+  await within(s.exited, EXIT_LIMIT, "the lost helper's end");
+  const copy = readFileSync(join(s.folder, "helper.py"), "utf8");
+  const again = spawn(said.argv[0], said.argv.slice(1), {
+    cwd: said.cwd, stdio: ["ignore", "pipe", "ignore"],
+    env: { ...without(process.env, IN_HERDR), HOME: s.home, SHEEPY_SHELL_ENV: "0", PYTHONDONTWRITEBYTECODE: "1", ...PATIENCE_ENV, ...HERDR },
+  });
+  running.add(again);
+  const written = [];
+  again.stdout.on("data", (d) => written.push(d));
+  const ended = new Promise((resolve) => again.on("exit", (code) => { running.delete(again); resolve(code); }));
+  await until("the helper started again", () => s.state()?.pid === again.pid && s.state()?.state === "idle");
+  const args = JSON.parse(readFileSync(s.program + ".args", "utf8"));
+  assert.equal(args[args.indexOf("--resume") + 1], SESSION, "Claude Code resumes its conversation");
+  assert.equal(s.state().session, SESSION);
+  assert.equal(s.state().turns, 1, "its turns go on from the last one's");
+  await until("its own report", () => resumeReports(Buffer.concat(written).toString("utf8")).length > 0);
+  const [now] = resumeReports(Buffer.concat(written).toString("utf8"));
+  assert.deepEqual({ ...now, time: 0 }, { ...said, pid: again.pid, time: 0 }, "the same command, from its new process");
+  assert.equal(readFileSync(join(s.folder, "helper.py"), "utf8"), copy, "its copy as it was");
+  await s.command({ c: "stop" });
+  assert.equal(await within(ended, EXIT_LIMIT, "its exit"), 0);
+});
+
+test("herdr-core: Codex's thread is in its report at once, with the model and effort Codex says, and an effort chosen later", async (t) => {
+  const s = chat(t, "codex", {}, { env: HERDR });
+  const start = ["python3", "-I", join(s.folder, "helper.py"), s.folder, "codex", ".", s.program];
+  const first = await reportWith(s, "thread-1");
+  assert.deepEqual(first.argv, [...start, "--resume", "thread-1", "--model", "gpt-5.5", "--effort", "medium"]);
+  await s.command({ c: "effort", effort: "high" });
+  const later = await reportWith(s, "high");
+  assert.deepEqual(later.argv, [...start, "--resume", "thread-1", "--model", "gpt-5.5", "--effort", "high"]);
+  assert.equal(await s.stop(), 0);
+  assert.deepEqual(statusReports(s.terminal()), ["state=working:app=codex", "state=idle:app=codex"]);
+});
+
+test("herdr-core: outside its terminals the helper reports nothing", async (t) => {
+  const s = chat(t, "claude", { answers: READY }, {});
+  await s.event("the MCP servers", (e) => e.t === "mcp");
+  assert.equal(await s.stop(), 0);
+  assert.ok(existsSync(join(s.folder, "helper.py")), "its copy is kept all the same");
+  assert.deepEqual([resumeReports(s.terminal()), statusReports(s.terminal())], [[], []]);
+  assert.doesNotMatch(s.terminal(), /\x1b\]/, "nothing for herdr-core");
+});
+
+/** What the helper's function `name` gives for `args`. */
+const withHelper = (name, ...args) => JSON.parse(execFileSync("python3", ["-I", "-c",
+  `import json, sys\ng = {"__name__": "helper"}\nexec(open(sys.argv[1]).read(), g)\nprint(json.dumps(g[sys.argv[2]](*json.loads(sys.argv[3]))))`,
+  HELPER, name, JSON.stringify(args)], { encoding: "utf8" }));
+
+test("herdr-core: the command it's started again with, for each way it started", () => {
+  const argv = (start, state) => withHelper("resume_argv", "/h/helper.py", "/h", "claude", "claude", start, state);
+  const base = ["python3", "-I", "/h/helper.py", "/h", "claude", ".", "claude"];
+  assert.deepEqual(argv({ "--name": "Brie Otter" }, { session: null }), [...base, "--name", "Brie Otter"], "a new session before its first message");
+  assert.deepEqual(argv({ "--name": "Brie Otter" }, { session: "s-1", model: "opus" }), [...base, "--resume", "s-1", "--model", "opus", "--name", "Brie Otter"],
+    "once it has its conversation (the name, kept in it, is no longer taken)");
+  const fork = { "--resume": "p-1", "--fork": "1", "--fork-at": "m-9", "--name": "Fork" };
+  assert.deepEqual(argv(fork, { session: null }), [...base, "--resume", "p-1", "--fork", "1", "--fork-at", "m-9", "--name", "Fork"],
+    "a fork before its first message: forked again");
+  assert.deepEqual(argv(fork, { session: "f-1" }), [...base, "--resume", "f-1", "--name", "Fork"], "a fork with its own conversation is no longer one");
+  assert.deepEqual(argv({ "--resume": "s-1", "--model": "opus", "--effort": "low" }, { session: "s-1", model: "sonnet", effort: null }),
+    [...base, "--resume", "s-1", "--model", "sonnet", "--effort", "low"], "the model it has now");
+});
+
+test("herdr-core: a report herdr-core would refuse isn't sent (it would take back the one before)", () => {
+  const report = (argv, cwd = "/srv/shop") => withHelper("resume_report", 7, 1795543200, argv, cwd, "tok");
+  const ok = report(["python3", "-I", "/h/helper.py"]);
+  const body = "pid=7:time=1795543200:argv=cHl0aG9uMw==,LUk=,L2gvaGVscGVyLnB5:cwd=L3Nydi9zaG9w";
+  assert.equal(ok, `\x1b]7577;${body}:mac=${createHash("sha256").update(`${body}:tok`).digest("hex")}\x1b\\`);
+  assert.equal(report(["python3", ...Array(64).fill("a")]), null, "over 64 arguments");
+  assert.equal(report(["python3", "a\nb"]), null, "a control character");
+  assert.equal(report(["python3", "a\u0085b"]), null, "a C1 control character");
+  assert.equal(report(["python3"], "/srv/a\tb"), null, "one in its folder");
+  assert.equal(report(["python3", "x".repeat(6200)]), null, "over 8192 bytes");
+  assert.equal(report([]), null, "no command");
 });

@@ -10,8 +10,13 @@ use crate::hc;
 use serde_json::Value;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// The helper, run with `python3 -I -c`: always the one this Sheepy came with.
+/// The helper: always the one this Sheepy came with.
 pub const HELPER: &str = include_str!("sheepy_agent.py");
+/// What `python3 -I -c` runs: the helper's source, which comes as the next
+/// argument, with that source at hand, so the helper keeps a copy of itself
+/// (helper.py in its folder) that herdr-core starts it again from (OSC
+/// 7577: a command line short enough to report).
+pub const BOOT: &str = include_str!("helper_boot.py");
 
 /// The label naming a terminal's helper (its folder's key), and its agent's.
 pub const KEY_LABEL: &str = "sheepy.helper";
@@ -49,6 +54,7 @@ pub fn helper_argv(
         // `json.py` in a cloned repository would run as the helper started.
         "-I".into(),
         "-c".into(),
+        BOOT.into(),
         HELPER.into(),
         format!("~/.sheepy/agents/{key}"),
         agent.into(),
@@ -184,19 +190,22 @@ pub async fn events_file(machine: Option<&str>, key: &str) -> Result<String, Str
 }
 
 /// Stops the helper of `key` (and with it the agent), waiting up to 20 s for
-/// it to say so. The conversation stays in the agent's log.
-pub async fn stop(machine: Option<&str>, key: &str) -> Result<(), String> {
+/// it to say so. The conversation stays in the agent's log. Its last state
+/// (the model and effort it ran with), when it still has one.
+pub async fn stop(machine: Option<&str>, key: &str) -> Result<Option<Value>, String> {
     command(machine, key, &serde_json::json!({ "c": "stop" })).await?;
     let until = std::time::Instant::now() + hc::patience(std::time::Duration::from_secs(20));
     while std::time::Instant::now() < until {
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         let all = states(machine).await.unwrap_or_default();
-        let gone = all
-            .iter()
-            .find(|s| s.get("key").and_then(Value::as_str) == Some(key))
-            .is_none_or(|s| s.get("state").and_then(Value::as_str) == Some("exited"));
-        if gone {
-            return Ok(());
+        let last = all
+            .into_iter()
+            .find(|s| s.get("key").and_then(Value::as_str) == Some(key));
+        if last
+            .as_ref()
+            .is_none_or(|s| s.get("state").and_then(Value::as_str) == Some("exited"))
+        {
+            return Ok(last);
         }
     }
     Err("the session didn't stop in 20 s".into())
@@ -922,11 +931,13 @@ mod tests {
 
     /// A helper still working at the first look is looked at again until
     /// it has exited: a stop that gave up, or stopped waiting, would let
-    /// a second agent start on the same conversation.
+    /// a second agent start on the same conversation. Its last state says
+    /// what it ran with.
     #[tokio::test]
     async fn stopping_a_helper_waits_while_it_still_works() {
         let state = |state: &str| {
-            Exec::exited(0, &format!("abc12345\t{}\n", helper_state(state, "")), "")
+            let said = helper_state(state, r#", "model": "claude-opus-5-5""#);
+            Exec::exited(0, &format!("abc12345\t{said}\n"), "")
                 .answer()
                 .script()
         };
@@ -940,7 +951,15 @@ esac"#,
             state("working")
         );
         let herdr = Herdr::new(&script);
-        assert_eq!(stop(Some("vps"), "abc12345").await, Ok(()));
+        let last = stop(Some("vps"), "abc12345").await.unwrap().unwrap();
+        assert_eq!(
+            (&last["state"], &last["model"], &last["key"]),
+            (
+                &json!("exited"),
+                &json!("claude-opus-5-5"),
+                &json!("abc12345")
+            )
+        );
         let got = herdr.calls();
         let name = command_file(&got[0]);
         let send: &[&str] = &[
@@ -984,7 +1003,7 @@ esac"#,
                 .script()
         );
         let herdr = Herdr::new(&script);
-        assert_eq!(stop(Some("vps"), "abc12345").await, Ok(()));
+        assert_eq!(stop(Some("vps"), "abc12345").await, Ok(None));
         let got = herdr.calls();
         let name = command_file(&got[0]);
         assert_eq!(
@@ -1229,9 +1248,9 @@ esac"#,
             Some("Brie Otter"),
         );
         assert_eq!(&argv[..3], &["python3", "-I", "-c"]);
-        assert_eq!(argv[3], HELPER);
+        assert_eq!((argv[3].as_str(), argv[4].as_str()), (BOOT, HELPER));
         assert_eq!(
-            &argv[4..],
+            &argv[5..],
             &[
                 "~/.sheepy/agents/abc12345",
                 "claude",
@@ -1254,7 +1273,73 @@ esac"#,
             None,
             None,
         );
-        assert_eq!(none.len(), 8);
+        assert_eq!(none.len(), 9);
+    }
+
+    /// Started as Sheepy starts it, in a terminal of herdr-core's, the
+    /// helper keeps a copy of itself, the person's alone, and tells
+    /// herdr-core to start that copy again where it was (OSC 7577; the
+    /// tests in test/helper-chat.test.js check the rest of it).
+    #[test]
+    fn started_as_sheepy_starts_it_the_helper_keeps_a_copy_herdr_core_can_start_again() {
+        use base64::Engine;
+        use std::os::unix::fs::PermissionsExt;
+        let home = hc::fake::Home::new();
+        let argv = helper_argv(
+            "abc12345",
+            "claude",
+            "/no/such/claude",
+            Some("s-1"),
+            None,
+            None,
+            None,
+        );
+        let out = local(&argv[0])
+            .args(&argv[1..])
+            .env("HOME", &*home)
+            .env("SHEEPY_SHELL_ENV", "0")
+            .env("HC_TERMINAL_ID", "t1")
+            .env("OSC7577_TOKEN", "a-token")
+            .output()
+            .unwrap();
+        let folder = home.join(".sheepy/agents/abc12345");
+        let copy = folder.join("helper.py");
+        assert_eq!(std::fs::read_to_string(&copy).unwrap(), HELPER);
+        assert_eq!(
+            std::fs::metadata(&copy).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let text = String::from_utf8_lossy(&out.stdout);
+        let report = text
+            .split("\x1b]7577;")
+            .nth(1)
+            .and_then(|r| r.split(":mac=").next())
+            .unwrap_or_else(|| panic!("no report in {text:?}"));
+        let words: Vec<String> = report
+            .split(':')
+            .find_map(|f| f.strip_prefix("argv="))
+            .unwrap()
+            .split(',')
+            .map(|w| {
+                let bytes = base64::engine::general_purpose::STANDARD.decode(w).unwrap();
+                String::from_utf8(bytes).unwrap()
+            })
+            .collect();
+        let (copy, folder) = (copy.to_str().unwrap(), folder.to_str().unwrap());
+        assert_eq!(
+            words,
+            [
+                "python3",
+                "-I",
+                copy,
+                folder,
+                "claude",
+                ".",
+                "/no/such/claude",
+                "--resume",
+                "s-1"
+            ]
+        );
     }
 
     /// The helper starts in the session's folder, which may be a cloned

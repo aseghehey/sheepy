@@ -214,7 +214,12 @@ pub(crate) fn chat(address: &str, asid: Option<&str>, reason: Option<&str>) -> V
         "labels": labels, "pid": if live { json!(42) } else { Value::Null },
         "reason": reason, "exit_code": if live { Value::Null } else { json!(1) },
         "finished_ms": if live { Value::Null } else { json!(NOW - 60_000) },
-        "status": {"state": "idle"}, "agent": "python3",
+        "foreground": if live {
+            json!({"pid": 42, "name": "python3", "argv": ["python3", "-I", "-c", "…"], "cwd": "/srv/shop"})
+        } else {
+            Value::Null
+        },
+        "status": {"state": "idle"},
     })
 }
 
@@ -715,9 +720,11 @@ async fn an_end_isnt_archived_when_it_runs_again_by_then() {
 #[tokio::test]
 async fn a_helper_back_as_a_shell_is_ended_archived_and_removed() {
     let mut w = World::new();
-    let mut t = chat("vps/t1", Some("c1"), None);
-    t["agent"] = json!("bash");
-    w.hands.add(t);
+    w.hands.add(view::tests::back_as_a_shell(chat(
+        "vps/t1",
+        Some("c1"),
+        None,
+    )));
     let (plans, d) = w.pass("vps").await;
     assert!(
         matches!(plans[..], [Plan::Archive { stop: true, .. }]),
@@ -739,9 +746,11 @@ async fn a_helper_back_as_a_shell_is_ended_archived_and_removed() {
 #[tokio::test]
 async fn a_failed_end_waits_and_is_told_once_per_error() {
     let mut w = World::new();
-    let mut t = chat("vps/t1", Some("c1"), None);
-    t["agent"] = json!("bash");
-    w.hands.add(t);
+    w.hands.add(view::tests::back_as_a_shell(chat(
+        "vps/t1",
+        Some("c1"),
+        None,
+    )));
     w.hands.fail("end vps/t1", "permission denied");
     let (_, d) = w.pass("vps").await;
     assert_eq!(d.waiting, 1);
@@ -782,9 +791,11 @@ async fn a_failed_end_waits_and_is_told_once_per_error() {
 #[tokio::test]
 async fn a_busy_machine_only_waits() {
     let mut w = World::new();
-    let mut t = chat("vps/t1", Some("c1"), None);
-    t["agent"] = json!("bash");
-    w.hands.add(t);
+    w.hands.add(view::tests::back_as_a_shell(chat(
+        "vps/t1",
+        Some("c1"),
+        None,
+    )));
     w.hands.fail("end vps/t1", "16 execs are running already");
     let (_, d) = w.pass("vps").await;
     assert_eq!(d.waiting, 1);

@@ -1,15 +1,18 @@
 #!/bin/sh
-# Checks Sheepy's "is it open there already?" (`open_in`) against a real
-# herdr-core with a machine: downloads a pinned herdr-core release ($1,
-# else 0.1.23) and checks it against the sha256 kept below, puts it in a
-# home of its own (A) and in a second home (B), adds B to A as the machine
-# `vps` (reached with `--via`, no ssh), and starts on it a stand-in agent
-# resuming a known conversation. Then the Rust tests `real_machine` ask A
-# with Sheepy's own code: open on vps, not open, and (with B's herdr-core
-# stopped) a machine that doesn't answer; and the session record's
-# observer (src/sessions/observe.rs) finds the agent there. Nothing of the
-# computer's own herdr-core is touched: each core has only its home, its
-# own socket and none of the caller's HC_ variables.
+# Checks Sheepy against a real herdr-core with a machine: downloads a
+# pinned herdr-core release ($1, else 0.1.23) and checks it against the
+# sha256 kept below, puts it in a home of its own (A) and in a second home
+# (B), adds B to A as the machine `vps` (reached with `--via`, no ssh), and
+# starts on it a stand-in agent resuming a known conversation. Then the
+# Rust tests `real_machine` ask A with Sheepy's own code: open on vps, not
+# open, and (with B's herdr-core stopped) a machine that doesn't answer;
+# the sessions' view (src/sessions/view.rs) finds the agent there; and a
+# chat Sheepy starts on vps (its helper, on a stand-in Claude Code that
+# speaks its protocol) comes back on its conversation when vps's holder is
+# killed, herdr-core starting it again as the helper said (OSC 7577), with
+# nothing for Sheepy to do meanwhile. Nothing of the computer's own
+# herdr-core is touched: each core has only its home, its own socket and
+# none of the caller's HC_ variables.
 #
 #   sh scripts/real-machine.sh [0.1.23]
 set -eu
@@ -124,8 +127,37 @@ echo "herdr-core $(in_home "$a" "$real" --version): vps connected, $id open in $
 cd "$root/src-tauri"
 export SHEEPY_REAL_HC="$top/hc" SHEEPY_REAL_ID="$id" SHEEPY_REAL_AT="$at"
 cargo test --locked real_machine_open_and_not_open -- --ignored --test-threads=1 --nocapture
-# The session record's observer finds it, from the same real answers.
+# The sessions' view finds it, from the same real answers.
 cargo test --locked real_machine_observed -- --ignored --test-threads=1 --nocapture
+# A chat on vps whose holder dies comes back on its conversation. Its
+# Claude Code: a stand-in that speaks the helper's protocol (stream-json),
+# noting each start's arguments, giving each message the conversation it
+# resumes. vps's own herdr-core is asked for its holder.
+cat > "$b/.local/bin/claude" <<'EOF'
+#!/usr/bin/env python3
+import json, os, sys
+args = sys.argv[1:]
+with open(os.path.expanduser("~/claude-starts"), "a") as f:
+    f.write(json.dumps(args) + "\n")
+session = args[args.index("--resume") + 1] if "--resume" in args else "44444444-5555-4666-8777-888888888888"
+def out(o):
+    print(json.dumps(o), flush=True)
+for line in sys.stdin:
+    m = json.loads(line)
+    if m.get("type") == "control_request":
+        out({"type": "control_response", "response": {"subtype": "success", "request_id": m["request_id"], "response": {}}})
+    elif m.get("type") == "user":
+        out({"type": "system", "subtype": "init", "session_id": session, "model": "stand-in"})
+        out({"type": "result", "subtype": "success", "is_error": False, "result": "Done.", "session_id": session})
+EOF
+chmod +x "$b/.local/bin/claude"
+cat > "$top/hc-vps" <<EOF
+#!/bin/sh
+exec env -i HOME="$b" PATH="$b/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin" TMPDIR="$b/.tmp" HC_SOCKET="$b/core.sock" SHELL=/bin/sh LANG=C.UTF-8 "$b/.local/bin/herdr-core" "\$@"
+EOF
+chmod +x "$top/hc-vps"
+SHEEPY_REAL_MACHINE_HC="$top/hc-vps" SHEEPY_REAL_MACHINE_HOME="$b" SHEEPY_REAL_WORK="$b/work" \
+  cargo test --locked real_helper_lost_with_its_holder -- --ignored --test-threads=1 --nocapture
 # The machine stops answering: its herdr-core can't be started there again.
 in_home "$b" "$b/.local/bin/herdr-core" server stop >/dev/null
 mv "$b/.local/bin" "$b/.local/bin.off"

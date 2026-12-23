@@ -511,8 +511,11 @@ esac"#
                 step(Some("vps"), "0.1.22"),
             ]
         );
+        // The machines update at the same time: in either order.
+        let mut got = calls(&herdr);
+        got[4..].sort();
         assert_eq!(
-            calls(&herdr),
+            got,
             [
                 "--version",
                 "update --version 0.1.23 --json",

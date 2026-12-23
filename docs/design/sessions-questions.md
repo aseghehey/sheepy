@@ -137,3 +137,55 @@ the same millisecond as an open doesn't say which came last.
 
 **Chosen:** not closed. It shows as ended with Resume, and nothing starts on
 its own.
+
+## 13. How herdr-core starts a helper again
+
+herdr-core starts a kept terminal again from the command its program
+reported (OSC 7577). That command can have at most 64 arguments, no control
+characters, and must fit in an 8192-byte report. Sheepy starts the helper
+with its whole source as an argument (`python3 -I -c <source>`), which can't
+be reported.
+
+**Chosen:** a three-line boot (`helper_boot.py`) runs the source Sheepy
+passes and gives it to the helper. The helper keeps a copy of it in its own
+folder (`~/.sheepy/agents/<key>/helper.py`, readable by the person alone)
+and reports `python3 -I <that copy> …` on the conversation it has now, with
+its model and effort. The copy is always the helper this Sheepy came with,
+and it goes when the folder does. Nothing is installed on a machine ahead of
+time.
+
+## 14. What a restart or an update's move keeps
+
+An update with a new helper moves every idle session to it, and the person
+doesn't see that happen. A restart from the chat sends only the effort the
+person picked.
+
+**Chosen:** both keep the model and effort the helper ran with, as its last
+state says. A restart's own choice wins. For Claude Code that's the model its
+start named (for example `claude-opus-5-5`), so a session stays on that model
+when the person's default changes later. Starting it as a new session uses
+the new default.
+
+## 15. A helper's ask in herdr-core's status
+
+herdr-core's status has a blocked state with a kind: permission, question or
+auth.
+
+**Chosen:** the helper says blocked with `question` while its oldest open
+ask is a question (Claude Code's AskUserQuestion, Codex's user input, an MCP
+server's elicitation) and `permission` for everything else. It never says
+`auth`: the helper has no ask for signing in (an MCP server that needs one
+shows in the chat's list of servers), and decision 19 is about agents in
+plain terminals.
+
+## 16. The window, while Sheepy only watches, and a helper herdr-core couldn't bring back
+
+When herdr-core can't start a helper again (lost again at once, ended by a
+signal, its folder gone), the terminal is left with a shell at its prompt.
+The reconciler's view calls that `not_recovered`, and decide would stop and
+archive it. While Sheepy only watches (release 1), today's window still
+decides, and it shows such a terminal as an open session whose helper has
+stopped.
+
+**Chosen for now:** unchanged in step 2. Step 7 (the window) shows the view's
+`not_recovered` as ended, with Resume.

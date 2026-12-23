@@ -690,8 +690,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_helper_that_couldnt_be_recovered_is_stopped_and_told() {
-        let mut t = terminal("t1", labelled("c1"), "live");
-        t["agent"] = json!("zsh");
+        let t = super::super::view::tests::back_as_a_shell(terminal("t1", labelled("c1"), "live"));
         let w = World::new(vec![t]);
         assert!(
             matches!(&w.plans()[..], [Plan::Archive { stop: true, why, .. }] if why == "herdr-core couldn't start it again")

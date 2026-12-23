@@ -24,7 +24,7 @@ use serde_json::Value;
 use sessions::act;
 use sessions::view::{
     CONVERSATION_LABEL, FORKED_AT_LABEL, FORKED_FROM_LABEL, GROUP_LABEL, OLD_CONVERSATION_LABEL,
-    TITLE_LABEL,
+    TITLE_LABEL, at_its_shell, is_a_shell,
 };
 use std::sync::Mutex;
 use tauri::{AppHandle, Emitter, Manager, Runtime, State};
@@ -1045,12 +1045,11 @@ async fn restart_timed(
     let got = hc::run(&["get", &address, "--json"]).await?;
     let t: Value = serde_json::from_str(got.stdout.trim()).map_err(|_| core_error(&got))?;
     // A session in Sheepy's chat starts again in its chat, through its
-    // helper, when the reconciler acts (Dec 2026: restarted in a plain
+    // helper, whoever decides (decision 18; Dec 2026: restarted in a plain
     // terminal, its chat's messages were typed into it).
-    if act::acting()
-        && let Some(key) = t
-            .pointer(&format!("/labels/{}", agentd::KEY_LABEL))
-            .and_then(Value::as_str)
+    if let Some(key) = t
+        .pointer(&format!("/labels/{}", agentd::KEY_LABEL))
+        .and_then(Value::as_str)
     {
         let doing = person::at(&address, act::MOVE_HELPER).await;
         let r = restart_in_helper(
@@ -1133,9 +1132,10 @@ async fn restart_timed(
 
 /// Restarts a session in Sheepy's chat (terminal `t`, at `address`, its
 /// helper `key`) in a new helper on the same conversation, folder, group
-/// and name, with `flags` (a model, an effort): its new address. As a move
-/// to a new helper does (`agent_restart`); a start that fails once the old
-/// one ended says so ("It ended…"), and the reconciler starts it again.
+/// and name, with `flags` (a model, an effort; each one not given stays
+/// what the helper ran with): its new address. As a move to a new helper
+/// does (`agent_restart`); a start that fails once the old one ended says
+/// so ("It ended…"), and the reconciler starts it again.
 async fn restart_in_helper(
     clock: &mut timing::Clock,
     address: &str,
@@ -1161,7 +1161,8 @@ async fn restart_in_helper(
     // Nothing else runs the conversation on its machine: checked before
     // anything ends.
     before_ending(machine, session, address).await?;
-    agentd::stop(machine, key).await?;
+    let last = agentd::stop(machine, key).await?;
+    let (model, effort) = settings_of(last.as_ref(), agent);
     remove_terminal(address)
         .await
         .map_err(|e| not_closed(address, &e))?;
@@ -1175,7 +1176,7 @@ async fn restart_in_helper(
         title.as_deref(),
         None,
         link.as_ref(),
-        flags,
+        (flags.0.or(model.as_deref()), flags.1.or(effort.as_deref())),
     )
     .await
     .map_err(|e| after_it_ended(NotStarted::Failed(e)))?;
@@ -1818,6 +1819,7 @@ async fn take_over_timed(
         Chat::Unnamed,
         title,
         &taking.left_out,
+        (None, None),
     )
     .await
     .map_err(after_it_ended)
@@ -2162,60 +2164,6 @@ fn holds(t: &Value, session: &str) -> Holds {
     }
     Holds::Nothing
 }
-
-/// herdr-core's own test that terminal `t` is at its shell's prompt
-/// (foreground.rs:246-247): what's in front is its own program (no job
-/// has the terminal), and that's a shell (`shell_root`). Where the
-/// foreground can't tell jobs apart (Windows' pseudo console), herdr-core
-/// never says so; Sheepy's machines are Linux and macOS.
-fn at_its_shell(t: &Value) -> bool {
-    let front = &t["foreground"];
-    front["pid"].as_u64().is_some() && front["pid"] == t["pid"] && shell_root(front)
-}
-
-/// Whether the program in front (a record's `foreground`) is a shell with
-/// nothing to run: a shell's name, and no command, script or `-c` among
-/// its arguments, as herdr-core tells it (foreground.rs:168-183).
-fn shell_root(front: &Value) -> bool {
-    let argv: Vec<&str> = front["argv"]
-        .as_array()
-        .map(|a| a.iter().filter_map(Value::as_str).collect())
-        .unwrap_or_default();
-    let runs_something = argv.iter().skip(1).any(|arg| {
-        (!arg.starts_with('-') && !arg.starts_with('+'))
-            || matches!(arg.split('=').next(), Some("--command" | "--commands"))
-            || (arg.starts_with('-') && !arg.starts_with("--") && arg[1..].contains('c'))
-    });
-    if runs_something {
-        return false;
-    }
-    let program = match front["name"].as_str().unwrap_or("") {
-        "" => argv.first().copied().unwrap_or(""),
-        name => name,
-    };
-    is_a_shell(program.rsplit(['/', '\\']).next().unwrap_or(program))
-}
-
-/// Whether program `name` (no folder) is a shell's (`SHELLS`).
-fn is_a_shell(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    SHELLS.contains(&lower.strip_suffix(".exe").unwrap_or(&lower))
-}
-
-/// The shells herdr-core knows by name (foreground.rs:182).
-const SHELLS: [&str; 11] = [
-    "sh",
-    "bash",
-    "zsh",
-    "fish",
-    "nu",
-    "dash",
-    "ksh",
-    "tcsh",
-    "pwsh",
-    "powershell",
-    "cmd",
-];
 
 /// Whether the program in front of a terminal (its record's `foreground`)
 /// is one of the agents, by its name or its program's, as the window tells
@@ -3669,6 +3617,7 @@ async fn resume_grouped(
         Chat::Unnamed,
         title,
         &[],
+        (None, None),
     )
     .await?)
 }
@@ -3721,19 +3670,13 @@ async fn chat_else_terminal(
     chat: Chat,
     title: Option<String>,
     ended: &[u64],
+    // The model and effort its chat starts with (None: the agent's own).
+    settings: (Option<&str>, Option<&str>),
 ) -> Result<String, NotStarted> {
     if valid_session_id(session) {
         let label = title.as_deref().filter(|_| chat == Chat::Named);
         match start_helper(
-            machine,
-            cwd,
-            group,
-            agent,
-            session,
-            label,
-            None,
-            None,
-            (None, None),
+            machine, cwd, group, agent, session, label, None, None, settings,
         )
         .await
         {
@@ -4063,8 +4006,9 @@ async fn start_session(
     let mut address = None;
     if structured {
         // Through the agent's own protocol (agentd): the helper runs it.
-        // Without --keep: when the helper ends, so does its terminal.
-        args.retain(|a| a != "--keep");
+        // Kept, as a terminal is: herdr-core starts the helper again where
+        // it was when it loses it (OSC 7577); when the helper ends, so does
+        // its terminal.
         let key = agentd::new_key();
         args.extend(helper_labels(&key, agent));
         args.push("--".into());
@@ -4301,11 +4245,14 @@ async fn start_helper(
 ) -> Result<(String, String), String> {
     let program = agent_argv(machine, agent).await;
     let key = agentd::new_key();
+    // Kept: herdr-core starts it again where it was when it loses it, as
+    // the helper says (OSC 7577); an end of its own is final.
     let mut args: Vec<String> = vec![
         "run".into(),
         "--bg".into(),
         "--json".into(),
         "--no-parent".into(),
+        "--keep".into(),
     ];
     if !cwd.is_empty() {
         args.extend(["--cwd".into(), cwd.into()]);
@@ -4422,8 +4369,23 @@ async fn agent_clean(machine: Option<String>, running: Vec<String>) -> Result<Ve
     agentd::clean(machine.as_deref(), &running).await
 }
 
+/// The model and effort a helper ran its agent with, as its last `state`
+/// says, each only when it's one the agent takes at start.
+fn settings_of(state: Option<&Value>, agent: Agent) -> (Option<String>, Option<String>) {
+    let takes = |model: Option<&str>, effort: Option<&str>| match agent {
+        Agent::Claude => launch_flags(model, effort).is_ok(),
+        Agent::Codex => codex_flags(model, effort).is_ok(),
+    };
+    let said = |field: &str| state.and_then(|h| h[field].as_str()).map(String::from);
+    (
+        said("model").filter(|m| takes(Some(m), None)),
+        said("effort").filter(|e| takes(None, Some(e))),
+    )
+}
+
 /// Restarts a session's helper on this Sheepy's (an update brought a newer
-/// one): the same conversation, folder, group and name. Its new address.
+/// one): the same conversation, folder, group and name, on the model and
+/// effort it has (decision 18). Its new address.
 #[tauri::command]
 async fn agent_restart(
     address: String,
@@ -4441,7 +4403,8 @@ async fn agent_restart(
     let machine = address.split_once('/').map(|(m, _)| m.to_string());
     let _moving = Moving::start(machine.as_deref(), &session)?;
     let ended = before_ending(machine.as_deref(), &session, &address).await?;
-    agentd::stop(machine.as_deref(), &key).await?;
+    let last = agentd::stop(machine.as_deref(), &key).await?;
+    let (model, effort) = settings_of(last.as_ref(), kind);
     remove_terminal(&address)
         .await
         .map_err(|e| not_closed(&address, &e))?;
@@ -4455,6 +4418,7 @@ async fn agent_restart(
         Chat::Named,
         title,
         &ended,
+        (model.as_deref(), effort.as_deref()),
     )
     .await
     .map_err(after_it_ended)?;
@@ -4732,6 +4696,7 @@ async fn from_terminal(
         Chat::Named,
         title,
         &ended,
+        (None, None),
     )
     .await
     .map_err(after_it_ended)?;
@@ -6616,7 +6581,6 @@ echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --
             ("sheepy.session", CLAUDE_SESSION),
             ("where", "Resumed / Brie"),
             ("herdr.window", "2"),
-            ("sheepy.helper", "abc12345"),
         ]);
         let mut cases = closes("rs/t1", "/srv/shop", placed);
         cases.push(no_process_runs_it());
@@ -6675,6 +6639,84 @@ echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --
         expected.push(run);
         assert_eq!(herdr.calls(), expected);
         assert_eq!(names(&clock), ["look", "close", "start"]);
+    }
+
+    /// A session in Sheepy's chat restarts in its chat, through a new
+    /// helper, whoever decides (decision 18): never typed into a plain
+    /// terminal. The effort asked for, and the model it ran with.
+    #[tokio::test]
+    async fn a_restart_in_sheepys_chat_starts_a_new_helper_on_its_conversation() {
+        let mut cases = closes(
+            "rs/t1",
+            "/srv/shop",
+            labels(&[
+                ("sheepy.group", "Shop"),
+                ("sheepy.title", "Brie"),
+                ("sheepy.helper", "abc12345"),
+                ("sheepy.agent_session_id", CLAUDE_SESSION),
+            ]),
+        );
+        cases.extend(helper_stops_with(
+            "abc12345",
+            r#", "model": "claude-opus-5-5", "effort": "low""#,
+        ));
+        cases.extend([
+            no_process_runs_it(),
+            (LOOKS_FOR_PROGRAM, program_found("claude")),
+            (r#""run "*"#, started_as("rs/t5")),
+            (READS_A_HELPERS_STATE, helper_said("idle", "")),
+        ]);
+        let herdr = core_answering(&cases);
+        let new = restart_timed(
+            &mut timing::Clock::new(),
+            "rs/t1".into(),
+            CLAUDE_LOG.into(),
+            None,
+            Some("high".into()),
+        )
+        .await;
+        assert_eq!(new, Ok("rs/t5".to_string()));
+        let got = herdr.calls();
+        let stop = got
+            .iter()
+            .position(|c| c[..2] == ["exec", "-i"])
+            .expect("its helper was told to stop");
+        assert_eq!(herdr.stdin(stop).unwrap(), br#"{"c":"stop"}"#);
+        let runs: Vec<&Vec<String>> = got.iter().filter(|c| c[0] == "run").collect();
+        assert_eq!(runs.len(), 1, "one start: {got:?}");
+        let key = helper_key(&got);
+        assert_ne!(key, "abc12345", "a new helper, with a key of its own");
+        let mut run = argv(&[
+            "run",
+            "--bg",
+            "--json",
+            "--no-parent",
+            "--keep",
+            "--cwd",
+            "/srv/shop",
+            "--on",
+            "rs",
+            "--label",
+            "sheepy.group=Shop",
+            "--label",
+            "sheepy.title=Brie",
+            "--label",
+            &format!("sheepy.helper={key}"),
+            "--label",
+            "sheepy.agent=claude",
+        ]);
+        run.extend(session_label(CLAUDE_SESSION));
+        run.push("--".into());
+        run.extend(agentd::helper_argv(
+            &key,
+            "claude",
+            &claude_path(),
+            Some(CLAUDE_SESSION),
+            Some("claude-opus-5-5"),
+            Some("high"),
+            None,
+        ));
+        assert_eq!(runs[0], &run);
     }
 
     #[tokio::test]
@@ -6960,6 +7002,7 @@ echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --
             "--bg",
             "--json",
             "--no-parent",
+            "--keep",
             "--cwd",
             "/srv/shop",
             "--on",
@@ -7065,6 +7108,7 @@ echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --
             "--bg",
             "--json",
             "--no-parent",
+            "--keep",
             "--cwd",
             "/srv/shop",
             "--on",
@@ -7160,6 +7204,7 @@ echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --
             "--bg",
             "--json",
             "--no-parent",
+            "--keep",
             "--cwd",
             "/srv/shop",
             "--on",
@@ -7676,6 +7721,7 @@ echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --
             "--bg",
             "--json",
             "--no-parent",
+            "--keep",
             "--cwd",
             "/srv/shop",
             "--on",
@@ -7769,9 +7815,14 @@ echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --
     /// state says it's still working at the first look, and exited at the
     /// next.
     fn helper_stops(machine_key: &str) -> Vec<(&'static str, String)> {
+        helper_stops_with(machine_key, "")
+    }
+
+    /// `helper_stops`, its state also saying `more` (`, "model": …`).
+    fn helper_stops_with(machine_key: &str, more: &str) -> Vec<(&'static str, String)> {
         let state = |state: &str| {
             let line = format!(
-                r#"{machine_key}	{{"agent": "claude", "state": "{state}", "pid": 4242, "version": 7}}"#
+                r#"{machine_key}	{{"agent": "claude", "state": "{state}", "pid": 4242, "version": 7{more}}}"#
             );
             Exec::exited(0, &format!("{line}\n"), "").answer().script()
         };
@@ -7810,9 +7861,14 @@ echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --
         assert_eq!(got[1..3], [look.clone(), look], "waited for it to exit");
     }
 
+    /// On the model and effort it ran with (decision 18): an update's move
+    /// changes neither.
     #[tokio::test]
     async fn a_helper_restarted_on_this_sheepys_goes_on_with_the_same_conversation() {
-        let mut cases = helper_stops("abc12345");
+        let mut cases = helper_stops_with(
+            "abc12345",
+            r#", "model": "claude-opus-5-5", "effort": "high""#,
+        );
         cases.extend(closes("ar/t3", "/srv/shop", labels(&[])));
         cases.extend([
             no_process_runs_it(),
@@ -7851,6 +7907,7 @@ echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --
             "--bg",
             "--json",
             "--no-parent",
+            "--keep",
             "--cwd",
             "/srv/shop",
             "--on",
@@ -7871,8 +7928,8 @@ echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --
             "claude",
             &claude_path(),
             Some(CLAUDE_SESSION),
-            None,
-            None,
+            Some("claude-opus-5-5"),
+            Some("high"),
             None,
         ));
         assert_stopped_first(&got, "ar");
@@ -7892,52 +7949,6 @@ echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --
             .await,
             Err("not a session".to_string())
         );
-    }
-
-    /// herdr-core's test that a shell is at its prompt, case by case
-    /// (foreground.rs:168-183): a shell's name, by the system's name for
-    /// the process or else its argv[0], any folder or `.exe` off, any case;
-    /// and no command, script or `-c` among its arguments.
-    #[test]
-    fn a_shell_at_its_prompt_is_told_as_herdr_core_tells_it() {
-        let front = |name: &str, argv: &[&str]| json!({"name": name, "argv": argv, "pid": 1});
-        for (name, argv) in [
-            ("sh", &["sh"][..]),
-            ("bash", &["-bash"]),
-            ("zsh", &["zsh", "-l", "-i"]),
-            ("", &["/usr/local/bin/fish"]),
-            ("", &["C:\\Windows\\System32\\cmd.exe"]),
-            ("PowerShell.exe", &["pwsh", "-NoLogo"]),
-            ("bash", &["bash", "+x"]),
-            ("nu", &["nu", "--login"]),
-        ] {
-            assert!(shell_root(&front(name, argv)), "{name} {argv:?}");
-        }
-        for (name, argv) in [
-            ("sh", &["sh", "-c", "npm run dev"][..]),
-            ("bash", &["bash", "-ec"]),
-            ("bash", &["bash", "--command"]),
-            ("nu", &["nu", "--commands=ls"]),
-            ("zsh", &["zsh", "./serve.zsh"]),
-            ("node", &["node", "/w/vite"]),
-            ("", &["claude"]),
-            ("", &[]),
-            ("python3", &["python3"]),
-        ] {
-            assert!(!shell_root(&front(name, argv)), "{name} {argv:?}");
-        }
-        // At its own prompt: the shell herdr-core started is what's in front.
-        let t = |front: Value| json!({"pid": 7, "foreground": front});
-        assert!(at_its_shell(&t(
-            json!({"pid": 7, "name": "sh", "argv": ["sh"]})
-        )));
-        assert!(!at_its_shell(&t(
-            json!({"pid": 8, "name": "sh", "argv": ["sh"]})
-        )));
-        assert!(!at_its_shell(&t(Value::Null)));
-        assert!(!at_its_shell(
-            &json!({"foreground": {"name": "sh", "argv": ["sh"]}})
-        ));
     }
 
     /// A leftover that herdr-core refuses to untie, can't reach, or whose
@@ -10338,6 +10349,7 @@ echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --
             "--bg",
             "--json",
             "--no-parent",
+            "--keep",
             "--cwd",
             "/srv/shop",
             "--on",
@@ -11550,6 +11562,7 @@ echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --
             "--bg",
             "--json",
             "--no-parent",
+            "--keep",
             "--cwd",
             "/srv/api",
             "--on",

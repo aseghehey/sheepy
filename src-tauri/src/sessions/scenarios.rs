@@ -333,3 +333,204 @@ async fn real_update_here_then_the_machine_its_agents_kept() {
         machines.stdout
     );
 }
+
+/// Whether `plan` acts on the session at `at` or on its conversation `id`.
+fn about(plan: &decide::Plan, at: &str, id: &str) -> bool {
+    match plan {
+        decide::Plan::Tidy {
+            conversation, live, ..
+        } => conversation == id || live == at,
+        _ => plan.address() == Some(at),
+    }
+}
+
+/// A helper herdr-core loses with its holder, against a real herdr-core and
+/// machine (scripts/real-machine.sh: `vps`'s Claude Code a stand-in that
+/// speaks the helper's protocol, SHEEPY_REAL_MACHINE_HC its own herdr-core):
+/// started as Sheepy starts a chat on a conversation, its holder is killed
+/// as a crash would kill it. herdr-core starts the helper again in the same
+/// terminal, from the command the helper reported (OSC 7577), on the same
+/// conversation, and the helper's status comes back (OSC 7501); and at every
+/// look while that happens, Sheepy would do nothing: no retry, no archive,
+/// no second copy (decision 3).
+#[tokio::test]
+#[ignore]
+async fn real_helper_lost_with_its_holder_comes_back_on_its_conversation() {
+    let var = |k: &str| {
+        std::env::var(k).unwrap_or_else(|_| panic!("{k}: run by scripts/real-machine.sh"))
+    };
+    let (hc, machine_hc, work) = (
+        var("SHEEPY_REAL_HC"),
+        var("SHEEPY_REAL_MACHINE_HC"),
+        var("SHEEPY_REAL_WORK"),
+    );
+    let id = "33333333-4444-4555-8666-777777777777";
+    let _home = fake::Home::new();
+    let _herdr = Herdr::new(&format!("exec '{hc}' \"$@\""));
+    let (at, key) = crate::start_helper(
+        Some("vps"),
+        &work,
+        Some("Tests"),
+        crate::Agent::Claude,
+        id,
+        Some("Kept"),
+        None,
+        None,
+        (None, None),
+    )
+    .await
+    .expect("started");
+    crate::ready(&mut crate::timing::Clock::new(), Some("vps"), &key, &at)
+        .await
+        .expect("ready");
+    let get = async || -> Option<Value> {
+        let got = crate::hc::run(&["get", &at, "--json"]).await.ok()?;
+        serde_json::from_str(got.stdout.trim()).ok()
+    };
+    let until = |what: &'static str| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        move || assert!(std::time::Instant::now() < deadline, "{what} within 60 s")
+    };
+    // herdr-core has had its reports: its status says it's idle (OSC 7501),
+    // written after its first OSC 7577 report.
+    let waiting = until("its status");
+    let before = loop {
+        let t = get().await.expect("its record");
+        if t["status"]["state"] == "idle" && t["status"]["app"] == "claude" {
+            break t;
+        }
+        waiting();
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    };
+    assert_eq!(before["keep"], true, "{before}");
+    let old_pid = before["pid"].as_i64().expect("its pid");
+    let status = fake::command(&machine_hc)
+        .args(["server", "status", "--json"])
+        .output()
+        .unwrap();
+    let status: Value = serde_json::from_slice(&status.stdout).unwrap();
+    let holder = status["holder"]["pid"].as_i64().expect("vps's holder");
+    // As a crash would end it: no chance to tidy up.
+    let killed = fake::command("sh")
+        .args(["-c", r#"kill -9 "$1""#, "sh", &holder.to_string()])
+        .status()
+        .unwrap();
+    assert!(killed.success());
+    let known = decide::Known {
+        archive: &[],
+        forks: &[],
+        actions: &[],
+        retries: &Default::default(),
+        helper_version: super::watch::helper_version(),
+    };
+    let mut seen = vec![];
+    let back = until("the helper started again");
+    let after = loop {
+        let p = picture().await;
+        let Ok(states) = crate::agentd::states(Some("vps")).await else {
+            continue;
+        };
+        let helpers: Helpers = states
+            .into_iter()
+            .filter_map(|h| Some((("vps".into(), h["key"].as_str()?.to_string()), h)))
+            .collect();
+        let all = view::sessions(&p, &helpers, &[], &[]);
+        let now = super::record::now_ms();
+        let plans = decide::decide(&settled("vps", now), &all, &p, &helpers, &known, now);
+        let ours = all
+            .iter()
+            .find(|s| s.address.as_deref() == Some(at.as_str()));
+        // The stand-in agent on vps (not kept) ended with the holder, and is
+        // archived: nothing touches this one.
+        let on_it: Vec<_> = plans.iter().filter(|plan| about(plan, &at, id)).collect();
+        assert!(on_it.is_empty(), "{on_it:?}: {ours:?}");
+        if let Some(s) = ours {
+            let word = format!("{:?}", s.now)
+                .split([' ', '{'])
+                .next()
+                .unwrap()
+                .to_string();
+            if seen.last() != Some(&word) {
+                seen.push(word);
+            }
+        }
+        let t = &p.terminals[&at];
+        let state = helpers.get(&("vps".into(), key.clone()));
+        if t["state"] == "live"
+            && t["pid"].as_i64().is_some_and(|p| p != old_pid)
+            && state.is_some_and(|h| h["state"] == "idle" && h["pid"] == t["pid"])
+            && t["status"]["state"] == "idle"
+        {
+            break t.clone();
+        }
+        back();
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    };
+    println!("{at} while herdr-core started it again: {seen:?}\n{after:#}");
+    let folder = std::path::Path::new(&var("SHEEPY_REAL_MACHINE_HOME"))
+        .join(format!(".sheepy/agents/{key}"));
+    let copy = folder.join("helper.py");
+    let front: Vec<&str> = after["foreground"]["argv"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert_eq!(
+        front[..6],
+        [
+            "python3",
+            "-I",
+            copy.to_str().unwrap(),
+            folder.to_str().unwrap(),
+            "claude",
+            "."
+        ],
+        "its copy, in its folder: {front:?}"
+    );
+    assert_eq!(front[front.len() - 2..], ["--resume", id], "{front:?}");
+    let starts: Vec<Vec<String>> =
+        std::fs::read_to_string(format!("{}/claude-starts", var("SHEEPY_REAL_MACHINE_HOME")))
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+    assert_eq!(starts.len(), 2, "{starts:?}");
+    for s in &starts {
+        let i = s.iter().position(|a| a == "--resume").expect("resumed");
+        assert_eq!(s[i + 1], id, "{s:?}");
+    }
+    let p = picture().await;
+    let helpers: Helpers = crate::agentd::states(Some("vps"))
+        .await
+        .unwrap()
+        .into_iter()
+        .filter_map(|h| Some((("vps".into(), h["key"].as_str()?.to_string()), h)))
+        .collect();
+    let all = view::sessions(&p, &helpers, &[], &[]);
+    let s = all
+        .iter()
+        .find(|s| s.address.as_deref() == Some(at.as_str()))
+        .unwrap();
+    assert_eq!(
+        (
+            s.agent_session_id.as_deref(),
+            s.helper_state.as_deref(),
+            s.live()
+        ),
+        (Some(id), Some("idle"), true)
+    );
+    assert!(view::copies(&p, &helpers).is_empty(), "one copy");
+    assert_eq!(
+        all.iter()
+            .filter(|s| s.agent_session_id.as_deref() == Some(id))
+            .count(),
+        1,
+        "{all:?}"
+    );
+    let now = super::record::now_ms();
+    let plans = decide::decide(&settled("vps", now), &all, &p, &helpers, &known, now);
+    assert!(!plans.iter().any(|plan| about(plan, &at, id)), "{plans:?}");
+    crate::hc::run(&["kill", &at]).await.unwrap();
+    crate::hc::run(&["rm", &at]).await.unwrap();
+}

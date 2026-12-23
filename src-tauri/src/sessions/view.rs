@@ -31,11 +31,6 @@ pub const FORKED_AT_LABEL: &str = "sheepy.forked_at";
 pub const HELPER_LABEL: &str = crate::agentd::KEY_LABEL;
 pub const AGENT_LABEL: &str = crate::agentd::AGENT_LABEL;
 
-/// Programs that are a shell at its prompt: no agent runs there.
-pub const SHELLS: [&str; 9] = [
-    "zsh", "bash", "sh", "dash", "fish", "ksh", "tcsh", "nu", "login",
-];
-
 /// herdr-core's picture of its terminals, by address.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Picture {
@@ -301,6 +296,60 @@ pub fn labelled_conversation(t: &Value) -> Option<&str> {
         .find_map(|k| t["labels"][*k].as_str().filter(|s| !s.is_empty()))
 }
 
+/// herdr-core's own test that terminal `t` is at its shell's prompt
+/// (foreground.rs:246-247): what's in front is its own program (no job
+/// has the terminal), and that's a shell (`shell_root`). Where the
+/// foreground can't tell jobs apart (Windows' pseudo console), herdr-core
+/// never says so; Sheepy's machines are Linux and macOS.
+pub fn at_its_shell(t: &Value) -> bool {
+    let front = &t["foreground"];
+    front["pid"].as_u64().is_some() && front["pid"] == t["pid"] && shell_root(front)
+}
+
+/// Whether the program in front (a record's `foreground`) is a shell with
+/// nothing to run: a shell's name, and no command, script or `-c` among
+/// its arguments, as herdr-core tells it (foreground.rs:168-183).
+pub fn shell_root(front: &Value) -> bool {
+    let argv: Vec<&str> = front["argv"]
+        .as_array()
+        .map(|a| a.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    let runs_something = argv.iter().skip(1).any(|arg| {
+        (!arg.starts_with('-') && !arg.starts_with('+'))
+            || matches!(arg.split('=').next(), Some("--command" | "--commands"))
+            || (arg.starts_with('-') && !arg.starts_with("--") && arg[1..].contains('c'))
+    });
+    if runs_something {
+        return false;
+    }
+    let program = match front["name"].as_str().unwrap_or("") {
+        "" => argv.first().copied().unwrap_or(""),
+        name => name,
+    };
+    is_a_shell(program.rsplit(['/', '\\']).next().unwrap_or(program))
+}
+
+/// Whether program `name` (no folder) is a shell's (`SHELLS`).
+pub fn is_a_shell(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    SHELLS.contains(&lower.strip_suffix(".exe").unwrap_or(&lower))
+}
+
+/// The shells herdr-core knows by name (foreground.rs:182).
+const SHELLS: [&str; 11] = [
+    "sh",
+    "bash",
+    "zsh",
+    "fish",
+    "nu",
+    "dash",
+    "ksh",
+    "tcsh",
+    "pwsh",
+    "powershell",
+    "cmd",
+];
+
 /// The session in terminal record `t`, if it's one: a terminal Sheepy
 /// started (its labels), or one an agent runs in.
 pub fn session_of(t: &Value, helpers: &Helpers) -> Option<Session> {
@@ -360,14 +409,16 @@ pub fn session_of(t: &Value, helpers: &Helpers) -> Option<Session> {
         .filter(|h| h["state"] == "exited")
         .and_then(|h| h["error"].as_str().map(String::from));
     let now = if live {
-        let shell_now = SHELLS.contains(&herdr_agent);
+        let shell_now = at_its_shell(t);
         if t["pid"].is_null()
             && let Some(r) = &reason
         {
             Now::Recovering { reason: r.clone() }
         } else if helper_key.is_some() && shell_now {
             // A kept helper herdr-core couldn't start again (lost again at
-            // once, or no command to start it with): a shell in its place.
+            // once, killed by a signal, its folder gone): a shell in its
+            // place, at its prompt. One still reading its startup files
+            // before it starts the helper (`-ic`) isn't one yet.
             Now::Ended {
                 reason: "not_recovered".into(),
                 exit_code: None,
@@ -600,15 +651,41 @@ pub(crate) mod tests {
     use super::*;
     use serde_json::json;
 
+    /// A terminal record as `events --json` gives it (no `agent`: only
+    /// `hc ls` has that), running the helper as Sheepy starts it.
     pub(crate) fn terminal(address: &str, labels: Value, state: &str) -> Value {
+        let live = state == "live";
         json!({
             "address": address, "argv": ["python3", "-I", "-c", "…"], "cwd": "/srv/shop",
-            "created_ms": 100, "state": state, "keep": true, "labels": labels, "pid": 42,
-            "reason": if state == "live" { Value::Null } else { json!("exited") },
-            "exit_code": if state == "live" { Value::Null } else { json!(0) },
-            "finished_ms": if state == "live" { Value::Null } else { json!(200) },
-            "status": {"state": "idle"}, "agent": "python3"
+            "created_ms": 100, "state": state, "keep": true, "labels": labels,
+            "pid": if live { json!(42) } else { Value::Null },
+            "foreground": if live {
+                json!({"pid": 42, "name": "python3", "argv": ["python3", "-I", "-c", "…"], "cwd": "/srv/shop"})
+            } else {
+                Value::Null
+            },
+            "reason": if live { Value::Null } else { json!("exited") },
+            "exit_code": if live { Value::Null } else { json!(0) },
+            "finished_ms": if live { Value::Null } else { json!(200) },
+            "status": {"state": "idle"}
         })
+    }
+
+    /// Kept terminal `t` as herdr-core has it once it started it again as a
+    /// shell, at its prompt (it had no command for it, or lost it again at once).
+    pub(crate) fn back_as_a_shell(t: Value) -> Value {
+        started_again(t, 43, json!(["/bin/bash"]))
+    }
+
+    /// Terminal `t` as herdr-core has it once it started a kept terminal
+    /// again (kept.rs: its argv the shell), with `front` in front, `pid` its
+    /// process (the terminal's own when it's `t`'s pid).
+    fn started_again(mut t: Value, pid: i64, front: Value) -> Value {
+        t["argv"] = json!(["/bin/zsh", "-l"]);
+        t["pid"] = json!(43);
+        t["reason"] = json!("holder_lost");
+        t["foreground"] = json!({"pid": pid, "name": front[0], "argv": front, "cwd": "/srv/shop"});
+        t
     }
 
     pub(crate) fn helper_labels(key: &str) -> Value {
@@ -724,8 +801,13 @@ pub(crate) mod tests {
         let mut lost = terminal("t1", helper_labels("k1"), "live");
         lost["pid"] = Value::Null;
         lost["reason"] = json!("holder_lost");
-        let mut shell = terminal("t2", helper_labels("k2"), "live");
-        shell["agent"] = json!("zsh");
+        // Lost, then started again as a shell at its prompt (herdr-core had
+        // no command for it, or lost it again at once).
+        let shell = started_again(
+            terminal("t2", helper_labels("k2"), "live"),
+            43,
+            json!(["/bin/zsh", "-l"]),
+        );
         let mut killed = terminal(
             "t3",
             json!({"sheepy.agent_session_id": "c-3", "sheepy.agent": "claude"}),
@@ -735,12 +817,42 @@ pub(crate) mod tests {
         killed["exit_code"] = Value::Null;
         let mut blocked = terminal("t4", json!({"sheepy.agent_session_id": "c-4"}), "live");
         blocked["status"] = json!({"state": "blocked", "kind": "question"});
-        let p = picture(vec![lost, shell, killed, blocked]);
-        let h = helpers(
+        // Being started again: its shell reading its startup files before it
+        // runs the command the helper reported (kept.rs, unix_resume.rs).
+        let starting = started_again(
+            terminal("t5", helper_labels("k5"), "live"),
+            43,
+            json!([
+                "/bin/zsh",
+                "-lic",
+                "exec \"$1\" __resume \"$2\" --first",
+                "/bin/zsh"
+            ]),
+        );
+        // Back: the helper again, from its copy.
+        let back = started_again(
+            terminal("t6", helper_labels("k6"), "live"),
+            43,
+            json!(["python3", "-I", "/home/me/.sheepy/agents/k6/helper.py"]),
+        );
+        // A command its startup files run, in front of it.
+        let job = started_again(
+            terminal("t7", helper_labels("k7"), "live"),
+            44,
+            json!(["git", "status"]),
+        );
+        let p = picture(vec![lost, shell, killed, blocked, starting, back, job]);
+        let mut h = helpers(
             "",
             "k2",
             json!({"state": "exited", "error": "boom", "session": "c-2"}),
         );
+        for k in ["k5", "k6", "k7"] {
+            h.insert(
+                ("".into(), k.into()),
+                json!({"state": "idle", "session": format!("c-{k}")}),
+            );
+        }
         let all = sessions(&p, &h, &[], &[]);
         let now = |a: &str| {
             all.iter()
@@ -774,15 +886,20 @@ pub(crate) mod tests {
                 kind: Some("question".into())
             }
         );
+        for a in ["t5", "t6", "t7"] {
+            assert!(matches!(now(a), Now::Running { .. }), "{a}: {:?}", now(a));
+        }
     }
 
     #[test]
     fn a_shell_isnt_a_session_and_a_plain_agent_is() {
         let mut sh = terminal("t1", json!({}), "live");
-        sh["agent"] = json!("zsh");
+        sh["argv"] = json!(["zsh"]);
+        sh["foreground"] = json!({"pid": 42, "name": "zsh", "argv": ["zsh"], "cwd": "/srv/shop"});
         let mut claude = terminal("t2", json!({}), "live");
         claude["argv"] = json!(["/usr/local/bin/claude", "--resume", "0b1c2d3e-aaaa"]);
-        claude["agent"] = json!("claude-code");
+        claude["foreground"] =
+            json!({"pid": 42, "name": "claude", "argv": claude["argv"], "cwd": "/srv/shop"});
         let p = picture(vec![sh, claude]);
         let all = sessions(&p, &Helpers::new(), &[], &[]);
         assert_eq!(all.len(), 1);
@@ -937,5 +1054,51 @@ pub(crate) mod tests {
         )]);
         let s = &sessions(&p, &Helpers::new(), &[], &[])[0];
         assert_eq!(s.agent_session_id.as_deref(), Some("c-old"));
+    }
+
+    /// herdr-core's test that a shell is at its prompt, case by case
+    /// (foreground.rs:168-183): a shell's name, by the system's name for
+    /// the process or else its argv[0], any folder or `.exe` off, any case;
+    /// and no command, script or `-c` among its arguments.
+    #[test]
+    fn a_shell_at_its_prompt_is_told_as_herdr_core_tells_it() {
+        let front = |name: &str, argv: &[&str]| json!({"name": name, "argv": argv, "pid": 1});
+        for (name, argv) in [
+            ("sh", &["sh"][..]),
+            ("bash", &["-bash"]),
+            ("zsh", &["zsh", "-l", "-i"]),
+            ("", &["/usr/local/bin/fish"]),
+            ("", &["C:\\Windows\\System32\\cmd.exe"]),
+            ("PowerShell.exe", &["pwsh", "-NoLogo"]),
+            ("bash", &["bash", "+x"]),
+            ("nu", &["nu", "--login"]),
+        ] {
+            assert!(shell_root(&front(name, argv)), "{name} {argv:?}");
+        }
+        for (name, argv) in [
+            ("sh", &["sh", "-c", "npm run dev"][..]),
+            ("bash", &["bash", "-ec"]),
+            ("bash", &["bash", "--command"]),
+            ("nu", &["nu", "--commands=ls"]),
+            ("zsh", &["zsh", "./serve.zsh"]),
+            ("node", &["node", "/w/vite"]),
+            ("", &["claude"]),
+            ("", &[]),
+            ("python3", &["python3"]),
+        ] {
+            assert!(!shell_root(&front(name, argv)), "{name} {argv:?}");
+        }
+        // At its own prompt: the shell herdr-core started is what's in front.
+        let t = |front: Value| json!({"pid": 7, "foreground": front});
+        assert!(at_its_shell(&t(
+            json!({"pid": 7, "name": "sh", "argv": ["sh"]})
+        )));
+        assert!(!at_its_shell(&t(
+            json!({"pid": 8, "name": "sh", "argv": ["sh"]})
+        )));
+        assert!(!at_its_shell(&t(Value::Null)));
+        assert!(!at_its_shell(
+            &json!({"foreground": {"name": "sh", "argv": ["sh"]}})
+        ));
     }
 }

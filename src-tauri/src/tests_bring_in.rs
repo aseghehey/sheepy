@@ -311,9 +311,17 @@ fn helper_run(
     program: &str,
     session: &str,
 ) -> Vec<String> {
-    let mut call: Vec<String> = ["run", "--bg", "--json", "--no-parent", "--cwd", cwd]
-        .map(String::from)
-        .to_vec();
+    let mut call: Vec<String> = [
+        "run",
+        "--bg",
+        "--json",
+        "--no-parent",
+        "--keep",
+        "--cwd",
+        cwd,
+    ]
+    .map(String::from)
+    .to_vec();
     if let Some(m) = machine {
         call.extend(["--on".into(), m.into()]);
     }

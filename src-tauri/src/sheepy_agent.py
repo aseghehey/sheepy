@@ -27,15 +27,29 @@
 # terminal once this has stopped.
 #
 #   python3 sheepy_agent.py <dir> claude|codex <cwd> <program> [--resume <id> [--fork 1 [--fork-at <point>]]]
-#                           [--model <m>] [--effort <e>]
+#                           [--model <m>] [--effort <e>] [--name <n>]
+#
+# Sheepy starts it in a terminal kept by herdr-core (`--keep`), as
+# `python3 -I -c <helper_boot.py> <this source> <dir> …`: the source comes
+# as an argument, so it keeps a copy of itself, <dir>/helper.py. It tells
+# herdr-core, on the terminal:
+#
+#   OSC 7577   how to start it again when herdr-core loses it (its holder
+#              died, the computer restarted): `python3 -I <dir>/helper.py`
+#              on the conversation it has now, with its model and effort,
+#              signed with the terminal's OSC7577_TOKEN; again whenever
+#              those change, and every RESUME_EVERY seconds;
+#   OSC 7501   its state as herdr-core's status: idle, working, blocked
+#              (with permission or question), so herdr-core and Sheepy read
+#              the agent's real state from herdr-core.
 #
 # Python 3.7 and the standard library only, like agents.py.
-import glob, json, math, os, pwd, re, select, stat, subprocess, sys, tempfile, threading, time
+import base64, glob, hashlib, json, math, os, pwd, re, select, stat, subprocess, sys, tempfile, threading, time
 
 POLL = 0.15
 # This helper's version, in its state: Sheepy restarts an idle session's
 # helper on its own when it's older (src/lib/helper.js HELPER_VERSION).
-VERSION = 7
+VERSION = 8
 # When this helper started: how long its agent took to take messages is
 # kept in its state (ready_ms), for Sheepy's timings.
 STARTED = time.time()
@@ -62,6 +76,117 @@ def patience(limit):
     return max(limit, asked) if math.isfinite(asked) else limit
 
 
+# ------------------------------------------------------------- herdr-core
+
+# The terminal: what a person attached to it sees, and the reports for
+# herdr-core, each written whole whichever thread writes it.
+TERMINAL = threading.Lock()
+
+
+def to_terminal(text):
+    """`text` on the terminal; nothing once the terminal has gone (herdr-core
+    lost it: this helper ends with it)."""
+    with TERMINAL:
+        try:
+            sys.stdout.write(text)
+            sys.stdout.flush()
+        except (OSError, ValueError):
+            pass
+
+
+# OSC 7577 (herdr-core's resume/protocol.rs): a frame holds at most this
+# many bytes and a command this many arguments, none with a control
+# character; herdr-core refuses any other report, and a refused report
+# also takes back the one before it. It takes a report only within a
+# minute of its time: one sent while herdr-core was down is sent again,
+# every RESUME_EVERY seconds.
+RESUME_FRAME_MAX = 8192
+RESUME_ARGS_MAX = 64
+RESUME_EVERY = 30
+
+
+def resume_argv(script, folder, agent, program, start, state):
+    """What starts this helper again where it was (OSC 7577): its copy
+    (`script`), with the options it started with (`start`), on the
+    conversation it has now (`state`'s, no longer a fork once it has its
+    own) with its model and effort now. Until it has a conversation (a new
+    session or a fork, before its first message): as it started."""
+    opts = dict(start)
+    if state.get("session"):
+        opts.update({"--resume": state["session"], "--fork": None, "--fork-at": None})
+    for field in ("model", "effort"):
+        if state.get(field):
+            opts["--" + field] = state[field]
+    argv = ["python3", "-I", script, folder, agent, ".", program]
+    for flag in ("--resume", "--fork", "--fork-at", "--model", "--effort", "--name"):
+        if opts.get(flag):
+            argv += [flag, opts[flag]]
+    return argv
+
+
+def b64(text):
+    return base64.b64encode(text.encode("utf-8")).decode("ascii")
+
+
+def resume_report(pid, at, argv, cwd, token):
+    """OSC 7577's report that `argv`, in `cwd`, starts process `pid`'s
+    program again (`at`: now, in seconds), signed with the terminal's
+    `token`; None for one herdr-core would refuse."""
+    words = list(argv) + [cwd or ""]
+    if not argv or len(argv) > RESUME_ARGS_MAX or any(ord(c) < 32 or 127 <= ord(c) < 160 for w in words for c in w):
+        return None
+    try:
+        body = "pid=%d:time=%d:argv=%s" % (pid, at, ",".join(b64(a) for a in argv))
+        if cwd:
+            body += ":cwd=" + b64(cwd)
+        mac = hashlib.sha256((body + ":" + token).encode("utf-8")).hexdigest()
+    except UnicodeError:  # a name that isn't text: herdr-core takes only UTF-8
+        return None
+    frame = "\x1b]7577;%s:mac=%s\x1b\\" % (body, mac)
+    return frame if len(frame) <= RESUME_FRAME_MAX else None
+
+
+# The helper's state as herdr-core's status (OSC 7501); a helper whose agent
+# has ended says nothing more (its terminal ends with it).
+STATUS = {"starting": "working", "working": "working", "waiting": "blocked", "idle": "idle"}
+# The tools whose asks are the agent's questions (herdr-core's kind
+# `question`); any other ask is for leave to do something (`permission`).
+QUESTIONS = ("AskUserQuestion", "Question")
+
+
+def ask_kind(tool):
+    return "question" if tool in QUESTIONS else "permission"
+
+
+def status_report(state, asks, app):
+    """OSC 7501's report of `state` (blocked on the oldest of `asks`), from
+    `app`; None for a state herdr-core has no word for."""
+    word = STATUS.get(state)
+    if not word:
+        return None
+    fields = ["state=" + word]
+    if word == "blocked":
+        fields.append("kind=" + ((asks[0] if asks else {}).get("kind") or "permission"))
+    fields.append("app=" + app)
+    return "\x1b]7501;%s\x1b\\" % ":".join(fields)
+
+
+def keep_copy(folder, source):
+    """This helper's `source` in its folder (helper.py, the person's alone):
+    what herdr-core starts it again from (the source itself, as Sheepy
+    starts it, makes too long a command for OSC 7577). Its path, else None."""
+    path = os.path.join(folder, "helper.py")
+    tmp = path + ".tmp"
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f:
+            f.write(source)
+        os.replace(tmp, path)
+    except OSError:
+        return None
+    return path
+
+
 class Helper:
     def __init__(self, folder, agent):
         self.dir = folder
@@ -72,8 +197,65 @@ class Helper:
                       "effort": None, "title": None, "turns": 0, "pid": os.getpid(), "updated": 0, "version": VERSION,
                       "state_at": None, "asks": [], "background": [], "queued": 0, "input_at": None, "stopped": False,
                       "reply": None, "failed": None, "named": False}
+        # Started again in its own folder (herdr-core lost it): its turns go on
+        # counting from the last one's, so a turn after this one is unread.
+        try:
+            with open(os.path.join(folder, "state")) as f:
+                turns = json.load(f).get("turns")
+            if isinstance(turns, int) and turns > 0:
+                self.state["turns"] = turns
+        except (OSError, ValueError, AttributeError):
+            pass
         os.makedirs(os.path.join(folder, "inbox"), exist_ok=True)
         open(os.path.join(folder, "events.jsonl"), "a").close()
+        # How herdr-core starts it again (resumable), and its status told last.
+        self.resume = None
+        self.told = None
+        # In a terminal of herdr-core's: its status goes there too (OSC 7501).
+        self.in_herdr = bool(os.environ.get("HC_TERMINAL_ID"))
+
+    def resumable(self, script, program, cwd, start):
+        """From now on, tells herdr-core how to start this helper again in
+        `cwd` (OSC 7577) when its terminal can be (herdr-core gave it a
+        token): now, whenever its conversation, model or effort change, and
+        every RESUME_EVERY seconds. The token is the helper's: its agent, and
+        what that runs, don't get it."""
+        token = os.environ.pop("OSC7577_TOKEN", None)
+        if not token or not script:
+            return
+        try:
+            where = os.path.abspath(cwd)
+        except OSError:  # its folder is gone: herdr-core starts a shell then
+            where = None
+        with self.lock:
+            self.resume = (os.path.abspath(script), program, where, dict(start), token)
+            self.report()
+
+        def again():
+            while True:
+                time.sleep(RESUME_EVERY)
+                with self.lock:
+                    self.report()
+        threading.Thread(target=again, daemon=True).start()
+
+    def report(self):
+        """How to start it again, to herdr-core (OSC 7577). Under lock."""
+        if not self.resume:
+            return
+        script, program, cwd, start, token = self.resume
+        argv = resume_argv(script, os.path.abspath(self.dir), self.agent, program, start, self.state)
+        frame = resume_report(os.getpid(), int(time.time()), argv, cwd, token)
+        if frame:
+            to_terminal(frame)
+
+    def tell_status(self):
+        """Its state as herdr-core's status (OSC 7501), when that changed. Under lock."""
+        if not self.in_herdr:
+            return
+        frame = status_report(self.state.get("state"), self.state.get("asks") or [], self.agent)
+        if frame and frame != self.told:
+            self.told = frame
+            to_terminal(frame)
 
     def emit(self, event_type, **fields):
         # Not "kind": an event's fields may have one (Codex's asks do).
@@ -86,6 +268,7 @@ class Helper:
         # Its status events in the order its state changed, whichever thread changed it.
         with self.lock:
             changed = "state" in fields and fields["state"] != self.state.get("state")
+            moved = any(k in fields and fields[k] != self.state.get(k) for k in ("session", "model", "effort"))
             self.state.update(fields)
             self.state["updated"] = int(time.time() * 1000)
             if changed:
@@ -96,6 +279,9 @@ class Helper:
             os.replace(tmp, os.path.join(self.dir, "state"))
             if changed:
                 self.emit("status", state=fields["state"])
+            self.tell_status()
+            if moved:
+                self.report()
 
     def exited(self, **fields):
         """Its agent is gone: nothing waits on the person and nothing runs any more."""
@@ -174,8 +360,7 @@ def background_of(tasks):
 
 def say(text):
     """What a person attached to this terminal sees."""
-    sys.stdout.write(text + "\n")
-    sys.stdout.flush()
+    to_terminal(text + "\n")
 
 
 # ---------------------------------------------------------------- Claude Code
@@ -443,7 +628,8 @@ def run_claude(h, cwd, program, resume, model, effort, name=None, fork=False, fo
         """The questions it's waiting on into the state, with `fields`:
         waiting while there are any, working again once the last one goes.
         Under asks_lock."""
-        listed = [{"id": rid, "text": ask_text(r.get("tool_name"), r.get("input"), r.get("decision_reason")), "at": r["asked_at"]}
+        listed = [{"id": rid, "text": ask_text(r.get("tool_name"), r.get("input"), r.get("decision_reason")), "at": r["asked_at"],
+                   "kind": ask_kind(r.get("tool_name"))}
                   for rid, r in asks.items()]
         if listed:
             fields.setdefault("state", "waiting")
@@ -1256,7 +1442,8 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
                         h.emit("ask", id=m["id"], tool=CODEX_ASKS[method], kind=method, input=par,
                                reason=par.get("reason"), blocking=blocking)
                         if blocking:
-                            texts[m["id"]] = {"text": ask_text(CODEX_ASKS[method], par, par.get("reason")), "at": int(time.time() * 1000)}
+                            texts[m["id"]] = {"text": ask_text(CODEX_ASKS[method], par, par.get("reason")), "at": int(time.time() * 1000),
+                                              "kind": ask_kind(CODEX_ASKS[method])}
                             asking(state="waiting")
                 else:
                     write({"jsonrpc": "2.0", "id": m["id"], "error": {"code": -32601, "message": "not supported by Sheepy"}})
@@ -1841,6 +2028,12 @@ def main(argv):
         if rest[i] in opts:
             opts[rest[i]] = rest[i + 1] or None
     h = Helper(os.path.expanduser(folder), agent)
+    # Started by Sheepy, its source came as an argument (helper_boot.py):
+    # kept as helper.py, which herdr-core starts it again from; started
+    # from that (herdr-core did), it is the file.
+    source = globals().get("SOURCE")
+    script = keep_copy(h.dir, source) if isinstance(source, str) else globals().get("__file__")
+    h.resumable(script, program, os.path.expanduser(cwd), opts)
     env = shell_env(os.path.expanduser(cwd))
     if env:
         os.environ.update(env)
