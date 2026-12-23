@@ -245,10 +245,11 @@ pub fn machines_now(
     let mut put = |name: &str, state: &str, why: Option<String>| {
         let was = before.get(name);
         let connected = state == "connected";
-        // Still the connection it was in.
+        // Still the connection it was in. One unsettled while connected
+        // (`unsettle`: herdr-core was updated there) counts from now.
         let same = was.filter(|w| connected && w.state == "connected");
         let since = match same {
-            Some(w) => w.since,
+            Some(w) => w.since.or(Some(now)),
             None if connected => Some(now),
             None => None,
         };
@@ -474,6 +475,81 @@ struct Updates {
         Option<tokio::task::JoinHandle<(Vec<crate::core_update::Step>, crate::core_update::Queue)>>,
     next: tokio::time::Instant,
     action: Option<i64>,
+    /// The record, for the rollout's own connection to it, as this Sheepy.
+    path: PathBuf,
+    app: String,
+}
+
+/// This Sheepy as the rollout sees it (core_update::Around): the journal
+/// on its own connection to the record, what's known of herdr-core, and
+/// the loops it holds back.
+struct Rollout {
+    known: Shared,
+    record: Mutex<Record>,
+}
+
+impl crate::core_update::Around for Rollout {
+    /// An action running there, by anyone (a person's too); the rollout's
+    /// own aside. A journal it can't read counts as one: nothing is updated
+    /// on a guess.
+    fn acting(&self, machine: Option<&str>) -> bool {
+        let record = self
+            .record
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        record.actions().map_or(true, |all| {
+            all.iter().any(|a| {
+                a.kind != act::CORE_UPDATE
+                    && a.state == "running"
+                    && machine.is_none_or(|m| a.machine == m)
+            })
+        })
+    }
+
+    fn live(&self, machine: &str) -> Option<Vec<crate::core_update::Identity>> {
+        let k = lock(self.known);
+        let m = k.machines.get(machine)?;
+        if k.pictured.is_none() || !decide::settled(m, super::record::now_ms()) {
+            return None;
+        }
+        Some(
+            k.picture
+                .on(machine)
+                .filter(|t| t["state"] == "live")
+                .filter_map(|t| {
+                    Some(crate::core_update::Identity {
+                        address: t["address"].as_str()?.to_string(),
+                        created_ms: t["created_ms"].as_u64()?,
+                    })
+                })
+                .collect(),
+        )
+    }
+
+    fn updating(&self, machine: &str, on: bool) {
+        {
+            let mut k = lock(self.known);
+            match (machine, on) {
+                ("", true) => {
+                    let all: Vec<String> = k.machines.keys().cloned().collect();
+                    k.updating.extend(all);
+                    k.updating.insert(String::new());
+                }
+                ("", false) => k.updating.clear(),
+                (m, true) => {
+                    k.updating.insert(m.to_string());
+                }
+                (m, false) => {
+                    k.updating.remove(m);
+                }
+            }
+        }
+        if !on {
+            // Its facts count again only once it has settled anew.
+            unsettle(self.known, (!machine.is_empty()).then_some(machine));
+            poke();
+        }
+    }
 }
 
 /// How often herdr-core is looked at when nothing's waiting for an update.
@@ -494,13 +570,15 @@ fn unsettle(known: Shared, machine: Option<&str>) {
 }
 
 impl Updates {
-    fn new(ask: bool) -> Updates {
+    fn new(ask: bool, path: PathBuf, app: String) -> Updates {
         Updates {
             ask,
             queue: Some(Default::default()),
             running: None,
             next: tokio::time::Instant::now(),
             action: None,
+            path,
+            app,
         }
     }
 
@@ -520,18 +598,17 @@ impl Updates {
             let Some(task) = self.running.take() else {
                 return;
             };
-            lock(known).updating.clear();
             let (steps, mut queue) = match task.await {
                 Ok(done) => done,
                 Err(e) => (vec![], {
                     log::warn!("the herdr-core update stopped: {e}");
+                    // Stopped part way: nothing stays held back.
+                    lock(known).updating.clear();
+                    unsettle(known, None);
                     Default::default()
                 }),
             };
-            // Each machine updated settles again from now; this computer's
-            // takes every machine with it.
             for s in &steps {
-                unsettle(known, s.on.as_deref());
                 let _ = record.note(
                     None,
                     s.on.as_deref().unwrap_or(""),
@@ -577,6 +654,10 @@ impl Updates {
             self.queue = Some(queue);
             return;
         }
+        // Stopped on a loss (decision 14): until Sheepy starts again.
+        if self.queue.as_ref().is_some_and(|q| q.halted()) {
+            return;
+        }
         let asked = dir.join(UPDATE_ASKED);
         let due = if self.ask {
             let retrying = self.queue.as_ref().is_some_and(|q| q.pending())
@@ -588,13 +669,18 @@ impl Updates {
         if !due {
             return;
         }
-        // Never while an action runs on a machine (decision 14).
-        if record.actions().is_ok_and(|a| {
-            a.iter()
-                .any(|a| a.kind != act::CORE_UPDATE && a.state == "running")
-        }) {
-            return;
-        }
+        // Its own connection to the record: to look for actions running
+        // where it's about to update (decision 14), between machines.
+        let rollout = match Record::open(&self.path, &self.app) {
+            Ok(r) => Rollout {
+                known,
+                record: Mutex::new(r),
+            },
+            Err(e) => {
+                log::warn!("the session record, for herdr-core's update: {e}");
+                return;
+            }
+        };
         let _ = std::fs::remove_file(&asked);
         if self.action.is_none() {
             self.action = record
@@ -621,17 +707,11 @@ impl Updates {
         } else if let Some(id) = self.action {
             let _ = record.action_again(id);
         }
-        {
-            let mut k = lock(known);
-            let all: Vec<String> = k.machines.keys().cloned().collect();
-            k.updating.extend(all);
-            k.updating.insert(String::new());
-        }
-        unsettle(known, None);
         let mut queue = self.queue.take().unwrap_or_default();
         self.running = Some(tokio::spawn(async move {
             let steps =
-                crate::core_update::bring_up(&crate::core_update::wanted(), &mut queue).await;
+                crate::core_update::bring_up(&crate::core_update::wanted(), &mut queue, &rollout)
+                    .await;
             (steps, queue)
         }));
     }
@@ -753,7 +833,11 @@ pub(crate) async fn watch(
     }
     let since = super::record::now_ms();
     let tell: Tell = std::sync::Arc::new(Mutex::new(tell));
-    let mut updates = Updates::new(std::env::var("SHEEPY_CORE_UPDATE").as_deref() == Ok("ask"));
+    let mut updates = Updates::new(
+        std::env::var("SHEEPY_CORE_UPDATE").as_deref() == Ok("ask"),
+        path.clone(),
+        app.clone(),
+    );
     let mut loops: HashMap<String, tokio::task::JoinHandle<()>> = HashMap::new();
     loop {
         let now = super::record::now_ms();
@@ -981,6 +1065,43 @@ mod tests {
         let none = machines_now(&back, &Value::Null, Err("can't run herdr-core".into()), 500);
         assert_eq!(none[""].state, "unreachable");
         assert_eq!(none.len(), 1);
+    }
+
+    /// After an update there, a machine that stayed connected settles
+    /// again from the next look: its connection counts from then, and its
+    /// helpers are read again. Unsettled, it was never live again until
+    /// its line dropped.
+    #[test]
+    fn a_machine_unsettled_while_connected_settles_again_from_the_next_look() {
+        let listed = json!({"machines": [{"name": "vps", "state": "connected"}]});
+        let mut first = machines_now(&BTreeMap::new(), &listed, Ok(()), 100);
+        first.get_mut("vps").unwrap().helpers_at = Some(150);
+        first.get_mut("").unwrap().helpers_at = Some(150);
+        static KNOWN: OnceLock<Mutex<Known>> = OnceLock::new();
+        let known = KNOWN.get_or_init(Default::default);
+        lock(known).machines = first;
+        unsettle(known, Some("vps"));
+        let after = machines_now(&lock(known).machines, &listed, Ok(()), 200);
+        assert_eq!(after["vps"].since, Some(200), "a connection from now");
+        assert_eq!(
+            after["vps"].helpers_at, None,
+            "its helpers to be read again"
+        );
+        assert_eq!(after[""].since, Some(100), "this computer's wasn't updated");
+        let mut read = after.clone();
+        read.get_mut("vps").unwrap().helpers_at = Some(250);
+        let k = Known {
+            machines: read,
+            pictured: Some(1),
+            ..Default::default()
+        };
+        assert_eq!(reach(&k, "vps"), Reach::Live);
+        assert!(decide::settled(&k.machines["vps"], 200 + decide::SETTLE_MS));
+        // This computer's, unsettled, takes every machine with it.
+        lock(known).machines = k.machines.clone();
+        unsettle(known, None);
+        let all = machines_now(&lock(known).machines, &listed, Ok(()), 300);
+        assert_eq!((all[""].since, all["vps"].since), (Some(300), Some(300)));
     }
 
     /// A look at a machine that failed holds until one works, while its

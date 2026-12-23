@@ -307,3 +307,23 @@ ended there. Its chat here couldn't begin (…). Once vps answers, resume
 it from Archived (⌘⇧F), or run `cd /srv/shop && claude --resume …` on
 vps." An unlabelled one is never the conversation's, so a resume starts
 a new chat and the held one ends on its own.
+
+## 25. What starts a rollout again once a loss stopped it
+
+Decision 14 says to stop the rollout on any loss, and doesn't say what
+starts it again. The terminals it lost are gone either way. The next
+machine's update might lose its terminals too, or it might not.
+
+**Chosen:** the stop lasts as long as the Sheepy that saw the loss runs.
+No other machine is updated, and none is tried again. The window is told
+once: "herdr-core on vps lost 2 terminals as it updated to 0.1.23: no
+other machine is updated until Sheepy starts again." The record's
+herdr_core event names the terminals. When Sheepy starts again, the
+rollout goes on from where it is, one machine at a time, each checked
+the same way. A terminal list that can't be looked at in time after an
+update stops it the same way: the update can't be shown to have kept
+them. The same goes for a machine still reconnecting after 2 minutes.
+
+**I'd suggest, later:** a "Try again" on that notice, and keeping the
+stop in the record across restarts until the person asks. Both need a
+place in the window and a stored flag, which no step here has.

@@ -472,6 +472,22 @@ test("Claude Code: Sheepy's commands become its control requests and messages; o
   assert.deepEqual(readdirSync(join(s.folder, "inbox")), ["notes.txt"], "only commands are taken");
 });
 
+test("Claude Code: a command Sheepy sends again under its name (it couldn't tell it got there) is acted on once", async (t) => {
+  const s = chat(t, "claude", { answers: READY });
+  await s.event("the MCP servers", (e) => e.t === "mcp");
+  // As agentd.rs sends one again when herdr-core lost the line mid-call:
+  // the same name, after the helper took the first.
+  await s.command({ c: "send", text: "Add rate limits" }, "000000000000001-000001.json");
+  await s.command({ c: "send", text: "Add rate limits" }, "000000000000001-000001.json");
+  // The next command, under its own name, is taken as ever.
+  await s.command({ c: "mode", mode: "plan" }, "000000000000002-000002.json");
+  assert.equal(await s.stop(), 0);
+  const sent = s.requests().filter((r) => r.type === "user");
+  assert.deepEqual(sent, [{ type: "user", message: { role: "user", content: "Add rate limits" } }], "sent once");
+  assert.equal(s.requests().filter((r) => r.request?.subtype === "set_permission_mode").length, 1);
+  assert.deepEqual(s.events("error"), [], "nothing said of the second");
+});
+
 test("Claude Code: its questions answered as the window answers them: allowed with its answers and rules, or denied", async (t) => {
   const bash = { command: "npm publish", description: "Publish the package" };
   const write = { file_path: "/srv/shop/CHANGELOG.md", content: "## 2.0" };

@@ -50,6 +50,9 @@
 import base64, glob, hashlib, json, math, os, pwd, re, select, signal, stat, subprocess, sys, tempfile, threading, time
 
 POLL = 0.15
+# How many taken command names it remembers: a command sent again comes
+# within seconds, well inside the last thousand.
+TAKEN = 1000
 # This helper's version, in its state: Sheepy restarts an idle session's
 # helper on its own when it's older (src/lib/helper.js HELPER_VERSION).
 VERSION = 8
@@ -220,6 +223,8 @@ class Helper:
         self.told = None
         # In a terminal of herdr-core's: its status goes there too (OSC 7501).
         self.in_herdr = bool(os.environ.get("HC_TERMINAL_ID"))
+        # The names of the commands taken, the last TAKEN, oldest first.
+        self.taken = {}
 
     def resumable(self, script, program, cwd, start):
         """From now on, tells herdr-core how to start this helper again in
@@ -312,7 +317,9 @@ class Helper:
     def commands(self, alive=None):
         """Sheepy's commands, oldest first, each read once; done when
         `alive()` says the agent is gone (it quit, or wouldn't start), or a
-        held start's wait is over."""
+        held start's wait is over. A name already taken is passed over:
+        Sheepy sends a command again under its name when it can't tell
+        whether it got here (a core restarting, agentd.rs `command`)."""
         inbox = os.path.join(self.dir, "inbox")
         while True:
             if alive is not None and not alive():
@@ -321,16 +328,23 @@ class Helper:
                 if not name.endswith(".json"):
                     continue
                 path = os.path.join(inbox, name)
-                try:
-                    with open(path) as f:
-                        cmd = json.load(f)
-                except Exception as e:
-                    self.emit("error", text="unreadable command %s: %s" % (name, e))
-                    cmd = None
+                again = name in self.taken
+                cmd = None
+                if not again:
+                    try:
+                        with open(path) as f:
+                            cmd = json.load(f)
+                    except Exception as e:
+                        self.emit("error", text="unreadable command %s: %s" % (name, e))
                 try:
                     os.remove(path)
                 except OSError:
                     pass
+                if again:
+                    continue
+                self.taken[name] = None
+                while len(self.taken) > TAKEN:
+                    del self.taken[next(iter(self.taken))]
                 if cmd:
                     yield cmd
             time.sleep(POLL)

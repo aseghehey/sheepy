@@ -391,6 +391,35 @@ async fn real_outside_session_moves_to_chat() {
     crate::end_and_remove(&at).await.unwrap();
 }
 
+/// The reconciler as a real update sees it: no action anywhere, each
+/// machine settled with the terminals `before` had live there, and what
+/// it's told is updated, in order.
+struct Pictured {
+    before: Picture,
+    updating: std::sync::Mutex<Vec<(String, bool)>>,
+}
+
+impl crate::core_update::Around for Pictured {
+    fn acting(&self, _: Option<&str>) -> bool {
+        false
+    }
+    fn live(&self, machine: &str) -> Option<Vec<crate::core_update::Identity>> {
+        Some(
+            self.before
+                .on(machine)
+                .filter(|t| t["state"] == "live")
+                .map(|t| crate::core_update::Identity {
+                    address: t["address"].as_str().unwrap().to_string(),
+                    created_ms: t["created_ms"].as_u64().unwrap(),
+                })
+                .collect(),
+        )
+    }
+    fn updating(&self, machine: &str, on: bool) {
+        self.updating.lock().unwrap().push((machine.into(), on));
+    }
+}
+
 /// Against a real herdr-core and machine (scripts/real-update.sh sets them
 /// up, both at SHEEPY_REAL_FROM, a stand-in agent running on each): the
 /// reconciler's update (core_update.rs) brings this computer, then the
@@ -457,19 +486,38 @@ async fn real_update_here_then_the_machine_its_agents_kept() {
         ]
     );
 
+    // What the reconciler's picture had live on each before: the rollout
+    // looks each up again after its update (core_update.rs `compare`).
+    let around = Pictured {
+        before: picture_before.clone(),
+        updating: Default::default(),
+    };
     let mut queue = crate::core_update::Queue::default();
-    let steps = crate::core_update::bring_up(&to, &mut queue).await;
+    let steps = crate::core_update::bring_up(&to, &mut queue, &around).await;
     println!("{steps:#?}");
     let step = |on: Option<&str>| crate::core_update::Step {
         on: on.map(String::from),
         from: from.clone(),
         to: Some(to.clone()),
-        error: None,
+        ..Default::default()
     };
-    assert_eq!(steps, [step(None), step(Some("vps"))]);
-    assert!(!queue.pending());
+    assert_eq!(steps, [step(None), step(Some("vps"))], "nothing lost");
+    assert!(!queue.pending() && !queue.halted());
+    assert_eq!(
+        around.updating.lock().unwrap().clone(),
+        [
+            (String::new(), true),
+            (String::new(), false),
+            ("vps".to_string(), true),
+            ("vps".to_string(), false)
+        ],
+        "one at a time, this computer first"
+    );
     // Up to date: a second look does nothing.
-    assert_eq!(crate::core_update::bring_up(&to, &mut queue).await, []);
+    assert_eq!(
+        crate::core_update::bring_up(&to, &mut queue, &around).await,
+        []
+    );
 
     // The agents: the same processes, still running in their terminals.
     let after = (front(&here_at).await, front(&there_at).await);

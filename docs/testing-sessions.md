@@ -69,10 +69,14 @@ After each step: what the window shows, then `sh scripts/sheepy-test.sh check`.
    shows `acting`, then `acted`.
 8. **Update herdr-core** with sessions running: `sh scripts/sheepy-test.sh
    update-herdr`. Sheepy Test updates this computer's to 0.1.23, then
-   devdesk's, and says "herdr-core updated to 0.1.23 on this computer and
-   devdesk". The sessions keep running, the same processes; nothing is
-   reopened or ended. `status` shows 0.1.23 on both, and devdesk's own
-   `~/.local/bin/herdr-core` unchanged.
+   devdesk's, one at a time. Each waits while an action runs there, and
+   after each update every terminal that was running is looked up again
+   by its address and start. It says "herdr-core updated to 0.1.23 on
+   this computer and devdesk". The sessions keep running, the same
+   processes; nothing is reopened or ended. `status` shows 0.1.23 on
+   both, and devdesk's own `~/.local/bin/herdr-core` unchanged. A
+   message sent in the chat while devdesk's core restarts is held, then
+   arrives once.
 9. **Quit Sheepy Test part way** through something (a reopen, a move) and
    open it again: it finishes what was left (`sessions` shows no action left
    once it's done).

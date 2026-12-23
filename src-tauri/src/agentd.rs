@@ -96,8 +96,40 @@ fn command_name() -> String {
     )
 }
 
+/// How long a command for a machine's helper is held while herdr-core
+/// can't carry it there (this computer's or the machine's core restarting
+/// for an update, decision 14), and how often it's tried again meanwhile.
+const SEND_HOLD: std::time::Duration = if cfg!(test) {
+    std::time::Duration::from_secs(2)
+} else {
+    std::time::Duration::from_secs(90)
+};
+const SEND_AGAIN: std::time::Duration = if cfg!(test) {
+    std::time::Duration::from_millis(100)
+} else {
+    std::time::Duration::from_secs(2)
+};
+
+/// Whether herdr-core's error `e` for a command means it couldn't carry it
+/// now, the line being down or restarting, and it may be tried again: its
+/// words in remote.rs (`line`, `call`) and client.rs (`explain_closed`).
+/// Not a login a person must type, nor a machine it doesn't know.
+fn held(e: &str) -> bool {
+    e.starts_with("still connecting to ")
+        || e.contains(" is unreachable: ")
+        || e.contains(" is not connected")
+        || e.starts_with("lost the line to ")
+        || e.contains(" didn't answer within ")
+        || e.starts_with("the core restarted while this ran")
+        || e.starts_with("lost the core")
+        || crate::sessions::act::busy(e)
+}
+
 /// Gives the helper of `key` on `machine` a command (send, answer,
-/// interrupt, model, effort, mode, stop).
+/// interrupt, model, effort, mode, stop). On a machine, one herdr-core
+/// can't carry now is held and tried again for up to `SEND_HOLD`, under the same
+/// name: the helper takes a name once, so it's acted on once however many
+/// tries got there.
 pub async fn command(machine: Option<&str>, key: &str, cmd: &Value) -> Result<(), String> {
     if !valid_key(key) {
         return Err(format!("not a session key: {key}"));
@@ -109,13 +141,24 @@ pub async fn command(machine: Option<&str>, key: &str, cmd: &Value) -> Result<()
     let input = cmd.to_string();
     let code = match machine {
         Some(m) => {
-            hc::exec_with_input(
-                m,
-                &["sh", "-c", SEND, "sh", key, &name],
-                input.as_bytes(),
-                30,
-            )
-            .await?
+            let until = std::time::Instant::now() + SEND_HOLD;
+            loop {
+                match hc::exec_with_input(
+                    m,
+                    &["sh", "-c", SEND, "sh", key, &name],
+                    input.as_bytes(),
+                    30,
+                )
+                .await
+                {
+                    Ok(code) => break code,
+                    Err(e) if held(&e) && std::time::Instant::now() + SEND_AGAIN < until => {
+                        log::info!("a command for {key} on {m}, held: {e}");
+                        tokio::time::sleep(SEND_AGAIN).await;
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
         }
         None => {
             use tokio::io::AsyncWriteExt;
@@ -814,6 +857,93 @@ mod tests {
                 "unknown machine \"vps\"; no machines yet: hc machine add <ssh-target>".to_string()
             )
         );
+    }
+
+    /// herdr-core answering its first `fails` calls with `errors` in turn
+    /// (the last one again after), as kind `unavailable` (exit 5), then as
+    /// SEND does (exit 0).
+    fn failing_first(fails: usize, errors: &[&str]) -> Herdr {
+        let arms: Vec<String> = errors
+            .iter()
+            .enumerate()
+            .map(|(i, e)| {
+                let (message, hint) = e.split_once("; ").unwrap_or((e, ""));
+                let arm = if i + 1 == errors.len() { "*".to_string() } else { i.to_string() };
+                format!(
+                    r#"{arm}) echo '{{"error":{{"kind":"unavailable","message":"{message}","hint":"{hint}"}}}}' >&2 ;;"#
+                )
+            })
+            .collect();
+        Herdr::new(&format!(
+            r#"n=$(cat "$HERDR_STAND_IN/n" 2>/dev/null || echo 0); echo $((n + 1)) > "$HERDR_STAND_IN/n"
+cat > /dev/null
+[ "$n" -ge {fails} ] && exit 0
+case "$n" in {} esac
+exit 5"#,
+            arms.join(" ")
+        ))
+    }
+
+    /// A command herdr-core can't carry yet (its line lost mid-call, the
+    /// machine still reconnecting after an update) is held and tried again
+    /// under the same name, so the helper takes it once (decision 14).
+    #[tokio::test]
+    async fn a_command_herdr_core_cant_carry_yet_is_held_and_sent_under_one_name() {
+        let herdr = failing_first(
+            2,
+            &[
+                "lost the line to vps during the call; it may have happened there; check, then retry",
+                "still connecting to vps; try again in a moment",
+            ],
+        );
+        command(
+            Some("vps"),
+            "abc12345",
+            &json!({ "c": "send", "text": "hi" }),
+        )
+        .await
+        .unwrap();
+        let got = herdr.calls();
+        assert_eq!(got.len(), 3, "{got:?}");
+        let names: Vec<String> = got.iter().map(|c| command_file(c)).collect();
+        assert!(names.iter().all(|n| *n == names[0]), "one name: {names:?}");
+        for i in 0..3 {
+            assert_eq!(herdr.stdin(i).unwrap(), br#"{"c":"send","text":"hi"}"#);
+        }
+    }
+
+    /// Held no longer than its limit: then herdr-core's words; and a login
+    /// a person must type isn't waited for at all.
+    #[tokio::test]
+    async fn a_command_held_past_its_limit_or_needing_a_person_says_why() {
+        let herdr = failing_first(
+            1000,
+            &[
+                "vps is unreachable: cannot reach vps: Connection refused; hc machine ls shows when it comes back",
+            ],
+        );
+        let started = std::time::Instant::now();
+        let r = command(Some("vps"), "abc12345", &json!({ "c": "stop" })).await;
+        assert_eq!(
+            r,
+            Err("vps is unreachable: cannot reach vps: Connection refused; hc machine ls shows when it comes back".into())
+        );
+        assert!(
+            started.elapsed() >= SEND_HOLD - SEND_AGAIN,
+            "{:?}",
+            started.elapsed()
+        );
+        assert!(herdr.calls().len() > 2);
+        let herdr = failing_first(
+            1000,
+            &["vps needs a login typed by a person; in a terminal: hc machine login vps"],
+        );
+        let r = command(Some("vps"), "abc12345", &json!({ "c": "stop" })).await;
+        assert_eq!(
+            r,
+            Err("vps needs a login typed by a person; in a terminal: hc machine login vps".into())
+        );
+        assert_eq!(herdr.calls().len(), 1, "not held");
     }
 
     /// On this computer, a command lands whole in the helper's inbox in the

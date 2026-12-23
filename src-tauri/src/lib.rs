@@ -14060,13 +14060,13 @@ mod real_machine {
 }
 
 /// The reconciler's actions against a real herdr-core and machine
-/// (scripts/real-update.sh sets them up, after updating both): taking over
-/// a conversation running outside Sheepy on the machine, and the
-/// reconciler starting a lost session again with the window's own code
-/// (`Hands`), each with its real checks that the conversation runs nowhere
-/// else. The stand-in agent doesn't speak the helper's protocol, so each
-/// chat gives up and the conversation goes on in a terminal, as Sheepy
-/// does when a chat can't start. Ignored: run by that script.
+/// (scripts/real-update.sh sets them up, after updating both): moving a
+/// conversation running outside Sheepy on the machine to Sheepy's chat,
+/// and the reconciler starting a lost session again with the window's own
+/// code (`Hands`), each with its real checks that the conversation runs
+/// nowhere else; their chats' agent is a stand-in that speaks the helper's
+/// protocol. Then a machine with nothing installed, added as the window
+/// adds one (decision 24). Ignored: run by that script.
 #[cfg(test)]
 mod real_acting {
     use crate::hc::fake::Herdr;
@@ -14105,8 +14105,9 @@ mod real_acting {
         let _herdr = Herdr::new(&format!("exec '{hc}' \"$@\""));
         super::ready_watch::SECS.with(|s| s.set(10));
 
-        // Taking over: it isn't open in Sheepy, the copy outside ends, and
-        // the conversation goes on in herdr-core there.
+        // Moving it to the chat: it isn't open in Sheepy, its chat gets
+        // ready there, the copy outside ends, and the conversation goes on
+        // in the chat.
         assert_eq!(running(&outside).await, None);
         let r = super::take_over_timed(
             &mut crate::timing::Clock::new(),
@@ -14122,11 +14123,17 @@ mod real_acting {
         let at = r.expect("taken over");
         assert!(at.starts_with("vps/"), "{at}");
         assert_eq!(running(&outside).await.as_deref(), Some(at.as_str()));
-        let gone = crate::hc::fake::command("kill")
-            .args(["-0", &pid.to_string()])
-            .status()
+        // The system ps (the harness's is a test home's, and there is
+        // none): gone, or a zombie its parent, the script, hasn't reaped.
+        let ps = crate::hc::fake::command("/bin/ps")
+            .args(["-o", "stat=", "-p", &pid.to_string()])
+            .output()
             .unwrap();
-        assert!(!gone.success(), "the copy outside ended");
+        let stat = String::from_utf8_lossy(&ps.stdout).trim().to_string();
+        assert!(
+            stat.is_empty() || stat.starts_with('Z'),
+            "the copy outside ended: {stat}"
+        );
         // Taken over again: refused, it's open in Sheepy now.
         let again = super::take_over_timed(
             &mut crate::timing::Clock::new(),
@@ -14199,5 +14206,85 @@ mod real_acting {
         // It isn't there twice: starting it again is refused by the check.
         let twice = super::Hands.start(&c).await;
         assert!(twice.is_err(), "{twice:?}");
+    }
+
+    /// A machine with no herdr-core (SHEEPY_REAL_NEW_HOME, reached as over
+    /// ssh), added as the window adds one: it gets this computer's
+    /// herdr-core (SHEEPY_REAL_HERE_BIN, at SHEEPY_REAL_TO, the latest
+    /// release), the same bytes, there in ~/.local/bin; it connects, runs
+    /// what it's given, and nothing is left to update.
+    #[tokio::test]
+    #[ignore]
+    async fn real_a_machine_added_from_scratch_gets_this_computers_herdr_core() {
+        let hc = var("SHEEPY_REAL_HC");
+        let to = var("SHEEPY_REAL_TO");
+        let installed =
+            std::path::Path::new(&var("SHEEPY_REAL_NEW_HOME")).join(".local/bin/herdr-core");
+        let here = std::fs::read(var("SHEEPY_REAL_HERE_BIN")).unwrap();
+        let _herdr = Herdr::new(&format!("exec '{hc}' \"$@\""));
+        assert!(!installed.exists(), "nothing there before");
+        let added = super::machine_add("devdesk".into(), None).await;
+        println!("added: {added:?}");
+        let added = added.expect("added");
+        assert_eq!(added["name"], "devdesk", "{added}");
+        let says = crate::hc::fake::command(&installed)
+            .arg("--version")
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&says.stdout).trim(),
+            format!("hc {to}"),
+            "it runs there"
+        );
+        // On Linux a bare binary: this computer's, the same bytes. A Mac's
+        // herdr-core installs as a signed bundle (herdr-core machines.rs
+        // install_payload), so there it's the release alone.
+        if cfg!(target_os = "linux") {
+            assert_eq!(
+                std::fs::read(&installed).ok().as_deref(),
+                Some(here.as_slice()),
+                "this computer's herdr-core, the same bytes"
+            );
+        }
+        let listed = crate::hc::run(&["machine", "ls", "--json"]).await.unwrap();
+        let machines: serde_json::Value = serde_json::from_str(listed.stdout.trim()).unwrap();
+        let devdesk = machines["machines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["name"] == "devdesk")
+            .cloned()
+            .unwrap_or_default();
+        assert_eq!(devdesk["state"], "connected", "{machines}");
+        assert_eq!(
+            devdesk["version"]
+                .as_str()
+                .map(|v| v.trim_start_matches("hc ")),
+            Some(to.as_str()),
+            "{machines}"
+        );
+        let ran = crate::hc::sh(Some("devdesk"), "echo ran there", &[], 20)
+            .await
+            .unwrap();
+        assert_eq!(ran.stdout.trim(), "ran there");
+        // Up to date, here and there: the rollout has nothing to do.
+        let none = crate::core_update::bring_up(&to, &mut Default::default(), &Settled).await;
+        assert_eq!(none, []);
+    }
+
+    /// The reconciler with nothing running anywhere and every machine
+    /// settled with nothing live: for a rollout with nothing to do.
+    struct Settled;
+
+    impl crate::core_update::Around for Settled {
+        fn acting(&self, _: Option<&str>) -> bool {
+            false
+        }
+        fn live(&self, _: &str) -> Option<Vec<crate::core_update::Identity>> {
+            Some(vec![])
+        }
+        fn updating(&self, machine: &str, _: bool) {
+            panic!("nothing is updated, yet {machine:?} was")
+        }
     }
 }
