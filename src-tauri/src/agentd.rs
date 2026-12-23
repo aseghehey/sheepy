@@ -282,8 +282,28 @@ pub async fn stop(machine: Option<&str>, key: &str) -> Result<Option<Value>, Str
 }
 
 // Removes the folders of helpers that ended: not among the keys still
-// running ($@), and stopped or not heard from in an hour.
-pub(crate) const CLEAN: &str = r#"now=$(date +%s); for d in "$HOME"/.sheepy/agents/*/; do [ -d "$d" ] || continue; k=${d%/}; k=${k##*/}; keep=0; for a in "$@"; do [ "$a" = "$k" ] && keep=1; done; [ $keep = 1 ] && continue; s="$d/state"; if [ ! -f "$s" ] || grep -q '"state": "exited"' "$s" || [ $(( now - $(date -r "$s" +%s 2>/dev/null || stat -c %Y "$s" 2>/dev/null || echo $now) )) -gt 3600 ]; then rm -rf -- "$d" && echo "$k"; fi; done"#;
+// running ($@), and either stopped (their state says "exited"), or with
+// their process gone and not heard from in 25 hours (herdr-core keeps a
+// finished terminal 24 hours, and may start a kept helper again from its
+// folder until then: an idle helper never writes its state, so its age
+// alone says nothing), or never started (no state) an hour on.
+pub(crate) const CLEAN: &str = r#"now=$(date +%s)
+age() { echo $(( now - $(date -r "$1" +%s 2>/dev/null || stat -c %Y "$1" 2>/dev/null || echo $now) )); }
+for d in "$HOME"/.sheepy/agents/*/; do
+  [ -d "$d" ] || continue; k=${d%/}; k=${k##*/}
+  keep=0; for a in "$@"; do [ "$a" = "$k" ] && keep=1; done; [ $keep = 1 ] && continue
+  s="$d/state"
+  if [ -f "$s" ]; then
+    if ! grep -q '"state": "exited"' "$s"; then
+      pid=$(sed -n 's/.*"pid": *\([0-9][0-9]*\).*/\1/p' "$s")
+      [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null && continue
+      [ "$(age "$s")" -gt 90000 ] || continue
+    fi
+  else
+    [ "$(age "${d%/}")" -gt 3600 ] || continue
+  fi
+  rm -rf -- "$d" && echo "$k"
+done"#;
 
 /// Clears the folders of helpers that ended on `machine`, keeping those of
 /// `running` (the live terminals' keys). The keys cleared.
@@ -750,6 +770,54 @@ mod tests {
             home.join(".sheepy/agents/aaaa0003").exists(),
             "running: kept"
         );
+    }
+
+    /// A helper that isn't in the window's list (a machine slow to list,
+    /// the window's first look) loses its folder only once it's surely
+    /// over: never while its process runs, however long it's been idle
+    /// (an idle helper doesn't write its state); with its process gone,
+    /// only after the day herdr-core may start it again from that folder
+    /// (`--keep`, OSC 7577); one that never started, after an hour.
+    #[test]
+    fn a_kept_helpers_folder_stays_while_herdr_core_may_start_it_again() {
+        let home = hc::fake::Home::new();
+        let mut alive = local("sleep").arg("30").spawn().unwrap();
+        let dead = {
+            let mut c = local("true").spawn().unwrap();
+            let pid = c.id();
+            c.wait().unwrap();
+            pid
+        };
+        let write = |k: &str, pid: u32, hours_ago: u64| {
+            let d = home.join(".sheepy/agents").join(k);
+            std::fs::create_dir_all(&d).unwrap();
+            let s = d.join("state");
+            std::fs::write(&s, format!("{{\"state\": \"idle\", \"pid\": {pid}}}")).unwrap();
+            let then =
+                std::time::SystemTime::now() - std::time::Duration::from_secs(hours_ago * 3600);
+            std::fs::File::options()
+                .write(true)
+                .open(&s)
+                .unwrap()
+                .set_modified(then)
+                .unwrap();
+        };
+        write("bbbb0001", alive.id(), 30);
+        write("bbbb0002", dead, 2);
+        write("bbbb0003", dead, 26);
+        let unstarted = home.join(".sheepy/agents/bbbb0004");
+        std::fs::create_dir_all(&unstarted).unwrap();
+        let out = local("sh").args(["-c", CLEAN, "sh"]).output().unwrap();
+        let _ = alive.kill();
+        let _ = alive.wait();
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "bbbb0003");
+        for (k, why) in [
+            ("bbbb0001", "its process runs: kept, idle 30 hours"),
+            ("bbbb0002", "herdr-core may start it again: kept"),
+            ("bbbb0004", "not started yet, made just now: kept"),
+        ] {
+            assert!(home.join(".sheepy/agents").join(k).exists(), "{why}");
+        }
     }
 
     /// A command's folder and file are the person's alone (SEND): a
