@@ -391,9 +391,11 @@ pub(super) fn retries(
                 .as_str()
                 .filter(|_| d["stop"] == true)
                 .map(|from| (from.to_string(), d["created_ms"].as_i64()));
-            out.entry(s)
-                .or_default()
-                .push(decide::Retried { at: e.at, ended });
+            out.entry(s).or_default().push(decide::Retried {
+                at: e.at,
+                ended,
+                counted: d["busy"] != true,
+            });
         }
     }
     Ok(out)

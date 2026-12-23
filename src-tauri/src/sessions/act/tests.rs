@@ -829,6 +829,35 @@ async fn a_helper_back_as_a_shell_is_ended_and_started_again() {
     assert!(w.told.is_empty());
 }
 
+/// A retry whose start found herdr-core busy ("execs are running
+/// already") started nothing: it isn't one of the tries (decision 20),
+/// though the shell Sheepy ended first is still known for its own.
+#[tokio::test]
+async fn a_retry_herdr_core_was_too_busy_for_isnt_counted() {
+    let mut w = World::new();
+    w.hands.add(view::tests::back_as_a_shell(chat(
+        "vps/t1",
+        Some("c1"),
+        None,
+    )));
+    w.hands.fail("start", "16 execs are running already");
+    let (plans, d) = w.pass("vps").await;
+    assert!(
+        matches!(plans[..], [Plan::Retry { stop: true, .. }]),
+        "{plans:?}"
+    );
+    assert_eq!(d.acted, 0);
+    let tries = crate::sessions::watch::retries(&w.r, "vps").unwrap();
+    let c1 = &tries["c1"];
+    assert_eq!(c1.len(), 1);
+    assert!(!c1[0].counted, "busy: not a try");
+    assert_eq!(
+        c1[0].ended,
+        Some(("vps/t1".into(), Some(100))),
+        "its shell, Sheepy's end"
+    );
+}
+
 /// A helper back as a shell whose start fails once its shell was ended:
 /// that end, Sheepy's own (`killed`), is the helper's still. The next pass
 /// starts it again; its retries spent, it's archived, told and removed in

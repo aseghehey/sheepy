@@ -229,6 +229,9 @@ pub struct Retried {
     /// The terminal Sheepy ended first, by its address and `created_ms`:
     /// the shell herdr-core put where its helper was.
     pub ended: Option<(String, Option<i64>)>,
+    /// Whether it counts as one of the `RETRIES`: not when herdr-core was
+    /// busy and nothing started (decision 20: busy is never failed).
+    pub counted: bool,
 }
 
 /// What to do on machine `machine` now: nothing unless it's `settled`.
@@ -394,7 +397,7 @@ pub fn decide(
                 if crashed {
                     let tries = retried
                         .iter()
-                        .filter(|r| now - r.at <= RETRY_WINDOW_MS)
+                        .filter(|r| r.counted && now - r.at <= RETRY_WINDOW_MS)
                         .count();
                     if tries < RETRIES {
                         if now >= at + retry_after_ms(tries) {
@@ -533,7 +536,13 @@ pub(crate) mod tests {
 
     /// Retries at `at`, of a helper that failed (no shell ended).
     fn tried(at: &[i64]) -> Vec<Retried> {
-        at.iter().map(|&at| Retried { at, ended: None }).collect()
+        at.iter()
+            .map(|&at| Retried {
+                at,
+                ended: None,
+                counted: true,
+            })
+            .collect()
     }
 
     fn ended(mut t: Value, reason: &str, code: Option<i64>) -> Value {
@@ -786,6 +795,7 @@ pub(crate) mod tests {
         let ended_shell = |at, address: &str, created_ms| Retried {
             at,
             ended: Some((address.into(), created_ms)),
+            counted: true,
         };
         let mut w = World::new(vec![killed]);
         w.retries.insert(

@@ -669,17 +669,24 @@ async fn carry_out<H: Hands>(
                                 return Ok(Some((a, o)));
                             }
                             let r = hands.start(&c).await;
+                            // herdr-core busy: nothing started, so it isn't
+                            // one of the tries (decision 20).
+                            let was_busy = r.as_ref().is_err_and(|e| busy(e));
                             // `stop`: its shell was ended first, so the
-                            // next pass knows that end for Sheepy's own.
-                            record.note(
-                                Some(&c.agent_session_id),
-                                machine,
-                                "retried",
-                                &json!({"attempt": attempt, "from": address,
-                                    "created_ms": created_ms, "stop": stop, "to": r}),
-                                By::Reconciler,
-                                now(),
-                            )?;
+                            // next pass knows that end for Sheepy's own,
+                            // busy or not.
+                            if *stop || !was_busy {
+                                record.note(
+                                    Some(&c.agent_session_id),
+                                    machine,
+                                    "retried",
+                                    &json!({"attempt": attempt, "from": address,
+                                        "created_ms": created_ms, "stop": stop, "to": r,
+                                        "busy": was_busy}),
+                                    By::Reconciler,
+                                    now(),
+                                )?;
+                            }
                             match r {
                                 Ok(to) => Outcome::Acted(json!({"from": address, "to": to})),
                                 Err(e) if open_already(&e) => Outcome::Acted(json!({"already": e})),
