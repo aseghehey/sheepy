@@ -5,7 +5,8 @@
 # folder, written and read over herdr-core like any other:
 #
 #   <dir>/inbox/<n>.json   Sheepy's commands, taken in name order, then removed:
-#                          send, answer, interrupt, model, effort, mode, stop
+#                          send, answer, interrupt, model, effort, mode, stop;
+#                          and begin, for a held start (see hold)
 #   <dir>/events.jsonl     what happens, one JSON object a line: ready (it takes
 #                          messages), session (its id and log, once known),
 #                          status, ask, asked, commands, queue, notice, error, exit
@@ -19,7 +20,9 @@
 #                          input_at (when the person last sent or answered),
 #                          stopped (the person interrupted this work), reply
 #                          (the first line of its last answer), failed (a
-#                          turn that failed: at, text)
+#                          turn that failed: at, text); and for Move to chat:
+#                          held (it waits to be told to begin), signin (yes,
+#                          or unknown: its agent's sign-in, once checked)
 #
 # The conversation itself is the agent's own log (Claude Code's
 # ~/.claude/projects/…/<id>.jsonl, Codex's rollout): Sheepy reads it as
@@ -27,7 +30,7 @@
 # terminal once this has stopped.
 #
 #   python3 sheepy_agent.py <dir> claude|codex <cwd> <program> [--resume <id> [--fork 1 [--fork-at <point>]]]
-#                           [--model <m>] [--effort <e>] [--name <n>]
+#                           [--model <m>] [--effort <e>] [--name <n>] [--hold 1]
 #
 # Sheepy starts it in a terminal kept by herdr-core (`--keep`), as
 # `python3 -I -c <helper_boot.py> <this source> <dir> …`: the source comes
@@ -44,7 +47,7 @@
 #              the agent's real state from herdr-core.
 #
 # Python 3.7 and the standard library only, like agents.py.
-import base64, glob, hashlib, json, math, os, pwd, re, select, stat, subprocess, sys, tempfile, threading, time
+import base64, glob, hashlib, json, math, os, pwd, re, select, signal, stat, subprocess, sys, tempfile, threading, time
 
 POLL = 0.15
 # This helper's version, in its state: Sheepy restarts an idle session's
@@ -110,7 +113,10 @@ def resume_argv(script, folder, agent, program, start, state):
     (`script`), with the options it started with (`start`), on the
     conversation it has now (`state`'s, no longer a fork once it has its
     own) with its model and effort now. Until it has a conversation (a new
-    session or a fork, before its first message): as it started."""
+    session or a fork, before its first message): as it started. A held
+    start's --hold stays until it's told to begin (Helper.begin), so one
+    started again while held waits again, and never resumes its
+    conversation beside the copy Move to chat hasn't ended yet."""
     opts = dict(start)
     if state.get("session"):
         opts.update({"--resume": state["session"], "--fork": None, "--fork-at": None})
@@ -118,7 +124,7 @@ def resume_argv(script, folder, agent, program, start, state):
         if state.get(field):
             opts["--" + field] = state[field]
     argv = ["python3", "-I", script, folder, agent, ".", program]
-    for flag in ("--resume", "--fork", "--fork-at", "--model", "--effort", "--name"):
+    for flag in ("--resume", "--fork", "--fork-at", "--model", "--effort", "--name", "--hold"):
         if opts.get(flag):
             argv += [flag, opts[flag]]
     return argv
@@ -147,7 +153,8 @@ def resume_report(pid, at, argv, cwd, token):
 
 
 # The helper's state as herdr-core's status (OSC 7501); a helper whose agent
-# has ended says nothing more (its terminal ends with it).
+# has ended says nothing more (its terminal ends with it), and a held one
+# nothing yet: its agent hasn't started (hold), so it isn't working.
 STATUS = {"starting": "working", "working": "working", "waiting": "blocked", "idle": "idle"}
 # The tools whose asks are the agent's questions (herdr-core's kind
 # `question`); any other ask is for leave to do something (`permission`).
@@ -196,7 +203,7 @@ class Helper:
         self.state = {"agent": agent, "state": "starting", "session": None, "log": None, "model": None,
                       "effort": None, "title": None, "turns": 0, "pid": os.getpid(), "updated": 0, "version": VERSION,
                       "state_at": None, "asks": [], "background": [], "queued": 0, "input_at": None, "stopped": False,
-                      "reply": None, "failed": None, "named": False}
+                      "reply": None, "failed": None, "named": False, "held": False}
         # Started again in its own folder (herdr-core lost it): its turns go on
         # counting from the last one's, so a turn after this one is unread.
         try:
@@ -248,6 +255,21 @@ class Helper:
         if frame:
             to_terminal(frame)
 
+    def begin(self):
+        """A held start told to begin, just before its agent starts. From
+        now on, herdr-core starts it again resuming at once, not held: its
+        OSC 7577 report drops --hold, and is sent now. How long its agent
+        takes to take messages (ready_ms) counts from now: the wait before
+        was Sheepy's, not the agent's."""
+        global STARTED
+        STARTED = time.time()
+        with self.lock:
+            if self.resume:
+                script, program, cwd, start, token = self.resume
+                self.resume = (script, program, cwd, {k: v for k, v in start.items() if k != "--hold"}, token)
+            self.set(held=False)
+            self.report()
+
     def tell_status(self):
         """Its state as herdr-core's status (OSC 7501), when that changed. Under lock."""
         if not self.in_herdr:
@@ -289,7 +311,8 @@ class Helper:
 
     def commands(self, alive=None):
         """Sheepy's commands, oldest first, each read once; done when
-        `alive()` says the agent is gone (it quit, or wouldn't start)."""
+        `alive()` says the agent is gone (it quit, or wouldn't start), or a
+        held start's wait is over."""
         inbox = os.path.join(self.dir, "inbox")
         while True:
             if alive is not None and not alive():
@@ -901,6 +924,9 @@ def run_claude(h, cwd, program, resume, model, effort, name=None, fork=False, fo
                     control("mcp_reconnect", track=("reconnect", cmd["name"]), serverName=cmd["name"])
                 elif c == "stop":
                     break
+                elif c == "begin":
+                    # A held start's, again (Sheepy said it twice): it has begun.
+                    pass
                 else:
                     h.emit("error", text="unknown command %r" % c)
             except (BrokenPipeError, OSError) as e:
@@ -1775,6 +1801,9 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
                 request("config/mcpServer/reload", None, "mcp_reload")
             elif c == "stop":
                 break
+            elif c == "begin":
+                # A held start's, again (Sheepy said it twice): it has begun.
+                pass
             else:
                 h.emit("error", text="unknown command %r" % c)
         except (BrokenPipeError, OSError) as e:
@@ -2017,12 +2046,136 @@ def sh_quote(s):
     return "'" + s.replace("'", "'\\''") + "'"
 
 
+# ------------------------------------------------------------- a held start
+
+# Move to chat (docs/design/sessions-plan.md, decision 7) ends nothing until
+# everything is ready. Sheepy starts this helper with `--hold 1` while the
+# session's old copy still runs. The helper checks that its agent's program
+# runs and is signed in, says "held", and waits. Sheepy then ends the old
+# copy and says begin, and the agent resumes the conversation at once.
+
+# How long each check may take. They answer at once (Claude Code's sign-in
+# check in about a quarter of a second): this only ends one that hangs.
+CHECK_SECS = 15
+# How long a held helper waits for begin or stop before it ends on its own.
+# Ending the old copy takes seconds. SHEEPY_HOLD_SECS sets another wait, for
+# the tests.
+HOLD_SECS = 300
+# Why a held start ends when its agent isn't signed in there, and what to do.
+NOT_SIGNED_IN = {"claude": "Claude Code isn't signed in there: run `claude auth login` there",
+                 "codex": "Codex isn't signed in there: run `codex login` there"}
+
+
+def hold_secs():
+    """HOLD_SECS, or SHEEPY_HOLD_SECS when that's a number of seconds over 0."""
+    try:
+        asked = float(os.environ.get("SHEEPY_HOLD_SECS") or HOLD_SECS)
+    except ValueError:
+        return HOLD_SECS
+    return asked if math.isfinite(asked) and asked > 0 else HOLD_SECS
+
+
+def run_check(argv, cwd, limit=CHECK_SECS):
+    """Runs `argv` in `cwd` with no input (/dev/null), and returns its exit
+    code with what it printed on stdout and on stderr, kept apart (Claude
+    Code's JSON is on stdout alone). The code is None when it took over
+    `limit` seconds: then it's ended with everything it started, since
+    anything left running could keep its output open."""
+    p = subprocess.Popen(argv, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                         start_new_session=True)
+    try:
+        out, err = p.communicate(timeout=patience(limit))
+        code = p.returncode
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        out, err = p.communicate()
+        code = None
+    return code, out.decode("utf-8", "replace"), err.decode("utf-8", "replace")
+
+
+def last_line(text):
+    """The last line of `text` that says something, cut short; None for none."""
+    lines = [line for line in text.splitlines() if line.strip()]
+    return clip(lines[-1]) if lines else None
+
+
+def cant_run(program, cwd, limit=CHECK_SECS):
+    """Why `program` won't run there, as `program --version` says (it failed,
+    or didn't answer within `limit` seconds); None when it runs. One that
+    isn't there raises FileNotFoundError, as it would starting the agent."""
+    code, out, err = run_check([program, "--version"], cwd, limit)
+    if code == 0:
+        return None
+    said = last_line(err) or last_line(out)
+    if not said:
+        said = "it didn't answer within %g s" % patience(limit) if code is None else "it stopped with code %d" % code
+    return "couldn't run %s: %s" % (program, said)
+
+
+def signed_in(agent, program, cwd):
+    """Whether `agent`, at `program`, is signed in there: "yes", "no", or
+    "unknown" when it can't be told (an answer Sheepy doesn't know, or none
+    in time). Claude Code's `auth status` prints JSON and exits 0 when signed
+    in, 1 when not (code.claude.com/docs/en/cli-reference); Codex's `login
+    status` exits 0 when signed in, and says "Not logged in" when not."""
+    if agent == "claude":
+        code, out, _ = run_check([program, "auth", "status"], cwd)
+        if code == 0:
+            return "yes"
+        try:
+            said = json.loads(out)
+        except ValueError:
+            said = None
+        return "no" if code == 1 and isinstance(said, dict) and said.get("loggedIn") is False else "unknown"
+    code, out, err = run_check([program, "login", "status"], cwd)
+    if code == 0:
+        return "yes"
+    return "no" if "not logged in" in (out + err).lower() else "unknown"
+
+
+def hold(h, agent, program, cwd):
+    """A held start (`--hold 1`): checks that its agent's program runs and
+    is signed in, then says "held" and waits until Sheepy says begin or
+    stop, or HOLD_SECS pass. Returns None when told to begin: the agent
+    starts now, as it would have without --hold. Else the helper has ended
+    (its state "exited", with why), its agent never started, and it returns
+    the exit code: 1 when the agent can't start there (its program won't
+    run, or isn't signed in), 0 when the move was called off or nothing
+    came to start it (an end of its own, not a failure)."""
+    why = cant_run(program, cwd)
+    signin = None if why else signed_in(agent, program, cwd)
+    if signin == "no":
+        why = NOT_SIGNED_IN[agent]
+    if why:
+        h.emit("error", text=why)
+        h.exited(error=why)
+        return 1
+    # No status for herdr-core while held (STATUS has no word for it).
+    h.set(state="held", held=True, signin=signin)
+    until = time.monotonic() + hold_secs()
+    for cmd in h.commands(alive=lambda: time.monotonic() < until):
+        c = cmd.get("c")
+        if c == "begin":
+            h.begin()
+            return None
+        if c == "stop":
+            h.exited(error="the move was called off")
+            return 0
+        h.emit("error", text="%r was dropped: a held chat takes only begin or stop" % c)
+    h.exited(error="nothing came to start it")
+    return 0
+
+
 def main(argv):
     if len(argv) < 4 or argv[1] not in ("claude", "codex"):
-        sys.stderr.write("usage: sheepy_agent.py <dir> claude|codex <cwd> <program> [--resume id [--fork 1 [--fork-at p]]] [--model m] [--effort e] [--name n]\n")
+        sys.stderr.write("usage: sheepy_agent.py <dir> claude|codex <cwd> <program> [--resume id [--fork 1 [--fork-at p]]] [--model m] [--effort e] [--name n] [--hold 1]\n")
         return 2
     folder, agent, cwd, program = argv[0], argv[1], argv[2], argv[3]
-    opts = {"--resume": None, "--fork": None, "--fork-at": None, "--model": None, "--effort": None, "--name": None}
+    opts = {"--resume": None, "--fork": None, "--fork-at": None, "--model": None, "--effort": None, "--name": None,
+            "--hold": None}
     rest = argv[4:]
     for i in range(0, len(rest) - 1, 2):
         if rest[i] in opts:
@@ -2039,6 +2192,10 @@ def main(argv):
         os.environ.update(env)
     fork = bool(opts["--resume"] and opts["--fork"] == "1")
     try:
+        if opts["--hold"] == "1":
+            code = hold(h, agent, program, os.path.expanduser(cwd))
+            if code is not None:
+                return code
         (run_claude if agent == "claude" else run_codex)(h, os.path.expanduser(cwd), program,
                                                           opts["--resume"], opts["--model"], opts["--effort"], opts["--name"],
                                                           fork=fork, fork_at=opts["--fork-at"] if fork else None)
