@@ -210,7 +210,14 @@ pub fn poke() {
 /// herdr-core's stream ended: its picture isn't current until the next
 /// snapshot comes.
 pub fn unseen() {
-    known().pictured = None;
+    unseen_in(global());
+}
+
+/// `unseen`, in `known`.
+pub fn unseen_in(known: Shared) {
+    let mut k = lock(known);
+    k.pictured = None;
+    k.picture.ended();
 }
 
 /// A line of herdr-core's `events --json` (or a full picture): into the
@@ -229,6 +236,26 @@ pub fn seen_in(known: Shared, v: &Value) {
         }
         c
     };
+    told(change);
+}
+
+/// A snapshot from a fresh `events --json` of its own, not the stream
+/// (lib.rs `refresh_now`): into the picture if it's no older than it
+/// (`Picture::apply_aside`). It doesn't make the picture current: only the
+/// stream's own snapshot does, as one taken aside may be from before
+/// herdr-core restarted.
+pub fn seen_aside(v: &Value) {
+    seen_aside_in(global(), v);
+}
+
+/// `seen_aside`, into `known`.
+pub fn seen_aside_in(known: Shared, v: &Value) {
+    let change = lock(known).picture.apply_aside(v);
+    told(change);
+}
+
+/// Wakes the passes a change concerns.
+fn told(change: Change) {
     match change {
         Change::Terminal { address, .. } => poke_machine(Some(view::machine_of(&address))),
         Change::Whole | Change::Machine => poke(),
@@ -1685,6 +1712,39 @@ mod tests {
             "type": "removed", "terminal": "watch-test/t1", "seq": 2, "data": {}}}),
         );
         assert!(!lock(known).picture.terminals.contains_key("watch-test/t1"));
+    }
+
+    /// The window's refresh can't take back a change the stream applied,
+    /// and doesn't make the picture current: only the stream's own
+    /// snapshot does, once it ended and began again.
+    #[test]
+    fn a_refresh_aside_neither_takes_back_nor_makes_current() {
+        let known = own();
+        seen_in(known, &json!({"seq": 7, "terminals": []}));
+        seen_in(
+            known,
+            &json!({"jsonrpc": "2.0", "method": "event", "params": {
+            "type": "created", "terminal": "watch-test/t2", "seq": 8,
+            "data": chat("watch-test/t2", Some("c2"), None)}}),
+        );
+        seen_aside_in(known, &json!({"seq": 7, "terminals": []}));
+        assert!(lock(known).picture.terminals.contains_key("watch-test/t2"));
+        unseen_in(known);
+        seen_aside_in(known, &json!({"seq": 2, "terminals": []}));
+        assert!(
+            lock(known).picture.terminals.is_empty(),
+            "herdr-core began again"
+        );
+        assert!(
+            lock(known).pictured.is_none(),
+            "not current until the stream's own"
+        );
+        seen_in(
+            known,
+            &json!({"seq": 1, "terminals": [chat("watch-test/t1", Some("c1"), None)]}),
+        );
+        assert!(lock(known).pictured.is_some());
+        assert!(lock(known).picture.terminals.contains_key("watch-test/t1"));
     }
 
     /// Live only once herdr-core's picture has come and the machine's
