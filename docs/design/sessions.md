@@ -1,390 +1,831 @@
-# Sessions: one source of truth
+# Sessions: herdr-core is the truth
 
-**Tenet.** Sheepy keeps one record of every session, and one part of Sheepy acts on it. What the person asked for (open, closed, its name, its group, what it was forked from) is kept, never guessed. What's running is observed, never kept as truth. Sheepy acts only to bring the two together, one action at a time, and writes down each action before and after it takes it. When it can't tell, it does nothing and says so.
+Sheepy runs agent sessions (Claude Code, Codex) on this computer and on
+machines it reaches over ssh. This doc says how Sheepy knows what each
+session is, what it keeps, and what it does on its own. The plan, with its
+numbered decisions, is `sessions-plan.md`; the choices made while building
+it are `sessions-questions.md` (cited here as "question N"); trying it by
+hand is `../testing-sessions.md`.
 
-## What went wrong
+## Words used here
 
-Today the window decides. Every few seconds it puts a picture together from five sources (herdr-core's terminals, each helper's state file, discovery, the conversation logs, and Sheepy's SQLite file) and decides what to reopen, what was closed, what quit, which helpers to move and which rows are forks. Each Sheepy app has its own SQLite file (`sheepy.db`, `sheepy-dev.db`), and each decides alone.
+- **herdr-core**: the program that keeps terminals running, on this
+  computer and on each machine, whether Sheepy runs or not. Sheepy drives
+  it through its command line (src-tauri/src/hc.rs `bin`: `SHEEPY_HC`,
+  else `~/.local/bin/herdr-core`, else the one on the PATH).
+- **Machine**: a computer herdr-core reaches over ssh, by its name (`vps`,
+  `devdesk`). This computer is `""` in the code and "this computer" on
+  screen (decide.rs `place`).
+- **Terminal**: one of herdr-core's. It has an address (`t3` here, `vps/t3`
+  on vps), a start time (`created_ms`), a state (`live` or `finished`),
+  the reason and exit code it finished with, and labels: names and values
+  Sheepy writes on it.
+- **Holder**: herdr-core's process that holds the terminals. A **kept**
+  terminal (`run --keep`) is one herdr-core starts again when it loses it
+  with its holder.
+- **Conversation**: an agent's conversation, known by the agent's own id
+  for it (Claude Code's session id, Codex's thread id). The code calls the
+  id `agent_session_id`.
+- **Session**: a conversation as Sheepy shows it: running in a terminal,
+  or ended and kept in the archive.
+- **Helper**: `src-tauri/src/sheepy_agent.py`, which runs the agent for
+  Sheepy's chat, in a kept terminal. A session in a plain terminal has
+  none.
+- **The record**: `sessions.db`, Sheepy's own SQLite file
+  (src-tauri/src/sessions/record.rs).
+- **The reconciler**: the loops that compare what herdr-core says with the
+  record and act on the difference (src-tauri/src/sessions/).
+- **Final end**: an end herdr-core won't undo: the terminal finished, and
+  herdr-core won't start it again.
 
-On 2026-12-18 that went wrong in five ways at once:
+## herdr-core is the truth
 
-1. **Two apps, two records.** Sessions closed in the development build were still open in the installed app's file. When it thought they were lost, it reopened them.
-2. **Lost was guessed.** herdr-core is two processes: the core, which Sheepy talks to, and a *holder*, which keeps the terminals running. Each holder has an id, new every time one starts. Sheepy records the holder each session ran under, and when a session goes missing it compares: the same holder still running means the agent ended (quit), a different one means herdr-core restarted and took the terminals with it (lost, so reopen). That rule predates how herdr-core updates now work. `herdr-core update` restarts the core but leaves the holder running, so terminals survive. The old holder is marked no longer current, and the next new terminal starts a new holder beside it. Updating herdr-core (16:46 UTC) kept every terminal. Three hours later, the first new terminals (19:46) started a new holder, and every session that had gone missing in the meantime (here, the ones the helper moves had just stopped) was taken for lost and reopened. They had quit or been closed; nothing had restarted.
-3. **Blind overwrites.** Each window keeps its own copy of the records and writes whole records back. The development build's window still had sessions as open that its own file already had as closed or quit, and wrote lost over them. The file took the write without checking what it replaced.
-4. **Moving to a new helper ended sessions.** A move stops the old helper, then starts the new one. Many at once ran into herdr-core's limit of 16 commands running at a time on a machine; the starts failed after the stops, and nothing tried again.
-5. **Nothing stopped a second copy.** Both apps reopened the same sessions, so several conversations ran in two terminals at once.
+herdr-core is the source of truth for every session that has a terminal.
+Sheepy is an interface to it: it starts, resumes, regroups, forks and ends
+sessions through herdr-core, and keeps nothing herdr-core already holds. A
+live or recently finished session is its terminal and its labels
+(sessions/view.rs). Sheepy's record keeps only what herdr-core can't: the
+archive (sessions with no terminal any more), forks (links between
+conversations, forever), room for per-conversation features, a journal of
+the actions that take more than one step, history, and backups.
 
-Every one of these is a decision made from a partial picture by one of several deciders. The design below removes the several deciders and the guessing.
+Three tenets decide every question, in this order (sessions-plan.md):
 
-## One record, whatever runs it
+1. **Truthful.** What Sheepy shows is what herdr-core and the agents say
+   now, or it says plainly that it doesn't know yet ("checking…").
+2. **Reliable.** A session is never lost, never duplicated, never started
+   again after a close, and never ended without the person's say, whatever
+   crashes, restarts or drops.
+3. **Simple.** The smallest design that's truthful and reliable, using
+   what herdr-core already does.
 
-Sessions don't depend on which Sheepy is running, or how many. There is one file per Mac, `~/.sheepy/sessions.db`, and every Sheepy uses it: the installed app, a development build, a second copy. No build has a file of its own and no build keeps session state anywhere else (no window storage, no per-build file). A development build is the same app; it sees and changes the same sessions.
+herdr-core decides what runs and how it ended: a terminal's `state`, its
+`reason` (`exited`, `killed`, `signaled`, `holder_lost`,
+`stopped_by_restart`, `server_stop`, `host_shutdown`, `spawn_pending`),
+its exit code, and the status its program reports. Sheepy holds these in
+memory to show them and keeps no copy of them that could disagree; once
+herdr-core forgets a finished terminal, the archive keeps why it ended.
 
-The file holds two kinds of state, kept apart:
+A helper tells herdr-core two things (the header of sheepy_agent.py):
 
-| Kind | What | Written by |
+- **Its status** (OSC 7501, a control sequence a program prints to its
+  terminal): `working`; `blocked` with kind `question` (the agent asks)
+  or `permission` (it wants a permission), never `auth`; or `idle`.
+- **How to resume it** (OSC 7577): the command that starts the same
+  conversation under the helper again, with its model and effort. The
+  helper sends it at start, on every change, and every 30 s. herdr-core
+  takes at most 64 arguments in an 8192-byte report, so the helper runs
+  from a copy of itself in its folder (`~/.sheepy/agents/<key>/helper.py`,
+  readable by the person alone), started by a three-line boot
+  (helper_boot.py; question 13).
+
+When a helper's holder is lost, herdr-core starts the helper again from
+that command, on the same conversation. Sheepy does nothing meanwhile: it
+acts only on final ends.
+
+## Identity
+
+Sheepy has no ids of its own.
+
+- A live session is its terminal: its address and its `created_ms`. An
+  address can be used again; a start time can't, on one herdr-core
+  (question 1). Every action reads the terminal again and acts only when
+  both still match (act.rs `same`).
+- Across terminals (a restart, a resume, a move to the chat) a session is
+  its conversation: machine, agent and `agent_session_id`. That's the key
+  of the archive, the forks and the extras.
+- The conversation's id comes from, in order: the helper's state file, the
+  terminal's `sheepy.agent_session_id` label, then a `--resume <id>` in
+  its command line or its foreground program's (view.rs `session_of`).
+  The reconciler writes the label as soon as the id is known, and again
+  when it changes (`/clear` starts a new conversation): decide.rs
+  `Plan::Label`. The label `sheepy.session`, which today's Sheepy writes,
+  is read, never written, and removed when the terminal is labelled again.
+- A chat before its first message has no conversation yet: it's its
+  terminal alone. The journal and the history name it by its address until
+  it has one.
+- Its agent is its `sheepy.agent` label, else the helper's, else its
+  program's name.
+- Its name is its title, else its folder's name (act.rs
+  `Conversation::name`; src/lib/reconciler.js `conversationName`). An id is
+  never a name or a label on screen. It appears in one place: inside a
+  command to copy, in the errors of a move to the chat that can't go on by
+  itself (lib.rs `resume_command`; question 22).
+
+## What Sheepy keeps
+
+For each fact about a session, where it lived before (what `main` keeps
+today, in `~/.sheepy/sheepy.db` for the app and `sheepy-dev.db` for
+development builds: src-tauri/src/store.rs) and where it lives now.
+
+| Fact | Before: `sheepy.db`, `sheepy-dev.db` | Now |
 |---|---|---|
-| **Intent** | What the person wants: a session open or closed, its name, group, archived, what it was forked from | The person's actions only (close, reopen, fork, rename, regroup, archive), from any Sheepy |
-| **Facts** | What is: which terminal runs it, under which herdr-core holder, which helper, how a run ended, which machines answer | Only the observer and the reconciler, from herdr-core and the helpers |
+| What runs, and where | `sessions.state` `open`, with `address`, `holder` (the herdr-core holder it ran under) and `seen` (when the window last saw it): the window's copy | herdr-core: a `live` terminal, its address, `created_ms` and `pid`; its status; the helper's state file. Nothing in the record |
+| How it ended | `state` `quit` or `lost`, with `why` | herdr-core's finished terminal (`reason`, `exit_code`, `finished_ms`), for a day at most; then `archive.why` and `archive.ended`, written once the end is final |
+| Closed or not | `state` `closing`, then `closed` | the journal's close while its terminal ends; then `archive.closed` = 1, why "closed in Sheepy" |
+| Its name | `sessions.title` | the `sheepy.title` label; `archive.title` once it has no terminal |
+| Its group | `sessions.grp` | the `sheepy.group` label; `archive.grp` |
+| Its folder, machine, agent | `sessions.cwd`, `machine`, `agent` | herdr-core's `cwd`, the terminal's machine, the `sheepy.agent` label; the archive's columns |
+| Its conversation id | `sessions.session`, the table's key; the `sheepy.session` label | the `sheepy.agent_session_id` label and the helper's state; with machine and agent, the key of `archive`, `forks` and `extras` |
+| Fork links | `forks`: `session`, `parent`, `at`, the parent's `title`, `made` | the record's `forks`, written once, never changed; on a live fork's terminal, the labels `sheepy.forked_from` and `sheepy.forked_at` mirror it |
+| Its helper | nothing | the labels `sheepy.helper` (its key, which names its folder) and `sheepy.agent` |
+| History | `events`: each change of `state` (`from_state`, `to_state`, `why`) | herdr-core's events while it has a terminal; the record's `events`: what Sheepy did and saw, and who did it |
+| A step under way | the `closing` state alone | `actions`, the journal |
+| Which Sheepy acts | none: each window decided (src/lib/revive.js) | `reconciler.lock` in Sheepy's folder; the record's `reconciler` row, with its heartbeat |
+| Per-conversation values | nothing | `extras` (nothing writes it yet) |
+| How long things took | `timings`, for a month | the same `timings` in `sheepy.db` (store.rs, timing.rs) |
 
-Facts never change intent. A terminal that disappears doesn't make a session closed; a session closed in one Sheepy is closed in all of them.
+Until this Sheepy acts (see "Rollout"), the window keeps today's files as
+`main` does, and the record takes in what's new in them at each start
+("From today's files"). The window also goes on writing new fork links to
+`sheepy.db` and reading them for the sidebar and the chat (App.tsx
+`newLinks`, src/lib/forks.js), acting or not.
 
-The file is the source of truth for intent and the **aggregate of every source for facts**: herdr-core's terminals and events, each helper's state file, the agent's log, discovery. Each fact is written with the source it came from and when it was seen, so the window shows only this file, and any row can be explained.
+## The record
 
-## The schema
+`sessions.db` in Sheepy's folder: `~/.sheepy`, or the folder SHEEPY_DIR
+names (hc.rs `dir_name`: `.sheepy` followed by letters, digits, `-` or `_`,
+as a test setup's `~/.sheepy-test`). One record for every Sheepy on a Mac,
+the app and development builds alike. Schema version 2 (record.rs
+`SCHEMA`, `VERSION`); `Record::open` brings a version 1 record, which only
+development builds of this work wrote, up to 2 (`migrate_v1`).
 
-SQLite, in WAL mode, with foreign keys on and `PRAGMA user_version` for the schema version. Times are Unix milliseconds. `machine` is `''` for this computer, else the herdr-core machine's name. Only what something reads is kept; anything that's only there to explain goes in `events`.
+### `archive`: sessions with no terminal
 
-**Ids.** A session's id is a UUIDv7, made by Sheepy when the session is created, before the agent has an id of its own. It's unique on every machine without coordination, and it sorts by creation time, so there's no `created` column. Sheepy puts it on the session's herdr-core terminal as the label `sheepy.session_id`, so the observer matches a terminal to its session by reading it, not by guessing. Rows that never leave this file (runs, actions, events) use SQLite's integer ids.
+One row per conversation that has no terminal any more, written when its
+end is final, so Resume works after herdr-core forgets it, and a close
+stays a close.
 
-**Values.** Values Sheepy defines (`intent`, `started_by`, `end_kind`, an action's `state`) are checked. Values from elsewhere aren't: `agent` is whatever agent Sheepy runs (`claude` and `codex` today, more later), and a machine's `state` is whatever herdr-core reports.
+- `machine`, `agent`, `agent_session_id`: the conversation (the key).
+- `cwd`: its folder, to resume it there.
+- `title`, `grp`: its name and group, as its terminal's labels had them.
+- `closed`: 1 when the person closed it, 0 when it ended on its own.
+- `why`: why it ended, in words for people ("closed in Sheepy", "its
+  agent quit"; "End notices").
+- `ended`: when. A row written at or after a finished terminal's end means
+  that end is told already; view.rs shows the row then, not the terminal.
 
-```sql
--- A session, as the person sees it. Intent lives here.
-CREATE TABLE sessions (
-  id               TEXT PRIMARY KEY,        -- UUIDv7, made by Sheepy
-  agent            TEXT NOT NULL,           -- 'claude', 'codex', ...
-  machine          TEXT NOT NULL,
-  cwd              TEXT NOT NULL,
-  agent_session_id TEXT,                    -- the agent's own id for the conversation; null until it gives one
-  intent           TEXT NOT NULL CHECK (intent IN ('open', 'closed')),
-  title            TEXT,
-  title_by_person  INTEGER NOT NULL DEFAULT 0 CHECK (title_by_person IN (0, 1)),
-  grp              TEXT,
-  archived         INTEGER NOT NULL DEFAULT 0 CHECK (archived IN (0, 1)),
-  forked_from_id   TEXT REFERENCES sessions (id),
-  forked_at        TEXT,                    -- the agent's id of the message or turn it was forked at; null for all of it
-  changed          INTEGER NOT NULL,
-  rev              INTEGER NOT NULL DEFAULT 1,  -- +1 at every change; changes are compare-and-set on it
-  CHECK (forked_at IS NULL OR forked_from_id IS NOT NULL),
-  CHECK (forked_from_id IS NULL OR forked_from_id <> id)
-);
--- One Sheepy session per agent session.
-CREATE UNIQUE INDEX sessions_agent_session
-  ON sessions (agent, machine, agent_session_id) WHERE agent_session_id IS NOT NULL;
+The person's close writes a closed row (person.rs); the reconciler writes
+an ended one (decide.rs `Plan::Archive`); the migration writes both kinds.
+A row goes when its conversation runs again: a resume removes it
+(person.rs `end`, "it runs again"), and the reconciler removes an ended
+one (`Plan::Tidy`). A close's row with its conversation running is never
+tidied away: it's the `closed_running` violation (question 3).
 
--- A run: one terminal a session ran (or runs) in. Facts.
-CREATE TABLE runs (
-  id             INTEGER PRIMARY KEY,
-  session_id     TEXT NOT NULL REFERENCES sessions (id),
-  machine        TEXT NOT NULL,
-  terminal_id    TEXT,                    -- herdr-core's; null while it's being started
-  holder_id      TEXT,                    -- the herdr-core holder it started under
-  helper_key     TEXT,                    -- its helper's key: where its last state is read once the terminal is gone
-  helper_version INTEGER,
-  started_by     TEXT NOT NULL CHECK (started_by IN ('reconciler', 'sheepy', 'outside')),
-  started        INTEGER NOT NULL,
-  ended          INTEGER,
-  end_kind       TEXT CHECK (end_kind IN ('quit', 'closed', 'lost', 'replaced')),
-  status         TEXT,                    -- herdr-core's or the helper's: 'working', 'idle', 'blocked:auth', ...
-  seen           INTEGER NOT NULL,        -- when it was last observed
-  CHECK ((ended IS NULL) = (end_kind IS NULL))
-);
--- The reconciler never starts a second copy: at most one live run it started per session.
-CREATE UNIQUE INDEX runs_one_live
-  ON runs (session_id) WHERE ended IS NULL AND started_by = 'reconciler';
--- One live run per terminal; herdr-core may give an ended terminal's id to a new one.
-CREATE UNIQUE INDEX runs_terminal
-  ON runs (machine, terminal_id) WHERE terminal_id IS NOT NULL AND ended IS NULL;
-CREATE INDEX runs_session ON runs (session_id);
+### `forks`: links between conversations
 
--- What the reconciler is doing and hasn't finished. Done, a row is deleted and
--- an event says what was done.
-CREATE TABLE actions (
-  id          INTEGER PRIMARY KEY,
-  session_id  TEXT REFERENCES sessions (id),  -- null for a machine's action (a herdr-core update)
-  machine     TEXT NOT NULL,
-  kind        TEXT NOT NULL,                  -- 'resume', 'stop', 'move_helper', 'update_core'
-  state       TEXT NOT NULL CHECK (state IN ('running', 'waiting')),  -- waiting: failed, to try again
-  attempts    INTEGER NOT NULL DEFAULT 0,
-  retry_at    INTEGER,
-  error       TEXT,                           -- the last failure, shown in the window
-  started     INTEGER NOT NULL                -- for the check that tells a stuck one
-);
--- One unfinished action per session.
-CREATE UNIQUE INDEX actions_one_per_session ON actions (session_id) WHERE session_id IS NOT NULL;
+- `machine`, `agent`, `agent_session_id`: the fork's conversation.
+- `parent`: the conversation it was forked from (never itself).
+- `at`: the point it was forked at (a message's or a turn's id), or none
+  for the whole conversation.
+- `made`: when.
 
--- Each machine as last observed. Facts.
-CREATE TABLE machines (
-  name          TEXT PRIMARY KEY,       -- '' for this computer
-  state         TEXT NOT NULL,          -- herdr-core's: 'connected', 'connecting', ...
-  holder_ids    TEXT NOT NULL DEFAULT '[]',  -- JSON: the holders running now
-  settled       INTEGER,                -- when its facts became trustworthy again (after connecting or a core restart)
-  seen          INTEGER NOT NULL
-);
+Written once and never changed: another parent for the same fork is
+refused ("a fork's parent never changes"). The reconciler writes it from a
+live terminal's `sheepy.forked_from` label once the fork has its own
+conversation (`Plan::Fork`); the migration brings today's links. The label
+is a mirror. A fork's terminal without it gets it back from the record
+(`Plan::LabelFork`: a terminal herdr-core started again keeps its labels,
+but a new one for the same fork has none); a label that disagrees is the
+`fork_mismatch` violation, and the record wins (view.rs `sessions`).
 
--- The Sheepy acting on the record right now (one row), for the window to show and to tell a stuck one.
-CREATE TABLE reconciler (
-  one       INTEGER PRIMARY KEY CHECK (one = 1),
-  app       TEXT NOT NULL,             -- version and build
-  pid       INTEGER NOT NULL,
-  since     INTEGER NOT NULL,          -- when it took the lock
-  beat      INTEGER NOT NULL           -- its last pass
-);
+### `extras`: values per conversation
 
--- Everything that happened, never changed or deleted: the answer to "why is this here?".
-CREATE TABLE events (
-  id          INTEGER PRIMARY KEY,
-  at          INTEGER NOT NULL,
-  session_id  TEXT,
-  machine     TEXT NOT NULL,
-  what        TEXT NOT NULL,           -- 'created', 'intent', 'renamed', 'forked', 'run_started', 'run_ended',
-                                       -- 'action', 'adopted', 'migrated', ...
-  detail      TEXT,                    -- JSON: what changed, and why (an end's reason, an action's error, the fact's source)
-  by          TEXT NOT NULL CHECK (by IN ('person', 'observer', 'reconciler', 'migration')),
-  app         TEXT NOT NULL            -- which Sheepy wrote it: version and build, e.g. '0.3.0' or '0.3.0-dev'
-);
-CREATE INDEX events_session ON events (session_id, at);
-CREATE INDEX events_what ON events (what, at);
-```
+`machine`, `agent`, `agent_session_id`, `key` (1 to 64 characters),
+`kind` (`text`, `int`, `bool` or `json`), `value` (checked against its
+kind) and `changed`. Room for what's added later (a pin, a note, a
+setting) without a change of schema. Nothing outside the tests writes it
+yet.
 
-**`started_by`.** `reconciler`: a run the reconciler started (from phase 2). `sheepy`: one in a terminal with Sheepy's labels, started by a window before the reconciler acts (today's runs, and so today's duplicates, which the record must be able to hold to show them). `outside`: anything else, such as `claude --resume` typed in a terminal. The one-copy index covers only the reconciler's, which is the code that can promise it.
+### `actions`: the journal
 
-**Matching, for now.** Today's terminals carry the agent's id (`sheepy.session`), or a helper key whose state file has it, not Sheepy's. Until the reconciler starts runs with `sheepy.session_id`, the observer matches a terminal to its session by `(agent, machine, agent_session_id)`, which the unique index makes one session.
+An action that takes more than one step is written down while it runs, so
+the reconciler leaves its session alone meanwhile, and one a Sheepy left
+part way is finished.
 
-### Why each column is there
+- `id`; `machine`; `kind`: `close`, `reopen`, `take_over` (a move to the
+  chat), `move_helper` (to another helper, or a restart in the chat),
+  `retry`, `stop_copy`, `archive` (a shell ended, then the archive row) or
+  `core_update`.
+- `session`: the conversation, or the terminal's address before it has
+  one. One unfinished action per session on a machine (the index
+  `actions_one_per_session`).
+- `state`: `running`, or `waiting` to be tried again.
+- `step`: how far it got (`ended`, `archived`; `unsure` when a reply was
+  lost and Sheepy can't tell what happened).
+- `detail`: its owner (the pid and start of the Sheepy doing it), the
+  terminal's address and `created_ms`, the conversation (machine, agent,
+  id, folder, title, group), and the kind's own values.
+- `attempts`, `retry_at`, `error`: for one that failed and waits.
+- `started`.
 
-Each one is read by something; nothing is kept only to explain (that's `events`).
+A finished action's row is deleted, and its outcome written as an event:
+`acted`, `dropped` (no longer needed, with why) or `failed`.
 
-| Column | Read by |
+### `reconciler`: which Sheepy acts
+
+One row: `app` (which Sheepy), `pid`, `since` and `beat`, its heartbeat,
+written every 5 s by the reconciler's main loop (watch.rs). The window
+says when it's over a minute old ("The window").
+
+### `events`: history
+
+`at`, `session` (the conversation, or an address), `machine`, `what`,
+`detail` (JSON), `by` and `app` (which Sheepy wrote it), indexed by
+session and by what. `by` is `person`, `reconciler` or `migration`; the
+schema also allows `observer`, which nothing writes. What's written:
+`archived`, `unarchived`, `forked`, `labelled`, `labelled_fork`,
+`action`, `action_failed`, `acted`, `dropped`, `failed`, `retried`,
+`herdr_core` (a step of an update), `violation`, `would` (what a Sheepy
+that only watches would do), `migrated`, `migrated_new`,
+`migrated_files` and `restored`. `sheepy-sessions events CONVERSATION`
+prints one session's.
+
+### How it's written
+
+SQLite in WAL mode with `synchronous=FULL`: a write that returned is on
+disk. Every change is one transaction with its event. A write waits up to
+5 s for another writer. On opening, SQLite's integrity and foreign-key
+checks run; a file that fails them is set aside (`sessions.db.broken-<ms>`)
+and the newest good copy put in its place (a `restored` event); with no
+good copy, it isn't opened. A copy is made each day (`backup`, SQLite's
+backup API) in `backups/`, the last 7 kept (`KEEP_BACKUPS`). A record of a
+newer schema than this Sheepy knows opens to read only ("a newer Sheepy's
+record: update Sheepy to change it"). The window reads with
+`Record::reader`: read only, without the checks, so it never waits on
+them.
+
+## What Sheepy does on its own
+
+The reconciler (src-tauri/src/sessions/watch.rs, decide.rs, act.rs,
+check.rs) runs in the app, or without a window as `sheepy-sessions run` in
+a test setup.
+
+### Which Sheepy, and whether it acts
+
+- One per Mac: the Sheepy holding `reconciler.lock` in Sheepy's folder (an
+  OS file lock) runs the loops. Another one tries the lock every 5 s
+  (`LOCK_RETRY`). Every Sheepy writes the person's actions, lock or not.
+- The app always runs the loops; a development build only with
+  `SHEEPY_RECONCILE=1` (watch.rs `enabled`).
+- It acts only with `SHEEPY_RECONCILE=1` (act.rs `acting`). Otherwise it
+  only watches: it writes what it would do, once each while it holds, as
+  `would` events, and changes nothing.
+
+### What it sees
+
+- herdr-core's picture from the window's `events --json` stream: a full
+  snapshot, labels and command lines included, then every change, for
+  this computer's terminals and every machine's (lib.rs `follow_core`
+  feeds watch.rs `seen`; view.rs `Picture`).
+- Each machine's state from `machine ls --json`, every 5 s
+  (`MACHINES_EVERY`).
+- Each machine's helpers' state files, in one call per machine (agentd.rs
+  `STATES`), waited for 30 s at most (`HELPERS_WAIT`).
+- The archive, the forks and the journal, from the record.
+
+### One loop per machine
+
+Each machine (this computer too) has its own loop on its own connection to
+the record. It runs a pass at least every 15 s (`EVERY`), sooner when
+herdr-core's picture changes there, and not twice within 2 s
+(`AT_LEAST`). A machine whose look fails keeps its error on its own
+sessions and is tried again after 5 s, 15 s, 30 s, then every minute
+(watch.rs `retry_after`); no other machine waits for it.
+
+A machine's facts count only once it has **settled**: connected for 10 s
+in its current connection, its helpers read in that connection (decide.rs
+`settled`, `SETTLE_MS`). A connection begins when Sheepy first sees it
+connected (question 7). Nothing is decided or checked on a machine until
+then, nor while herdr-core is updated there.
+
+### A pass
+
+1. Decide (decide.rs `decide`): a plan for each of the machine's sessions
+   that needs one. A session with an action under way is skipped.
+2. Check (check.rs), on a settled machine.
+3. Act on the plans (act.rs `act`), or write them as `would` events.
+
+The plans:
+
+- **Label**: a running session of Sheepy's whose conversation isn't its
+  `sheepy.agent_session_id` label gets the label.
+- **LabelFork**: a running fork whose terminal has no fork label gets the
+  record's link as labels.
+- **Fork**: a running terminal labelled as a fork the record doesn't have:
+  the link is written.
+- **Tidy**: a conversation that runs again loses its ended archive row
+  ("it runs again"), and its old finished terminals are removed.
+- **MoveHelper**: a session on an older helper (its `VERSION`, now 8)
+  moves to the current one while idle: idle in the helper's state, and
+  idle or no status in herdr-core's.
+- **Retry**: a failed helper is started again (below).
+- **Archive**: a final end that isn't a close is archived and told ("End
+  notices").
+- **StopCopy**: a conversation running twice, where a later copy carries
+  Sheepy's labels: that copy is stopped and the oldest kept ("Stopped a
+  second copy of “name” on vps: one copy runs."). A copy outside Sheepy
+  is never stopped.
+
+A live terminal herdr-core is starting again (no pid yet, with a reason)
+is **recovering**: Sheepy leaves it to herdr-core.
+
+### A helper that fails
+
+A helper has failed when its terminal finished with an error, a non-zero
+exit code, or by a signal; or when herdr-core put a shell in the kept
+helper's place (decide.rs `crashed`). herdr-core does that for a helper
+killed by a signal, one lost again at once, or one whose folder is gone
+(question 29). view.rs calls such a terminal `not_recovered`: a live
+terminal with a helper's key, at its shell's prompt (`at_its_shell`,
+herdr-core's own test).
+
+- It's started again after 5 s, then after 30 s (`retry_after_ms`), on the
+  same conversation, the way Resume starts one (`Hands::start`, lib.rs
+  `resume_grouped`): in the chat, else in a terminal.
+- A shell in its place is ended first, read again just before, and only
+  while it's still at its prompt; one that runs something is left as it
+  is ("its terminal runs something now: left as it is", act.rs
+  `end_shell`).
+- Each retry is a `retried` event: the terminal (its address and
+  `created_ms`), whether its shell was ended first (`stop`), and where the
+  conversation started, or why it didn't. watch.rs `retries` reads the
+  last 500 into `decide::Retried`. Retries count within 30 minutes
+  (`RETRY_WINDOW_MS`); a start that fails counts too.
+- When the start fails after Sheepy ended the shell, herdr-core reports
+  that end as `killed`. It's still the helper's: decide.rs takes a
+  finished terminal a `retried` event names, by address and `created_ms`,
+  for `not_recovered`, so it's started again, then archived in the
+  helper's words, never "it was stopped outside Sheepy". A later terminal
+  at the same address, killed by the person, is still a stop.
+- After 2 retries (`RETRIES`) it's ended, archived and told: "its helper
+  stopped and didn't come back; it was started again 2 times".
+
+An agent that quit with code 0 (`/exit`), a kill, and a session in a plain
+terminal aren't retried: their end is final, archived and told at once.
+
+### Acting
+
+- In a pass, the journal's due actions on that machine come first, then
+  the plans: 4 at most (`PER_PASS`).
+- Each one reads its terminal again (`get`) and acts only while it's the
+  same terminal in the state the plan saw. A start first checks the
+  conversation runs nowhere, on the whole machine (lib.rs `open_in`).
+- Plans of one step (a label, a fork's link, an archive row, a tidy) take
+  no journal row. Retry, StopCopy, MoveHelper and an Archive that ends a
+  shell are journaled.
+- After acting on a conversation, nothing more is planned for it for 30 s
+  (`HOLD_MS`), so herdr-core's picture catches up first.
+- An outcome is `acted`, `dropped` (no longer needed), waiting (herdr-core
+  busy: again in 15 s, `WAIT_MS`), or failed: tried again after 2, 5, 15,
+  then 30 minutes, then every hour (`backoff_ms`), and told once per
+  error: "Couldn't move “name” on vps: No route to host. Sheepy tries
+  again in 2 minutes."
+
+### The check on every pass
+
+On a settled machine, every pass checks (check.rs):
+
+- `two_copies`: a conversation runs twice;
+- `closed_running`: closed in Sheepy, yet it runs;
+- `lost`: it had a terminal last pass, and has neither a terminal nor an
+  archive row now;
+- `action_stuck`: an action older than 10 minutes (`GRACE_MS`);
+- `fork_mismatch`: a terminal's fork label isn't the record's.
+
+Conversations with an action under way, or one finished in the last 30 s,
+aren't judged closed-but-running or lost (question 20); two copies are
+judged always. Each violation is written once as a `violation` event while
+it holds; nothing mends it. The window doesn't show them;
+`sheepy-sessions check` and `events` do, and the soak counts them.
+
+## What the person does
+
+Every Sheepy does these, lock or not, straight to herdr-core (person.rs,
+lib.rs). A journaled one refuses while another action runs on the session:
+"Sheepy is busy with it (move helper): try again in a moment."
+
+- **Close** (person.rs `close`): the terminal is read, the close is
+  journaled, the terminal is killed (final, kept or not), the conversation
+  is archived as closed ("closed in Sheepy"), then the terminal is
+  removed. A kill that fails while the terminal still runs is an error
+  ("Couldn't close it: …"). When the machine can't be read to tell, the
+  close waits in the journal, marked unsure: "Sheepy can't tell whether it
+  closed (…): it's shown as it is once vps answers." (question 19). A
+  remove that fails is left to the reconciler, or to herdr-core within a
+  day.
+- **Resume, Reopen** (lib.rs `reopen`, journaled as `reopen`): refused if
+  the conversation runs anywhere on the machine ("It's open in Sheepy
+  already (…)."). It starts in Sheepy's chat (a kept helper), else in a
+  kept terminal of its own (`resume_in_terminal`), in its folder and
+  group, with its title and conversation labels and `where=Resumed /
+  <name>` (`resumed_name`: its title, else its folder, else its agent).
+  Once it runs, its archive row goes.
+- **Restart in the chat** with another model or effort: through its
+  helper, never into a plain terminal (lib.rs `restart_in_helper`,
+  journaled as the person's `move_helper`). A restart and a helper move
+  keep the model and effort the helper ran with, as its last state says; a
+  restart's own choice wins (question 14).
+- **Fork**: a new conversation from the parent's, whole or through a
+  point, started with the labels `sheepy.forked_from` and
+  `sheepy.forked_at`; the reconciler writes its link once it has its own
+  conversation. Fork is dimmed until the chat's first message ("The
+  window").
+- **Regroup**: its terminal's `sheepy.group` label (lib.rs `set_group`).
+- **Move to chat** (journaled as `take_over`): from a session outside
+  Sheepy ("Outside sessions"), or from a terminal session (⌘K, "Move this
+  session to Sheepy's chat"). Sheepy readies the chat first: a helper
+  started held (`--hold 1`), which checks the agent's program and its
+  sign-in and waits, while the conversation goes on where it runs. Then
+  it ends it there and begins the chat on the same conversation. If
+  anything fails before the end, it goes on running there. If the chat
+  can't begin after the end, the action stays in the journal and the
+  conversation is started again; the error gives the command that goes on
+  with it ("… run `cd /srv/shop && claude --resume …` on vps").
+- **Open in terminal**: the helper stops, and the same conversation goes
+  on in a kept terminal of its own, in its folder and group (lib.rs
+  `agent_to_terminal`). It isn't journaled.
+
+A message the person sends to a terminal agent that herdr-core shows
+blocked by a sign-in error goes again with `--force`, only in a Sheepy
+that acts; never one blocked by a question or a permission (lib.rs
+`send_as`).
+
+## End notices
+
+A final end that isn't a close is archived and told once (act.rs
+`ended_notice`):
+
+> “Fix the cart” ended on vps (its agent quit). Sheepy no longer runs it.
+
+with Resume; it stays until dismissed. The words for why (decide.rs
+`why_words`):
+
+| herdr-core's reason | Why |
 |---|---|
-| `sessions.intent`, `machine`, `cwd`, `agent` | The reconciler: what should run, where, and how to resume it |
-| `agent_session_id` | Resuming (`claude --resume <id>`); finding the log; one Sheepy session per agent session |
-| `title`, `title_by_person`, `grp`, `archived` | The window; `title_by_person` stops the agent's title replacing a name the person gave |
-| `forked_from_id`, `forked_at` | The window, to nest a fork under its parent; resuming a fork before its first message |
-| `changed`, `rev` | Compare-and-set; the migration's "later change wins" |
-| `runs.terminal_id`, `holder_id`, `seen` | The observer, to match facts to a run; telling lost from quit; fresh enough to act on |
-| `runs.helper_key` | Reading the helper's last state (`exited`, why) after its terminal is gone: how a quit is told |
-| `runs.helper_version` | Deciding which sessions to move to a new helper |
-| `runs.status` | The window; sending to a session blocked by an error, not a dialog (Reliability) |
-| `started_by` | The one-copy rule applies to copies Sheepy started; one started outside is shown, not stopped |
-| `ended`, `end_kind` | The reconciler: `lost` is reopened, `quit`, `closed` and `replaced` aren't. Without it, every pass would have to work out again how a run ended, from facts that are gone by then (the terminal, the helper's last state). That re-guessing is what went wrong on 2026-12-18. |
-| `actions.*` | Below; `started` for the check that an action isn't stuck |
-| `machines.*` | Whether to act on a machine yet; which holders are alive |
+| `exited`, code 0 | its agent quit |
+| `exited`, code N | its agent stopped with code N |
+| `killed` | it was stopped outside Sheepy |
+| `signaled` | its agent was stopped by a signal |
+| `holder_lost` | herdr-core lost its terminal |
+| `host_shutdown` | the computer shut down |
+| `server_stop` | herdr-core was stopped |
+| `stopped_by_restart` | herdr-core restarted |
+| `spawn_pending` | it didn't start |
+| a shell in a kept helper's place | its helper stopped and didn't come back |
 
-### Why there's an `actions` table
+The helper's own error follows, when it left one ("its agent stopped with
+code 1: …"). A failed helper's retries tell nothing; once they're spent its
+why ends "; it was started again 2 times". A close tells nothing. If
+Sheepy stops between the archive row and the notice, the notice is lost;
+the session still shows ended, with Resume (question 5).
 
-The incident's worst part was a move that stopped a session, failed to start it again, and forgot about it. `actions` is how the reconciler doesn't forget:
+- **On the Mac** (src/lib/notify.js `endedNote`), when Sheepy isn't in
+  front: the session's name, then "It ended on vps: Sheepy no longer runs
+  it." Notifications has the row "A session ended without a close: Sheepy
+  no longer runs it", with "Mac and Sheepy" (the default) or "Sheepy only"
+  (Notifications.tsx).
+- **In the chat**: "This session isn't running any more (its agent quit).
+  Its conversation is kept." with Resume (Chat.tsx), from its archive row
+  (src/lib/reconciler.js `endedIn`), in a Sheepy that acts.
+- **Resume** from the notice resumes it in its folder and group, then
+  opens it; an error shows on the notice (App.tsx).
 
-- **Survives a crash or quit.** An action is written before it starts. A Sheepy that took over the lock finds a `running` action and finishes it (a move that stopped the helper but hasn't started the new one starts it) instead of leaving a session stopped.
-- **Retries.** A failed action stays, `waiting`, with `retry_at` (2, 5, 15, 30 minutes, then hourly) and its last error.
-- **One thing at a time per session.** The unique index refuses a second action on a session while one is unfinished: no resume racing a stop.
-- **Shown.** The window shows "restarting", "resuming", "couldn't resume: <error>" from it.
+## herdr-core updates and new machines
 
-It only holds what's unfinished, usually nothing. Finished actions are deleted and recorded in `events`.
+Sheepy wants the herdr-core release in `src-tauri/herdr-core.json`
+(0.1.23, protocol generation 1). The reconciler, when it acts, brings
+herdr-core up to it (src-tauri/src/core_update.rs):
 
-### Where each fact comes from
+- When: at its start and every hour (watch.rs `UPDATE_EVERY`); with
+  `SHEEPY_CORE_UPDATE=ask`, only when the file `update-herdr-core` appears
+  in Sheepy's folder. While a machine is still to be updated, it looks
+  again every 2 minutes (`LOOK_AGAIN`).
+- One at a time, this computer first (herdr-core's `update --version`, up
+  to 10 minutes), then each machine that's older, by name (`machine
+  update`, which copies this computer's herdr-core there; up to 5 minutes
+  each). Never while an action runs there, and only once its picture has
+  settled. The machines have 90 s to reconnect after this computer's
+  herdr-core restarts.
+- Never `--force`: herdr-core refuses a release of another protocol
+  generation. Never an older release.
+- After each, every terminal that was live is looked up by its address
+  and start. One gone, or ended by the restart, stops the rollout until
+  Sheepy starts again: "herdr-core on vps lost 2 terminals as it updated
+  to 0.1.23: no other machine is updated until Sheepy starts again."
+  Otherwise: "herdr-core updated to 0.1.23 on this computer and vps."
+- While a machine is updated, and while it settles after, nothing is
+  decided about its sessions; the window says "Updating herdr-core…
+  sessions are left alone until it's done." A failed update is tried again
+  after 2, 5, 15, 30, then 60 minutes.
+- A message sent in the chat while a machine's herdr-core restarts is
+  held and sent once: agentd.rs tries a command again every 2 s for up to
+  90 s, and the helper ignores a command it has taken already (it keeps
+  the last 1000 commands' names).
 
-| Column | Source | When sources disagree |
-|---|---|---|
-| `intent`, `grp`, `archived` | The person's action | Only the person changes them |
-| `title` | The person's rename, else the agent's title from its log | A person's name wins |
-| `forked_from_id`, `forked_at` | Sheepy, when the fork is made | Written once |
-| `agent_session_id` | The helper's state file, else the agent's log | Written once |
-| `runs.terminal_id`, `holder_id`, `machines.*` | herdr-core | herdr-core |
-| `end_kind = 'quit'` | The helper's last state (`exited`) | The helper; herdr-core only for `lost` (below) |
-| `helper_version` | The helper's state file | The helper |
+Adding a machine (the window's Machines, or a new session on a machine
+herdr-core doesn't know yet) runs `machine add … --install`, which
+installs this computer's herdr-core there, the same bytes: nothing is left
+to update.
 
-A terminal the observer finds with no session (one labelled by an older Sheepy, or an agent started outside Sheepy) is **adopted**: a session is created for it, with intent open and an `adopted` event. That's the only time anything but a person's action creates a session, and it never changes an existing session's intent.
+## Outside sessions
 
-### Keeping it consistent
+Sheepy finds conversations running outside herdr-core (in another terminal
+app, or over plain ssh) on every machine it knows, from the agents' own
+records of which process runs which conversation (Claude Code's
+`~/.claude/sessions/<pid>.json`, Codex's) and the processes
+(src-tauri/src/agents.py). They show live under "Sessions outside Sheepy"
+for each machine, read only ("Running in tmux on vps. Read-only here.";
+Chat.tsx), named by title, folder or agent, never a pid
+(src/lib/elsewhere.js). They're not stored.
 
-- **One way in.** Only `src-tauri/src/sessions/record.rs` opens the file. Each change is one function (`close`, `reopen`, `fork`, `rename`, `group`, `archive`, `run_started`, `run_ended`, ...) and one transaction that writes the row and its event together, or neither.
-- **The database holds the rules that can be held there:** the checks and unique indexes above. A second Sheepy-started live run, a fork of itself, two sessions for one agent session, two unfinished actions for one session: each fails to write, whatever code tries.
-- **No lost updates.** A change names the `rev` it was made from. If another Sheepy changed the session in between, the change is refused and the window shows the newer state; nothing is silently overwritten.
-- **Every Sheepy sees every change.** The Sheepy that writes tells its window at once; the others check `PRAGMA data_version` twice a second (it changes only when another connection wrote) and reload what changed.
-- **Schema versions.** Migrations only add. A Sheepy that finds a newer `user_version` than it knows opens the file read-only and says to update Sheepy, so an old copy can't write what it doesn't understand.
-- **Checked at start.** `PRAGMA integrity_check` and `foreign_key_check` on opening; a failed check leaves the file untouched, copies it aside and says so.
-
-## Who acts
-
-Every Sheepy can change intent: closing, reopening, renaming and so on write to the record from whichever Sheepy you used. Only one Sheepy on each Mac *acts* on the record, meaning it starts, stops, resumes or moves sessions. That one is the **reconciler**.
-
-### What the reconciler is
-
-It's not a separate program. It's a background task in the Rust side of a Sheepy app (not in the window, so reloading the window doesn't touch it), and it does two jobs:
-
-- **Observe.** It follows herdr-core's events on every machine and reads the helpers' state files and the agents' logs, and writes what it sees into `runs` and `machines`. Each fact is stored with where it came from and when.
-- **Reconcile.** It runs a loop. Each pass reads intent (`sessions`) and facts (`runs`, `machines`), works out with one pure function, `decide(intent, facts) -> actions`, what differs from what you want (the rules below), and takes those actions. Each action goes in `actions` before it runs and again after.
-
-A pass runs whenever something changes (you change intent, herdr-core reports a terminal starting or ending, a helper's state changes), and every 15 seconds anyway in case an event was missed. A pass with nothing to do takes milliseconds. Actions on one machine run one at a time; different machines run side by side.
-
-### Which Sheepy runs it: the lock
-
-The first Sheepy to start takes `~/.sheepy/reconciler.lock`. This is an OS file lock (`flock`) on that file, taken without waiting.
-
-- **How long it's held:** for the whole life of that Sheepy process. It isn't taken per action or per pass. It's taken once at start and kept until that Sheepy quits.
-- **When it's released:** the OS releases it the moment the process ends, whether it quit normally, crashed or was killed. Nothing is left behind to clean up: an empty lock file means nothing, and only an actual lock counts.
-- **The other Sheepys** try to take it every 5 seconds. When the reconciling one quits, another takes over within 5 seconds. It finishes the unfinished actions the previous one left running (from `actions`) and carries on.
-- **A Sheepy that's running but stuck** keeps the lock, because the OS only releases it when the process ends. So the reconciler writes a heartbeat (`reconciler` row: which Sheepy, its pid, last pass) at every pass. A window seeing a heartbeat older than a minute shows "Sheepy (version, pid) holding sessions isn't responding" with a button to quit it.
-- **No Sheepy holds it** (for example, only a development build is running): nothing acts, facts aren't updated, and the window says so ("sessions as of 12:04; nothing is keeping them up to date").
-
-This is separate from SQLite's own locking. Every write to `sessions.db` from any Sheepy is a short transaction (milliseconds), and SQLite makes them take turns.
-
-A development build reads and writes the same record as the installed app. It doesn't try to take the lock unless started with `SHEEPY_RECONCILE=1`: it's the same state, but code under development shouldn't act on real sessions until asked to.
-
-The window draws the record and nothing else, and never decides.
-
-## How a run's end is known
-
-Lost is decided from evidence, not inferred from what's missing:
-
-| Evidence | End |
-|---|---|
-| The helper wrote its last state, `exited` with why (it does today) | **quit**: the agent ended. Not reopened. |
-| Sheepy closed it (its `stop` action finished) | **closed** |
-| Sheepy stopped it to start it again on a new helper (a `move_helper` action) | **replaced**: the next run follows |
-| The terminal is gone, the helper wrote no last state, and the machine's herdr-core says its holder for that terminal is no longer running | **lost**: reopened if intent is open |
-| Anything else: the machine is out of reach, herdr-core just restarted, the facts are older than a few seconds | Not decided: the run stays unended (`ended` null) and nothing is done until the facts are in. Unknown is never written as an end. |
-
-herdr-core's holders: a run records the holder its terminal started under. A holder from before an update keeps its terminals, so a run is lost only when *its* holder is gone, not when another one appeared.
-
-## The reconciler's rules
-
-For each session, from its intent and the freshest facts:
-
-| Intent | Facts | Action |
-|---|---|---|
-| open | one live run | none |
-| open | no live run, last run quit | none: shown as ended; the person can reopen it |
-| open | no live run, last run lost, seen within 14 days | **resume**, once, on its machine, in its folder, with its name and group |
-| open | no live run, last run lost longer ago | **offer** to resume it |
-| open | a run not yet decided (above) | none until it's decided |
-| open | two or more live runs | **stop** every run Sheepy started after the first, and say so; one started outside Sheepy is shown, not stopped |
-| open | one live run, idle on an older helper | **move** it to the current helper |
-| closed | a live run | **stop** it (the person closed it; its terminal is still ending, or another app reopened it) |
-| closed | no live run | none |
-| any | its machine isn't connected | none: wait for it |
-
-Each action checks again just before it runs: still needed, the machine still connected, no live run of the session anywhere (for a resume). An action that fails is tried again later (2, 5, 15, 30 minutes, then hourly) and shown in the window once, not at every try.
-
-## Invariants
-
-These are checked in tests, and the reconciler refuses an action that would break one:
-
-1. **One live run per session**, across every machine. Sheepy can't start a second (`runs_one_live`); a second one started outside Sheepy is recorded and shown, not hidden.
-2. **Closed stays closed** until the person reopens it.
-3. **No action without fresh facts** from that machine (seen within the last few seconds, after any restart has settled).
-4. **Every action is written down before it runs** (in `actions`) and recorded when it finishes (in `events`).
-5. **An action never ends a session it can't bring back:** stopping a run to replace it (a helper move) is one action that ends with the session running again, or failed and retried; never one that stops and forgets.
-
-## Moving to a new helper
-
-A move is the reconciler's action, not the window's:
-
-- Only when the helper is idle with nothing in the background or queued (as `outdatedHelpers` decides now).
-- One at a time per machine, within herdr-core's limit of commands at once.
-- Stop the old helper, start the new one on the same conversation, folder, name and group. If the start fails, the action stays running and the start is tried again until it succeeds or the person closes the session. The session is shown as "restarting", never as ended.
-- Never from a development build without `SHEEPY_RECONCILE=1`.
-
-## herdr-core updates
-
-Updating herdr-core (src-tauri/src/core_update.rs) becomes a reconciler action too: while a machine's core is updating and for a short while after (until its machines have reconnected and its facts are fresh), every decision about that machine's sessions waits.
-
-## Machines out of reach
-
-A machine that isn't connected has no facts: its sessions are shown as they were last seen, marked out of reach, and nothing is decided about them. When it's back, the facts are read fresh before any action.
+- The reconciler never stops one. Before any start, Sheepy looks at every
+  process on the machine (lib.rs `look_for_copies`), so it never starts a
+  second copy of a conversation running outside.
+- **Move to chat** is only for the person, one session at a time, never
+  automatic. It's dimmed while the agent is working ("It's working there:
+  move it to the chat once it's idle.") or waiting for an answer ("…
+  answer it, then move it to the chat."). It asks first: "Sheepy readies
+  its chat here first, while it runs in tmux. Then it ends it there
+  (anything unsent there is lost) and resumes the same conversation in the
+  chat, in /srv/shop. If anything fails before it ends, it goes on running
+  there." A move left part way goes on only once the copy outside has
+  ended ("it still runs outside Sheepy: nothing was moved").
+- A Sheepy with its own herdr-core (`HC_SESSION` names one, as the test
+  setup's does) shows no outside sessions (hc.rs `own_core_only`).
 
 ## The window
 
-- Listens for `sessions` and draws it: the sidebar, the forks under their parents, the archived list.
-- A session's row comes from one record, so it appears once, even while two runs exist (shown as a problem, being fixed).
-- Commands change intent: `session_close`, `session_reopen`, `session_fork`, `session_rename`, `session_group`, `session_archive`. Each returns when the intent is written; the run follows.
-- Nothing in the window starts, stops or resumes on its own: no `useEffect` that acts on sessions.
+The window reads `sessions_state` (lib.rs `sessions_state_of`) every 5 s,
+every second while a machine is being checked (App.tsx): each machine's
+state and reach, the sessions (herdr-core's picture with the archive and
+the forks: watch.rs `shown`), the journal's actions by conversation name,
+whether this Sheepy acts, and the heartbeat.
+
+- **Fast start.** The first read is the record's archive and whatever is
+  known yet. Each machine reads "checking…" until herdr-core's picture has
+  come and its helpers were read in its current connection, then fills in.
+  On Linux, with 500 ended sessions in the record, the first read took
+  9 ms, this computer was live after 53–55 ms and a machine after
+  114–116 ms (question 18). The app's own start and paint aren't in those.
+- **Reach** (watch.rs `reach`): live; checking (just started, or a new
+  connection); or down, with why and when it's looked at again. The
+  sidebar shows "checking…" beside a connected machine's name while it's
+  checked, and under a machine that's down, a note: "vps isn't answering:
+  Sheepy looks again at 14:05." herdr-core's own note shows when it can't
+  reach the machine (Sidebar.tsx; question 28).
+- **Notices** at the top (App.tsx, reconciler.js), in a Sheepy that acts:
+  the reconciler's (what it did, once; what it couldn't, once per error,
+  with when it tries again); a line for each unfinished action ("Reopening
+  “name” on vps…"); and "The Sheepy keeping sessions (sheepy-dev 0.1.0)
+  hasn't answered since 14:02." when the heartbeat is over a minute old
+  (`STALE_MS`). A failed one stays until dismissed; others go after 8 s.
+- **Sign-in**: sessions waiting on a new sign-in are told as one notice for
+  their machine, not one each (src/lib/notify.js).
+- **Fork** is dimmed until the chat's first message: "Send a message
+  first: there's no conversation to fork yet." (Chat.tsx `FORK_FIRST`,
+  `aria-disabled`; question 27).
+- **No ids**: sessions are shown by name only.
+
+When this Sheepy doesn't act, the window decides as `main` does:
+src/lib/revive.js brings back sessions lost to a restart, from `sheepy.db`
+(store.rs), and the window moves idle sessions to a newer helper. When it
+acts, the window decides nothing (App.tsx `decides`) and writes only what
+the person does.
 
 ## From today's files
 
-`sessions.db` is made from `sheepy.db` and `sheepy-dev.db` together, in one transaction. While the window still writes to them (phase 1), every pass brings in what's new there the same way, and a later change the window made to a session already in the record (closed, renamed, regrouped) is mirrored to it, keeping a name the person gave:
+The record starts from today's files (src-tauri/src/sessions/migrate.rs):
+`~/.sheepy/sheepy.db` and `sheepy-dev.db`, opened to read only and never
+changed. It reads their `sessions`, `events` and `forks`.
 
-- A session in either file becomes one row; for intent, the later change wins, so a session closed in either after it was last opened is closed.
-- Forks are the union (identical in both today); each becomes `forked_from_id` and `forked_at`.
-- Each file's history becomes events with `by = 'migration'`, so nothing is lost from "why".
-- Each session's last known state becomes one run, so a session lost before the record existed is known as lost: `open` or `closing`, an unended run in its last terminal (none if another session's run holds that terminal), for the observer to see or end; `quit`, `closed` or `lost`, an ended run of that kind. From then on runs are observed.
+- Every session goes to the archive, unless the archive has its
+  conversation already. It's closed if its last close (a `closing` or
+  `closed` row, or one in its history) is after its last open in either
+  file; a tie isn't a close (question 12). One only the development build
+  knew is closed too ("known only to a development build"). The others
+  are ended, with why "its agent quit", "it was lost" or "from Sheepy's
+  earlier record".
+- None is started again on its own. One that runs is its terminal, and
+  its archive row goes when the reconciler tidies.
+- Forks are both files' links, the app's first; a link the record has
+  already stays.
+- Each file's history becomes `migrated` events, by `migration`.
 
-The old files are left as they are, unread, for a release. `sessions.db` has a name of its own so an older Sheepy, which still opens `sheepy.db`, can't write into it.
+When: while this Sheepy doesn't act, each start takes in what's new
+(`catch_up`, a `migrated_new` event). The first start that acts takes them
+in a last time and marks them done (`migrated_files`); from then on only
+the record is kept. `sheepy-sessions migrate` does that last one by hand.
 
 ## Reliability
 
-The record and the reconciler fix how Sheepy *decides*. Sheepy also has to keep working when the things under it misbehave: an expired sign-in, a busy machine, a stale status, a crash. Each failure below happened, or was seen, in December 2026.
-
-| Failure | What happened | What Sheepy does |
-|---|---|---|
-| Two Sheepys deciding | Each reopened what the other had closed, so sessions ran twice | One record, one reconciler (above) |
-| A new holder taken for a restart | Sessions that had quit were reopened | Lost needs evidence (above) |
-| Stop, then a failed start | Sessions moved to a new helper ended for good | `actions`: the start is retried until it succeeds (above) |
-| herdr-core's limit of 16 commands at once on a machine | Starts failed with "16 execs are running already" | A budget per machine (below); that error means try again, not failed |
-| A blocked status that's out of date | An agent hit expired credentials once; its terminal stayed "blocked (auth)" after they were refreshed, and every message was refused | Blocked statuses are facts with a kind; an auth block isn't a dialog (below) |
-| Restart in the chat leaving the helper | Restarting a session from its chat (to change effort, say) started the agent again in a plain terminal, not under the helper. The chat went on looking the same, but its messages were now typed into the terminal, so a blocked status refused them | Every session in a chat runs under the helper: restart, effort and model changes go through the helper's own restart (`move_helper`, with flags); only "Open in terminal" puts the agent in a terminal, and then its chat says so |
-| Code written against an unreleased herdr-core | "Is it open already?" asked `hc ls --on`, which only herdr-core's main branch has; the latest release refuses it, so every take-over on another machine stopped at "can't tell". The stand-in played `--on`, so the tests passed | The stand-in plays the latest release, and every argument Sheepy sends is checked against the real latest herdr-core in CI (`scripts/real-machine.sh`); a newer feature is used only once a release has it, behind a fallback |
-| Expired credentials on a machine | Sessions there failed one by one, each with its own error | One notice per machine (below) |
-| A development build acting on real sessions | A hot reload changed the helper version and moved sessions | A development build doesn't act unless asked to (above) |
-| A Sheepy that crashes or hangs | Its work stopped where it was | Another takes the lock and finishes its actions; a hung one is shown (above) |
-| A window holding an old copy | It wrote lost over sessions already closed | Compare-and-set on `rev` (above) |
-
-### A budget per machine
-
-Every call Sheepy makes to a machine (reading helper states, sending, starting, stopping) goes through one queue per machine in the Rust side, at most 4 at once, so Sheepy never uses more than a quarter of herdr-core's 16. Reading facts doesn't need many calls anyway: the observer follows herdr-core's events and reads all helper states on a machine in one call. An action waits for a free slot instead of failing. "16 execs are running already" counts as busy: the call is tried again after a short wait, and is never reported as the action failing.
-
-### Blocked, and why
-
-herdr-core tells a terminal is blocked from what's on its screen: a question, a permission dialog, a sign-in error. Sheepy refuses to type into a blocked terminal, because typing could answer a dialog. That's right for a dialog and wrong for an error message: the agent is at an empty prompt, and typing is what retries.
-
-- `runs.status` keeps herdr-core's status with its kind (`working`, `idle`, `blocked:question`, `blocked:auth`, ...), as a fact like any other.
-- For `blocked:auth`, Sheepy sends the person's message anyway, using herdr-core's force option. It never does that for `blocked:question` or a permission dialog: those are answered with the buttons Sheepy shows.
-- The agent's own error (the last line on screen) is shown with the session, not only "blocked".
-- herdr-core keeping an auth block after the agent is back at its prompt is reported to herdr-core.
-
-Sessions Sheepy runs through its helper don't have this problem: the helper talks to the agent through its protocol, not by typing. A session in a chat must never be in a plain terminal without the person knowing: one found that way (started outside Sheepy, or by an older Sheepy's restart) is shown as "in a terminal", with "Move to chat", which resumes it under a helper.
-
-### A machine's credentials
-
-When the agent's sign-in to its model service fails, it fails for every session on that machine at once. Sheepy shows it once, for the machine: "Claude on devdesk can't sign in: refresh its credentials". It's taken from the first session that reports it, not from each. Sheepy doesn't refresh credentials itself (that's the person's, and their company's, way of signing in), and doesn't retry the sessions' work on its own. When the next message to any session there works, the notice goes.
-
-### Knowing it's right: a check that never stops
-
-Each pass, the reconciler also checks the record against the invariants and the facts. Anything wrong is an event (`what = 'violation'`) and a notice, not a silent fix:
-
-- two live runs of one session;
-- a session open for over 10 minutes with no live run and no action for it;
-- an action running for over 10 minutes;
-- a live run with no session (should have been adopted);
-- facts from a connected machine older than a minute.
-
-These should never happen. If one does, there's a record of when and what, instead of finding out from missing sessions.
-
-### Rolling it out
-
-The reconciler takes over from the window in three releases, not one:
-
-1. **Watching.** The record, the observer and the checks ship (`src-tauri/src/sessions/`; `sheepy-sessions` shows them from a terminal). The reconciler works out its actions and records them as `would` events, and what's off as `violation` events, each once while it holds, but takes none; the window still decides as now. Comparing the two shows where they differ, on real sessions, with no risk.
-2. **Acting, with a switch.** The reconciler acts; the window stops deciding. Settings has "Sheepy restarts and stops sessions on its own", on by default. Off, the reconciler only shows what it would do, with a button for each.
-3. **Only.** The window's deciding code (`src/lib/revive.js` and the effects that act) is removed.
-
-Phase 2 is built behind `SHEEPY_RECONCILE=1` (`src-tauri/src/sessions/act.rs`; the person's actions in `src-tauri/src/person.rs`), without the Settings switch yet, and is tried by hand in Sheepy Test, a copy of Sheepy with its own folder, herdr-core and core (`scripts/sheepy-test.sh`, [docs/testing-sessions.md](../testing-sessions.md)). `scripts/real-update.sh` checks its herdr-core update, a take-over and a resume against a real herdr-core and machine.
+- **Re-read before acting.** Every step reads exactly what it depends on
+  just before: the terminal (its address and start), the helper, and
+  whether the conversation runs anywhere on the machine. Facts count only
+  from a machine's current connection, once it has settled.
+- **The journal.** One unfinished action per session. An action's owner
+  is the pid and start of the Sheepy doing it; once that process is gone
+  (act.rs `left`), the next pass finishes it from what's so now (act.rs
+  `finish`): a close ends what still runs, archives it and removes it; a
+  start (a retry, a move, a reopen, a move to the chat) goes on unless the
+  conversation runs, a retry of a helper back as a shell ending the shell
+  first; a stopped copy is stopped. An unsure close of a chat
+  that runs is dropped, not done later; an unsure start is done if the
+  conversation runs, else dropped and never started again, so there's no
+  second copy (question 19).
+- **The record** is written in full or not at all, checked on opening,
+  and copied each day ("How it's written").
+- **Busy machines.** herdr-core runs at most 16 commands at once on a
+  machine and refuses more: "16 execs are running already". That means try
+  again, never failed. Sheepy's reads and labels take at most 4 at once
+  per machine and try a busy one again 3 times (sessions/budget.rs
+  `within`). An action that meets it waits 15 s; a machine's look runs
+  again in 1 s (watch.rs `BUSY_AGAIN`).
+- **One machine never holds up another**: each has its own loop, record
+  connection, errors and retries.
 
 ## Testing
 
-- The rules as one pure function, `decide(intent, facts) -> actions`, tested for every row of the table and the invariants (property tests over random intents and facts).
-- Scenarios against the herdr-core stand-in: two Sheepys at once, a herdr-core update, a holder change, a machine that drops out mid-action, a start that fails after a stop, 20 helper moves at once against a limit of 16, a terminal left blocked by an auth error, a Sheepy killed mid-action, a hung Sheepy holding the lock.
-- The checks (Reliability) run after every scenario: a scenario passes only with no violation.
-- The real herdr-core in a home of its own, with a machine (scripts/real-machine.sh, in CI) for the lists, records and holders the observer reads.
-- No test or development build reaches real sessions.
+- **Unit tests** in each module: decide.rs (each plan), act/tests.rs
+  (each plan carried out against hands that play herdr-core, the re-read,
+  the journal, an action left part way), check.rs, view.rs, record.rs,
+  watch.rs, migrate.rs, cli.rs, person.rs, core_update.rs. scenarios.rs
+  runs the reconciler's hands against herdr-core's stand-in
+  (src-tauri/src/hc/fake.rs, which keeps terminals as herdr-core does).
+- **Faults** (src-tauri/src/tests_faults.rs): at each call of a close, a
+  reopen, a fork and a move to the chat, herdr-core's answer is broken one
+  way: the machine drops and stays away, it's away for that call alone,
+  the reply is lost, or the reply comes late while the reconciler passes
+  over the machine (herdr-core's picture showing the call before the
+  action knows). Then the reconciler passes until it's done. The check
+  finds nothing, nothing is left in the journal, and the person was told
+  what became of the session. tests_bring_in.rs runs discovery, Move to
+  chat and Resume end to end with the helper and a stand-in Claude Code.
+- **Real herdr-core**, isolated, in homes of their own under /tmp, the
+  machine `vps` reached with `--via` (no ssh): `scripts/real-machine.sh`
+  (a resume's look on a machine, a machine that doesn't answer, a kept
+  chat coming back after its holder is killed, a close that's final, Move
+  to chat, start times), run in CI on pull requests and pushes; and
+  `scripts/real-update.sh` (an update from 0.1.22 with agents running, a
+  move to the chat and a reopen finished on the updated cores, a machine
+  added from scratch). The releases are checked against pinned sha256s
+  (scripts/herdr-release.sh).
+- **By hand**: Sheepy Test, a copy of Sheepy that acts, beside the
+  installed one on a Mac (`scripts/sheepy-test.sh`;
+  `../testing-sessions.md`).
+- **The soak** (`sh scripts/soak.sh [MINUTES] [LOG]`, 60 minutes by
+  default): the reconciler acts (`sheepy-sessions run`) on two chats here
+  and two on `vps`, each started with `sheepy-sessions resume`, while
+  things break in turn: a helper killed here, vps's line cut, a helper
+  killed on vps, herdr-core restarted here, then on vps. After each,
+  once everything has settled, `sheepy-sessions check` must find nothing
+  and no new violation event may be written. A chat archived after its
+  retries is resumed, as the person would. Its last line says whether
+  every check was empty.
 
-## Alternatives considered
+`sheepy-sessions` (src-tauri/src/sessions/cli.rs) reads the record and
+herdr-core: `migrate`, `show` (each machine, its sessions with forks under
+their parents, and the journal), `would`, `check`, `events
+[CONVERSATION]`, `close ADDRESS`. `resume [--on MACHINE] FOLDER
+CONVERSATION` and `run` act on sessions, so they work only in a test setup
+(SHEEPY_DIR names a `.sheepy-<name>` folder).
 
-- **Keep deciding in the window, with one shared file.** Fixes the two-records problem only. Two windows (two apps, or one window reloading) still decide at once.
-- **herdr-core's documents** (`doc.get`/`doc.set`: versioned, compare-and-set, kept by each machine's core, with change events). The record would live with the sessions on each machine and be shared by every client, even several Macs. Worth it later; for now its API is internal (not a CLI command), a machine out of reach couldn't have its intent changed, and one Mac with one record is enough.
+## herdr-core gaps: upstream proposals
 
-## Taking over
+Sheepy uses herdr-core's releases as they are; it never runs a fork of
+it. Each gap here has a workaround in Sheepy today, and a proposed change
+to herdr-core. Facts about herdr-core's code are as Sheepy's comments cite
+them, not verified against its source here.
 
-Taking over a session that runs outside Sheepy (a `claude --resume` in a terminal) becomes a `take_over` action, like a move: it adopts the outside run, then does what a move does. It checks again that the conversation isn't open anywhere else, writes itself to `actions` before stopping anything, stops the outside copy, starts the session in a helper, and, if the start fails, stays and tries again; the session is shown as "taking over", never as ended. A machine whose herdr-core can't answer the check (one too old for a command it needs) fails the action with that reason and leaves the outside copy running.
+1. **`ls --json` has no labels or command lines.**
+   *Gap:* `ls --json` sums each terminal up without them (herdr-core's
+   cli/output.rs:147-160); the events snapshot has them.
+   *Effect:* a list can't tell whose a terminal is.
+   *Sheepy now:* its picture is the `events --json` stream (lib.rs
+   `follow_core`, view.rs `Picture`); a resume's look reads each live
+   terminal again with `get` (lib.rs `open_in`).
+   *Proposal:* labels and the command line in `ls --json`.
 
-## Decisions
+2. **`ls` leaves out a slow machine without saying so.**
+   *Gap:* the list of every machine waits 3 s for each (herdr-core's
+   api.rs `terminal_list`) and leaves out one that's slower, with nothing
+   in the answer to say so. 0.1.23's `ls` has no `--on` to ask one machine
+   alone.
+   *Effect:* a slow machine's terminals look like none, and a resume could
+   start a second copy.
+   *Sheepy now:* lib.rs `list_alone` asks `ls --json --on <machine>`, and
+   on a usage error asks the machine's own herdr-core through `exec`
+   (`OWN_LIST`, 20 s at most).
+   *Proposal:* name the machines left out, with why, in `ls --json`, and
+   release `ls --on`.
 
-Each can be changed later; none is built into the schema.
+3. **A protocol generation change.**
+   *Gap:* a herdr-core of another protocol generation stops apps built
+   for the old one working; `update` refuses it without `--force`.
+   *Effect:* updating across generations cuts every session off from this
+   Sheepy at once.
+   *Sheepy now:* core_update.rs never passes `--force` and stays on its
+   pinned release. The planned move of each idle session, one at a time
+   (decision 25), isn't built.
+   *Proposal:* each machine's generation in `machine ls --json`, and a
+   core that serves the old generation alongside the new until its last
+   client goes.
 
-1. A second live run Sheepy didn't start is shown, not stopped.
-2. A session lost while its machine was out of reach is reopened when the machine is back if it was seen running within the last 14 days; after that, it's offered.
-3. Quitting the agent (`/exit`) leaves the session open and ended, as now.
-4. Runs, actions and events keep SQLite's integer ids; only sessions, which leave the file (labels, the window), get a UUIDv7.
-5. A development build observes and reconciles only with `SHEEPY_RECONCILE=1`.
+4. **A kept program killed by a signal comes back as a shell.**
+   *Gap:* 0.1.23 starts a kept terminal again from its OSC 7577 command
+   only when its holder is lost. A kept helper killed by a signal (or lost
+   again at once, or whose folder is gone) gets a shell in its place, in
+   the same terminal, labels and all (question 29).
+   *Effect:* the session looks live while its agent is gone.
+   *Sheepy now:* view.rs calls it `not_recovered` (`at_its_shell`, a copy
+   of herdr-core's own test, foreground.rs:168-183 and 246-247); decide.rs
+   `crashed` counts it a failed helper; act.rs `end_shell` ends the shell,
+   only while at its prompt, and the conversation starts again ("A helper
+   that fails").
+   *Proposal:* start a kept program killed by a signal again from its OSC
+   7577 command, with a limit on how often, and mark a terminal whose
+   program couldn't be started again with a reason of its own.
+
+5. **herdr-core's events come after its answers.**
+   *Gap:* a `kill` or a `run` answers before the events stream shows it.
+   *Effect:* for a moment the picture shows the conversation as it was: a
+   close looks still running, a start looks missing.
+   *Sheepy now:* nothing more is planned for a conversation for 30 s after
+   acting on it (act.rs `HOLD_MS`), and the check skips conversations an
+   action finished on in that time (record.rs `finished_since`, check.rs
+   `lately`).
+   *Proposal:* each answer carries the event sequence number that shows
+   it, so a client can wait until its picture has reached it.
+
+6. **"16 execs are running already".**
+   *Gap:* herdr-core runs at most 16 commands at once on a machine, and
+   refuses the next one with words, not an error kind of its own.
+   *Effect:* busy reads as failed unless Sheepy matches the words.
+   *Sheepy now:* budget.rs `within` (4 of Sheepy's calls at once per
+   machine; a busy one tried again); act.rs `busy` (the action waits
+   15 s); watch.rs `BUSY_AGAIN` (decision 20).
+   *Proposal:* a `busy` error kind with when to try again, or a queue
+   instead of a refusal.
+
+7. **Finished terminals are kept a day at most.**
+   *Gap:* herdr-core forgets a finished terminal after 24 h, and keeps at
+   most 500 (`RETAIN_MS`, `MAX_FINISHED` in its terminals.rs; decision 5).
+   *Effect:* how a session ended, its name and its folder go with it.
+   *Sheepy now:* the archive row, written when the end is final
+   (decide.rs `Plan::Archive`, person.rs `close`).
+   *Proposal:* keep a finished terminal's record (not its output) until
+   it's removed, or let `run` say how long.
+
+8. **A reply lost on a dropped line.**
+   *Gap:* when the line to a machine drops during a call, herdr-core says
+   it may have happened there (its remote.rs:143-147), and nothing tells
+   later whether it did.
+   *Effect:* Sheepy can't tell whether a close or a start happened.
+   *Sheepy now:* lib.rs `may_have_happened`; the journal's `unsure` step;
+   act.rs `finish` decides from the picture once the machine answers
+   (question 19).
+   *Proposal:* an id the client gives a call, and a way to ask what became
+   of it once the line is back.
+
+9. **When a machine's connection began.**
+   *Gap:* `machine ls --json` says when a machine that isn't connected
+   went away (`since_ms`), not when a connected one connected (question
+   7).
+   *Effect:* a drop and a reconnect between two looks (5 s apart) go
+   unseen.
+   *Sheepy now:* a connection begins when Sheepy first sees it connected
+   (watch.rs `machines_now`); every action still reads its terminal again
+   over the connection there is.
+   *Proposal:* the connection's start in `machine ls` and in the events
+   on a machine's change of state.
+
+10. **A blocked terminal's kind is only in words.**
+    *Gap:* herdr-core refuses a `send` to a blocked terminal with the kind
+    `blocked`; only the words say which ("t73 is blocked (auth)").
+    *Effect:* a sign-in error, where typing is what retries, is told from
+    a question by its words.
+    *Sheepy now:* lib.rs `blocked_by_auth` and `send_as`.
+    *Proposal:* the status's kind as a field of the error.
+
+11. **No id that's never used again.**
+    *Gap:* an address can be used again, and `identity` is the program
+    identity herdr-core reports to every terminal alike (question 1).
+    *Effect:* Sheepy needs two fields to know a terminal.
+    *Sheepy now:* address and `created_ms` (act.rs `same`).
+    *Proposal:* a terminal id never used again on a core.
+
+## Rollout
+
+In three releases (decision 26):
+
+1. **Watching only.** The app runs the loops, writes what it would do
+   (`would` events) and the check's violations, and changes nothing; the
+   window decides as `main` does, and each start takes what's new in
+   today's files into the record. This is how the app runs today:
+   acting needs `SHEEPY_RECONCILE=1`, which Sheepy Test, development
+   builds and the soak set.
+2. **Acting behind a setting.** Not built yet: there's no setting, only
+   `SHEEPY_RECONCILE=1`.
+3. **The only path**, with today's deciding code removed:
+   src/lib/revive.js, the window's effects that act, and store.rs's
+   sessions. Not done yet.
