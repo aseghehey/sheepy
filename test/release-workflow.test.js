@@ -213,9 +213,9 @@ const crossBuilt = "src-tauri/target/aarch64-apple-darwin/release/bundle/macos";
 test("app.yml packages the app from its target's folder when its binaries are arm64", () => {
   for (const [target, bundleDir] of [["", runnersOwn], ["aarch64-apple-darwin", crossBuilt]]) {
     const why = target || "the runner's own";
-    const r = packageStep({ target, bundleDir, archs: { Sheepy: "arm64" } });
+    const r = packageStep({ target, bundleDir, archs: { sheepy: "arm64" } });
     assert.equal(r.status, 0, `${why}: ${r.log}`);
-    assert.match(r.log, /^Sheepy\.app\/Contents\/MacOS\/Sheepy: arm64$/m, why);
+    assert.match(r.log, /^Sheepy\.app\/Contents\/MacOS\/sheepy: arm64$/m, why);
     assert.equal(
       r.calls,
       `ditto in ${join(r.workspace, bundleDir)}: -c -k --keepParent Sheepy.app ${r.workspace}/Sheepy-aarch64.zip\n` +
@@ -227,11 +227,11 @@ test("app.yml packages the app from its target's folder when its binaries are ar
 
 test("app.yml packages nothing when a binary isn't arm64 only, or the app isn't in its target's folder", () => {
   const cases = [
-    [{ target: "aarch64-apple-darwin", bundleDir: crossBuilt, archs: { Sheepy: "x86_64" } }, /Sheepy is built for x86_64, not arm64/, "an Intel app"],
-    [{ bundleDir: runnersOwn, archs: { Sheepy: "x86_64" } }, /Sheepy is built for x86_64, not arm64/, "an Intel runner's own build"],
-    [{ bundleDir: runnersOwn, archs: { Sheepy: "x86_64 arm64" } }, /Sheepy is built for x86_64 arm64, not arm64/, "a universal app"],
-    [{ bundleDir: runnersOwn, archs: { Sheepy: "arm64", helper: "x86_64" } }, /helper is built for x86_64, not arm64/, "a second binary for Intel"],
-    [{ target: "aarch64-apple-darwin", bundleDir: runnersOwn, archs: { Sheepy: "arm64" } }, /aarch64-apple-darwin\/release\/bundle\/macos/, "a cross-built app looked for in the runner's own folder"],
+    [{ target: "aarch64-apple-darwin", bundleDir: crossBuilt, archs: { sheepy: "x86_64" } }, /sheepy is built for x86_64, not arm64/, "an Intel app"],
+    [{ bundleDir: runnersOwn, archs: { sheepy: "x86_64" } }, /sheepy is built for x86_64, not arm64/, "an Intel runner's own build"],
+    [{ bundleDir: runnersOwn, archs: { sheepy: "x86_64 arm64" } }, /sheepy is built for x86_64 arm64, not arm64/, "a universal app"],
+    [{ bundleDir: runnersOwn, archs: { sheepy: "arm64", helper: "x86_64" } }, /helper is built for x86_64, not arm64/, "a second binary for Intel"],
+    [{ target: "aarch64-apple-darwin", bundleDir: runnersOwn, archs: { sheepy: "arm64" } }, /aarch64-apple-darwin\/release\/bundle\/macos/, "a cross-built app looked for in the runner's own folder"],
   ];
   for (const [given, log, why] of cases) {
     const r = packageStep(given);
