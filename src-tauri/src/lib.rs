@@ -4907,11 +4907,15 @@ impl act::Hands for Hands {
     }
 }
 
-/// Whether the reconciler acts (sessions/act.rs): the window then decides
-/// nothing on its own (no reopening, no moving to a new helper).
+/// Who runs the loops on this Sheepy's folder (watch.rs `loops`): the
+/// window decides only while no Sheepy acts, and only in the Sheepy that
+/// holds the lock (or when none does and none waits for it), so two
+/// Sheepys on one home never both decide (decision 13).
 #[tauri::command]
-fn sessions_acting() -> bool {
-    act::acting()
+fn sessions_acting() -> sessions::watch::Loops {
+    hc::sheepy_dir()
+        .map(|d| sessions::watch::loops(&d))
+        .unwrap_or_default()
 }
 
 /// The reconciler as the window shows it: whether it acts, its heartbeat

@@ -27,7 +27,7 @@ import { ShellPanel } from "./components/ShellPanel";
 import { EMPTY_HISTORY, navigate, goBack, goForward, forget, moved } from "./lib/history.js";
 import { newLinks, forkOf, forkedAddresses, forkParents, parentAddress, sessionOf, linksOf, recordsIn } from "./lib/forks.js";
 import { checkDue, UPDATE_EVERY } from "./lib/update.js";
-import { reconcilerLines, conversationName, endedIn, reachOf, checking, violationsOf, runsAgain } from "./lib/reconciler.js";
+import { reconcilerLines, conversationName, endedIn, reachOf, checking, violationsOf, runsAgain, loopsOf, windowRole } from "./lib/reconciler.js";
 import { plainError } from "./lib/errors.js";
 import type { Machine } from "./lib/core";
 
@@ -196,10 +196,18 @@ export default function App() {
   // then it reopens, stops and moves sessions, and the window decides
   // nothing on its own (`decides`), only writing what the person does.
   // Until it's known, nothing is decided.
-  const actingNow = useMemo(() => core.sessionsActing().catch(() => false), []);
-  const [acting, setActing] = useState<boolean | null>(null);
-  useEffect(() => { actingNow.then(setActing); }, []);
-  const decides = acting === false;
+  // Who runs the loops can change (one Sheepy quits, another takes the
+  // lock): asked again every 5 s.
+  const actingNow = useMemo(() => core.sessionsActing().catch(() => null), []);
+  const [loops, setLoops] = useState<ReturnType<typeof loopsOf>>(null);
+  useEffect(() => {
+    let alive = true;
+    const keep = (l: ReturnType<typeof loopsOf>) => { if (alive) setLoops((p) => (JSON.stringify(p) === JSON.stringify(l) ? p : l)); };
+    actingNow.then(keep);
+    const t = setInterval(() => core.sessionsActing().then(keep).catch(() => {}), 5000);
+    return () => { alive = false; clearInterval(t); };
+  }, []);
+  const { decides, fromRecord: acting } = windowRole(loops);
   // Once per machine: the folders of helpers that ended are cleared.
   const cleaned = useRef(new Set<string>());
   useEffect(() => {
@@ -335,7 +343,7 @@ export default function App() {
     core.storeApply(changes).catch((e) => console.warn("couldn't keep the sessions' states", e));
   };
   useEffect(() => {
-    Promise.all([core.storeSessions(), actingNow]).then(([list, isActing]) => {
+    Promise.all([core.storeSessions(), actingNow.then((l) => Boolean(l?.acts))]).then(([list, isActing]) => {
       recordsNow.current = Object.fromEntries((list ?? []).map((r: any) => [r.session, r]));
       setRecords(recordsNow.current);
       // What Sheepy remembered before it kept records.

@@ -1,7 +1,7 @@
 // What the window shows of the session reconciler (src/lib/reconciler.js).
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { reconcilerLines, STALE_MS, conversationName, reachOf, checking, endedIn, timeOf, runsAgain,
+import { reconcilerLines, STALE_MS, conversationName, reachOf, checking, endedIn, timeOf, runsAgain, loopsOf, windowRole,
   violationsOf, violationText, violationLines, VIOLATIONS_LISTED } from "../src/lib/reconciler.js";
 
 const now = new Date(2026, 11, 22, 12, 0).getTime();
@@ -164,4 +164,18 @@ test("runsAgain: an ended conversation that runs again, by the record or a live 
   assert.equal(runsAgain(c, null, [{ address: "t4", state: "live", labels: { "sheepy.agent_session_id": "c1" } }]), false, "this computer's");
   assert.equal(runsAgain({ machine: null, agent_session_id: "c1" }, null, [{ address: "t4", state: "live", labels: { "sheepy.agent_session_id": "c1" } }]), true, "this computer, as null");
   assert.equal(runsAgain({ machine: "vps" }, { sessions: [row("running")] }, []), false, "no id");
+});
+
+test("windowRole: one Sheepy decides on a home; the record is shown only by the one whose loops act", () => {
+  const role = (l) => windowRole(loopsOf(l));
+  assert.deepEqual(role(null), { decides: false, fromRecord: false }, "not known: nothing decided");
+  assert.deepEqual(role({ held: true, here: true, acts: true }), { decides: false, fromRecord: true }, "this one acts");
+  assert.deepEqual(role({ held: true, here: false, acts: true }), { decides: false, fromRecord: false }, "another acts: this one neither decides nor has the live record");
+  assert.deepEqual(role({ held: true, here: true, acts: false }), { decides: true, fromRecord: false }, "this one holds it, only watching: its window decides");
+  assert.deepEqual(role({ held: true, here: false, acts: false }), { decides: false, fromRecord: false }, "another holds it, only watching: that one's window decides");
+  assert.deepEqual(role({ held: false, here: false, acts: false, waits: true }), { decides: false, fromRecord: false }, "free, and this one's about to take it: not yet");
+  assert.deepEqual(role({ held: false, here: false, acts: false, waits: false }), { decides: true, fromRecord: false }, "no loops anywhere: the window decides, as before");
+  assert.deepEqual(role(true), { decides: false, fromRecord: true }, "an older answer: true");
+  assert.deepEqual(role(false), { decides: true, fromRecord: false }, "an older answer: false");
+  assert.equal(loopsOf("yes"), null);
 });

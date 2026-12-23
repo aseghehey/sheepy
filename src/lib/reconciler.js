@@ -199,3 +199,35 @@ export function runsAgain(c, state, terms) {
     return there === machine && (t.labels?.["sheepy.agent_session_id"] === id || t.helper?.session === id);
   });
 }
+
+/**
+ * Who runs the loops on this Sheepy's folder, as `sessions_acting` says it
+ * (src-tauri/src/sessions/watch.rs `Loops`): { held, here, acts, waits }.
+ * A bare boolean (an older answer) is this Sheepy holding it, acting or
+ * not; anything else, not known.
+ * @returns {{ held: boolean, here: boolean, acts: boolean, waits: boolean } | null}
+ */
+export function loopsOf(x) {
+  if (typeof x === "boolean") return { held: true, here: true, acts: x, waits: false };
+  if (!x || typeof x !== "object") return null;
+  return { held: x.held === true, here: x.here === true, acts: x.acts === true, waits: x.waits === true };
+}
+
+/**
+ * What the window does, given who runs the loops (`loopsOf`), so two
+ * Sheepys on one home never both decide (decision 13):
+ * - `decides`: the window reopens, settles and moves sessions on its own
+ *   (src/lib/revive.js). Only while no Sheepy acts, and only in the one
+ *   that holds the lock, or when none holds it and this one's loops don't
+ *   wait for it. Not until it's known.
+ * - `fromRecord`: what the window shows of ends and forks is the record's,
+ *   whose live part only this Sheepy's loops know: while this one holds
+ *   the lock and acts.
+ */
+export function windowRole(loops) {
+  if (!loops) return { decides: false, fromRecord: false };
+  return {
+    decides: !loops.acts && (loops.here || (!loops.held && !loops.waits)),
+    fromRecord: loops.here && loops.acts,
+  };
+}
