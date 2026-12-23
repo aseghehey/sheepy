@@ -961,7 +961,8 @@ async fn finish<H: Hands>(
             ) {
                 return Outcome::Failed(e.to_string());
             }
-            if let Some(at) = &address
+            // Only the terminal closed: its address may be another's now.
+            if let (Some(at), Some(_)) = (&address, &t)
                 && let Err(e) = hands.remove(at).await
             {
                 log::info!("removing {at}: {e}");

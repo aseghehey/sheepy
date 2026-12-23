@@ -1361,6 +1361,27 @@ async fn an_unsure_close_is_what_herdr_core_says_it_is() {
     assert!(w.r.actions().unwrap().is_empty());
 }
 
+/// A close finished from the journal once its address is another
+/// terminal's (a finished one, of another conversation): closed, and that
+/// other terminal left as it is.
+#[tokio::test]
+async fn a_close_finished_later_never_removes_another_terminal() {
+    let c = conversation("vps", "c1");
+    let mut w = World::new();
+    let mut other = chat("vps/t1", Some("c9"), Some("exited"));
+    other["created_ms"] = json!(300);
+    w.hands.add(other);
+    unsure(&mut w.r, CLOSE, Some("vps/t1"), &c);
+    let d = w.act("vps", &[]).await;
+    assert_eq!(d.acted, 1);
+    assert!(w.r.archived().unwrap()[0].closed);
+    assert!(
+        w.hands.terminal("vps/t1").is_some(),
+        "the other conversation's terminal is still there: {:?}",
+        w.hands.calls()
+    );
+}
+
 /// A reopen whose start went unanswered: it runs, so it was reopened (out
 /// of the archive); it doesn't, so nothing is started and it stays closed.
 #[tokio::test]
