@@ -160,7 +160,7 @@ function useTranscript(id: string, machine: string | null, file: string | null, 
       setVersion((v) => v + 1);
       if (fromRef.current === 0) findJoin();
     } catch (e) {
-      setState((s) => ({ ...s, earlier: false, error: j ? `Couldn't read the earlier conversation it was forked from: ${plainError(e)}` : String(e) }));
+      setState((s) => ({ ...s, earlier: false, error: j ? `Couldn't read the earlier conversation it was forked from: ${plainError(e)}` : plainError(e) }));
     }
   };
   return { transcript: t.current, version, loadEarlier, ...state };
@@ -371,7 +371,7 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
         if (f) { setFile(f); onLog(target.address, f); }
         else { setFile(null); setWaitingForLog(true); timer = setTimeout(look, 2000); }
       })
-      .catch((e) => { if (alive) { setLocateError(String(e)); timer = setTimeout(look, 5000); } });
+      .catch((e) => { if (alive) { setLocateError(plainError(e)); timer = setTimeout(look, 5000); } });
     setWaitingForLog(false);
     look();
     return () => { alive = false; clearTimeout(timer); };
@@ -1057,7 +1057,7 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
                 setContinuing(true);
                 setTakeError(null);
                 try { await core.endOutside(machine, ext.pid, ext.agent, ext.session); core.refreshNow().catch(() => {}); }
-                catch (e) { setTakeError(String(e)); } finally { setContinuing(false); }
+                catch (e) { setTakeError(plainError(e)); } finally { setContinuing(false); }
               },
             })}>{continuing ? "Ending…" : "End this copy"}</button>
           ) : <button className="primary" disabled={continuing || Boolean(notYet(extNow))} title={notYet(extNow) ?? undefined} onClick={() => setConfirmTake({
@@ -1071,7 +1071,7 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
                 const address = await core.takeOver(machine, ext.pid, ext.agent, ext.session, ext.cwd, title);
                 core.refreshNow().catch(() => {});
                 onOpenSubagent({ kind: "session", address, title, resumed: true });
-              } catch (e) { setTakeError(String(e)); } finally { setContinuing(false); }
+              } catch (e) { setTakeError(plainError(e)); } finally { setContinuing(false); }
             },
           })}>{continuing ? "Moving…" : "Move to chat"}</button>}
           {!ext.duplicate && !continuing && notYet(extNow) && <span className="hint">{notYet(extNow)}</span>}

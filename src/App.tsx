@@ -27,7 +27,7 @@ import { ShellPanel } from "./components/ShellPanel";
 import { EMPTY_HISTORY, navigate, goBack, goForward, forget, moved } from "./lib/history.js";
 import { newLinks, forkOf, forkedAddresses, forkParents, parentAddress, sessionOf, linksOf, recordsIn } from "./lib/forks.js";
 import { checkDue, UPDATE_EVERY } from "./lib/update.js";
-import { reconcilerLines, conversationName, endedIn, reachOf, checking, violationsOf } from "./lib/reconciler.js";
+import { reconcilerLines, conversationName, endedIn, reachOf, checking, violationsOf, runsAgain } from "./lib/reconciler.js";
 import { plainError } from "./lib/errors.js";
 import type { Machine } from "./lib/core";
 
@@ -46,7 +46,7 @@ export default function App() {
   const [logs, setLogs] = useState<Record<string, string>>({});
 
   useEffect(() => {
-    core.terminals().then((f) => setFacts((p) => mergeFacts(p, f))).catch((e) => setCoreError(String(e)));
+    core.terminals().then((f) => setFacts((p) => mergeFacts(p, f))).catch((e) => setCoreError(plainError(e)));
     const off = core.onTerminals((f) => { setFacts((p) => mergeFacts(p, f)); setCoreError(null); });
     return () => { off.then((u) => u()); };
   }, []);
@@ -157,7 +157,7 @@ export default function App() {
   const update = async () => {
     if (!release) return;
     setRelease({ ...release, state: "updating" });
-    try { await core.updateInstall(); } catch (e) { setRelease({ ...release, state: "failed", error: String(e) }); }
+    try { await core.updateInstall(); } catch (e) { setRelease({ ...release, state: "failed", error: plainError(e) }); }
   };
   const reachable = useMemo(() => [null, ...machines.filter((m) => m.state === "connected").map((m) => m.name)], [machines]);
 
@@ -302,7 +302,7 @@ export default function App() {
           setNotices((n) => [...n, { id: `e:${key}`, text: done, failed: false }]);
           setTimeout(() => setNotices((n) => n.filter((x) => x.id !== `e:${key}`)), 6000);
         })
-        .catch((e) => setNotices((n) => [...n, { id: `e:${key}`, text: String(e), failed: true }]));
+        .catch((e) => setNotices((n) => [...n, { id: `e:${key}`, text: plainError(e), failed: true }]));
     }
   }, [reachable.join(","), setup]);
 
@@ -517,11 +517,21 @@ export default function App() {
       if (c.grp) await core.setGroup(address, c.grp).catch(() => {});
       core.refreshNow().catch(() => {});
       setNotices((x) => x.filter((y) => y.id !== id));
+      notifyNow.current.endedOver(c);
       go({ kind: "session", address, title: conversationName(c) });
     } catch (e) {
       mark({ resuming: false, error: plainError(e) });
     }
   };
+  // An "ended" notice whose conversation runs again (resumed from Archived,
+  // the chat's banner, a fork's parent link, or elsewhere): no longer so,
+  // here or on the Mac.
+  useEffect(() => {
+    const over = notices.filter((n) => n.resume && !n.resuming && runsAgain(n.resume, record, terms));
+    if (!over.length) return;
+    for (const n of over) notifyNow.current.endedOver(n.resume!);
+    setNotices((x) => x.filter((y) => !over.some((n) => n.id === y.id)));
+  }, [notices, record, terms]);
   const outside = useMemo(() => {
     const out: Record<string, any[]> = {};
     for (const [m, list] of Object.entries(found)) out[m] = elsewhere(list, m || null, terms);

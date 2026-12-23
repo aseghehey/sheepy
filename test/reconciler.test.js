@@ -1,7 +1,7 @@
 // What the window shows of the session reconciler (src/lib/reconciler.js).
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { reconcilerLines, STALE_MS, conversationName, reachOf, checking, endedIn, timeOf,
+import { reconcilerLines, STALE_MS, conversationName, reachOf, checking, endedIn, timeOf, runsAgain,
   violationsOf, violationText, violationLines, VIOLATIONS_LISTED } from "../src/lib/reconciler.js";
 
 const now = new Date(2026, 11, 22, 12, 0).getTime();
@@ -149,3 +149,19 @@ test("a conversation the record has as ended: from its archive row, only while i
   assert.equal(endedIn(null, "vps", "c1"), null);
 });
 
+
+test("runsAgain: an ended conversation that runs again, by the record or a live terminal on its machine", () => {
+  const c = { machine: "vps", agent_session_id: "c1" };
+  const row = (now, more = {}) => ({ machine: "vps", agent_session_id: "c1", now, ...more });
+  assert.equal(runsAgain(c, { sessions: [row("archived")] }, []), false, "archived");
+  assert.equal(runsAgain(c, { sessions: [row("ended")] }, []), false, "its terminal finished: not running");
+  assert.equal(runsAgain(c, { sessions: [row("archived"), row("running")] }, []), true, "resumed");
+  assert.equal(runsAgain(c, { sessions: [row("recovering")] }, []), true, "being brought back");
+  assert.equal(runsAgain(c, { sessions: [{ ...row("running"), machine: "" }] }, []), false, "the same id on another machine");
+  assert.equal(runsAgain(c, null, [{ address: "vps/t4", state: "live", labels: { "sheepy.agent_session_id": "c1" } }]), true, "its label");
+  assert.equal(runsAgain(c, null, [{ address: "vps/t4", state: "live", labels: {}, helper: { session: "c1" } }]), true, "its helper");
+  assert.equal(runsAgain(c, null, [{ address: "vps/t4", state: "finished", labels: { "sheepy.agent_session_id": "c1" } }]), false, "finished");
+  assert.equal(runsAgain(c, null, [{ address: "t4", state: "live", labels: { "sheepy.agent_session_id": "c1" } }]), false, "this computer's");
+  assert.equal(runsAgain({ machine: null, agent_session_id: "c1" }, null, [{ address: "t4", state: "live", labels: { "sheepy.agent_session_id": "c1" } }]), true, "this computer, as null");
+  assert.equal(runsAgain({ machine: "vps" }, { sessions: [row("running")] }, []), false, "no id");
+});

@@ -4,7 +4,7 @@ import { getCurrentWindow, UserAttentionType } from "@tauri-apps/api/window";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { info as logInfo, warn as logWarn } from "@tauri-apps/plugin-log";
-import { adoptShown, decide, prime, dismissed, parseSettings, waitingCount, muteKey, releaseNote, endedNote, stillAsks, stillSigningIn, offerOf, WAITS, DEFAULTS } from "../lib/notify.js";
+import { adoptShown, decide, prime, dismissed, parseSettings, waitingCount, muteKey, releaseNote, endedNote, endedId, stillAsks, stillSigningIn, offerOf, WAITS, DEFAULTS } from "../lib/notify.js";
 import { sessionTitle } from "../lib/sessions.js";
 import { useReturnFocus } from "./focus";
 import { BellIcon, BellOffIcon, CloseIcon } from "./icons";
@@ -176,11 +176,19 @@ export function useNotify({ terms, open, unread, onOpen, release }: {
 
   // A session that ended without a close (the reconciler's notice): on the
   // Mac while Sheepy is in the background; the window shows the notice itself.
+  const endedSent = useRef<Set<string>>(new Set());
   const ended = (n: any) => {
     const note = endedNote(n, { focused: focused(), settings }) as Note | null;
     if (!note) return;
     told(note);
+    endedSent.current.add(note.id);
     toMac(note).catch((e) => logWarn(`notify: ended failed: ${e}`).catch(() => {}));
+  };
+  // That conversation runs again: its "ended" on the Mac is no longer so.
+  const endedOver = (c: { machine?: string | null; agent_session_id: string }) => {
+    const id = endedId(c);
+    if (!endedSent.current.delete(id)) return;
+    invoke("notify_withdraw", { sent: [{ address: null, id }], session: null }).catch(() => {});
   };
   const toggleMute = (t: any) => {
     const k = muteKey(t);
@@ -194,7 +202,7 @@ export function useNotify({ terms, open, unread, onOpen, release }: {
     if (n) memo.current = dismissed(memo.current, n);
     expire(id);
   };
-  return { offer, permission, turnOn, notNow, notices, dismiss, expire, settings, setSettings, muted, setMuted, toggleMute, ended };
+  return { offer, permission, turnOn, notNow, notices, dismiss, expire, settings, setSettings, muted, setMuted, toggleMute, ended, endedOver };
 }
 
 /** Asks the person to turn on Mac notifications: macOS's prompt, or System Settings when they're off. Stays until done or "Not now". */

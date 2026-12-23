@@ -367,6 +367,9 @@ export function offerOf({ status, settings, declined }) {
   return null;
 }
 
+/** The Mac notification id of conversation `c`'s end. */
+export const endedId = (c) => `ended:${c?.machine ?? ""}:${c?.agent_session_id}`;
+
 /**
  * The Mac notification of a session that ended without a close (the
  * reconciler's notice `n`, with its conversation), or null: none while
@@ -378,7 +381,7 @@ export function endedNote(n, { focused, settings }) {
   const c = n?.conversation;
   if (!n?.resume || !c?.agent_session_id || focused || settings?.ended?.how !== "both") return null;
   return {
-    kind: "ended", to: "mac", address: null, id: `ended:${c.machine ?? ""}:${c.agent_session_id}`,
+    kind: "ended", to: "mac", address: null, id: endedId(c),
     title: conversationName(c), body: `It ended on ${c.machine || "this computer"}: Sheepy no longer runs it.`,
     sound: Boolean(settings.ended.sound),
   };

@@ -181,3 +181,21 @@ export function endedIn(state, machine, id) {
   return { session: id, machine: machine || null, agent: s.agent, cwd: s.cwd ?? null, title: s.title ?? null, group: s.grp ?? null,
     state: s.closed ? "closed" : "ended", why: s.why ?? null };
 }
+
+/**
+ * Whether conversation `c` ({ machine, agent_session_id }) runs again
+ * somewhere Sheepy can see: a row of the record that runs or is being
+ * recovered (not one that ended or is archived), or a live terminal labelled with it or whose helper runs it. Its "ended"
+ * notice is then no longer so (tenet 1).
+ */
+export function runsAgain(c, state, terms) {
+  const id = c?.agent_session_id;
+  if (!id) return false;
+  const machine = c.machine || "";
+  if ((state?.sessions ?? []).some((s) => s && (s.machine || "") === machine && s.agent_session_id === id && (s.now === "running" || s.now === "recovering"))) return true;
+  return (terms ?? []).some((t) => {
+    if (!t?.address || t.state !== "live") return false;
+    const there = t.address.includes("/") ? t.address.split("/")[0] : "";
+    return there === machine && (t.labels?.["sheepy.agent_session_id"] === id || t.helper?.session === id);
+  });
+}

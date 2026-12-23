@@ -55,7 +55,8 @@ test("where: space and tab", () => {
 test("sub-agent rows from their metadata", () => {
   assert.deepEqual(subagentRow({ id: "a9d536708fe67e8ab", file: "/x.jsonl", mtime: 5, meta: { description: "Inventory the reviews", agentType: "general-purpose", finished: true, toolUseId: "toolu_1" } }),
     { id: "a9d536708fe67e8ab", file: "/x.jsonl", title: "Inventory the reviews", type: "general-purpose", finished: true, toolUseId: "toolu_1", mtime: 5 });
-  assert.equal(subagentRow({ id: "abcdef1234", file: "/y", meta: {} }).title, "Agent abcdef1");
+  assert.equal(subagentRow({ id: "abcdef1234", file: "/y", meta: {} }).title, "A sub-agent", "no description: never its id");
+  assert.equal(subagentRow({ id: "abcdef1234", file: "/y", meta: { description: "  ", agentType: "Explore" } }).title, "Explore agent", "its type");
 });
 
 import { mergeFacts } from "../src/lib/sessions.js";

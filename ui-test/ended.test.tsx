@@ -83,6 +83,33 @@ describe("the reconciler's notice of a session that ended", () => {
     expect(await screen.findByRole("button", { name: "Resume" })).toBeTruthy();
   });
 
+  it("goes once the conversation runs again some other way, here and on the Mac", async () => {
+    serve();
+    inBackground();
+    let terminals: any[] = [];
+    handlers.terminals = () => ({ terminals });
+    render(<App />);
+    await told();
+    await waitFor(() => expect(log().sent).toHaveLength(1));
+    // Resumed elsewhere (from Archived, the chat's banner, a fork's parent link): its terminal runs it again.
+    terminals = [{ ...chat, address: "vps/t7", labels: { ...chat.labels, "sheepy.agent_session_id": ID } }];
+    act(() => { emit("terminals", { terminals }); });
+    await waitFor(() => expect(screen.queryByText(notice.text, { exact: false })).toBeNull(), WAIT);
+    await waitFor(() => expect(callsOf("notify_withdraw")).toContainEqual({ sent: [{ address: null, id: `ended:vps:${ID}` }], session: null }));
+    expect(callsOf("resume")).toEqual([]);
+  });
+
+  it("a Resume that fails names no terminal, process or conversation id", async () => {
+    serve();
+    handlers.resume = () => { throw `It's open in Sheepy already (in vps/t5). Conversation ${ID}, process 4242.`; };
+    render(<App />);
+    await told();
+    fireEvent.click(within((await banner()).closest(".banner") as HTMLElement).getByRole("button", { name: "Resume" }));
+    const shown = await screen.findByText(/Couldn't resume it/);
+    expect(shown.textContent).not.toMatch(/vps\/t5|4242/);
+    expect(shown.textContent).not.toContain(ID);
+  });
+
   it("not to the Mac while Sheepy is in front", async () => {
     serve();
     render(<App />);
