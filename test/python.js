@@ -1,7 +1,7 @@
 // How the tests run the helper's Python: as Sheepy runs it, isolated, with
 // its source given to -c (`python3 -I -c <source> ...`: src-tauri/src/logs.rs;
 // the helper itself after src-tauri/src/helper_boot.py, `python3 -I -c <boot>
-// <source> ...`: agentd.rs), so a script that needs its own file
+// <parts> <source> ...`: agentd.rs), so a script that needs its own file
 // (`__file__`, its folder on the import path, sys.argv[0]) fails here as it
 // would there.
 //
@@ -31,5 +31,6 @@ export function pythonArgs(file, args) {
 /** python3's arguments to run the helper (`file`) with `args`, as Sheepy starts it. */
 export function helperArgs(file, args) {
   if (process.env.COVERAGE_PROCESS_START) return ["-c", LAUNCH, file, ...args];
-  return ["-I", "-c", readFileSync(BOOT, "utf8"), readFileSync(file, "utf8"), ...args];
+  // The source in one part (agentd.rs `source_parts`: how many, then each).
+  return ["-I", "-c", readFileSync(BOOT, "utf8"), "1", readFileSync(file, "utf8"), ...args];
 }

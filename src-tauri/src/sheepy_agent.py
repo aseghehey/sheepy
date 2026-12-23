@@ -33,8 +33,9 @@
 #                           [--model <m>] [--effort <e>] [--name <n>] [--hold 1]
 #
 # Sheepy starts it in a terminal kept by herdr-core (`--keep`), as
-# `python3 -I -c <helper_boot.py> <this source> <dir> …`: the source comes
-# as an argument, so it keeps a copy of itself, <dir>/helper.py. It tells
+# `python3 -I -c <helper_boot.py> <n> <this source, in n parts> <dir> …`:
+# the source comes as arguments, so it keeps a copy of itself,
+# <dir>/helper.py. It tells
 # herdr-core, on the terminal:
 #
 #   OSC 7577   how to start it again when herdr-core loses it (its holder
@@ -2195,7 +2196,7 @@ def main(argv):
         if rest[i] in opts:
             opts[rest[i]] = rest[i + 1] or None
     h = Helper(os.path.expanduser(folder), agent)
-    # Started by Sheepy, its source came as an argument (helper_boot.py):
+    # Started by Sheepy, its source came as arguments (helper_boot.py):
     # kept as helper.py, which herdr-core starts it again from; started
     # from that (herdr-core did), it is the file.
     source = globals().get("SOURCE")

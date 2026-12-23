@@ -12,11 +12,35 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 /// The helper: always the one this Sheepy came with.
 pub const HELPER: &str = include_str!("sheepy_agent.py");
-/// What `python3 -I -c` runs: the helper's source, which comes as the next
-/// argument, with that source at hand, so the helper keeps a copy of itself
-/// (helper.py in its folder) that herdr-core starts it again from (OSC
-/// 7577: a command line short enough to report).
+/// What `python3 -I -c` runs: the helper's source, which comes as the
+/// arguments after it (how many, then its parts: `source_parts`), with that
+/// source at hand, so the helper keeps a copy of itself (helper.py in its
+/// folder) that herdr-core starts it again from (OSC 7577: a command line
+/// short enough to report).
 pub const BOOT: &str = include_str!("helper_boot.py");
+
+/// The most bytes in one of the source's parts: Linux takes no single
+/// argument longer than 128 KiB (MAX_ARG_STRLEN), whatever the whole
+/// command line may be, and the helper's source has grown past 100 KB.
+const PART: usize = 64 * 1024;
+
+/// The helper's `source` as `BOOT` takes it: how many parts, then the
+/// parts, each at most `PART` bytes, cut between characters.
+fn source_parts(source: &str) -> Vec<String> {
+    let mut parts = vec![];
+    let mut rest = source;
+    while !rest.is_empty() {
+        let mut cut = rest.len().min(PART);
+        while !rest.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        parts.push(rest[..cut].to_string());
+        rest = &rest[cut..];
+    }
+    let mut out = vec![parts.len().to_string()];
+    out.extend(parts);
+    out
+}
 
 /// The label naming a terminal's helper (its folder's key), and its agent's.
 pub const KEY_LABEL: &str = "sheepy.helper";
@@ -55,12 +79,14 @@ pub fn helper_argv(
         "-I".into(),
         "-c".into(),
         BOOT.into(),
-        HELPER.into(),
+    ];
+    argv.extend(source_parts(HELPER));
+    argv.extend([
         format!("~/.sheepy/agents/{key}"),
         agent.into(),
         ".".into(),
         program.into(),
-    ];
+    ]);
     for (flag, value) in [
         ("--resume", resume),
         ("--model", model),
@@ -722,6 +748,48 @@ mod tests {
         assert!(
             home.join(".sheepy/agents/aaaa0003").exists(),
             "running: kept"
+        );
+    }
+
+    /// The helper's source comes in parts no longer than Linux takes for
+    /// one argument (128 KiB, MAX_ARG_STRLEN): one source of that size
+    /// would make every start of a chat on a Linux machine fail (E2BIG).
+    /// The boot puts them together again, whatever the size, and a
+    /// character is never cut in two.
+    #[test]
+    fn the_helpers_source_comes_in_parts_any_system_takes() {
+        let argv = helper_argv("abc12345", "claude", "claude", None, None, None, None);
+        assert!(argv.iter().all(|a| a.len() <= PART), "every argument fits");
+        const { assert!(PART < 128 * 1024) };
+        // A source three times the size of the limit, with characters of
+        // several bytes across the cuts.
+        let line = "print('é—🐑', end='')\n";
+        let big = format!(
+            "import sys\n{}print(len(SOURCE), sys.argv[1:])\n",
+            line.repeat(3 * 128 * 1024 / line.len())
+        );
+        let parts = source_parts(&big);
+        assert!(parts.len() > 4, "{}", parts.len());
+        assert!(parts[1..].iter().all(|p| p.len() <= PART));
+        let out = local(crate::tests_bring_in::python3())
+            .args(["-I", "-c", BOOT])
+            .args(&parts)
+            .args(["~/.sheepy/agents/abc12345", "claude"])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let said = String::from_utf8(out.stdout).unwrap();
+        assert!(
+            said.ends_with(&format!(
+                "{} ['~/.sheepy/agents/abc12345', 'claude']\n",
+                big.chars().count()
+            )),
+            "{}",
+            &said[said.len().saturating_sub(80)..]
         );
     }
 
@@ -1476,7 +1544,10 @@ esac"#,
             Some("Brie Otter"),
         );
         assert_eq!(&argv[..3], &["python3", "-I", "-c"]);
-        assert_eq!((argv[3].as_str(), argv[4].as_str()), (BOOT, HELPER));
+        assert_eq!(argv[3], BOOT);
+        let parts: usize = argv[4].parse().unwrap();
+        assert_eq!(argv[5..5 + parts].concat(), HELPER, "the source, whole");
+        let argv = [&argv[..5], &argv[5 + parts..]].concat();
         assert_eq!(
             &argv[5..],
             &[
@@ -1501,7 +1572,7 @@ esac"#,
             None,
             None,
         );
-        assert_eq!(none.len(), 9);
+        assert_eq!(none.len(), 8 + source_parts(HELPER).len());
     }
 
     /// Started as Sheepy starts it, in a terminal of herdr-core's, the

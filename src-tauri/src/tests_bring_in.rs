@@ -167,7 +167,7 @@ for line in sys.stdin:
 
 /// The python3 this test runs with: the stand-ins' own, by its full path,
 /// so a `python3` a test puts first on a machine's PATH isn't theirs.
-fn python3() -> PathBuf {
+pub(crate) fn python3() -> PathBuf {
     let path = std::env::var_os("PATH").unwrap_or_default();
     std::env::split_paths(&path)
         .map(|d| d.join("python3"))
