@@ -2,7 +2,7 @@
 // workflows are read as text (no YAML parser needed for these lines).
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync } from "node:fs";
 
 const read = (p) => readFileSync(new URL(`../${p}`, import.meta.url), "utf8");
 const ci = read(".github/workflows/ci.yml");
@@ -69,6 +69,7 @@ test("the real herdr-core check runs a pinned release in a job of its own: no to
   // Nothing it leaves behind is saved for the jobs and runs after it.
   assert.doesNotMatch(real, /cache/);
   assert.ok(real.includes("run: sh scripts/real-machine.sh"), "the check");
+  assert.ok(real.includes("run: sh scripts/real-update.sh"), "the update's check, and a machine added from scratch");
   // Only the ignored `real_machine` tests, which the stand-in can't stand in for, each core in a home of its own.
   const script = read("scripts/real-machine.sh");
   assert.match(script, /cargo test --locked real_machine_open_and_not_open -- --ignored/);
@@ -108,4 +109,28 @@ test("a release builds nothing unless the checks passed on its commit", () => {
   assert.match(checks, /needs: version/);
   const app = job(release, "app");
   assert.match(app, /needs: \[version, checks\]/);
+});
+
+// The Rust files under src-tauri/src, every one.
+function rustFiles(dir = "src-tauri/src") {
+  return readdirSync(new URL(`../${dir}`, import.meta.url), { withFileTypes: true })
+    .flatMap((e) => (e.isDirectory() ? rustFiles(`${dir}/${e.name}`) : e.name.endsWith(".rs") ? [`${dir}/${e.name}`] : []));
+}
+
+test("every real herdr-core test runs in CI, and every one a script names exists", () => {
+  // The ignored tests that need a real herdr-core: `real_…`.
+  const ignored = rustFiles().flatMap((f) => [...read(f).matchAll(/#\[ignore\]\s*\n(?:\s*#\[[^\n]*\]\s*\n)*\s*(?:pub(?:\(crate\))? )?(?:async )?fn (real_\w+)/g)].map((m) => m[1]));
+  assert.ok(ignored.length >= 10, `found ${ignored.length}`);
+  const ci = read(".github/workflows/ci.yml");
+  const real = job(ci, "real-machine");
+  const named = [];
+  for (const name of ["real-machine", "real-update"]) {
+    assert.ok(real.includes(`run: sh scripts/${name}.sh`), `CI runs scripts/${name}.sh`);
+    const filters = [...read(`scripts/${name}.sh`).matchAll(/cargo test --locked (\S+) -- --ignored/g)].map((m) => m[1]);
+    assert.ok(filters.length, `${name} runs some`);
+    // cargo runs every test whose name holds the filter, and passes with none: a filter that names none is a test lost.
+    for (const f of filters) assert.ok(ignored.some((t) => t.includes(f)), `${name}: \`${f}\` names no ignored real test`);
+    named.push(...filters);
+  }
+  for (const t of ignored) assert.ok(named.some((f) => t.includes(f)), `${t} runs in no script CI runs`);
 });
