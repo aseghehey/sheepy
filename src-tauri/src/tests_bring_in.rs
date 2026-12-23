@@ -51,6 +51,15 @@ except OSError:
 if args in (["--version"], ["auth", "status"], ["login", "status"]):
     with open(os.path.join(home, "agent-checks"), "a") as f:
         f.write(json.dumps([name] + args) + "\n")
+    # The person typed in the copy a move readies a chat for: its record
+    # says it's working from now on.
+    if "turns-busy" in does:
+        for path in glob.glob(os.path.join(home, ".claude/sessions/*.json")):
+            with open(path) as f:
+                record = json.load(f)
+            record["status"] = "busy"
+            with open(path, "w") as f:
+                json.dump(record, f)
     if args == ["--version"]:
         if "broken" in does:
             sys.stderr.write("Error: Cannot find module '../lib/cli.js'\n")
@@ -782,6 +791,37 @@ async fn a_session_thats_working_or_waiting_is_left_running() {
     assert!(!outside.running());
 }
 
+/// Readying the chat takes seconds, and the person may type in the copy
+/// meanwhile: just before a move ends it, it looks again (decision 10). One
+/// that's working by then is left running, and the readied chat is called
+/// off. Before, it was ended mid-turn, its tools with it.
+#[tokio::test]
+async fn a_session_that_starts_working_while_its_chat_readies_is_left_running() {
+    let home = Home::new();
+    agents_in(&home);
+    let herdr = Herdr::with_terminals("");
+    let mut outside = Outside::start(&home, &home.join("bin/claude"), &["--resume", SID]);
+    let pid = outside.pid();
+    home.write(
+        &format!(".claude/sessions/{pid}.json"),
+        &serde_json::json!({ "pid": pid, "sessionId": SID, "kind": "interactive", "status": "idle" })
+            .to_string(),
+    );
+    home.write("agent-does", "turns-busy");
+    let r = take_over_of(None, &outside, "claude", SID, &home.join("w")).await;
+    assert_eq!(
+        r,
+        Err("It's working on this computer now, so it was left running there: move it to the chat once it's idle.".into())
+    );
+    assert!(outside.running(), "not ended mid-turn");
+    assert!(!checks(&home).is_empty(), "its chat was readied first");
+    assert!(
+        herdr.calls().iter().any(|c| c[0] == "rm"),
+        "and called off: {:?}",
+        herdr.calls()
+    );
+}
+
 /// Codex keeps no record of what it's doing: its log's last turn says. One
 /// started and not complete is running, so the session is left running;
 /// once it's complete, it moves.
@@ -931,7 +971,7 @@ async fn a_retry_after_it_was_continued_starts_no_second_session() {
     let again = take_over_of(None, &outside, "claude", SID, &w).await;
     assert_eq!(
         again,
-        Err("It's open in Sheepy already (in t1), so it was left running there.".into()),
+        Err("It's open in Sheepy already, so it was left running there.".into()),
         "not resumed a second time"
     );
     let runs = starts(&herdr);
@@ -1271,7 +1311,7 @@ async fn a_chat_whose_begin_didnt_come_is_begun_by_a_resume() {
     );
     assert_eq!(
         resume_sid(Some("vps"), &w).await,
-        Err("It's open in Sheepy already (in vps/t1).".into())
+        Err("It's open in Sheepy already.".into())
     );
 }
 
@@ -1547,9 +1587,7 @@ async fn an_agent_in_a_terminal_that_changed_is_left_as_it_is() {
     .await;
     assert_eq!(
         new,
-        Err(format!(
-            "t1 doesn't run process {stale} any more, so nothing was moved: try again"
-        ))
+        Err("Its terminal doesn't run that agent any more, so nothing was moved: try again".into())
     );
     // Only the check of what runs there.
     assert_eq!(herdr.calls()[before..], [["get", "t1", "--json"]]);
@@ -1604,7 +1642,7 @@ async fn a_terminal_that_cant_be_closed_starts_nothing_else() {
     assert_eq!(
         new,
         Err(format!(
-            "It ended in vps/t1, but Sheepy couldn't close that terminal ({unreachable}), so nothing else was started: resume it from Archived (⌘⇧F) to go on."
+            "It ended, but Sheepy couldn't close its terminal ({unreachable}), so nothing else was started: resume it from Archived (⌘⇧F) to go on."
         ))
     );
     assert_eq!(starts(&herdr).len(), 1, "only the terminal's own");
@@ -1666,7 +1704,7 @@ async fn a_terminal_that_cant_be_closed_starts_nothing_else() {
         assert_eq!(
             new,
             Err(format!(
-                "It ended in {chat}, but Sheepy couldn't close that terminal ({unreachable}), so nothing else was started: resume it from Archived (⌘⇧F) to go on."
+                "It ended, but Sheepy couldn't close its terminal ({unreachable}), so nothing else was started: resume it from Archived (⌘⇧F) to go on."
             )),
             "{moved}"
         );
@@ -1978,7 +2016,7 @@ async fn a_lost_reply_going_back_to_the_chat_says_it_ended_there() {
     .await;
     assert_eq!(
         new,
-        Err("It ended there. Its chat may still be starting on vps (in vps/t2), so nothing else was started: look for it in the sidebar.".into())
+        Err("It ended there. Its chat may still be starting on vps, so nothing else was started: look for it in the sidebar.".into())
     );
     let runs = starts(&herdr);
     assert_eq!(runs.len(), 2, "the terminal's, then the chat: {runs:?}");
@@ -2054,10 +2092,7 @@ async fn slow_to_list(ls_on: bool) {
             .await
         }
     };
-    assert_eq!(
-        resume().await,
-        Err("It's open in Sheepy already (in vps/t1).".into())
-    );
+    assert_eq!(resume().await, Err("It's open in Sheepy already.".into()));
     assert!(herdr.calls().contains(&LS_VPS.map(String::from).to_vec()));
     let asked_there = herdr
         .calls()
@@ -2283,7 +2318,7 @@ async fn a_terminal_left_with_only_a_shell_is_untied_and_the_conversation_resume
     // the chat's open, and asks nothing of the shell.
     assert_eq!(
         resume_sid(None, &w).await,
-        Err("It's open in Sheepy already (in t2).".into())
+        Err("It's open in Sheepy already.".into())
     );
     assert_eq!(labels_asked(&herdr).len(), 1);
 }
@@ -2456,7 +2491,7 @@ async fn a_conversation_resumed_by_hand_in_a_terminal_is_open_there() {
     herdr.in_front("t1", by_hand.id(), &["claude", "--resume", SID]);
     assert_eq!(
         resume_sid(None, &home.join("w")).await,
-        Err("It's open in Sheepy already (in t1).".into())
+        Err("It's open in Sheepy already.".into())
     );
     assert_eq!(starts(&herdr).len(), 1, "nothing else started");
     let _ = by_hand.kill();
@@ -2496,7 +2531,7 @@ async fn a_terminal_started_resuming_it_holds_it_whatever_is_in_front() {
         herdr.in_front("t1", u32::try_from(pid).unwrap(), argv);
         assert_eq!(
             resume_sid(None, &home.join("w")).await,
-            Err("It's open in Sheepy already (in t1).".into()),
+            Err("It's open in Sheepy already.".into()),
             "{argv:?}"
         );
     }
@@ -2532,7 +2567,7 @@ async fn an_agent_started_again_in_a_terminals_shell_has_it_open() {
         }
         assert_eq!(
             resume_sid(None, &w).await,
-            Err(format!("It's open in Sheepy already (in {t}).")),
+            Err("It's open in Sheepy already.".into()),
             "{name:?} {argv:?}"
         );
         assert_eq!(starts(&herdr).len(), 1, "nothing else started");
@@ -2627,17 +2662,15 @@ async fn a_leftover_is_untouched_by_a_move_that_doesnt_go_ahead() {
     left_running(&t, &shell, shell["labels"].clone()).await;
     assert_eq!(labels_asked(&herdr), Vec::<Vec<String>>::new());
     // Open in a terminal of its own, beside the leftover.
-    let (open, _) = resume_in_terminal_of(&herdr, None, &w).await;
+    let _ = resume_in_terminal_of(&herdr, None, &w).await;
     assert_eq!(
         resume_sid(None, &w).await,
-        Err(format!("It's open in Sheepy already (in {open})."))
+        Err("It's open in Sheepy already.".into())
     );
     let r = take_over_of(None, &outside, "claude", SID, &w).await;
     assert_eq!(
         r,
-        Err(format!(
-            "It's open in Sheepy already (in {open}), so it was left running there."
-        ))
+        Err("It's open in Sheepy already, so it was left running there.".into())
     );
     assert!(outside.running(), "left running");
     left_running(&t, &shell, shell["labels"].clone()).await;
@@ -2657,7 +2690,7 @@ async fn a_record_that_cant_be_read_is_cant_tell() {
         "hidden_finished": 0,
         "terminals": [{"address": "t1", "agent": "claude", "state": "live", "turn": 0}]
     }));
-    let record = "herdr-core's record of t1 couldn't be read";
+    let record = "herdr-core's record of a terminal there couldn't be read";
     let list = "herdr-core's list of terminals couldn't be read";
     for (ls, get, why) in [
         (live.script(), "echo 'not a record'", record),
@@ -2718,14 +2751,12 @@ async fn a_terminal_just_started_with_nothing_in_front_yet_has_it_open() {
     );
     assert_eq!(
         resume_sid(None, &w).await,
-        Err(format!("It's open in Sheepy already (in {t})."))
+        Err("It's open in Sheepy already.".into())
     );
     let mut outside = Outside::start(&home, &home.join("bin/claude"), &["--resume", SID]);
     assert_eq!(
         take_over_of(None, &outside, "claude", SID, &w).await,
-        Err(format!(
-            "It's open in Sheepy already (in {t}), so it was left running there."
-        ))
+        Err("It's open in Sheepy already, so it was left running there.".into())
     );
     assert!(outside.running());
     assert_eq!(record_of(&t).await["foreground"], Value::Null, "still");
@@ -2791,7 +2822,7 @@ async fn an_agent_started_resuming_it_has_it_open_whatever_it_shows_in_front() {
     );
     assert_eq!(
         resume_sid(None, &home.join("w")).await,
-        Err(format!("It's open in Sheepy already (in {t})."))
+        Err("It's open in Sheepy already.".into())
     );
     assert_eq!(starts(&herdr).len(), 1, "no second agent");
 }
@@ -2904,7 +2935,7 @@ async fn an_agent_in_a_shell_sheepy_left_is_quit_there_first() {
         };
         assert_eq!(
             r,
-            Err("Claude Code runs in a shell in t1: quit it there (/exit), then resume it from Archived (⌘⇧F).".into()),
+            Err("Claude Code runs in a shell in its terminal: quit it there (/exit), then resume it from Archived (⌘⇧F).".into()),
             "restart: {restart}"
         );
         nothing_ended(&herdr);
@@ -2976,7 +3007,7 @@ async fn an_agent_under_a_program_of_the_persons_is_left_running() {
         };
         assert_eq!(
             r,
-            Err("Claude Code runs under sleep in t1: quit it there (/exit), then resume it from Archived (⌘⇧F).".into()),
+            Err("Claude Code runs under sleep in its terminal: quit it there (/exit), then resume it from Archived (⌘⇧F).".into()),
             "restart: {restart}"
         );
         nothing_ended(&herdr);
@@ -3005,7 +3036,7 @@ async fn a_copy_nothing_shows_stops_a_resume() {
     fake::processes(&home, &[stopped.as_process(), theirs.as_process()]);
     assert_eq!(
         resume_sid(None, &w).await,
-        Err("Another copy of it runs on this computer already, as process 4200, so nothing was started: quit that copy, then resume it again.".into())
+        Err("Another copy of it runs on this computer already, outside Sheepy, so nothing was started: quit that copy, then resume it again.".into())
     );
     assert_eq!(starts(&herdr).len(), 1, "nothing else started");
     assert_eq!(labels_asked(&herdr), Vec::<Vec<String>>::new());
@@ -3143,7 +3174,7 @@ async fn a_record_of_a_running_session_stops_a_resume() {
     running.start = 77;
     fake::processes(&home, &[running]);
     let w = home.join("w");
-    let refused = "Another copy of it runs on this computer already, as process 4300, so nothing was started: quit that copy, then resume it again.";
+    let refused = "Another copy of it runs on this computer already, outside Sheepy, so nothing was started: quit that copy, then resume it again.";
     assert_eq!(resume_sid(None, &w).await, Err(refused.into()));
     // On macOS, where its start isn't read, it counts the same.
     fake::runs_on(&home, "Darwin");
@@ -3205,10 +3236,11 @@ async fn a_take_over_of_a_pid_another_program_has_now_ends_nothing() {
     .await;
     assert_eq!(
         r,
-        Err(format!(
-            "Sheepy can't confirm that process {pid} on this computer still runs it, so it was \
+        Err(
+            "Sheepy can't confirm that the copy on this computer still runs it, so it was \
              left running there: quit it where it runs, then resume it from Archived (⌘⇧F)."
-        ))
+                .into()
+        )
     );
     assert!(editor.try_wait().unwrap().is_none(), "left running");
     assert_eq!(starts(&herdr), Vec::<Vec<String>>::new());
@@ -3227,13 +3259,13 @@ async fn a_take_over_of_a_codex_without_its_log_open_ends_nothing() {
     let herdr = Herdr::with_terminals("");
     let mut outside = Outside::start(&home, &home.join("bin/codex"), &["resume", TID]);
     let r = take_over_of(None, &outside, "codex", TID, &home.join("w")).await;
-    let pid = outside.pid();
     assert_eq!(
         r,
-        Err(format!(
-            "Sheepy can't confirm that process {pid} on this computer still runs it, so it was \
+        Err(
+            "Sheepy can't confirm that the copy on this computer still runs it, so it was \
              left running there: quit it where it runs, then resume it from Archived (⌘⇧F)."
-        ))
+                .into()
+        )
     );
     assert!(outside.running(), "left running");
     assert_eq!(starts(&herdr), Vec::<Vec<String>>::new());
@@ -3298,14 +3330,14 @@ async fn a_take_over_of_a_codex_that_runs_another_conversation_too_ends_nothing(
     let codex = home.join("bin/codex");
     let mut outside = Outside::holding(&home, &codex, &["resume", TID], &open);
     let r = take_over_of(None, &outside, "codex", TID, &home.join("w")).await;
-    let pid = outside.pid();
     assert_eq!(
         r,
-        Err(format!(
-            "Process {pid} on this computer runs other Codex conversations besides this one \
+        Err(
+            "The copy on this computer runs other Codex conversations besides this one \
              (after /new or /resume in it), so Sheepy can't end just this one, and it was left \
              running there: quit it where it runs, then resume it from Archived (⌘⇧F)."
-        ))
+                .into()
+        )
     );
     assert!(outside.running(), "left running");
     assert_eq!(starts(&herdr), Vec::<Vec<String>>::new());
@@ -3335,10 +3367,7 @@ async fn a_take_over_beside_another_copy_ends_nothing() {
     let r = take_over_of(None, &first, "claude", SID, &home.join("w")).await;
     assert_eq!(
         r,
-        Err(format!(
-            "Another copy of it runs on this computer already, as process {}, so it was left running there: quit that copy, then take it over again.",
-            second.pid()
-        ))
+        Err("Another copy of it runs on this computer already, outside Sheepy, so it was left running there: quit that copy, then take it over again.".into())
     );
     assert!(first.running() && second.running(), "both left running");
     assert_eq!(starts(&herdr), Vec::<Vec<String>>::new());
