@@ -1,6 +1,7 @@
 // The release workflow's shape: only main is released, the app built on a
-// Mac image, and built again on another when that build doesn't succeed (a
-// Mac runner that never came), published the same way both times.
+// Mac image, built again on another when that build doesn't succeed (a Mac
+// runner that never came), then cross-compiled on an Intel Mac when neither
+// does, published the same way each time, and only ever as an arm64 app.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
@@ -41,6 +42,21 @@ test("the app is built on macos-15, then again on macos-26 when that doesn't suc
     assert.deepEqual(Object.keys(job.with).sort(), ["previous", "runner", "tag", "version"]);
     assert.equal(job.with.tag, "${{ needs.version.outputs.tag }}");
   }
+});
+
+test("when neither Apple-chip build succeeds, it's cross-compiled for Apple silicon on an Intel Mac", () => {
+  const intel = release.jobs["app-intel"];
+  assert.equal(intel.uses, "./.github/workflows/app.yml");
+  assert.equal(intel.with.runner, "macos-15-intel");
+  assert.equal(intel.with.target, "aarch64-apple-darwin");
+  assert.deepEqual(intel.needs, ["version", "checks", "app", "app-again"]);
+  // Only after both others didn't succeed; never when the checks failed, or there's nothing to release.
+  assert.equal(
+    intel.if,
+    "always() && needs.version.outputs.release == 'true' && needs.checks.result == 'success' && needs.app.result != 'success' && needs.app-again.result != 'success'",
+  );
+  assert.deepEqual(Object.keys(intel.with).sort(), ["previous", "runner", "tag", "target", "version"]);
+  for (const key of ["tag", "version", "previous"]) assert.equal(intel.with[key], release.jobs.app.with[key], key);
 });
 
 test("only the schedule and Run workflow start a release: a pushed tag doesn't", () => {
@@ -139,4 +155,88 @@ test("app.yml builds on the runner it's given, and publishes with the retrying s
   // Nothing left from when it was release.yml's job.
   assert.ok(!JSON.stringify(app).includes("needs."), "a called workflow has no needs");
   assert.equal(app.permissions.contents, "write");
+});
+
+test("app.yml builds for the target it's given, or for the runner's own when none", () => {
+  const on = app.on ?? app.true;
+  assert.deepEqual(on.workflow_call.inputs.target, {
+    description: on.workflow_call.inputs.target.description,
+    type: "string",
+    required: false,
+    default: "",
+  });
+  const steps = app.jobs.build.steps;
+  const add = steps.find((s) => s.name === "Add the target");
+  assert.equal(add.if, "inputs.target != ''");
+  assert.equal(add.env.TARGET, "${{ inputs.target }}");
+  assert.equal(add.run, 'rustup target add "$TARGET"');
+  assert.ok(steps.indexOf(add) > steps.findIndex((s) => String(s.uses ?? "").startsWith("dtolnay/rust-toolchain@")), "after the toolchain");
+  const build = steps.find((s) => s.name === "Build");
+  assert.equal(build.env.TARGET, "${{ inputs.target }}");
+  assert.match(build.run, /^ *npx tauri build --bundles app --target "\$TARGET"$/m);
+  assert.match(build.run, /^ *npx tauri build --bundles app$/m);
+  assert.ok(steps.indexOf(add) < steps.indexOf(build));
+});
+
+// app.yml's Package step, run as GitHub would in a scratch workspace holding
+// a built Sheepy.app in `bundleDir`, its binaries named in `archs` with what
+// `lipo -archs` reports for each. `ditto` and `shasum` stand in and record
+// what they're asked. Returns the exit code, the log, the calls and the
+// workspace's path (gone by then).
+function packageStep({ target = "", bundleDir, archs }) {
+  const dir = mkdtempSync(join(tmpdir(), "sheepy-package-"));
+  try {
+    const bin = join(dir, "bin");
+    mkdirSync(bin);
+    const calls = join(dir, "calls");
+    // A stand-in binary holds the archs lipo reports for it.
+    writeFileSync(join(bin, "lipo"), '#!/bin/sh\n[ "$1" = -archs ] || exit 2\ncat "$2"\n', { mode: 0o755 });
+    writeFileSync(join(bin, "ditto"), `#!/bin/sh\necho "ditto in $(pwd): $*" >> "${calls}"\n: > "$5"\n`, { mode: 0o755 });
+    writeFileSync(join(bin, "shasum"), `#!/bin/sh\necho "shasum in $(pwd): $*" >> "${calls}"\n`, { mode: 0o755 });
+    const workspace = join(dir, "ws");
+    const macos = join(workspace, bundleDir, "Sheepy.app", "Contents", "MacOS");
+    mkdirSync(macos, { recursive: true });
+    for (const [name, arch] of Object.entries(archs)) writeFileSync(join(macos, name), arch);
+    const script = app.jobs.build.steps.find((s) => s.name === "Package").run;
+    const env = { PATH: `${bin}:${process.env.PATH}`, HOME: dir, GITHUB_WORKSPACE: workspace, TARGET: target };
+    // GitHub runs a step's script with `bash -e`.
+    const r = spawnSync("bash", ["-e", "-c", script], { cwd: workspace, env, encoding: "utf8" });
+    return { status: r.status, log: r.stdout + r.stderr, calls: existsSync(calls) ? readFileSync(calls, "utf8") : "", workspace };
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+const runnersOwn = "src-tauri/target/release/bundle/macos";
+const crossBuilt = "src-tauri/target/aarch64-apple-darwin/release/bundle/macos";
+
+test("app.yml packages the app from its target's folder when its binaries are arm64", () => {
+  for (const [target, bundleDir] of [["", runnersOwn], ["aarch64-apple-darwin", crossBuilt]]) {
+    const why = target || "the runner's own";
+    const r = packageStep({ target, bundleDir, archs: { Sheepy: "arm64" } });
+    assert.equal(r.status, 0, `${why}: ${r.log}`);
+    assert.match(r.log, /^Sheepy\.app\/Contents\/MacOS\/Sheepy: arm64$/m, why);
+    assert.equal(
+      r.calls,
+      `ditto in ${join(r.workspace, bundleDir)}: -c -k --keepParent Sheepy.app ${r.workspace}/Sheepy-aarch64.zip\n` +
+        `shasum in ${r.workspace}: -a 256 Sheepy-aarch64.zip\n`,
+      why,
+    );
+  }
+});
+
+test("app.yml packages nothing when a binary isn't arm64 only, or the app isn't in its target's folder", () => {
+  const cases = [
+    [{ target: "aarch64-apple-darwin", bundleDir: crossBuilt, archs: { Sheepy: "x86_64" } }, /Sheepy is built for x86_64, not arm64/, "an Intel app"],
+    [{ bundleDir: runnersOwn, archs: { Sheepy: "x86_64" } }, /Sheepy is built for x86_64, not arm64/, "an Intel runner's own build"],
+    [{ bundleDir: runnersOwn, archs: { Sheepy: "x86_64 arm64" } }, /Sheepy is built for x86_64 arm64, not arm64/, "a universal app"],
+    [{ bundleDir: runnersOwn, archs: { Sheepy: "arm64", helper: "x86_64" } }, /helper is built for x86_64, not arm64/, "a second binary for Intel"],
+    [{ target: "aarch64-apple-darwin", bundleDir: runnersOwn, archs: { Sheepy: "arm64" } }, /aarch64-apple-darwin\/release\/bundle\/macos/, "a cross-built app looked for in the runner's own folder"],
+  ];
+  for (const [given, log, why] of cases) {
+    const r = packageStep(given);
+    assert.notEqual(r.status, 0, why);
+    assert.match(r.log, log, `${why}: ${r.log}`);
+    assert.equal(r.calls, "", `${why}: nothing zipped`);
+  }
 });

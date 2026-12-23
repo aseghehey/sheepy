@@ -21,7 +21,8 @@
 # (ci.yml: types, logic, screen and Rust tests, lint, format). Publishing
 # tries again when GitHub fails, so a release doesn't need running again by
 # hand for GitHub's own errors, and the app is built again on another Mac
-# image when its first build doesn't succeed (app.yml).
+# image when its first build doesn't succeed, then on an Intel Mac when
+# neither does (app.yml).
 #
 # Its notes (scripts/release-notes.mjs): what's new, from the "Release
 # notes" section of each pull request merged since the previous release
@@ -99,6 +100,11 @@ jobs:
   # its build doesn't succeed (cancelled for want of a runner, or failed),
   # it's built again on macos-26 (macos-14 is retired: GitHub no longer
   # runs it, "The configuration 'macos-14-arm64-us-default' is not supported").
+  # When that doesn't succeed either, it's built on an Intel Mac: Apple-chip
+  # runners are one pool, and when it's short (as on 2026-12-22 and 23:
+  # "jobs targeting macOS arm64 runners may experience longer queue times")
+  # neither of the first two comes. Intel runners are another pool. There
+  # the app is cross-compiled for Apple silicon, and app.yml checks it is.
   app:
     needs: [version, checks]
     if: needs.version.outputs.release == 'true'
@@ -114,6 +120,16 @@ jobs:
     uses: ./.github/workflows/app.yml
     with:
       runner: macos-26
+      tag: ${{ needs.version.outputs.tag }}
+      version: ${{ needs.version.outputs.version }}
+      previous: ${{ needs.version.outputs.previous }}
+  app-intel:
+    needs: [version, checks, app, app-again]
+    if: always() && needs.version.outputs.release == 'true' && needs.checks.result == 'success' && needs.app.result != 'success' && needs.app-again.result != 'success'
+    uses: ./.github/workflows/app.yml
+    with:
+      runner: macos-15-intel
+      target: aarch64-apple-darwin
       tag: ${{ needs.version.outputs.tag }}
       version: ${{ needs.version.outputs.version }}
       previous: ${{ needs.version.outputs.previous }}
