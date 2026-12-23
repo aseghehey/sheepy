@@ -185,6 +185,10 @@ pub async fn close<H: Hands>(
         }
         Err(e) => return Err(e.to_string()),
     };
+    if let Some(why) = updating(record, &machine, now()) {
+        let _ = record.action_finished(id, "failed", &json!({"error": why}), By::Person, now());
+        return Err(why);
+    }
     if t["state"] == "live"
         && let Err(e) = hands.end(address).await
     {
@@ -250,11 +254,18 @@ pub async fn close_here(address: &str) -> Result<(), String> {
 }
 
 /// Begins the person's `kind` on the conversation in terminal `address`,
-/// read from herdr-core.
-pub async fn at(address: &str, kind: &'static str) -> Option<(Record, Doing)> {
-    let mut r = record()?;
-    let t = crate::Hands.get(address).await.ok()??;
-    let c = conversation_in(&crate::Hands, &t).await?;
+/// read from herdr-core. Refused while herdr-core is updated there
+/// (`updating`).
+pub async fn at(address: &str, kind: &'static str) -> Result<Option<(Record, Doing)>, String> {
+    let Some(mut r) = record() else {
+        return Ok(None);
+    };
+    let Some(t) = crate::Hands.get(address).await.ok().flatten() else {
+        return Ok(None);
+    };
+    let Some(c) = conversation_in(&crate::Hands, &t).await else {
+        return Ok(None);
+    };
     let d = begin(
         &mut r,
         kind,
@@ -262,15 +273,55 @@ pub async fn at(address: &str, kind: &'static str) -> Option<(Record, Doing)> {
         Some(address),
         t["created_ms"].as_i64(),
         now_ms(),
-    )?;
-    Some((r, d))
+    );
+    let d = not_while_updating(&mut r, &c.machine, d, now_ms())?;
+    Ok(d.map(|d| (r, d)))
 }
 
-/// Begins the person's `kind` on conversation `c`.
-pub fn conversation(kind: &'static str, c: &Conversation) -> Option<(Record, Doing)> {
-    let mut r = record()?;
-    let d = begin(&mut r, kind, c, None, None, now_ms())?;
-    Some((r, d))
+/// Begins the person's `kind` on conversation `c`. Refused while
+/// herdr-core is updated on its machine (`updating`).
+pub fn conversation(
+    kind: &'static str,
+    c: &Conversation,
+) -> Result<Option<(Record, Doing)>, String> {
+    let Some(mut r) = record() else {
+        return Ok(None);
+    };
+    let d = begin(&mut r, kind, c, None, None, now_ms());
+    let d = not_while_updating(&mut r, &c.machine, d, now_ms())?;
+    Ok(d.map(|d| (r, d)))
+}
+
+/// Why the person's action on `machine` waits, if it does: herdr-core is
+/// being updated there, or here (every machine's line runs through this
+/// computer's), as the rollout's journal step says (core_update.rs
+/// `updating_step`; decision 14: never while an action runs there). Read
+/// once the action is in the journal, as the rollout reads the journal
+/// once its update is noted: whichever came second sees the other.
+pub fn updating(record: &Record, machine: &str, now: i64) -> Option<String> {
+    let actions = record.actions().ok()?;
+    let on = crate::core_update::updating_now(&actions, machine, now)?;
+    Some(format!(
+        "herdr-core is being updated on {}, so nothing was done: try again in a few minutes.",
+        crate::sessions::decide::place(&on)
+    ))
+}
+
+/// `doing`, begun on `machine`, unless herdr-core is being updated there
+/// (`updating`): then it's written down as failed, and why is the error.
+fn not_while_updating(
+    record: &mut Record,
+    machine: &str,
+    doing: Option<Doing>,
+    now: i64,
+) -> Result<Option<Doing>, String> {
+    let Some(why) = updating(record, machine, now) else {
+        return Ok(doing);
+    };
+    if let Some(d) = doing {
+        let _ = record.action_finished(d.id, "failed", &json!({"error": why}), By::Person, now);
+    }
+    Err(why)
 }
 
 /// `end` for what `at` or `conversation` began.
@@ -313,6 +364,64 @@ mod tests {
             .map(|e| e.by)
             .collect();
         assert!(by.iter().all(|b| b == "person"), "{by:?}");
+    }
+
+    /// While herdr-core is updated on a machine (the rollout's journal
+    /// step says so, until its limit), the person's close there is
+    /// refused, ends nothing, and is written down as failed (decision
+    /// 14). Elsewhere, or once the step is cleared or past its limit, it
+    /// goes ahead; one here holds every machine.
+    #[tokio::test]
+    async fn nothing_is_closed_where_herdr_core_is_being_updated() {
+        let mut r = record();
+        let update = r
+            .action_begin(None, "", act::CORE_UPDATE, &json!({}), By::Reconciler, NOW)
+            .unwrap()
+            .unwrap();
+        let hands = Fake::default();
+        hands.add(chat("vps/t1", Some("c1"), None));
+        hands.add(chat("devdesk/t2", Some("c2"), None));
+        r.action_step(update, &crate::core_update::updating_step("vps", NOW))
+            .unwrap();
+        let refused = close(&mut r, &hands, "vps/t1", &|| NOW + 1).await;
+        assert_eq!(
+            refused,
+            Err(
+                "herdr-core is being updated on vps, so nothing was done: try again in a few minutes."
+                    .to_string()
+            )
+        );
+        assert_eq!(hands.calls(), ["get vps/t1"], "nothing ended");
+        assert!(r.archived().unwrap().is_empty());
+        assert_eq!(
+            r.actions()
+                .unwrap()
+                .iter()
+                .map(|a| a.kind.as_str())
+                .collect::<Vec<_>>(),
+            [act::CORE_UPDATE],
+            "the close is written down as failed"
+        );
+        close(&mut r, &hands, "devdesk/t2", &|| NOW + 1)
+            .await
+            .unwrap();
+        // Here: every machine waits.
+        r.action_step(update, &crate::core_update::updating_step("", NOW))
+            .unwrap();
+        hands.add(chat("devdesk/t3", Some("c3"), None));
+        assert!(
+            close(&mut r, &hands, "devdesk/t3", &|| NOW + 1)
+                .await
+                .is_err()
+        );
+        // A step past its limit (a Sheepy that stopped mid-update) holds
+        // nothing; nor does one cleared.
+        let late = NOW + 3_600_000;
+        close(&mut r, &hands, "devdesk/t3", &move || late)
+            .await
+            .unwrap();
+        r.action_step(update, "").unwrap();
+        close(&mut r, &hands, "vps/t1", &|| NOW + 1).await.unwrap();
     }
 
     #[tokio::test]

@@ -43,36 +43,47 @@ const UPDATE_LIMIT: Duration = Duration::from_secs(600);
 /// stalled, say): its own, so one that hangs holds up no other. herdr-core
 /// swaps the new release in whole or not at all, so one stopped part way
 /// still runs its old release, and is tried again later.
-const MACHINE_LIMIT: Duration = if cfg!(test) {
-    Duration::from_secs(2)
-} else {
-    Duration::from_secs(300)
-};
+fn machine_limit() -> Duration {
+    limit(Duration::from_secs(2), Duration::from_secs(300))
+}
 
 /// How long the machines may take to come back after this computer's
 /// herdr-core restarted (they're "connecting" meanwhile), and how often
 /// it looks. One that isn't back by then is in the queue (`Queue`).
-const RECONNECT_LIMIT: Duration = if cfg!(test) {
-    Duration::from_secs(30)
-} else {
-    Duration::from_secs(90)
-};
+fn reconnect_limit() -> Duration {
+    limit(Duration::from_secs(30), Duration::from_secs(90))
+}
 const RECONNECT_EVERY: Duration = Duration::from_secs(2);
 
 /// How long a machine may take to settle in Sheepy's picture before its
 /// update (just reconnected after this computer's), and how long its
 /// terminals may take to answer after it: past it, it waits for the next
 /// look, or the rollout stops (its terminals can't be checked).
-const SETTLE_LIMIT: Duration = if cfg!(test) {
-    Duration::from_secs(3)
-} else {
-    Duration::from_secs(120)
-};
-const LOOK_EVERY: Duration = if cfg!(test) {
-    Duration::from_millis(100)
-} else {
-    Duration::from_secs(2)
-};
+fn settle_limit() -> Duration {
+    limit(Duration::from_secs(3), Duration::from_secs(120))
+}
+fn look_every() -> Duration {
+    limit(Duration::from_millis(100), Duration::from_secs(2))
+}
+
+/// A limit: `short` in the unit tests, whose herdr-core is a stand-in that
+/// answers at once; else `real`, also in the tests that run a real
+/// herdr-core (`SHEEPY_REAL_HC` set: scripts/real-update.sh), where a
+/// machine's update downloads, swaps and restarts for real.
+fn limit(short: Duration, real: Duration) -> Duration {
+    chosen(
+        cfg!(test),
+        std::env::var_os("SHEEPY_REAL_HC").is_some(),
+        short,
+        real,
+    )
+}
+
+/// `limit`'s choice: `short` only in a unit test (`test`) with no real
+/// herdr-core (`real_core`).
+fn chosen(test: bool, real_core: bool, short: Duration, real: Duration) -> Duration {
+    if test && !real_core { short } else { real }
+}
 
 /// How a terminal ends when an update lost it, not when its program ended
 /// (herdr-core's terminals.rs, `reason`): its holder died, or nothing ran
@@ -218,6 +229,37 @@ fn plain(v: &str) -> String {
     v.strip_prefix("hc ").unwrap_or(v).to_string()
 }
 
+/// How the rollout's action notes, in its journal step, that it updates
+/// `machine` (`""`: this computer, and every machine with it) from `now`:
+/// until when, past which a Sheepy that stopped part way doesn't hold the
+/// person's actions any more.
+pub fn updating_step(machine: &str, now: i64) -> String {
+    let limit = match machine {
+        "" => UPDATE_LIMIT,
+        _ => machine_limit(),
+    };
+    let until = now + limit.as_millis() as i64 + 60_000;
+    format!("updating {until} {machine}")
+}
+
+/// The machine an update runs on now (`""`: this computer) that holds an
+/// action on `machine`, as the journal's `actions` say (`updating_step`).
+pub fn updating_now(
+    actions: &[crate::sessions::record::Action],
+    machine: &str,
+    now: i64,
+) -> Option<String> {
+    actions.iter().find_map(|a| {
+        if a.kind != crate::sessions::act::CORE_UPDATE {
+            return None;
+        }
+        let rest = a.step.as_deref()?.strip_prefix("updating ")?;
+        let (until, on) = rest.split_once(' ').unwrap_or((rest, ""));
+        let live = until.parse::<i64>().is_ok_and(|u| now < u);
+        (live && (on.is_empty() || on == machine)).then(|| on.to_string())
+    })
+}
+
 /// One update done or tried: where (None: this computer), from which
 /// release, to which, or why it couldn't; and the terminals it lost, by
 /// address (it stopped the rollout).
@@ -229,13 +271,16 @@ pub struct Step {
     pub error: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub lost: Vec<String>,
+    /// Its terminals couldn't be checked after it (its error says why).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub unchecked: bool,
 }
 
 impl Step {
     /// It stopped the rollout: it lost terminals, or they couldn't be
-    /// checked after it.
+    /// checked after it, whatever the update itself said.
     fn stops(&self) -> bool {
-        !self.lost.is_empty() || (self.to.is_some() && self.error.is_some())
+        !self.lost.is_empty() || self.unchecked
     }
 }
 
@@ -303,12 +348,18 @@ pub async fn bring_up(wanted: &str, queue: &mut Queue, around: &dyn Around) -> V
             queue.here = true;
             return steps;
         };
+        // Told first, then looked at again: an action that began while it
+        // settled is seen now, and one beginning from now sees the update
+        // (person.rs `updating`), so the two never overlap.
         around.updating("", true);
+        if around.acting(None) {
+            around.updating("", false);
+            queue.here = true;
+            return steps;
+        }
         let mut step = update_here(&here, wanted).await;
         around.updating("", false);
-        if step.error.is_none() {
-            compare(&mut step, &before).await;
-        }
+        compare(&mut step, &before).await;
         let failed = step.error.is_some() || step.stops();
         queue.halted = step.stops();
         steps.push(step);
@@ -320,7 +371,7 @@ pub async fn bring_up(wanted: &str, queue: &mut Queue, around: &dyn Around) -> V
     let wait = if steps.is_empty() {
         Duration::ZERO
     } else {
-        RECONNECT_LIMIT
+        reconnect_limit()
     };
     let mut older = older_machines(wanted, wait).await;
     older.sort_by(|a, b| a.name.cmp(&b.name));
@@ -339,12 +390,17 @@ pub async fn bring_up(wanted: &str, queue: &mut Queue, around: &dyn Around) -> V
         let Some(before) = settled_live(around, &m.name).await else {
             continue;
         };
+        // As here: told, then looked at again.
         around.updating(&m.name, true);
+        if around.acting(Some(&m.name)) {
+            around.updating(&m.name, false);
+            continue;
+        }
         let mut step = machine_update(&m.name, &m.version, wanted).await;
         around.updating(&m.name, false);
-        if step.error.is_none() {
-            compare(&mut step, &before).await;
-        }
+        // Whatever the update said: one that failed may have swapped the
+        // release in and restarted all the same (its answer lost, or late).
+        compare(&mut step, &before).await;
         if step.error.is_none() && step.lost.is_empty() {
             queue.retry.remove(&m.name);
             queue.waiting.remove(&m.name);
@@ -394,26 +450,27 @@ async fn update_here(here: &str, wanted: &str) -> Step {
 }
 
 /// The terminals live on `machine` once Sheepy's picture of it has
-/// settled, waiting for at most `SETTLE_LIMIT`: None if it hasn't.
+/// settled, waiting for at most `settle_limit`: None if it hasn't.
 async fn settled_live(around: &dyn Around, machine: &str) -> Option<Vec<Identity>> {
-    let until = Instant::now() + SETTLE_LIMIT;
+    let until = Instant::now() + settle_limit();
     loop {
         if let Some(live) = around.live(machine) {
             return Some(live);
         }
-        if Instant::now() + LOOK_EVERY > until {
+        if Instant::now() + look_every() > until {
             return None;
         }
-        tokio::time::sleep(LOOK_EVERY).await;
+        tokio::time::sleep(look_every()).await;
     }
 }
 
-/// After `step`'s update, each terminal live before it (`before`) as
-/// herdr-core has it now: the ones it lost go in the step, and one that
-/// can't be looked at within `SETTLE_LIMIT` is its error. Either stops the
+/// After `step`'s update, done or not, each terminal live before it
+/// (`before`) as herdr-core has it now: the ones it lost go in the step,
+/// and one that can't be looked at within `settle_limit` makes it
+/// unchecked, with why after the update's own error. Either stops the
 /// rollout.
 async fn compare(step: &mut Step, before: &[Identity]) {
-    let until = Instant::now() + SETTLE_LIMIT;
+    let until = Instant::now() + settle_limit();
     for t in before {
         loop {
             match kept(t).await {
@@ -422,14 +479,19 @@ async fn compare(step: &mut Step, before: &[Identity]) {
                     step.lost.push(t.address.clone());
                     break;
                 }
-                Err(e) if Instant::now() + LOOK_EVERY > until => {
-                    step.error = Some(format!(
+                Err(e) if Instant::now() + look_every() > until => {
+                    let why = format!(
                         "its terminals couldn't be checked after it ({}: {e})",
                         t.address
-                    ));
+                    );
+                    step.error = Some(match step.error.take() {
+                        Some(failed) => format!("{failed}; {why}"),
+                        None => why,
+                    });
+                    step.unchecked = true;
                     return;
                 }
-                Err(_) => tokio::time::sleep(LOOK_EVERY).await,
+                Err(_) => tokio::time::sleep(look_every()).await,
             }
         }
     }
@@ -464,7 +526,7 @@ async fn machine_update(name: &str, from: &str, wanted: &str) -> Step {
         error,
         ..Default::default()
     };
-    match run_for(&["machine", "update", name, "--json"], MACHINE_LIMIT).await {
+    match run_for(&["machine", "update", name, "--json"], machine_limit()).await {
         Ok(out) if out.ok() => {
             let now = serde_json::from_str::<Value>(out.stdout.trim())
                 .ok()
@@ -481,7 +543,7 @@ async fn machine_update(name: &str, from: &str, wanted: &str) -> Step {
             None,
             Some(format!(
                 "no answer within {} s; it's tried again later",
-                MACHINE_LIMIT.as_secs()
+                machine_limit().as_secs()
             )),
         ),
     }
@@ -579,15 +641,19 @@ pub fn notices(steps: &[Step]) -> Vec<crate::sessions::act::Notice> {
     for s in steps {
         let place = where_(&s.on);
         let to = s.to.as_deref().unwrap_or_default();
+        // An update that failed may have lost them all the same.
+        let as_it = match &s.to {
+            Some(to) => format!("as it updated to {to}"),
+            None => "as Sheepy tried to update it".into(),
+        };
         let text = match (&s.error, s.lost.len()) {
-            (_, 1) => {
-                format!("herdr-core on {place} lost a terminal as it updated to {to}: {STOPPED}")
-            }
-            (_, n @ 2..) => {
-                format!("herdr-core on {place} lost {n} terminals as it updated to {to}: {STOPPED}")
-            }
+            (_, 1) => format!("herdr-core on {place} lost a terminal {as_it}: {STOPPED}"),
+            (_, n @ 2..) => format!("herdr-core on {place} lost {n} terminals {as_it}: {STOPPED}"),
             (Some(e), _) if s.to.is_some() => {
                 format!("herdr-core on {place} updated to {to}, but {e}: {STOPPED}")
+            }
+            (Some(e), _) if s.unchecked => {
+                format!("Couldn't update herdr-core on {place}: {e}: {STOPPED}")
             }
             (Some(e), _) => format!("Couldn't update herdr-core on {place}: {e}"),
             (None, _) => continue,
@@ -614,6 +680,24 @@ mod tests {
         assert_eq!(v.split('.').count(), 3, "{v}");
         let pinned: Value = serde_json::from_str(PINNED).unwrap();
         assert!(pinned["generation"].as_u64().is_some(), "{pinned}");
+    }
+
+    /// The short limits are the stand-in's alone: a test against a real
+    /// herdr-core (scripts/real-update.sh sets SHEEPY_REAL_HC) waits as
+    /// long as Sheepy does, as a real machine's update takes longer than
+    /// the stand-in's 2 s; and Sheepy itself always does.
+    #[test]
+    fn a_real_herdr_core_gets_the_real_limits() {
+        let (short, real) = (Duration::from_secs(2), Duration::from_secs(300));
+        assert_eq!(chosen(true, false, short, real), short);
+        assert_eq!(chosen(true, true, short, real), real);
+        assert_eq!(chosen(false, false, short, real), real);
+        assert_eq!(chosen(false, true, short, real), real);
+        if std::env::var_os("SHEEPY_REAL_HC").is_none() {
+            assert_eq!(machine_limit(), Duration::from_secs(2));
+        } else {
+            assert_eq!(machine_limit(), Duration::from_secs(300));
+        }
     }
 
     #[test]
@@ -685,6 +769,10 @@ esac"#
     #[derive(Default)]
     struct Sheepy {
         acting: Vec<&'static str>,
+        /// An action begins (anywhere) once it has been looked for this
+        /// many times; 0: none does.
+        acting_after: usize,
+        looked: std::sync::atomic::AtomicUsize,
         live: std::collections::HashMap<&'static str, Vec<Identity>>,
         unsettled: Vec<&'static str>,
         updating: std::sync::Mutex<Vec<(String, bool)>>,
@@ -698,6 +786,12 @@ esac"#
 
     impl Around for Sheepy {
         fn acting(&self, machine: Option<&str>) -> bool {
+            let looked = self
+                .looked
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.acting_after > 0 && looked >= self.acting_after {
+                return true;
+            }
             machine.map_or(!self.acting.is_empty(), |m| self.acting.contains(&m))
         }
         fn live(&self, machine: &str) -> Option<Vec<Identity>> {
@@ -1231,6 +1325,110 @@ esac"#
         assert!(queue.pending());
     }
 
+    /// An action that began while the machine settled for its update is
+    /// seen once the update is told, and holds it (decision 14): the
+    /// update is told off again, and nothing is updated there.
+    #[tokio::test]
+    async fn an_action_begun_while_it_settled_holds_its_update() {
+        let _home = Home::new();
+        let machines =
+            r#"{"machines":[{"name":"devdesk","state":"connected","version":"0.1.21"}]}"#;
+        let herdr = stand_in("0.1.23", "exit 9", machines, MACHINE_UPDATES);
+        let mut queue = Queue::default();
+        let begins = Sheepy {
+            acting_after: 1,
+            ..Default::default()
+        };
+        assert_eq!(bring_up("0.1.23", &mut queue, &begins).await, []);
+        assert!(!calls(&herdr).contains(&"machine update devdesk --json".to_string()));
+        assert_eq!(
+            begins.updating(),
+            [
+                ("devdesk".to_string(), true),
+                ("devdesk".to_string(), false)
+            ]
+        );
+        assert_eq!(queue.waiting(), ["devdesk"], "tried at the next look");
+        // Here, the same: nothing updated anywhere.
+        let herdr = stand_in("0.1.21", UPDATES, machines, MACHINE_UPDATES);
+        let mut queue = Queue::default();
+        let begins = Sheepy {
+            acting_after: 1,
+            ..Default::default()
+        };
+        assert_eq!(bring_up("0.1.23", &mut queue, &begins).await, []);
+        assert_eq!(calls(&herdr), ["--version"]);
+        assert_eq!(
+            begins.updating(),
+            [(String::new(), true), (String::new(), false)]
+        );
+        assert_eq!(queue.waiting(), ["this computer"]);
+    }
+
+    /// An update that failed may have swapped the release in all the same
+    /// (its answer lost, or past its time): its terminals are compared
+    /// whatever it said. One lost stops the rollout; ones that can't be
+    /// looked at stop it too, as after an update that worked.
+    #[tokio::test]
+    async fn a_failed_update_is_compared_all_the_same() {
+        let _home = Home::new();
+        let machines = r#"{"machines":[
+            {"name":"a","state":"connected","version":"0.1.21"},
+            {"name":"b","state":"connected","version":"0.1.21"}]}"#
+            .replace('\n', " ");
+        let sheepy = Sheepy {
+            live: [("a", vec![at("a/t1", 100)])].into(),
+            ..Default::default()
+        };
+        let failing = r#"echo 'the line dropped' >&2; exit 9"#;
+        let lost = gets(&[("a/t1", Err(("not_found", "no terminal a/t1")))]);
+        let herdr = stand_in_with_get("0.1.23", &machines, failing, &lost);
+        let mut queue = Queue::default();
+        let steps = bring_up("0.1.23", &mut queue, &sheepy).await;
+        assert_eq!(
+            steps,
+            [Step {
+                on: Some("a".into()),
+                from: "0.1.21".into(),
+                to: None,
+                error: Some("the line dropped".into()),
+                lost: vec!["a/t1".into()],
+                unchecked: false,
+            }]
+        );
+        assert!(calls(&herdr).contains(&"get a/t1 --json".to_string()));
+        assert!(!calls(&herdr).contains(&"machine update b --json".to_string()));
+        assert!(queue.halted());
+        assert_eq!(
+            notices(&steps)[0].text,
+            "herdr-core on a lost a terminal as Sheepy tried to update it: no other machine is updated until Sheepy starts again."
+        );
+        // Its terminals out of reach after it: unchecked, and stopped.
+        let never = r#"echo '{"error":{"kind":"unavailable","message":"still connecting to a"}}' >&2; exit 5"#;
+        let herdr = stand_in_with_get("0.1.23", &machines, failing, never);
+        let mut queue = Queue::default();
+        let steps = bring_up("0.1.23", &mut queue, &sheepy).await;
+        assert_eq!(steps.len(), 1, "{steps:?}");
+        assert!(steps[0].unchecked && steps[0].lost.is_empty());
+        assert!(!calls(&herdr).contains(&"machine update b --json".to_string()));
+        assert!(queue.halted());
+        assert_eq!(
+            notices(&steps)[0].text,
+            "Couldn't update herdr-core on a: the line dropped; its terminals couldn't be checked after it (a/t1: still connecting to a): no other machine is updated until Sheepy starts again."
+        );
+        // One whose terminals are all there is only retried, as before.
+        let kept = gets(&[(
+            "a/t1",
+            Ok(r#"{"address":"a/t1","created_ms":100,"state":"live"}"#),
+        )]);
+        let _herdr = stand_in_with_get("0.1.23", &machines, failing, &kept);
+        let mut queue = Queue::default();
+        let steps = bring_up("0.1.23", &mut queue, &sheepy).await;
+        assert_eq!(steps.len(), 2, "{steps:?}");
+        assert!(steps.iter().all(|s| !s.stops()));
+        assert!(!queue.halted() && queue.pending());
+    }
+
     /// A machine whose picture hasn't settled (it just came back) isn't
     /// updated: what runs there can't be compared after. It's tried at the
     /// next look; this computer, unsettled, holds them all.
@@ -1359,6 +1557,7 @@ esac"#
                 to: Some("0.1.23".into()),
                 error: None,
                 lost: vec!["a/t1".into(), "a/t2".into(), "a/t3".into()],
+                unchecked: false,
             }]
         );
         assert!(
@@ -1458,6 +1657,7 @@ esac"#
                         .into()
                 ),
                 lost: vec![],
+                unchecked: true,
             }]
         );
         assert!(!calls(&herdr).contains(&"machine update b --json".to_string()));

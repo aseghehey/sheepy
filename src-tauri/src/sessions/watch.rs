@@ -667,6 +667,9 @@ struct Updates {
 struct Rollout {
     known: Shared,
     record: Mutex<Record>,
+    /// Its action in the journal, where it notes the machine it updates
+    /// now, for the person's actions to wait (person.rs `updating`).
+    action: Option<i64>,
 }
 
 impl crate::core_update::Around for Rollout {
@@ -708,6 +711,19 @@ impl crate::core_update::Around for Rollout {
     }
 
     fn updating(&self, machine: &str, on: bool) {
+        if let Some(id) = self.action {
+            let step = match on {
+                true => crate::core_update::updating_step(machine, super::record::now_ms()),
+                false => String::new(),
+            };
+            let mut record = self
+                .record
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Err(e) = record.action_step(id, &step) {
+                log::warn!("the session record, for herdr-core's update: {e}");
+            }
+        }
         {
             let mut k = lock(self.known);
             match (machine, on) {
@@ -852,10 +868,11 @@ impl Updates {
         }
         // Its own connection to the record: to look for actions running
         // where it's about to update (decision 14), between machines.
-        let rollout = match Record::open(&self.path, &self.app) {
+        let mut rollout = match Record::open(&self.path, &self.app) {
             Ok(r) => Rollout {
                 known,
                 record: Mutex::new(r),
+                action: None,
             },
             Err(e) => {
                 log::warn!("the session record, for herdr-core's update: {e}");
@@ -888,6 +905,7 @@ impl Updates {
         } else if let Some(id) = self.action {
             let _ = record.action_again(id);
         }
+        rollout.action = self.action;
         let mut queue = self.queue.take().unwrap_or_default();
         self.running = Some(tokio::spawn(async move {
             let steps =
