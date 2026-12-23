@@ -9,6 +9,7 @@
 | **Needs you** | The agent is blocked on a person: a question, a plan or a permission it is waiting on | The question, in the agent's words | It's answered, or the agent withdraws it |
 | **Done** | The session is idle with nothing left running, you weren't looking at it, and the work took at least 30 seconds | First line of the final reply | The session is opened |
 | **Stopped** | A turn failed for good | The error | The session is opened |
+| **Ended** | A session ended without a close and Sheepy no longer runs it (the reconciler's notice, when it acts: decision 4 of `sessions-plan.md`) | Why it ended, with **Resume** | Resumed or dismissed |
 | **New release** | The update check finds a new version (once per version) | The version and first note | Updated or dismissed |
 
 "Needs you" is the strongest signal: the agent can't continue without the person. "Done" is filtered harder because agents finish often.
@@ -66,6 +67,7 @@ A Notifications panel (from ⌘K), with one row per signal:
 | Needs you | macOS and in-app | On | |
 | Done | macOS and in-app | Off | **Wait after done**: right away, 30 s, 1 min, 5 min (default: right away). If the person opens the session meanwhile, nothing is sent. |
 | Stopped | macOS and in-app | Off | |
+| Ended | macOS and in-app (or in-app only) | Off | The Mac's says the session's name and where it ended ("It ended on vps: Sheepy no longer runs it."), not why: the why can hold its agent's error. Only while Sheepy is in the background; the window's notice stays either way. |
 | New release | In-app (the update bar) | Off | |
 
 "How" is one of: macOS and in-app, in-app only, off. The 30 s minimum work time stays fixed; it isn't a setting. Each session can also be muted from ⌘K while it's open. macOS's own settings (Focus modes, Sheepy's entry in Notifications) apply on top. Sheepy asks for macOS permission the first time a signal is sent, not at launch.

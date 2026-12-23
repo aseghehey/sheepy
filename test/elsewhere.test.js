@@ -25,6 +25,13 @@ test("busy ones first, then by name; labels from the name or the folder", () => 
   assert.equal(elsewhere(found, null, [])[0].address, "elsewhere:local:201");
 });
 
+test("one with no title or folder is named by its agent, never its process id", () => {
+  const bare = (agent, pid) => ({ agent, pid, ancestors: [1], cwd: "/", session: `x${pid}`, log: `/l/${pid}.jsonl`, title: "", status: "idle", app: null });
+  assert.deepEqual(elsewhere([bare("claude", 4242), bare("codex", 4343), bare("kiro", 4444)], null, []).map((s) => s.label).sort(),
+    ["Claude Code", "Codex", "Kiro"]);
+  assert.equal(elsewhere([bare("other", 4545)], null, [])[0].label, "Session");
+});
+
 test("odd answers give nothing rather than breaking", () => {
   assert.deepEqual(elsewhere(null, null, null), []);
   assert.deepEqual(elsewhere([null, { log: "/l" }], null, []), []);

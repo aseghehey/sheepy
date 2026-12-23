@@ -183,8 +183,9 @@ pub struct Notice {
     pub key: String,
     pub text: String,
     pub failed: bool,
-    /// The conversation it's about (never shown).
-    pub conversation: Option<String>,
+    /// The conversation it's about: what its Resume needs (its id is never
+    /// shown).
+    pub conversation: Option<Conversation>,
     pub machine: String,
     /// It can be resumed from the notice (an end).
     pub resume: bool,
@@ -415,7 +416,7 @@ fn settle(
                         backoff_ms(attempts) / 60_000
                     ),
                     failed: true,
-                    conversation: c.map(|c| c.agent_session_id),
+                    conversation: c,
                     machine: a.machine.clone(),
                     resume: false,
                 });
@@ -734,7 +735,7 @@ async fn carry_out<H: Hands>(
                         decide::place(machine)
                     ),
                     failed: false,
-                    conversation: c.map(|c| c.agent_session_id),
+                    conversation: c,
                     machine: machine.into(),
                     resume: false,
                 });
@@ -769,7 +770,7 @@ pub fn ended_notice(c: &Conversation, why: &str) -> Notice {
             decide::place(&c.machine)
         ),
         failed: true,
-        conversation: Some(c.agent_session_id.clone()),
+        conversation: Some(c.clone()),
         machine: c.machine.clone(),
         resume: true,
     }

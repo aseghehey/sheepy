@@ -3,11 +3,13 @@
 // test/elsewhere.test.js.
 
 import { terminalOfLive } from "./palette.js";
+import { AGENTS } from "./sessions.js";
 
 /**
  * The sessions to list for `machine` (null: this computer) from its
  * discovery answer: not in one of Sheepy's terminals, with a conversation to
- * show (a log), the busy ones first, then by name. Each gets a `label` and
+ * show (a log), the busy ones first, then by name. Each gets a `label` (its
+ * title, else its folder's name, else its agent's: never its process id) and
  * an `address` of its own. `duplicate`: the same conversation also runs in
  * one of Sheepy's terminals (two copies writing one conversation; the
  * agent may lock it to one of them).
@@ -22,7 +24,7 @@ export function elsewhere(found, machine, terminals) {
     out.push({
       ...s,
       machine: machine ?? null,
-      label: s.title || baseOf(s.cwd) || `${s.agent} ${s.pid}`,
+      label: s.title || baseOf(s.cwd) || AGENTS[s.agent]?.label || "Session",
       address: `elsewhere:${machine ?? "local"}:${s.pid}`,
       busy: s.status === "busy" || s.status === "waiting",
       duplicate: Boolean(s.session && inSheepy.has(s.session)),

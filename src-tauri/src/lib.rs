@@ -4104,6 +4104,18 @@ fn valid_point(s: &str) -> bool {
     s.len() <= 64 && !s.starts_with('-') && valid_session_id(s)
 }
 
+/// The name a resumed terminal goes by in herdr-core's window: its title,
+/// else its folder's, else its agent's. Never the conversation's id, which
+/// isn't shown to the person (decision 1).
+fn resumed_name(title: Option<&str>, project: &str, agent: Agent) -> String {
+    title
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .or_else(|| project.rsplit('/').find(|p| !p.is_empty()))
+        .unwrap_or(agent.name())
+        .to_string()
+}
+
 /// Resumes a session in a terminal of its own (its agent's own screen).
 async fn resume_in_terminal(
     machine: Option<String>,
@@ -4123,9 +4135,7 @@ async fn resume_in_terminal(
     let title = title.filter(|t| !t.trim().is_empty());
     let where_label = format!(
         "where=Resumed / {}",
-        title
-            .clone()
-            .unwrap_or_else(|| session[..8.min(session.len())].to_string())
+        resumed_name(title.as_deref(), &project, agent)
     );
     let mut args: Vec<String> = vec![
         "run".into(),
@@ -7878,8 +7888,10 @@ echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --
         assert_eq!(names(&clock), ["start", "ready", "terminal"]);
     }
 
+    /// With no title or folder, its terminal goes by its agent's name: the
+    /// conversation's id isn't shown (decision 1).
     #[tokio::test]
-    async fn a_resume_whose_chat_cant_start_goes_on_in_a_terminal_named_by_its_id() {
+    async fn a_resume_whose_chat_cant_start_goes_on_in_a_terminal_named_by_its_agent() {
         let spawn_failed = Answer::error(
             Kind::SpawnFailed,
             "cannot start \"python3\": No such file or directory (os error 2)",
@@ -7913,7 +7925,7 @@ echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --
             "--on",
             "rc",
             "--label",
-            "where=Resumed / 01a23391",
+            "where=Resumed / Codex",
             "--label",
             &format!("sheepy.agent_session_id={codex_id}"),
             "--",
@@ -12849,6 +12861,21 @@ esac
         assert_eq!(session_name(&"x".repeat(100)).map(|n| n.len()), Some(60));
         assert_eq!(session_name("--dangerously"), None);
         assert_eq!(session_name("   "), None);
+    }
+
+    #[test]
+    fn a_resumed_terminal_is_named_by_its_title_folder_or_agent_never_its_id() {
+        assert_eq!(
+            resumed_name(Some(" Fix checkout "), "/srv/shop", Agent::Claude),
+            "Fix checkout"
+        );
+        assert_eq!(
+            resumed_name(Some("  "), "/srv/shop/", Agent::Claude),
+            "shop"
+        );
+        assert_eq!(resumed_name(None, "/srv/shop", Agent::Codex), "shop");
+        assert_eq!(resumed_name(None, "", Agent::Codex), "Codex");
+        assert_eq!(resumed_name(None, "/", Agent::Claude), "Claude Code");
     }
 
     #[test]

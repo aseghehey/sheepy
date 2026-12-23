@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { core, machineOf, type Facts } from "./lib/core";
-import { hosts, mergeFacts, withMoves, pendingMoves, agentOf, sessionTitle, isLeftShell } from "./lib/sessions.js";
+import { hosts, mergeFacts, withMoves, pendingMoves, agentOf, sessionTitle, isLeftShell, sessionOfLog } from "./lib/sessions.js";
 import { withHelperStates, helperMachines, helperOf, outdatedHelpers } from "./lib/helper.js";
 import { openSessions, observe, missing, settle, holderStale, toReopen, markClosing, closeFailed, fromMemory, applied, recordAt } from "./lib/revive.js";
 import { Sidebar, type Target } from "./components/Sidebar";
@@ -27,8 +27,14 @@ import { ShellPanel } from "./components/ShellPanel";
 import { EMPTY_HISTORY, navigate, goBack, goForward, forget, moved } from "./lib/history.js";
 import { newLinks, forkOf, forkedAddresses, forkParents, parentAddress, sessionOf } from "./lib/forks.js";
 import { checkDue, UPDATE_EVERY } from "./lib/update.js";
-import { reconcilerLines } from "./lib/reconciler.js";
+import { reconcilerLines, conversationName, endedIn, reachOf, checking } from "./lib/reconciler.js";
+import { plainError } from "./lib/errors.js";
 import type { Machine } from "./lib/core";
+
+/** A conversation as the reconciler names it (sessions/act.rs `Conversation`): what Resume needs. */
+type Conversation = { machine: string; agent: string; agent_session_id: string; cwd: string; title: string | null; grp: string | null };
+/** A notice in the window: Sheepy's own, or the reconciler's, an end's with Resume. */
+type Notice = { id: string; text: string; failed: boolean; resume?: Conversation | null; resuming?: boolean; error?: string | null };
 
 export default function App() {
   const [facts, setFacts] = useState<Facts | null>(null);
@@ -111,7 +117,7 @@ export default function App() {
   // Development only: open a session on request (see watch_snapshot_requests).
   useEffect(() => {
     if (!import.meta.env.DEV) return;
-    const off = import("@tauri-apps/api/event").then((ev) => ev.listen<string>("dev-open", (e) => go({ kind: "session", address: e.payload, title: e.payload })));
+    const off = import("@tauri-apps/api/event").then((ev) => ev.listen<string>("dev-open", (e) => openSession(e.payload)));
     return () => { off.then((u) => u()); };
   }, []);
 
@@ -280,7 +286,7 @@ export default function App() {
     window.addEventListener("sheepy:agent-settings", open);
     return () => window.removeEventListener("sheepy:agent-settings", open);
   }, []);
-  const [notices, setNotices] = useState<{ id: string; text: string; failed: boolean }[]>([]);
+  const [notices, setNotices] = useState<Notice[]>([]);
   const tried = useRef(new Set<string>());
   useEffect(() => {
     if (setup === "checking" || setup === "first") return;
@@ -456,26 +462,53 @@ export default function App() {
     }
   }, [records, found, helperStates, reachable.join(","), decides]);
   // What the reconciler did (each once: sessions/act.rs), and what it's
-  // doing now, when it acts.
+  // doing now, when it acts. A session that ended without a close comes
+  // with Resume (its conversation, `n.conversation`), and goes to the Mac
+  // while Sheepy is in the background (decision 4).
   useEffect(() => {
     const off = import("@tauri-apps/api/event").then((ev) => ev.listen<any>("reconciler", (e) => {
       const n = e.payload;
       if (!n || !n.text) return;
       const id = `rc:${n.key}:${Date.now()}`;
-      setNotices((x) => [...x.filter((y) => !y.id.startsWith(`rc:${n.key}:`)), { id, text: n.text, failed: Boolean(n.failed) }]);
+      const resume = n.resume && n.conversation?.agent_session_id ? n.conversation : null;
+      setNotices((x) => [...x.filter((y) => !y.id.startsWith(`rc:${n.key}:`)), { id, text: n.text, failed: Boolean(n.failed), resume }]);
+      if (resume) notifyNow.current.ended(n);
       if (!n.failed) setTimeout(() => setNotices((x) => x.filter((y) => y.id !== id)), 8000);
     }));
     return () => { off.then((f) => f()); };
   }, []);
+  // Resume on a notice: the conversation again, in its folder, with its name
+  // and group; its notice goes once it runs, or says why it didn't.
+  const resumeEnded = async (id: string, c: Conversation) => {
+    const mark = (change: Partial<Notice>) => setNotices((x) => x.map((y) => (y.id === id ? { ...y, ...change } : y)));
+    mark({ resuming: true, error: null });
+    try {
+      const address = await core.resume(c.machine || null, c.cwd, c.agent_session_id, c.title ?? undefined, c.agent);
+      if (c.grp) await core.setGroup(address, c.grp).catch(() => {});
+      core.refreshNow().catch(() => {});
+      setNotices((x) => x.filter((y) => y.id !== id));
+      go({ kind: "session", address, title: conversationName(c) });
+    } catch (e) {
+      mark({ resuming: false, error: plainError(e) });
+    }
+  };
+  // The session record as the loops know it now (src-tauri/src/lib.rs
+  // `sessions_state`): each machine's reach, every session (the archive's
+  // too), and what the reconciler is doing. Looked at every 5 s, every
+  // second while a machine is still being checked.
   const [reconciler, setReconciler] = useState<{ id: string; text: string; failed: boolean }[]>([]);
+  const [record, setRecord] = useState<any>(null);
   useEffect(() => {
-    if (!acting) return;
     let alive = true;
-    const look = () => core.sessionsState().then((st) => { if (alive) setReconciler(reconcilerLines(st)); }).catch(() => {});
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const look = () => core.sessionsState()
+      .then((st) => { if (alive) { setRecord(st ?? null); setReconciler(reconcilerLines(st)); } return st; })
+      .catch(() => null)
+      .then((st) => { if (alive) timer = setTimeout(look, checking(st) ? 1000 : 5000); });
     look();
-    const t = setInterval(look, 5000);
-    return () => { alive = false; clearInterval(t); };
-  }, [acting]);
+    return () => { alive = false; clearTimeout(timer); };
+  }, []);
+  const reach = useMemo(() => reachOf(record), [record]);
   const outside = useMemo(() => {
     const out: Record<string, any[]> = {};
     for (const [m, list] of Object.entries(found)) out[m] = elsewhere(list, m || null, terms);
@@ -503,9 +536,11 @@ export default function App() {
   // person, is done, or stopped; on the Mac or here, and the dock's badge.
   const openSession = (address: string) => {
     const t: any = termsNow.current.find((x: any) => x.address === address);
-    go({ kind: "session", address, title: t ? sessionTitle(t) : address });
+    go({ kind: "session", address, title: t ? sessionTitle(t) : "Session" });
   };
   const notify = useNotify({ terms, open: target?.kind === "session" ? target.address : null, unread: (t) => isUnread(t, seen), onOpen: openSession, release: release?.latest ?? null });
+  const notifyNow = useRef(notify);
+  notifyNow.current = notify;
   const [notifySettings, setNotifySettings] = useState(false);
   useEffect(() => {
     const open = () => setNotifySettings(true);
@@ -600,6 +635,8 @@ export default function App() {
           {notices.map((n) => (
             <div key={n.id} className={`banner ${n.failed ? "" : "info"}`}>
               {n.text}
+              {n.error && <> Couldn't resume it: {n.error}</>}
+              {n.resume && <button disabled={n.resuming} onClick={() => resumeEnded(n.id, n.resume!)}>{n.resuming ? "Resuming…" : "Resume"}</button>}
               {n.failed && <button className="link" onClick={() => setNotices((x) => x.filter((y) => y.id !== n.id))}>Dismiss</button>}
             </div>
           ))}
@@ -648,6 +685,7 @@ export default function App() {
         onCloseFailed={(addresses, why) => commit(closeFailed(recordsNow.current, addresses, `couldn't be closed: ${why}`))}
         error={coreError}
         machines={machines}
+        reach={reach}
         hidden={!view.sidebar}
         onHide={() => setView({ sidebar: false })}
         width={view.sidebarWidth}
@@ -674,7 +712,10 @@ export default function App() {
             // A session that's no longer running there (its terminal gone, or a
             // shell now): what Sheepy remembered of it, to resume it. Not a
             // shell Sheepy left, whose conversation it moved on.
-            ended={target.kind === "session" && facts && !(terminal && (agentOf(terminal) || isLeftShell(terminal))) ? recordAt(records, target.address) : null}
+            ended={target.kind === "session" && facts && !(terminal && (agentOf(terminal) || isLeftShell(terminal)))
+              // Acting, from the record the reconciler keeps; else from today's.
+              ? (acting ? endedIn(record, machineOf(target.address) ?? "", sessionOfLog(logs[target.address])) : recordAt(records, target.address))
+              : null}
             forkOf={forkLink}
             names={names}
             onOpenParent={openParent}

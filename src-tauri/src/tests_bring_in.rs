@@ -2260,7 +2260,7 @@ async fn a_terminal_left_with_only_a_shell_is_untied_and_the_conversation_resume
     left_running(
         &t,
         &shell,
-        serde_json::json!({"where": "Resumed / 0412402d", "sheepy.left": SID}),
+        serde_json::json!({"where": "Resumed / w", "sheepy.left": SID}),
     )
     .await;
     nothing_ended(&herdr);

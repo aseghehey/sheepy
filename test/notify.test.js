@@ -1,7 +1,7 @@
 // Notifications' rules (src/lib/notify.js): signals, not noise.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { adoptShown, decide, prime, dismissed, parseSettings, asksOf, waitingCount, doneState, fold, releaseNote, muteKey, offerOf, needsSignIn, stillSigningIn, DEFAULTS, MIN_WORK, COMMAND_HOLD, FOLD, STARTUP } from "../src/lib/notify.js";
+import { adoptShown, decide, prime, dismissed, parseSettings, asksOf, waitingCount, doneState, fold, releaseNote, endedNote, muteKey, offerOf, needsSignIn, stillSigningIn, DEFAULTS, MIN_WORK, COMMAND_HOLD, FOLD, STARTUP } from "../src/lib/notify.js";
 import { withHelperStates } from "../src/lib/helper.js";
 
 const T0 = 1_000_000;
@@ -237,11 +237,13 @@ test("asking to turn on Mac notifications: only when something goes to the Mac, 
   for (const status of ["allowed", "unknown", "unsupported", null, undefined]) assert.equal(offerOf({ status, settings: on, declined: false }), null);
   assert.equal(offerOf({ status: "off", settings: on, declined: true }), null);
   // Everything in Sheepy only, or off: the Mac isn't wanted.
-  const none = parseSettings(JSON.stringify({ needs: { how: "app" }, done: { how: "off" }, stopped: { how: "app" }, release: { how: "app" } }));
+  const none = parseSettings(JSON.stringify({ needs: { how: "app" }, done: { how: "off" }, stopped: { how: "app" }, ended: { how: "app" }, release: { how: "app" } }));
   assert.equal(offerOf({ status: "off", settings: none, declined: false }), null);
   // One kind to the Mac is enough.
-  const one = parseSettings(JSON.stringify({ needs: { how: "app" }, done: { how: "off" }, stopped: { how: "both" }, release: { how: "app" } }));
+  const one = parseSettings(JSON.stringify({ needs: { how: "app" }, done: { how: "off" }, stopped: { how: "both" }, ended: { how: "app" }, release: { how: "app" } }));
   assert.equal(offerOf({ status: "off", settings: one, declined: false }), "settings");
+  const ends = parseSettings(JSON.stringify({ needs: { how: "app" }, done: { how: "off" }, stopped: { how: "app" }, release: { how: "app" } }));
+  assert.equal(offerOf({ status: "off", settings: ends, declined: false }), "settings", "ends go to the Mac by default");
   assert.equal(offerOf({ status: "off", settings: undefined, declined: false }), null);
 });
 
@@ -495,3 +497,25 @@ test("expired credentials: the notice stands while any session it names waits on
   assert.deepEqual(stillSigningIn(n, [atWork("vps/t1"), { ...terms[1], state: "finished" }]), [], "ended");
   assert.deepEqual(stillSigningIn(n, []), [], "gone");
 });
+
+test("a session that ended without a close: on the Mac in the background, its name and where, never why", () => {
+  const n = { key: "ended:vps:c1", resume: true, machine: "vps", failed: true,
+    text: "“Fix the build” ended on vps (its agent stopped with code 1: token sk-123 expired). Sheepy no longer runs it.",
+    conversation: { machine: "vps", agent: "claude", agent_session_id: "c1", cwd: "/srv/shop", title: "Fix the build", grp: null } };
+  const settings = parseSettings(null);
+  assert.deepEqual(settings.ended, { how: "both", sound: false });
+  const note = endedNote(n, { focused: false, settings });
+  assert.deepEqual(note, { kind: "ended", to: "mac", address: null, id: "ended:vps:c1", title: "Fix the build",
+    body: "It ended on vps: Sheepy no longer runs it.", sound: false });
+  assert.ok(!JSON.stringify(note).includes("sk-123"), "not its error");
+  assert.equal(endedNote({ ...n, conversation: { ...n.conversation, machine: "", title: null } }, { focused: false, settings }).body,
+    "It ended on this computer: Sheepy no longer runs it.");
+  assert.equal(endedNote({ ...n, conversation: { ...n.conversation, title: null } }, { focused: false, settings }).title, "shop");
+  assert.equal(endedNote(n, { focused: true, settings }), null, "in front: the window shows it");
+  assert.equal(endedNote(n, { focused: false, settings: { ...settings, ended: { how: "app", sound: false } } }), null, "kept in Sheepy");
+  assert.equal(endedNote(n, { focused: false, settings: { ...settings, ended: { how: "both", sound: true } } }).sound, true);
+  assert.equal(endedNote({ ...n, resume: false }, { focused: false, settings }), null, "not an end");
+  assert.equal(endedNote({ ...n, conversation: null }, { focused: false, settings }), null);
+  assert.deepEqual(parseSettings(JSON.stringify({ ended: { how: "app", sound: true } })).ended, { how: "app", sound: true });
+});
+

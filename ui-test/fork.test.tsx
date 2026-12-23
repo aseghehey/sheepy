@@ -46,6 +46,79 @@ describe("forking a session", () => {
   });
 });
 
+// A session Sheepy's helper runs on this computer, before its first message:
+// its helper knows no conversation yet, so it has no log.
+const FRESH = "c0ffee00c0ff";
+const FRESH_LOG = "/h/.claude/projects/-srv-shop/9d1c7a52-1f2e-4a3b-8c4d-5e6f7a8b9c0d.jsonl";
+const FORK_FIRST = "Send a message first: there's no conversation to fork yet.";
+function serveFresh() {
+  handlers.terminals = () => ({ terminals: [{ address: "t3", state: "live", agent: null, title: "", status: null,
+    labels: { "sheepy.helper": FRESH, "sheepy.agent": "claude", "sheepy.title": "Brie Otter" },
+    foreground: { name: "Python", pid: 30, cwd: "/srv/shop" } }] });
+  handlers.machines = () => ({ machines: [] });
+  handlers.ssh_hosts = () => [];
+  handlers.models = () => [];
+  handlers.discover = () => ({ sessions: [] });
+  handlers.agent_states = () => [{ key: FRESH, state: "idle", session: null, log: null, version: HELPER_VERSION }];
+  handlers.agent_events = () => `/h/.sheepy/agents/${FRESH}/events.jsonl`;
+  handlers.agent_command = () => null;
+  handlers.fork_session = () => "t9";
+}
+const forkButton = () => screen.findByRole("button", { name: "Fork this session" });
+
+describe("before a session's first message", () => {
+  it("Fork is there but can't be used, says to send a message first, and starts nothing; then it forks", async () => {
+    localStorage.removeItem("target");
+    serveFresh();
+    render(<App />);
+    fireEvent.click(await side().findByText("Brie Otter"));
+    const fork = await forkButton();
+    expect(fork.getAttribute("aria-disabled")).toBe("true");
+    expect(fork.title).toBe(FORK_FIRST);
+    fireEvent.click(fork);
+    expect(await screen.findByText(FORK_FIRST)).toBeTruthy();
+    window.dispatchEvent(new Event("sheepy:fork-session"));
+    expect(callsOf("fork_session")).toEqual([]);
+    // The first message: the helper names the conversation and its log,
+    // and the log has it.
+    await waitFor(() => expect(callsOf("follow").some((f: any) => f.id === `agent::${FRESH}`)).toBe(true));
+    emit("log", { id: `agent::${FRESH}`, first: true, from: 0, to: 10, lines: [
+      { at: 0, line: JSON.stringify({ t: "session", session: "9d1c7a52-1f2e-4a3b-8c4d-5e6f7a8b9c0d", log: FRESH_LOG }) }] });
+    await waitFor(() => expect(callsOf("follow").some((f: any) => f.file === FRESH_LOG)).toBe(true));
+    emit("log", { id: "session:t3", first: true, from: 0, to: 100, lines: [say("u1", "Find the slow query"), reply("a1", "It's the join.")]
+      .map((r, i) => ({ at: i, line: JSON.stringify(r) })) });
+    await screen.findByText("It's the join.");
+    await waitFor(() => expect((screen.getByRole("button", { name: "Fork this session" })).getAttribute("aria-disabled")).toBe("false"));
+    fireEvent.click(screen.getByRole("button", { name: "Fork this session" }));
+    await waitFor(() => expect(callsOf("fork_session")).toEqual([{ address: "t3", log: FRESH_LOG, title: A_NAME, at: "a1" }]));
+  });
+
+  it("a Codex session whose log has nothing said in it yet can't be forked either", async () => {
+    localStorage.removeItem("target");
+    const CODEX_LOG = "/h/.codex/sessions/2026/12/23/rollout-2026-12-23T04-00-00-01a23391-ddb5-7183-a25d-c6052d8c7d86.jsonl";
+    handlers.terminals = () => ({ terminals: [{ address: "t4", state: "live", title: null, labels: {},
+      foreground: { name: "codex", pid: 41, cwd: "/srv/api" }, status: { app: "codex", state: "idle" } }] });
+    handlers.machines = () => ({ machines: [] });
+    handlers.ssh_hosts = () => [];
+    handlers.models = () => [];
+    handlers.discover = () => ({ sessions: [] });
+    handlers.locate = () => CODEX_LOG;
+    handlers.fork_session = () => "t9";
+    render(<App />);
+    fireEvent.click(await side().findByText("api", { selector: ".row .label" }));
+    await following("t4");
+    emit("log", { id: "session:t4", first: true, from: 0, to: 100, lines: [
+      { type: "session_meta", payload: { id: "01a23391-ddb5-7183-a25d-c6052d8c7d86", cwd: "/srv/api" } },
+      { type: "turn_context", payload: { model: "openai.gpt-5.6-sol", effort: "high" } },
+    ].map((r, i) => ({ at: i, line: JSON.stringify(r) })) });
+    await waitFor(async () => expect((await forkButton()).getAttribute("aria-disabled")).toBe("true"));
+    expect((await forkButton()).title).toBe(FORK_FIRST);
+    window.dispatchEvent(new Event("sheepy:fork-session"));
+    expect(await screen.findByText(FORK_FIRST)).toBeTruthy();
+    expect(callsOf("fork_session")).toEqual([]);
+  });
+});
+
 const say = (uuid: string, text: string) => ({ type: "user", uuid, message: { role: "user", content: text } });
 const reply = (uuid: string, text: string) => ({ type: "assistant", uuid, message: { role: "assistant", content: [{ type: "text", text }] } });
 const conversation = (address = "t1", records = [say("u1", "Find the slow query"), reply("a1", "It's the join on orders."), say("u2", "Fix it"), reply("a2", "Fixed.")]) =>

@@ -140,6 +140,45 @@ describe("sessions running elsewhere", () => {
   });
 });
 
+describe("sessions outside Sheepy on every machine it reaches (decision 7)", () => {
+  it("are listed under their own machine, as they are now, read-only, never kept, and named without ids", async () => {
+    let busy = true;
+    handlers.terminals = () => ({ terminals: [mine] });
+    handlers.machines = () => ({ machines: [{ name: "vps", state: "connected" }] });
+    handlers.ssh_hosts = () => [];
+    handlers.models = () => [];
+    handlers.locate = () => null;
+    handlers.store_apply = () => null;
+    handlers.discover = ({ machine }: any) => ({ sessions: machine === "vps"
+      ? [{ agent: "claude", pid: 4242, ancestors: [1], cwd: "/", session: "7d2c0a1e-5b6f-4c3d-9e8f-0a1b2c3d4e5f", log: "/h/.claude/projects/-/7d2c0a1e-5b6f-4c3d-9e8f-0a1b2c3d4e5f.jsonl",
+        title: null, status: busy ? "busy" : "idle", app: null }]
+      : [outside[0]] });
+    render(<App />);
+    await side().findByText("API work");
+    const vps = side().getByText("vps", { selector: ".host-toggle .label" }).closest(".host") as HTMLElement;
+    const here = side().getByText("This computer", { selector: ".host-toggle .label" }).closest(".host") as HTMLElement;
+    // vps is asked on its own: its answer may come after this computer's.
+    expect(await within(vps).findByText("Claude Code")).toBeTruthy();
+    expect(within(vps).getByText("1 busy · 1")).toBeTruthy();
+    expect(within(vps).queryByText("API work")).toBeNull();
+    expect(within(here).queryByText("Claude Code", { selector: ".label" })).toBeNull();
+    // No process id or conversation id anywhere in the list.
+    expect(document.querySelector("aside.sidebar")!.textContent).not.toMatch(/4242|7d2c0a1e/);
+    // As it is now: idle at the next look.
+    busy = false;
+    fireEvent.focus(window);
+    await waitFor(() => expect(within(vps).queryByText("1 busy · 1")).toBeNull());
+    expect(within(vps).getByText("1")).toBeTruthy();
+    // Read-only, from its log, saying where it runs.
+    fireEvent.click(within(vps).getByText("Claude Code"));
+    expect(await screen.findByText("Running in another app on vps. Read-only here.")).toBeTruthy();
+    expect(screen.queryByPlaceholderText(/Message/)).toBeNull();
+    // Nothing of it is kept.
+    expect(JSON.stringify(callsOf("store_apply"))).not.toContain("7d2c0a1e");
+    expect(JSON.stringify(callsOf("store_fork"))).not.toContain("7d2c0a1e");
+  });
+});
+
 describe("an odd discovery answer", () => {
   it("is nothing found, not a crash", async () => {
     serve();

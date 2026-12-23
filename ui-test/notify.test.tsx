@@ -379,7 +379,7 @@ describe("turning on Mac notifications", READS, () => {
   });
 
   it("nothing asked when allowed, under tauri dev, or with nothing going to the Mac", async () => {
-    for (const [status, settings] of [["allowed", null], ["unsupported", null], ["off", { needs: { how: "app" }, done: { how: "app" }, stopped: { how: "off" }, release: { how: "app" } }]] as const) {
+    for (const [status, settings] of [["allowed", null], ["unsupported", null], ["off", { needs: { how: "app" }, done: { how: "app" }, stopped: { how: "off" }, ended: { how: "app" }, release: { how: "app" } }]] as const) {
       if (settings) localStorage.setItem("notify.settings", JSON.stringify(settings));
       serve([base(1), base(2)]);
       handlers.notify_status = () => status;

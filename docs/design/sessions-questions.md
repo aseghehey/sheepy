@@ -327,3 +327,56 @@ them. The same goes for a machine still reconnecting after 2 minutes.
 **I'd suggest, later:** a "Try again" on that notice, and keeping the
 stop in the record across restarts until the person asks. Both need a
 place in the window and a stored flag, which no step here has.
+
+## 26. What the window says of an end, and where
+
+Decision 4 says an end without a close is "shown as ended with Resume,
+and a notification". It doesn't say what reaches the Mac, or how the
+person turns it off.
+
+**Chosen:** the reconciler's notice carries the conversation (its
+machine, agent, folder, name and group; act.rs `Notice.conversation`),
+so its **Resume** starts it again where it was without reading anything
+else. The window shows the notice with why, and keeps it until it's
+resumed or dismissed. The Mac gets one only while Sheepy is in the
+background, and it says the session's name and where it ended, not why:
+the why can hold its agent's error, and Notification Center keeps what
+it's shown (as for the other signals, notifications.md). A new row in
+the notification settings, **Ended**, chooses Mac and Sheepy (the
+default) or Sheepy only; there's no Off, since the notice in the window
+is the only place the end is said. While the reconciler acts, a chat
+open on a session that ended reads its end from the record (the
+archive's row) with Resume, as today's window does from its own files.
+
+**I'd suggest, later:** taking the Mac's notification back once the
+session is resumed, as Needs you's are once answered.
+
+## 27. When a session has had its first message
+
+Decision 6 disables Fork until the session's first message. Claude Code
+writes no log before it, so "no log" is enough there. Codex's helper
+knows its thread's log from the start, before anything is said in it.
+
+**Chosen:** a session can be forked once it has a log, and that log,
+once read, has something in it. While the log is still being read, Fork
+works (there's a log, so there's a conversation, nearly always). Before
+that, Fork shows dimmed, says "Send a message first: there's no
+conversation to fork yet." as its tooltip, and says the same in the chat
+when clicked or asked for from ⌘K. It isn't the `disabled` attribute:
+a tooltip on a disabled button doesn't show everywhere, and this one
+explains itself.
+
+## 28. Where a machine's reach shows
+
+Step 3 gave every session its machine's reach (`sessions_state`: live,
+checking, or down with why), for the window to take up.
+
+**Chosen:** under the machine in the sidebar, where its sessions are:
+"checking…" beside its name until its sessions are known, and Sheepy's
+own failed look as a note under it ("vps didn't answer within 30 s:
+Sheepy looks again at 09:05."). Only while herdr-core says the machine is
+connected: when herdr-core can't reach it, the sidebar already says so
+in herdr-core's words, and saying it twice would be noise. The sessions
+stay listed as herdr-core has them. The window looks at the record every
+5 s, and every second while a machine is still being checked.
+

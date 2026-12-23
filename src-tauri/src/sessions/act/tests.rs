@@ -709,6 +709,18 @@ async fn a_final_end_is_archived_and_told_once_with_resume() {
         "“Fix the build” ended on vps (it was stopped outside Sheepy). Sheepy no longer runs it."
     );
     assert!(!w.told[0].text.contains("c1"), "no id shown");
+    // What its Resume starts again: the conversation, in its folder.
+    assert_eq!(
+        w.told[0].conversation,
+        Some(Conversation {
+            machine: "vps".into(),
+            agent: "claude".into(),
+            agent_session_id: "c1".into(),
+            cwd: "/srv/shop".into(),
+            title: Some("Fix the build".into()),
+            grp: None,
+        })
+    );
     // The next pass: told already.
     w.now += HOLD_MS + 1;
     let (plans, _) = w.pass("vps").await;

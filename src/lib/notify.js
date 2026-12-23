@@ -4,8 +4,9 @@
 // in test/notify.test.js; the window keeps the memo and does the sending.
 //
 // Signals: a session needs you (a question it waits on), it's done (idle
-// with nothing left running, after work of its own), or it stopped (a turn
-// failed). Nothing else notifies. A Mac notification says only the
+// with nothing left running, after work of its own), it stopped (a turn
+// failed), or it ended without a close (the reconciler's notice, decision
+// 4: Sheepy no longer runs it). Nothing else notifies. A Mac notification says only the
 // session's name and what happened (MAC_SAYS): Notification Center keeps
 // what it's shown, and an agent's words can hold a password or a key. A
 // notice in the window shows the words, as the chat does. Expired
@@ -13,6 +14,7 @@
 // session (decision 19).
 
 import { sessionTitle } from "./sessions.js";
+import { conversationName } from "./reconciler.js";
 
 /** How much work makes a finished session worth telling: less, and the person saw it come. */
 export const MIN_WORK = 30000;
@@ -33,6 +35,7 @@ export const DEFAULTS = {
   needs: { how: "both", sound: true },
   done: { how: "both", sound: false, wait: 0 },
   stopped: { how: "both", sound: false },
+  ended: { how: "both", sound: false },
   release: { how: "app", sound: false },
 };
 
@@ -345,4 +348,21 @@ export function offerOf({ status, settings, declined }) {
   if (status === "unasked") return "ask";
   if (status === "off") return "settings";
   return null;
+}
+
+/**
+ * The Mac notification of a session that ended without a close (the
+ * reconciler's notice `n`, with its conversation), or null: none while
+ * Sheepy is in front (the window shows the notice) or when the person keeps
+ * them in Sheepy. It says the session's name and where it ended, not why:
+ * the why can hold its agent's own error.
+ */
+export function endedNote(n, { focused, settings }) {
+  const c = n?.conversation;
+  if (!n?.resume || !c?.agent_session_id || focused || settings?.ended?.how !== "both") return null;
+  return {
+    kind: "ended", to: "mac", address: null, id: `ended:${c.machine ?? ""}:${c.agent_session_id}`,
+    title: conversationName(c), body: `It ended on ${c.machine || "this computer"}: Sheepy no longer runs it.`,
+    sound: Boolean(settings.ended.sound),
+  };
 }

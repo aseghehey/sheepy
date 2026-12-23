@@ -4,7 +4,7 @@ import { getCurrentWindow, UserAttentionType } from "@tauri-apps/api/window";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { info as logInfo, warn as logWarn } from "@tauri-apps/plugin-log";
-import { adoptShown, decide, prime, dismissed, parseSettings, waitingCount, muteKey, releaseNote, stillAsks, stillSigningIn, offerOf, WAITS, DEFAULTS } from "../lib/notify.js";
+import { adoptShown, decide, prime, dismissed, parseSettings, waitingCount, muteKey, releaseNote, endedNote, stillAsks, stillSigningIn, offerOf, WAITS, DEFAULTS } from "../lib/notify.js";
 import { sessionTitle } from "../lib/sessions.js";
 import { useReturnFocus } from "./focus";
 import { BellIcon, BellOffIcon, CloseIcon } from "./icons";
@@ -174,6 +174,14 @@ export function useNotify({ terms, open, unread, onOpen, release }: {
     toMac(n as Note).catch(() => {});
   }, [release, settings, tick]);
 
+  // A session that ended without a close (the reconciler's notice): on the
+  // Mac while Sheepy is in the background; the window shows the notice itself.
+  const ended = (n: any) => {
+    const note = endedNote(n, { focused: focused(), settings }) as Note | null;
+    if (!note) return;
+    told(note);
+    toMac(note).catch((e) => logWarn(`notify: ended failed: ${e}`).catch(() => {}));
+  };
   const toggleMute = (t: any) => {
     const k = muteKey(t);
     if (!k) return;
@@ -186,7 +194,7 @@ export function useNotify({ terms, open, unread, onOpen, release }: {
     if (n) memo.current = dismissed(memo.current, n);
     expire(id);
   };
-  return { offer, permission, turnOn, notNow, notices, dismiss, expire, settings, setSettings, muted, setMuted, toggleMute };
+  return { offer, permission, turnOn, notNow, notices, dismiss, expire, settings, setSettings, muted, setMuted, toggleMute, ended };
 }
 
 /** Asks the person to turn on Mac notifications: macOS's prompt, or System Settings when they're off. Stays until done or "Not now". */
@@ -235,6 +243,7 @@ const ROWS: { kind: keyof typeof DEFAULTS; name: string; help: string; hows: [st
   { kind: "needs", name: "Needs you", help: "A question, or an OK it waits on", hows: HOWS },
   { kind: "done", name: "Done", help: "Work of 30 s or more, finished", hows: HOWS },
   { kind: "stopped", name: "Stopped", help: "A turn failed", hows: HOWS },
+  { kind: "ended", name: "Ended", help: "A session ended without a close: Sheepy no longer runs it", hows: HOWS.slice(0, 2) },
   { kind: "release", name: "New release", help: "A new Sheepy is ready", hows: HOWS.slice(0, 2) },
 ];
 const WAIT_LABEL: Record<number, string> = { 0: "At once", 30000: "30 s", 60000: "1 min", 300000: "5 min" };
@@ -255,7 +264,7 @@ export function NotificationSettings({ settings, onChange, muted, onUnmute, term
 }) {
   useReturnFocus(true);
   const set = (kind: string, change: any) => onChange({ ...settings, [kind]: { ...(settings as any)[kind], ...change } });
-  const names = useMemo(() => Object.fromEntries(terms.map((t) => [muteKey(t), sessionTitle(t) || t.address])), [terms]);
+  const names = useMemo(() => Object.fromEntries(terms.map((t) => [muteKey(t), sessionTitle(t)])), [terms]);
   const paletteHint = useShortcutHint("palette"); // the person can move ⌘K
   return (
     <div className="palette-backdrop" onMouseDown={(e) => { if (e.target === e.currentTarget) onClose(); }}

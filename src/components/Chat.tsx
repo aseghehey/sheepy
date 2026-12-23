@@ -216,6 +216,9 @@ function PlainText({ text, words }: { text: string; words?: string[] }) {
  * written, Markdown included; a check once copied), and fork the
  * conversation from it when it can be.
  */
+/** Why a session can't be forked yet (decision 6). */
+const FORK_FIRST = "Send a message first: there's no conversation to fork yet.";
+
 function MessageActions({ text, side, onFork }: { text: string; side: "mine" | "theirs"; onFork?: () => void }) {
   const [copied, setCopied] = useState(false);
   return (
@@ -562,11 +565,16 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
   // Forking: a new session with this conversation, so far or up to a
   // message (transcript.forkPoint); this one goes on as it was. From a
   // message of the person's, that message waits in the fork's message box.
+  // Not before the session's first message (decision 6): until then there's
+  // no conversation to fork. Claude Code writes no log before it; Codex's
+  // log can be there already, with nothing in it once it's read.
   const [forking, setForking] = useState(false);
-  const canFork = !isSub && !ext && Boolean(file) && Boolean(terminal) && (agent === "claude" || agent === "codex");
+  const forkable = !isSub && !ext && Boolean(terminal) && (agent === "claude" || agent === "codex");
+  const begun = Boolean(file) && (loading || entries.length > 0);
+  const canFork = forkable && begun;
   const doFork = async (from: { at: string | null; draft: string | null } | null = null) => {
     if (!canFork || !file || forking) {
-      if (!canFork) setRenameError(isSub ? "Fork the session itself, not one of its sub-agents." : "Only a running session in Sheepy can be forked.");
+      if (!canFork) setRenameError(isSub ? "Fork the session itself, not one of its sub-agents." : forkable ? FORK_FIRST : "Only a running session in Sheepy can be forked.");
       return;
     }
     setForking(true);
@@ -863,8 +871,10 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
           </div>
         )}
         {moving && !helper && !ended && <span className="chat-sub" role="status">{moving}</span>}
-        {canFork && (
-          <button className="head-btn" title="Fork: a new session with this conversation so far; this one goes on as it is. To fork from earlier, use Fork on a message." aria-label="Fork this session" disabled={forking} onClick={() => doFork()}>
+        {forkable && (
+          <button className="head-btn" aria-label="Fork this session" disabled={forking} aria-disabled={!canFork}
+            title={canFork ? "Fork: a new session with this conversation so far; this one goes on as it is. To fork from earlier, use Fork on a message." : FORK_FIRST}
+            onClick={() => doFork()}>
             <ForkIcon />
           </button>
         )}

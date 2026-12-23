@@ -74,6 +74,8 @@ Everything Sheepy does, part by part. For a first look, see the [README](../READ
   message box to send again or change. A fork's sidebar row says
   **Forked**, and its chat shows where it began, linking to the
   conversation it came from (resumed if it isn't running any more).
+  Before a session's first message there's nothing to fork: its Fork is
+  dimmed and says "Send a message first".
   Claude Code copies a compacted conversation into its fork only from the
   last compaction; Sheepy shows the rest too, from the original's log
   (**Load earlier messages** goes on into it), to read and copy, not to
