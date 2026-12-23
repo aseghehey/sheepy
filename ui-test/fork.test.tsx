@@ -1,8 +1,8 @@
 // Forking a session: a new one with the conversation so far, opened in its place.
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { cleanup, render, screen, fireEvent, waitFor, within } from "@testing-library/react";
+import { act, cleanup, render, screen, fireEvent, waitFor, within } from "@testing-library/react";
 import App from "../src/App";
-import { handlers, callsOf, emit } from "./tauri";
+import { handlers, callsOf, emit, reset } from "./tauri";
 import { HELPER_VERSION } from "../src/lib/helper.js";
 import { WAIT } from "./patience";
 
@@ -206,7 +206,10 @@ const P1 = "0412402d-2239-43de-b2a4-2e360538da88", F1 = "1512402d-2239-43de-b2a4
 const helperTerm = (n: number, key: string, title: string) => ({ address: `devdesk/t${n}`, state: "live", agent: null, title: "", status: null,
   labels: { "sheepy.helper": key, "sheepy.agent": "claude", "sheepy.title": title, "sheepy.group": "Shop" },
   foreground: { name: "Python", pid: 70 + n, cwd: "/srv/shop" } });
-function serveForks({ parentOpen = true, forkSession = F1 as string | null } = {}) {
+// `helperSaysFork: false`: the fork's helper was started again since, on its
+// own conversation (a restart, or herdr-core bringing it back), so it no
+// longer says it's a fork.
+function serveForks({ parentOpen = true, forkSession = F1 as string | null, helperSaysFork = true } = {}) {
   handlers.terminals = () => ({ terminals: [...(parentOpen ? [helperTerm(1, KEY1, "Brie Otter")] : []), helperTerm(2, KEY2, "Gouda Heron")] });
   handlers.machines = () => ({ machines: [{ name: "devdesk", state: "connected" }] });
   handlers.ssh_hosts = () => [];
@@ -214,7 +217,8 @@ function serveForks({ parentOpen = true, forkSession = F1 as string | null } = {
   handlers.discover = () => ({ sessions: [] });
   handlers.agent_states = () => [
     ...(parentOpen ? [{ key: KEY1, state: "idle", session: P1, log: `/h/.claude/projects/-srv-shop/${P1}.jsonl`, version: HELPER_VERSION, title: "Brie Otter" }] : []),
-    { key: KEY2, state: "idle", session: forkSession, fork: P1, fork_at: "a1", log: `/h/.claude/projects/-srv-shop/${forkSession ?? P1}.jsonl`, version: HELPER_VERSION, title: "Gouda Heron" },
+    { key: KEY2, state: "idle", session: forkSession, ...(helperSaysFork ? { fork: P1, fork_at: "a1" } : {}),
+      log: `/h/.claude/projects/-srv-shop/${forkSession ?? P1}.jsonl`, version: HELPER_VERSION, title: "Gouda Heron" },
   ];
   handlers.agent_events = ({ key }: any) => `/h/.sheepy/agents/${key}/events.jsonl`;
   handlers.store_sessions = () => [{ session: P1, machine: "devdesk", agent: "claude", address: "devdesk/t1", cwd: "/srv/shop", title: "Brie Otter",
@@ -225,6 +229,20 @@ function serveForks({ parentOpen = true, forkSession = F1 as string | null } = {
   handlers.herdr_holder = () => "H1";
   handlers.resume = () => "devdesk/t5";
 }
+
+// A session on devdesk as sessions_state gives it (src-tauri/src/sessions/view.rs
+// Session), running unless `extra` says otherwise.
+const inRecord = (id: string, title: string, extra: Record<string, unknown> = {}) => ({ machine: "devdesk", agent: "claude", agent_session_id: id,
+  address: null, cwd: "/srv/shop", title, grp: "Shop", forked_from: null, forked_at: null, now: "running", status: "idle", ...extra });
+const ARCHIVED = { address: null, now: "archived", closed: true, why: "closed in Sheepy", at: 1 };
+// Sheepy acts, and the record has `sessions()` (as they are when it's looked at).
+function actingWith(sessions: () => any[]) {
+  handlers.sessions_acting = () => true;
+  handlers.sessions_state = () => ({ acting: true, machines: [], sessions: sessions() });
+}
+const forkedRow = (name: string) => Boolean(within(side().getByText(name).closest(".row") as HTMLElement).queryByText("Forked"));
+const divider = () => document.querySelector(".forked-from") as HTMLElement | null;
+const shownDivider = () => waitFor(() => { const d = divider(); if (!d) throw new Error("no divider yet"); return d; });
 
 describe("a fork, shown as one", () => {
   it("its sidebar row says Forked, and its link to its parent is kept once it has its own id", async () => {
@@ -354,6 +372,117 @@ describe("a fork, shown as one", () => {
     await waitFor(() => expect(callsOf("resume")).toEqual([{ machine: "devdesk", project: "/srv/shop", session: P1, title: "Brie Otter", agent: null }]));
     await waitFor(() => expect(callsOf("set_group")).toEqual([{ address: "devdesk/t5", group: "Shop" }]));
     await waitFor(() => expect(JSON.parse(localStorage.getItem("target") ?? "null")).toMatchObject({ address: "devdesk/t5" }));
+  });
+
+  it("while Sheepy acts, one only the record links sits under its parent, and its chat says what it was forked from, its terminal gone too", async () => {
+    localStorage.removeItem("target");
+    // Made by another Sheepy on this Mac (a development build): today's store
+    // has neither it nor its parent.
+    serveForks({ helperSaysFork: false });
+    handlers.store_sessions = () => [];
+    let forkRuns = true;
+    actingWith(() => [inRecord(P1, "Brie Otter", { address: "devdesk/t1" }),
+      inRecord(F1, "Gouda Heron", { forked_from: P1, forked_at: "a1", ...(forkRuns ? { address: "devdesk/t2" } : ARCHIVED) })]);
+    render(<App />);
+    await side().findByText("Gouda Heron");
+    await waitFor(() => expect(forkedRow("Gouda Heron")).toBe(true));
+    expect(forkedRow("Brie Otter")).toBe(false);
+    const names = () => [...document.querySelectorAll("aside.sidebar .window-rows .row .label")].map((e) => e.textContent);
+    expect(names().indexOf("Gouda Heron")).toBe(names().indexOf("Brie Otter") + 1);
+    expect((side().getByText("Gouda Heron").closest(".fork-child") as HTMLElement).style.getPropertyValue("--depth")).toBe("1");
+    fireEvent.click(side().getByText("Gouda Heron"));
+    await following("devdesk/t2");
+    conversation("devdesk/t2", [say("u1", "Find the slow query"), reply("a1", "It's the join on orders."), say("u3", "Try an index instead")]);
+    await screen.findByText("Try an index instead", NOT_OUTLINE);
+    expect((await shownDivider()).textContent).toMatch(/Forked from Brie Otter/);
+    const order = [...document.querySelectorAll(".forked-from, .msg-row")].map((e) => e.classList.contains("forked-from") ? "|" : e.textContent?.slice(0, 8));
+    expect(order.indexOf("|")).toBe(2);
+    // Its terminal gone (the record has it archived): its chat still says so.
+    forkRuns = false;
+    handlers.terminals = () => ({ terminals: [helperTerm(1, KEY1, "Brie Otter")] });
+    act(() => { emit("terminals", handlers.terminals({})); });
+    await waitFor(() => expect(side().queryByText("Gouda Heron")).toBeNull());
+    expect(divider()?.textContent).toMatch(/Forked from Brie Otter/);
+    // Its parent opens where it runs.
+    fireEvent.click(within(divider() as HTMLElement).getByRole("button", { name: "Brie Otter" }));
+    await waitFor(() => expect(JSON.parse(localStorage.getItem("target") ?? "null")).toMatchObject({ address: "devdesk/t1" }));
+    expect(callsOf("resume")).toEqual([]);
+  });
+
+  it("while Sheepy acts, a parent that isn't running is named and resumed as the record has it, not as today's store does", async () => {
+    localStorage.removeItem("target");
+    serveForks({ parentOpen: false, helperSaysFork: false });
+    // Today's store remembers the parent from before it was renamed and moved.
+    handlers.store_sessions = () => [{ session: P1, machine: "devdesk", agent: "claude", address: "devdesk/t1", cwd: "/srv/old", title: "Old name",
+      group: "Old", state: "closed", why: "closed in Sheepy", holder: "H1", seen: Date.now(), changed: Date.now() }];
+    actingWith(() => [inRecord(P1, "Brie Otter", ARCHIVED), inRecord(F1, "Gouda Heron", { address: "devdesk/t2", forked_from: P1, forked_at: "a1" })]);
+    render(<App />);
+    fireEvent.click(await side().findByText("Gouda Heron"));
+    await following("devdesk/t2");
+    conversation("devdesk/t2", [say("u1", "Find the slow query"), reply("a1", "It's the join on orders.")]);
+    const shown = await shownDivider();
+    expect(shown.textContent).toMatch(/Forked from Brie Otter/);
+    fireEvent.click(within(shown).getByRole("button", { name: "Brie Otter" }));
+    await waitFor(() => expect(callsOf("resume")).toEqual([{ machine: "devdesk", project: "/srv/shop", session: P1, title: "Brie Otter", agent: null }]));
+    await waitFor(() => expect(callsOf("set_group")).toEqual([{ address: "devdesk/t5", group: "Shop" }]));
+  });
+
+  it("today's store answers while Sheepy only watches, the record alone while it acts (before its first answer too), and new links are kept in the store either way", async () => {
+    // Under the parent: a fork only today's store links (F1), one only the
+    // record links (F2), and one made here whose helper still says it's a
+    // fork (F3), which today's store doesn't have yet.
+    const F2 = "2612402d-2239-43de-b2a4-2e360538da88", F3 = "3712402d-2239-43de-b2a4-2e360538da88";
+    const KEY3 = "cccc3333cccc", KEY4 = "dddd4444dddd";
+    const log = (id: string) => `/h/.claude/projects/-srv-shop/${id}.jsonl`;
+    const serve = () => {
+      serveForks({ helperSaysFork: false });
+      handlers.terminals = () => ({ terminals: [helperTerm(1, KEY1, "Brie Otter"), helperTerm(2, KEY2, "Gouda Heron"),
+        helperTerm(3, KEY3, "Feta Lynx"), helperTerm(4, KEY4, "Asiago Wren")] });
+      const states = handlers.agent_states({});
+      handlers.agent_states = () => [...states,
+        { key: KEY3, state: "idle", session: F2, log: log(F2), version: HELPER_VERSION, title: "Feta Lynx" },
+        { key: KEY4, state: "idle", session: F3, fork: P1, fork_at: "a1", log: log(F3), version: HELPER_VERSION, title: "Asiago Wren" }];
+      handlers.store_forks = () => [{ session: F1, machine: "devdesk", parent: P1, at: "a1", agent: "claude", cwd: "/srv/shop", title: "Brie Otter" }];
+    };
+    const sessions = [inRecord(P1, "Brie Otter", { address: "devdesk/t1" }), inRecord(F1, "Gouda Heron", { address: "devdesk/t2" }),
+      inRecord(F2, "Feta Lynx", { address: "devdesk/t3", forked_from: P1, forked_at: "a1" }),
+      inRecord(F3, "Asiago Wren", { address: "devdesk/t4", forked_from: P1, forked_at: "a1" })];
+    const kept = [{ fork: { session: F3, machine: "devdesk", parent: P1, at: "a1", agent: "claude", cwd: "/srv/shop", title: "Brie Otter" } }];
+
+    // Watching: today's store, as before. The record's answer is in once
+    // devdesk shows "checking…", and its link isn't read.
+    localStorage.removeItem("target");
+    serve();
+    handlers.sessions_acting = () => false;
+    handlers.sessions_state = () => ({ acting: false, machines: [{ machine: "devdesk", reach: { now: "checking" } }], sessions });
+    render(<App />);
+    await side().findByText("Asiago Wren");
+    await waitFor(() => expect(forkedRow("Gouda Heron")).toBe(true));
+    await waitFor(() => expect(side().getByText("checking…")).toBeTruthy());
+    expect(forkedRow("Asiago Wren")).toBe(true);
+    expect(forkedRow("Feta Lynx")).toBe(false);
+    await waitFor(() => expect(callsOf("store_fork")).toEqual(kept));
+
+    // Acting: nothing but what helpers say until the record answers, then the record's links alone.
+    cleanup();
+    reset();
+    localStorage.removeItem("target");
+    serve();
+    const state = { acting: true, machines: [], sessions };
+    let answer: (s: typeof state) => void = () => {};
+    handlers.sessions_acting = () => true;
+    handlers.sessions_state = () => new Promise((r) => { answer = r; });
+    render(<App />);
+    await side().findByText("Asiago Wren");
+    await waitFor(() => expect(forkedRow("Asiago Wren")).toBe(true));
+    expect(forkedRow("Gouda Heron")).toBe(false);
+    expect(forkedRow("Feta Lynx")).toBe(false);
+    handlers.sessions_state = () => state;
+    await act(async () => { answer(state); });
+    await waitFor(() => expect(forkedRow("Feta Lynx")).toBe(true));
+    expect(forkedRow("Gouda Heron")).toBe(false);
+    expect(forkedRow("Asiago Wren")).toBe(true);
+    await waitFor(() => expect(callsOf("store_fork")).toEqual(kept));
   });
 });
 

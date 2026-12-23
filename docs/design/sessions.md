@@ -138,8 +138,16 @@ development builds: src-tauri/src/store.rs) and where it lives now.
 Until this Sheepy acts (see "Rollout"), the window keeps today's files as
 `main` does, and the record takes in what's new in them at each start
 ("From today's files"). The window also goes on writing new fork links to
-`sheepy.db` and reading them for the sidebar and the chat (App.tsx
-`newLinks`, src/lib/forks.js), acting or not.
+`sheepy.db`, acting or not (App.tsx `newLinks`), so a Sheepy that stops
+acting finds them there; it reads them only while this Sheepy doesn't
+act. While it acts, every fork link the window shows is the record's,
+from `sessions_state` (src/lib/forks.js `linksOf`): a fork's Forked tag
+and its place under its parent in the sidebar, and "Forked from …" in its
+chat. So is what the window knows of a parent that isn't running: its
+name, and the folder and group it's resumed in (`recordsIn`); a parent
+that runs is as herdr-core has it now. Until the record's first answer
+there are no links. A fork whose own id isn't known yet is a fork by its
+helper's word (`helper.fork`), acting or not.
 
 ## The record
 
@@ -591,6 +599,10 @@ whether this Sheepy acts, and the heartbeat.
 - **Fork** is dimmed until the chat's first message: "Send a message
   first: there's no conversation to fork yet." (Chat.tsx `FORK_FIRST`,
   `aria-disabled`; question 27).
+- **Forks**, in a Sheepy that acts, from the record alone (src/lib/forks.js
+  `linksOf`, `recordsIn`): a fork's Forked tag, its place under its
+  parent, and its chat's "Forked from …" with its parent's name; a parent
+  that isn't running is resumed in the folder and group the record has.
 - **No ids**: sessions are shown by name only.
 
 When this Sheepy doesn't act, the window decides as `main` does:

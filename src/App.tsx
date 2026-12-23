@@ -25,7 +25,7 @@ import { Timings } from "./components/Timings";
 import { useNotify, NotifyNotices, NotifyOffer, NotificationSettings } from "./components/Notifications";
 import { ShellPanel } from "./components/ShellPanel";
 import { EMPTY_HISTORY, navigate, goBack, goForward, forget, moved } from "./lib/history.js";
-import { newLinks, forkOf, forkedAddresses, forkParents, parentAddress, sessionOf } from "./lib/forks.js";
+import { newLinks, forkOf, forkedAddresses, forkParents, parentAddress, sessionOf, linksOf, recordsIn } from "./lib/forks.js";
 import { checkDue, UPDATE_EVERY } from "./lib/update.js";
 import { reconcilerLines, conversationName, endedIn, reachOf, checking } from "./lib/reconciler.js";
 import { plainError } from "./lib/errors.js";
@@ -363,8 +363,27 @@ export default function App() {
     return () => clearInterval(t);
   }, [reachable.join(",")]);
   const openNow = useMemo(() => openSessions(terms, logs, found), [terms, logs, found]);
+  // The session record as the loops know it now (src-tauri/src/lib.rs
+  // `sessions_state`): each machine's reach, every session (the archive's
+  // too), and what the reconciler is doing. Looked at every 5 s, every
+  // second while a machine is still being checked.
+  const [reconciler, setReconciler] = useState<{ id: string; text: string; failed: boolean }[]>([]);
+  const [record, setRecord] = useState<any>(null);
+  useEffect(() => {
+    let alive = true;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const look = () => core.sessionsState()
+      .then((st) => { if (alive) { setRecord(st ?? null); setReconciler(reconcilerLines(st)); } return st; })
+      .catch(() => null)
+      .then((st) => { if (alive) timer = setTimeout(look, checking(st) ? 1000 : 5000); });
+    look();
+    return () => { alive = false; clearTimeout(timer); };
+  }, []);
+  const reach = useMemo(() => reachOf(record), [record]);
   // Which sessions are forks of which (lib/forks.js): kept once a fork has
   // its own id; its sidebar row says it's one, its chat links to its parent.
+  // Today's store keeps them whether Sheepy acts or not, for when it only
+  // watches (decision 26).
   const [forks, setForks] = useState<Record<string, any>>({});
   useEffect(() => {
     core.storeForks().then((list) => setForks((f) => ({ ...Object.fromEntries((list ?? []).map((x: any) => [x.session, x])), ...f })))
@@ -376,20 +395,30 @@ export default function App() {
     setForks((f) => ({ ...f, ...Object.fromEntries(links.map((l) => [l.session, l])) }));
     for (const l of links) core.storeFork(l).catch((e) => console.warn("couldn't keep the fork", l.session, e));
   }, [terms]);
-  const forked = useMemo(() => forkedAddresses(terms, logs, forks), [terms, logs, forks]);
-  const parents = useMemo(() => forkParents(terms, logs, forks, openNow), [terms, logs, forks, openNow]);
+  // While Sheepy acts, what the window shows of forks is the record's alone
+  // (decision 6): its links, and what it has of a parent that isn't running
+  // (its name, folder and group); one that runs is as it runs now. Until the
+  // record's first answer there are no links, only what helpers say.
+  const recordLinks = useMemo(() => linksOf(record), [record]);
+  const recordSessions = useMemo<Record<string, any>>(() => ({ ...recordsIn(record), ...openNow }), [record, openNow]);
+  const shownForks = acting ? recordLinks : forks;
+  const shownRecords = acting ? recordSessions : records ?? {};
+  const forked = useMemo(() => forkedAddresses(terms, logs, shownForks), [terms, logs, shownForks]);
+  const parents = useMemo(() => forkParents(terms, logs, shownForks, openNow), [terms, logs, shownForks, openNow]);
   // Every session's name now (running, and remembered): a fork's is a new one.
   const names = useMemo(() => [...terms.map((t: any) => t.title), ...Object.values(records ?? {}).map((r: any) => r.title)].filter(Boolean) as string[],
     [terms, records]);
   // The open conversation's parent, when it's a fork: opened where it runs,
   // else resumed (in its folder and group), as a step Back returns from.
-  const targetSession = target?.kind === "session"
-    ? (terminal ? sessionOf(terminal, logs) : records ? recordAt(records, target.address)?.session ?? null : null) : null;
-  const forkLink = target?.kind === "session" ? forkOf(targetSession, terminal, forks, records ?? {}) : null;
+  // With its terminal gone, the conversation is its log's while Sheepy acts
+  // (as its end is read, below), else today's records'.
+  const goneSession = (address: string) => (acting ? sessionOfLog(logs[address]) : recordAt(records, address)?.session ?? null);
+  const targetSession = target?.kind === "session" ? (terminal ? sessionOf(terminal, logs) : goneSession(target.address)) : null;
+  const forkLink = target?.kind === "session" ? forkOf(targetSession, terminal, shownForks, shownRecords) : null;
   const openParent = async () => {
     if (!forkLink) return;
     const here = parentAddress(forkLink, openNow);
-    const r = recordsNow.current[forkLink.parent];
+    const r = (acting ? recordSessions : recordsNow.current)[forkLink.parent];
     const title = r?.title ?? forkLink.title ?? "";
     if (here) return go({ kind: "session", address: here, title: (openNow as Record<string, any>)[forkLink.parent]?.title ?? title });
     const address = await core.resume(forkLink.machine, r?.cwd ?? forkLink.cwd ?? "", forkLink.parent, title || undefined,
@@ -492,23 +521,6 @@ export default function App() {
       mark({ resuming: false, error: plainError(e) });
     }
   };
-  // The session record as the loops know it now (src-tauri/src/lib.rs
-  // `sessions_state`): each machine's reach, every session (the archive's
-  // too), and what the reconciler is doing. Looked at every 5 s, every
-  // second while a machine is still being checked.
-  const [reconciler, setReconciler] = useState<{ id: string; text: string; failed: boolean }[]>([]);
-  const [record, setRecord] = useState<any>(null);
-  useEffect(() => {
-    let alive = true;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const look = () => core.sessionsState()
-      .then((st) => { if (alive) { setRecord(st ?? null); setReconciler(reconcilerLines(st)); } return st; })
-      .catch(() => null)
-      .then((st) => { if (alive) timer = setTimeout(look, checking(st) ? 1000 : 5000); });
-    look();
-    return () => { alive = false; clearTimeout(timer); };
-  }, []);
-  const reach = useMemo(() => reachOf(record), [record]);
   const outside = useMemo(() => {
     const out: Record<string, any[]> = {};
     for (const [m, list] of Object.entries(found)) out[m] = elsewhere(list, m || null, terms);
