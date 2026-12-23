@@ -18,6 +18,9 @@ mod store;
 /// Bringing sessions into Sheepy, end to end: discover, take over, resume.
 #[cfg(test)]
 mod tests_bring_in;
+/// herdr-core's answers broken at each step of a close, a reopen and a fork.
+#[cfg(test)]
+mod tests_faults;
 mod timing;
 
 use serde_json::Value;
@@ -864,48 +867,25 @@ const FINISH_CHECK_GAP: std::time::Duration = std::time::Duration::from_millis(2
 /// why not, and it may still run.
 ///
 /// As herdr-core does it (crates/herdr-core/src): only a finished terminal
-/// can be removed (api.rs:405-420); `kill` finishes one, kept or not
-/// (api.rs:393-403, runtime.rs:371-372). A kept terminal lost to a signal
-/// gets a shell in its place (runtime.rs:373-374, terminals.rs:351-356,
-/// kept.rs:122), so keep goes off first; `keep` refuses a terminal that
-/// isn't live (api.rs:427-429), which has nothing left to keep or kill.
+/// can be removed (api.rs terminal_rm); `kill` finishes one for good, kept
+/// or not ("exit with a code and explicit kill close it", api.rs:101;
+/// terminals.rs `keep_preserves_losses_without_retention_or_rm_but_exit_and_kill_are_final`,
+/// since v0.1.15), and answers a finished one's record as it is.
 pub(crate) async fn end_and_remove(address: &str) -> Result<(), String> {
     remove_terminal(address).await
 }
 
 /// Ends terminal `address` for good, confirmed (as `remove_terminal`,
-/// without the remove): finished, or gone. One kept before that couldn't
-/// be ended is kept again, so a failed close leaves it as it was.
+/// without the remove): finished, or gone. One that couldn't be ended is
+/// as it was: nothing but the kill was asked of it.
 async fn end_terminal(address: &str) -> Result<(), String> {
-    let kept = hc::run(&["get", address, "--json"])
-        .await
-        .ok()
-        .filter(hc::Out::ok)
-        .and_then(|out| serde_json::from_str::<Value>(out.stdout.trim()).ok())
-        .is_some_and(|t| t["keep"] == true && t["state"] == "live");
-    match ended(address).await {
-        Ok(_) => Ok(()),
-        Err(e) => {
-            if kept && let Err(again) = hc::run(&["keep", address]).await {
-                log::warn!("{address} couldn't be kept again: {again}");
-            }
-            Err(e)
-        }
-    }
+    ended(address).await.map(|_| ())
 }
 
 /// Ends terminal `address`: how it is once it's not live (finished, or
 /// gone), else why not.
 async fn ended(address: &str) -> Result<TerminalNow, String> {
-    let keep = hc::run(&["keep", address, "--off"]).await?;
-    let mut now = if error_kind(&keep).as_deref() == Some("invalid_params") {
-        TerminalNow::Finished
-    } else {
-        terminal_now(&keep)?
-    };
-    if now == TerminalNow::Live {
-        now = terminal_now(&hc::run(&["kill", address]).await?)?;
-    }
+    let mut now = terminal_now(&hc::run(&["kill", address]).await?)?;
     // The kill may answer before the terminal has finished.
     for _ in 0..FINISH_CHECKS {
         if now != TerminalNow::Live {
@@ -1239,6 +1219,7 @@ async fn fork_timed(
         .to_string();
     let group = t["labels"][GROUP_LABEL].as_str();
     let name = session_name(&title);
+    let place = machine.as_deref().unwrap_or("this computer");
     clock.step("look");
     let (new, key) = start_helper(
         machine.as_deref(),
@@ -1251,11 +1232,26 @@ async fn fork_timed(
         None,
         (None, None),
     )
-    .await?;
+    .await
+    .map_err(|e| {
+        if may_have_happened(&e) {
+            format!(
+                "The fork may still be starting on {place} ({e}): look for it in the sidebar \
+                 before forking again."
+            )
+        } else {
+            e
+        }
+    })?;
     clock.step("start");
     if let Err(e) = ready(clock, machine.as_deref(), &key, &new).await {
-        let _ = hc::run(&["kill", &new]).await;
-        let _ = hc::run(&["rm", &new]).await;
+        if let Err(x) = remove_terminal(&new).await {
+            log::warn!("{new} may still run: {x}");
+            return Err(format!(
+                "The fork may still be running on {place}, as Sheepy couldn't end it ({x}): \
+                 look for it in the sidebar before forking again."
+            ));
+        }
         return Err(format!("the fork didn't start: {e}"));
     }
     log::info!("forked {address} (session {session}) as {new}");
@@ -1763,6 +1759,23 @@ async fn take_over<R: Runtime>(
 /// reconciler starts it again.
 fn ended_there<T>(r: &Result<T, String>) -> bool {
     r.as_ref().err().is_some_and(|e| e.starts_with("It ended"))
+}
+
+/// Whether herdr-core's error `e` leaves open whether its call happened
+/// on the machine all the same: the line dropped during the call
+/// (crates/herdr-core/src/remote.rs:143-147, its own `line_lost` at :983),
+/// or the machine didn't answer in time (:160-168).
+fn may_have_happened(e: &str) -> bool {
+    e.starts_with("lost the line") || e.contains(" didn't answer within ")
+}
+
+/// Whether a start that failed with `e` may have started its chat all the
+/// same, as `chat_else_terminal` says it ("Its chat may still be
+/// starting", "… may still be running", "Sheepy can't tell whether its
+/// chat started"): the person's action then waits for herdr-core's answer
+/// (person.rs `end`, act.rs `UNSURE`).
+pub(crate) fn may_have_started(e: &str) -> bool {
+    e.contains("Its chat may still be") || e.contains("can't tell whether its chat started")
 }
 
 async fn take_over_timed(
@@ -3553,6 +3566,21 @@ async fn resume<R: Runtime>(
 ) -> Result<String, String> {
     let mut clock = timing::Clock::new();
     let on = machine.clone();
+    let r = reopen(&mut clock, machine, project, session, title, agent).await;
+    timing::timed(&app, "resume", on.as_deref(), &r, &clock);
+    r
+}
+
+/// `resume_timed`, written to the session record's journal as the
+/// person's reopen while it runs (person.rs).
+async fn reopen(
+    clock: &mut timing::Clock,
+    machine: Option<String>,
+    project: String,
+    session: String,
+    title: Option<String>,
+    agent: Option<String>,
+) -> Result<String, String> {
     let doing = person::conversation(
         act::REOPEN,
         &act::Conversation {
@@ -3564,9 +3592,8 @@ async fn resume<R: Runtime>(
             grp: None,
         },
     );
-    let r = resume_timed(&mut clock, machine, project, session, title, agent).await;
+    let r = resume_timed(clock, machine, project, session, title, agent).await;
     person::ended(doing, &r, false);
-    timing::timed(&app, "resume", on.as_deref(), &r, &clock);
     r
 }
 
@@ -4490,6 +4517,14 @@ impl act::Hands for Hands {
             c.grp.as_deref(),
         )
         .await
+    }
+
+    async fn runs(&self, c: &act::Conversation) -> Result<bool, String> {
+        let on = machine_opt(&c.machine);
+        let found = open_in(on.as_deref(), &c.agent_session_id, &[])
+            .await
+            .map_err(|e| cant_tell(on.as_deref(), &e, &RESUMING))?;
+        Ok(found.open.is_some() || found.copies.elsewhere().is_some())
     }
 
     async fn helper(&self, machine: &str, key: &str) -> Result<Option<Value>, String> {
@@ -6337,14 +6372,10 @@ echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --
         clock.steps().iter().map(|(n, _)| n.as_str()).collect()
     }
 
-    /// The close of `address`, as `closes` answers it: keep off, kill
-    /// (which answers it finished, so it isn't looked at again), rm.
+    /// The close of `address`, as `closes` answers it: kill (which
+    /// answers it finished, so it isn't looked at again), rm.
     fn closing(address: &str) -> Vec<Vec<String>> {
-        vec![
-            argv(&["keep", address, "--off"]),
-            argv(&["kill", address]),
-            argv(&["rm", address]),
-        ]
+        vec![argv(&["kill", address]), argv(&["rm", address])]
     }
 
     /// RUNNING_WITH's own words: it reads which helpers run a conversation.
@@ -6498,7 +6529,6 @@ echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --
             terminal("finished", Value::Null),
         );
         vec![
-            (r#""keep "*"#, Answer::ok(&live).script()),
             (
                 r#""kill "*"#,
                 format!(
@@ -6534,7 +6564,6 @@ echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --
         let live = answers::terminal("t1", "live", "/w", labels(&[]), working());
         let finished = answers::terminal("t1", "finished", "/w", labels(&[]), Value::Null);
         let herdr = core_answering(&[
-            (r#""keep "*"#, Answer::ok(&live).script()),
             (r#""kill "*"#, Answer::ok(&live).script()),
             (
                 r#""get "*"#,
@@ -6550,7 +6579,6 @@ echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --
         assert_eq!(
             herdr.calls(),
             calls(&[
-                &["keep", "t1", "--off"],
                 &["kill", "t1"],
                 &["get", "t1", "--json"],
                 &["get", "t1", "--json"],
@@ -6561,10 +6589,10 @@ echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --
 
     #[tokio::test]
     async fn closing_a_session_thats_gone_already_is_done() {
-        // keep's "no terminal" says it's gone: nothing to kill or remove.
+        // kill's "no terminal" says it's gone: nothing to remove.
         let herdr = Herdr::answering(&answers::not_found("t1"));
         assert_eq!(close_session("t1".into()).await, Ok(()));
-        assert_eq!(herdr.calls(), calls(&[&["keep", "t1", "--off"]]));
+        assert_eq!(herdr.calls(), calls(&[&["kill", "t1"]]));
     }
 
     #[tokio::test]
@@ -7165,6 +7193,67 @@ echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --
         );
     }
 
+    /// A start whose reply didn't come may have started the fork all the
+    /// same: the line dropped during the call, or the machine didn't answer
+    /// in time. Then it says so, and ends nothing it can't see. A machine
+    /// it couldn't reach started nothing.
+    #[tokio::test]
+    async fn a_fork_whose_start_wasnt_answered_may_still_be_starting() {
+        let parent = Answer::ok(&answers::terminal(
+            "fz/t1",
+            "live",
+            "/srv/shop",
+            labels(&[]),
+            working(),
+        ))
+        .script();
+        let maybe = "The fork may still be starting on fz";
+        for (said, told) in [
+            (
+                Answer::error(
+                    Kind::Unavailable,
+                    "lost the line to fz during the call",
+                    "it may have happened there; check, then retry",
+                ),
+                format!("{maybe} (lost the line to fz during the call)"),
+            ),
+            (
+                Answer::error(
+                    Kind::Unavailable,
+                    "fz didn't answer within 30 s",
+                    "it may be busy or stuck; hc machine ls shows its line",
+                ),
+                format!("{maybe} (fz didn't answer within 30 s)"),
+            ),
+            (
+                answers::unreachable("fz", "Connection refused"),
+                "cannot reach fz: Connection refused".to_string(),
+            ),
+        ] {
+            let herdr = core_answering(&[
+                (r#""get "*"#, parent.clone()),
+                (LOOKS_FOR_PROGRAM, program_found("claude")),
+                (r#""run "*"#, said.script()),
+            ]);
+            let e = fork_timed(
+                &mut timing::Clock::new(),
+                "fz/t1".into(),
+                CLAUDE_LOG.into(),
+                "Fork".into(),
+                None,
+            )
+            .await
+            .unwrap_err();
+            assert!(e.starts_with(&told), "{e}");
+            let got = herdr.calls();
+            assert_eq!(
+                got.last().map(|c| c[0].as_str()),
+                Some("run"),
+                "nothing ended: {got:?}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn a_fork_from_what_isnt_a_point_or_a_conversation_is_refused() {
         let herdr = Herdr::new("");
@@ -7263,17 +7352,6 @@ echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --
             (r#""run "*"#, started_as("rt/t5")),
             (READS_A_HELPERS_STATE, helper_said("exited", "")),
             (
-                r#""keep "*"#,
-                Answer::ok(&answers::terminal(
-                    "rt/t4",
-                    "live",
-                    "/srv/shop",
-                    labels(&[]),
-                    Value::Null,
-                ))
-                .script(),
-            ),
-            (
                 r#""kill "*"#,
                 Answer::ok(&answers::terminal(
                     "rt/t4",
@@ -7328,16 +7406,15 @@ echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --
         assert_eq!(got[4][..2], ["run", "--bg"]);
         assert!(got[4].contains(&format!("sheepy.helper={key}")));
         assert_eq!(
-            got[5..9],
+            got[5..8],
             [
                 read_state("rt", &key),
-                argv(&["keep", "rt/t4", "--off"]),
                 argv(&["kill", "rt/t4"]),
                 argv(&["rm", "rt/t4"]),
             ]
         );
-        assert_eq!(at_once(&got[9..12]), looks, "its chat isn't open after");
-        assert_eq!(got[12..], [terminal]);
+        assert_eq!(at_once(&got[8..11]), looks, "its chat isn't open after");
+        assert_eq!(got[11..], [terminal]);
         assert_eq!(names(&clock), ["start", "ready", "terminal"]);
     }
 

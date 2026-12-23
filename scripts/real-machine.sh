@@ -130,6 +130,8 @@ export SHEEPY_REAL_HC="$top/hc" SHEEPY_REAL_ID="$id" SHEEPY_REAL_AT="$at"
 cargo test --locked real_machine_open_and_not_open -- --ignored --test-threads=1 --nocapture
 # The sessions' view finds it, from the same real answers.
 cargo test --locked real_machine_observed -- --ignored --test-threads=1 --nocapture
+# A close of a kept chat there ends it for good: kill alone, no keep --off.
+cargo test --locked real_close_ends_a_kept_chat_for_good -- --ignored --test-threads=1 --nocapture
 # A chat on vps whose holder dies comes back on its conversation. Its
 # Claude Code: a stand-in that speaks the helper's protocol (stream-json),
 # noting each start's arguments, giving each message the conversation it

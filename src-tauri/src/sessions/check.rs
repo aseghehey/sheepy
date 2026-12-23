@@ -44,7 +44,10 @@ pub fn with_terminals(
 }
 
 /// Everything that's off on `machine` now. `before`: `with_terminals` as
-/// the last pass found it.
+/// the last pass found it. `lately`: the conversations an action finished
+/// on moments ago (`act::HOLD_MS`), which herdr-core's picture may not
+/// show yet (its events come after its answers): left alone, as those
+/// with an action under way are, until it has caught up.
 #[allow(clippy::too_many_arguments)] // what's known, each part of it
 pub fn check(
     machine: &str,
@@ -53,6 +56,7 @@ pub fn check(
     archive: &[Archived],
     forks: &[Fork],
     actions: &[Action],
+    lately: &HashSet<String>,
     before: &HashSet<(String, String)>,
     now: i64,
 ) -> Vec<Violation> {
@@ -67,6 +71,7 @@ pub fn check(
         .iter()
         .filter(|a| a.machine == machine)
         .filter_map(|a| a.session.as_deref())
+        .chain(lately.iter().map(String::as_str))
         .collect();
     for group in view::copies(picture, helpers) {
         if group[0].machine != machine {
@@ -196,6 +201,7 @@ mod tests {
             &[on_vps(false, "c2")],
             &[],
             &[],
+            &HashSet::new(),
             &before,
             NOW,
         );
@@ -218,6 +224,7 @@ mod tests {
             &[],
             &[],
             &HashSet::new(),
+            &HashSet::new(),
             NOW,
         );
         assert_eq!(kinds(&v), ["two_copies", "closed_running"]);
@@ -233,9 +240,55 @@ mod tests {
             &[],
             &[action("c3", NOW)],
             &HashSet::new(),
+            &HashSet::new(),
             NOW,
         );
         assert_eq!(kinds(&v), ["two_copies"]);
+    }
+
+    /// Closed moments ago: herdr-core's picture may still have it running
+    /// (its events come after the close's answers), so it's left alone
+    /// until the hold is over; then it's a violation if it still runs.
+    /// Gone moments ago, likewise.
+    #[test]
+    fn a_conversation_acted_on_moments_ago_waits_for_the_picture() {
+        let p = picture(vec![t("vps/t3", "c3", "live", 3)]);
+        let closed = [on_vps(true, "c3")];
+        let lately: HashSet<String> = ["c3".to_string()].into();
+        let none = HashSet::new();
+        let at = |lately| {
+            let before = HashSet::new();
+            kinds(&check(
+                "vps",
+                &p,
+                &Helpers::new(),
+                &closed,
+                &[],
+                &[],
+                lately,
+                &before,
+                NOW,
+            ))
+        };
+        assert_eq!(at(&lately), Vec::<&str>::new());
+        assert_eq!(at(&none), ["closed_running"]);
+        let before = with_terminals("vps", &p, &Helpers::new());
+        let gone = picture(vec![]);
+        let lost = |lately| {
+            kinds(&check(
+                "vps",
+                &gone,
+                &Helpers::new(),
+                &[],
+                &[],
+                &[],
+                lately,
+                &before,
+                NOW,
+            ))
+        };
+        assert_eq!(lost(&lately), Vec::<&str>::new());
+        assert_eq!(lost(&none), ["lost"]);
     }
 
     #[test]
@@ -246,7 +299,17 @@ mod tests {
         ]);
         let before = with_terminals("vps", &before, &Helpers::new());
         let now = picture(vec![t("vps/t2", "c2", "live", 2)]);
-        let v = check("vps", &now, &Helpers::new(), &[], &[], &[], &before, NOW);
+        let v = check(
+            "vps",
+            &now,
+            &Helpers::new(),
+            &[],
+            &[],
+            &[],
+            &HashSet::new(),
+            &before,
+            NOW,
+        );
         assert_eq!(kinds(&v), ["lost"]);
         assert_eq!(v[0].conversation.as_deref(), Some("c1"));
         // Archived, or an action on it: as it should be.
@@ -258,6 +321,7 @@ mod tests {
                 &[on_vps(true, "c1")],
                 &[],
                 &[],
+                &HashSet::new(),
                 &before,
                 NOW
             ),
@@ -271,6 +335,7 @@ mod tests {
                 &[],
                 &[],
                 &[action("c1", NOW)],
+                &HashSet::new(),
                 &before,
                 NOW
             ),
@@ -289,6 +354,7 @@ mod tests {
             &[],
             &[],
             &[action("c1", NOW - GRACE_MS)],
+            &HashSet::new(),
             &none,
             NOW,
         );
@@ -300,6 +366,7 @@ mod tests {
             &[],
             &[],
             &[action("c1", NOW - GRACE_MS - 1)],
+            &HashSet::new(),
             &none,
             NOW,
         );
@@ -314,6 +381,7 @@ mod tests {
                 &[],
                 &[],
                 &[action("c1", 0)],
+                &HashSet::new(),
                 &none,
                 NOW
             ),
@@ -341,6 +409,7 @@ mod tests {
             &[],
             &forks,
             &[],
+            &HashSet::new(),
             &HashSet::new(),
             NOW,
         );

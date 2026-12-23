@@ -16,7 +16,7 @@
 use super::decide::{self, MachineNow};
 use super::record::{Record, now_ms};
 use super::view::{self, Helpers, Picture};
-use super::{check, migrate, watch};
+use super::{act, check, migrate, watch};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -185,18 +185,25 @@ fn run(args: &[String]) -> Result<String, String> {
                         .machines
                         .values()
                         .filter(|m| decide::settled(m, now))
-                        .flat_map(|m| {
-                            check::check(
+                        .map(|m| {
+                            let lately = record
+                                .finished_since(&m.name, now - act::HOLD_MS)
+                                .map_err(e)?;
+                            Ok(check::check(
                                 &m.name,
                                 &l.picture,
                                 &l.helpers,
                                 &archive,
                                 &forks,
                                 &actions,
+                                &lately,
                                 &Default::default(),
                                 now,
-                            )
+                            ))
                         })
+                        .collect::<Result<Vec<_>, String>>()?
+                        .into_iter()
+                        .flatten()
                         .collect();
                     pretty(&json!(v))
                 }

@@ -30,6 +30,7 @@
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, params};
 use serde::Serialize;
 use serde_json::{Value, json};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 /// The schema's version (`PRAGMA user_version`).
@@ -753,6 +754,18 @@ impl Record {
             .collect::<rusqlite::Result<_>>()?)
     }
 
+    /// The conversations on `machine` an action finished on at `since` or
+    /// later (done, dropped or failed: its row gone from `actions`).
+    pub fn finished_since(&self, machine: &str, since: i64) -> Result<HashSet<String>> {
+        let mut q = self.conn.prepare(
+            "SELECT DISTINCT session FROM events
+             WHERE what IN ('acted', 'dropped', 'failed') AND at >= ?2 AND machine = ?1
+               AND session IS NOT NULL",
+        )?;
+        Ok(q.query_map(params![machine, since], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
     /// This Sheepy (`pid`, acting since `since`) is the one that acts.
     pub fn beat(&mut self, pid: u32, since: i64, now: i64) -> Result<()> {
         self.tx(|tx, app| {
@@ -1163,6 +1176,49 @@ pub(crate) mod tests {
         r.action_finished(id, "acted", &json!({}), By::Person, 5)
             .unwrap();
         assert!(r.actions().unwrap().is_empty());
+    }
+
+    /// What an action finished on, since when, per machine: done, dropped
+    /// or failed alike; one still in the journal (waiting) isn't finished.
+    #[test]
+    fn the_conversations_an_action_finished_on_lately_are_known() {
+        let mut r = Record::in_memory("t").unwrap();
+        let begun = |r: &mut Record, s: &str, machine: &str, at: i64| {
+            r.action_begin(Some(s), machine, "close", &json!({}), By::Person, at)
+                .unwrap()
+                .unwrap()
+        };
+        let done = begun(&mut r, "s1", "vps", 1);
+        r.action_finished(done, "acted", &json!({}), By::Person, 10)
+            .unwrap();
+        let dropped = begun(&mut r, "s2", "vps", 1);
+        r.action_finished(dropped, "dropped", &json!({}), By::Reconciler, 20)
+            .unwrap();
+        let failed = begun(&mut r, "s3", "vps", 1);
+        r.action_finished(failed, "failed", &json!({}), By::Person, 30)
+            .unwrap();
+        let waits = begun(&mut r, "s4", "vps", 1);
+        r.action_failed(waits, "no", 99, false, 40).unwrap();
+        let elsewhere = begun(&mut r, "s5", "devdesk", 1);
+        r.action_finished(elsewhere, "acted", &json!({}), By::Person, 50)
+            .unwrap();
+        r.note(
+            Some("s6"),
+            "vps",
+            "violation",
+            &json!({}),
+            By::Reconciler,
+            60,
+        )
+        .unwrap();
+        let since = |at| {
+            let mut v: Vec<String> = r.finished_since("vps", at).unwrap().into_iter().collect();
+            v.sort();
+            v
+        };
+        assert_eq!(since(0), ["s1", "s2", "s3"]);
+        assert_eq!(since(20), ["s2", "s3"]);
+        assert_eq!(since(31), Vec::<String>::new());
     }
 
     #[test]

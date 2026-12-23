@@ -75,7 +75,9 @@ pub fn begin(
 /// address, for a start). One that started the conversation takes it out
 /// of the archive. A failure that had ended the old copy (`stopped`) stays
 /// in the journal, waiting, so the reconciler starts the conversation
-/// again; any other failure changed nothing, and is written down as such.
+/// again; one that may have started it all the same (`may_have_started`)
+/// waits too, unsure, for herdr-core's answer; any other failure changed
+/// nothing, and is written down as such.
 pub fn end<T>(
     record: &mut Record,
     doing: Option<Doing>,
@@ -103,6 +105,14 @@ pub fn end<T>(
         Err(e) if stopped => record
             .action_failed(d.id, e, now + act::WAIT_MS, false, now)
             .map(|_| ()),
+        // It may have started: herdr-core's answer decides, once there is one.
+        Err(e) if crate::may_have_started(e) => {
+            record.action_step(d.id, act::UNSURE).and_then(|()| {
+                record
+                    .action_failed(d.id, e, now + act::WAIT_MS, false, now)
+                    .map(|_| ())
+            })
+        }
         Err(e) => record.action_finished(d.id, "failed", &json!({"error": e}), By::Person, now),
     };
     if let Err(e) = r {
@@ -176,8 +186,30 @@ pub async fn close<H: Hands>(
     if t["state"] == "live"
         && let Err(e) = hands.end(address).await
     {
-        let _ = record.action_finished(id, "failed", &json!({"error": e}), By::Person, now());
-        return Err(format!("Couldn't close it: {e}"));
+        // The kill may have been done, its reply lost: what herdr-core has
+        // now says.
+        match hands.get(address).await {
+            Ok(Some(now_t)) if act::same(&now_t, created_ms) && now_t["state"] == "live" => {
+                let _ =
+                    record.action_finished(id, "failed", &json!({"error": e}), By::Person, now());
+                return Err(format!("Couldn't close it: {e}"));
+            }
+            // Ended, or gone: closed, as asked.
+            Ok(_) => {}
+            // Unsaid: the close waits in the journal, and once its machine
+            // answers, it's finished if the terminal ended, else left as it
+            // is (act.rs `finish`).
+            Err(_) => {
+                let _ = record.action_step(id, act::UNSURE);
+                let _ = record.action_failed(id, &e, now() + act::WAIT_MS, false, now());
+                crate::sessions::watch::poke();
+                return Err(format!(
+                    "Sheepy can't tell whether it closed ({e}): it's shown as it is once {} \
+                     answers.",
+                    crate::sessions::decide::place(&machine)
+                ));
+            }
+        }
     }
     let _ = record.action_step(id, "ended");
     if let Some(c) = &c {
@@ -385,6 +417,41 @@ mod tests {
         );
         assert!(r.archived().unwrap().is_empty());
         assert!(r.actions().unwrap().is_empty());
+    }
+
+    /// The kill's reply was lost, and it ended all the same: closed.
+    #[tokio::test]
+    async fn a_close_whose_kill_went_through_unanswered_is_closed() {
+        let mut r = record();
+        let hands = Fake::default();
+        hands.add(chat("vps/t1", Some("c1"), None));
+        hands.fail("end vps/t1", "lost the line to vps during the call");
+        hands.after.borrow_mut().insert(
+            "get vps/t1".into(),
+            json!({"address": "vps/t1", "state": "finished", "reason": "killed"}),
+        );
+        close(&mut r, &hands, "vps/t1", &|| NOW).await.unwrap();
+        assert!(r.archived().unwrap()[0].closed);
+        assert!(hands.terminal("vps/t1").is_none());
+        assert!(r.actions().unwrap().is_empty());
+    }
+
+    /// A start that may have happened (its words say so): it waits in the
+    /// journal, unsure, for herdr-core's answer.
+    #[test]
+    fn a_reopen_that_may_have_started_waits_unsure() {
+        let mut r = record();
+        let c = conversation("vps", "c1");
+        let d = begin(&mut r, act::REOPEN, &c, None, None, NOW);
+        let e = "Its chat may still be starting on vps (in vps/t1), so nothing else was \
+                 started: look for it in the sidebar.";
+        end(&mut r, d, &Err::<String, _>(e.to_string()), false, NOW);
+        let a = r.actions().unwrap();
+        assert_eq!(a.len(), 1);
+        assert_eq!(
+            (a[0].state.as_str(), a[0].step.as_deref()),
+            ("waiting", Some(act::UNSURE))
+        );
     }
 
     #[test]

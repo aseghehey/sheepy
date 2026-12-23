@@ -34,6 +34,13 @@ pub const REOPEN: &str = "reopen";
 pub const TAKE_OVER: &str = "take_over";
 pub const CORE_UPDATE: &str = "core_update";
 
+/// The step of a person's action once they were told Sheepy can't tell
+/// how it went (its machine didn't answer): herdr-core's answer then
+/// decides. A close is finished if its terminal ended, else dropped, the
+/// session left running; a start (a reopen, a take-over, a restart) is
+/// done if the conversation runs, else dropped, nothing started.
+pub const UNSURE: &str = "unsure";
+
 /// Actions one pass on a machine carries out at most.
 pub const PER_PASS: usize = 4;
 /// How long an action waits when its machine is busy.
@@ -149,6 +156,9 @@ pub trait Hands {
     /// folder, with its labels: the new terminal's address. Refused when it
     /// runs anywhere there already ("It's open in Sheepy already").
     async fn start(&self, c: &Conversation) -> std::result::Result<String, String>;
+    /// Whether conversation `c` runs on its machine now, anywhere there
+    /// (the machine-wide copy check `start` makes).
+    async fn runs(&self, c: &Conversation) -> std::result::Result<bool, String>;
     /// Helper `key`'s state on `machine` now (None: it has none).
     async fn helper(&self, machine: &str, key: &str) -> std::result::Result<Option<Value>, String>;
     /// Moves live session `s` to the current helper: its new address.
@@ -876,6 +886,9 @@ async fn finish<H: Hands>(
     };
     let running = t.as_ref().is_some_and(live);
     match a.kind.as_str() {
+        CLOSE if running && a.step.as_deref() == Some(UNSURE) => {
+            Outcome::Dropped("it still runs: the close didn't happen".into())
+        }
         CLOSE => {
             if running
                 && let Some(at) = &address
@@ -912,6 +925,15 @@ async fn finish<H: Hands>(
             let mut quiet = |_n: Notice| {};
             end_then_archive(record, a, hands, &c, &why, now, &mut quiet).await
         }
+        // A start the person was told may have happened: so it did if the
+        // conversation runs, else nothing is started.
+        RETRY | MOVE_HELPER | REOPEN | TAKE_OVER if a.step.as_deref() == Some(UNSURE) => {
+            match hands.runs(&c).await {
+                Ok(true) => reopened(record, a, &c, json!({"already": "it runs"}), now),
+                Ok(false) => Outcome::Dropped("it doesn't run: the start didn't happen".into()),
+                Err(e) => Outcome::Wait(e),
+            }
+        }
         // A start (a retry, a move, a reopen, a take-over) left part way:
         // the conversation goes on, unless it runs (the old copy still
         // does, or the new one started).
@@ -922,28 +944,38 @@ async fn finish<H: Hands>(
                 );
             }
             match hands.start(&c).await {
-                Ok(to) => {
-                    if matches!(a.kind.as_str(), REOPEN | TAKE_OVER)
-                        && let Err(e) = record.archive_remove(
-                            &c.machine,
-                            &c.agent,
-                            &c.agent_session_id,
-                            "reopened",
-                            By::Person,
-                            now(),
-                        )
-                    {
-                        return Outcome::Failed(e.to_string());
-                    }
-                    Outcome::Acted(json!({"started": to}))
-                }
-                Err(e) if open_already(&e) => Outcome::Acted(json!({"already": e})),
+                Ok(to) => reopened(record, a, &c, json!({"started": to}), now),
+                Err(e) if open_already(&e) => reopened(record, a, &c, json!({"already": e}), now),
                 Err(e) if busy(&e) => Outcome::Wait(e),
                 Err(e) => Outcome::Failed(e),
             }
         }
         _ => Outcome::Dropped(format!("Sheepy doesn't finish a {}", a.kind)),
     }
+}
+
+/// Start `a` is done, conversation `c` running (`detail`): a reopen's or a
+/// take-over's archive row goes, as it runs again.
+fn reopened(
+    record: &mut Record,
+    a: &Action,
+    c: &Conversation,
+    detail: Value,
+    now: &(dyn Fn() -> i64 + Sync),
+) -> Outcome {
+    if matches!(a.kind.as_str(), REOPEN | TAKE_OVER)
+        && let Err(e) = record.archive_remove(
+            &c.machine,
+            &c.agent,
+            &c.agent_session_id,
+            "reopened",
+            By::Person,
+            now(),
+        )
+    {
+        return Outcome::Failed(e.to_string());
+    }
+    Outcome::Acted(detail)
 }
 
 #[cfg(test)]

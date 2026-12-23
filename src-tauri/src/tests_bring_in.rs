@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 /// The conversations the stand-ins have: Claude Code's, and Codex's thread.
-const SID: &str = "0412402d-2239-43de-b2a4-2e360538da88";
+pub(crate) const SID: &str = "0412402d-2239-43de-b2a4-2e360538da88";
 const TID: &str = "01a23391-ddb5-7183-a25d-c6052d8c7d86";
 
 /// Why Sheepy gave up on each chat it waited for in this test since the
@@ -66,12 +66,16 @@ def terminal(said):
 /// Claude Code: `-p` with stream-json is Sheepy's chat (initialize answered
 /// with its commands, then system/init, a reply and the result for each
 /// message); without it, a terminal. `--resume <id>` needs the id's log in
-/// ~/.claude/projects.
+/// ~/.claude/projects; with `--fork-session`, the conversation it goes on
+/// with is a new one, its id Claude Code's own.
 const CLAUDE: &str = r#"
+import uuid
 sid = args[args.index("--resume") + 1] if "--resume" in args else None
 if sid and not glob.glob(os.path.join(home, ".claude/projects/*/%s.jsonl" % sid)):
     sys.stderr.write("No conversation found with session ID: %s\n" % sid)
     sys.exit(1)
+if "--fork-session" in args:
+    sid = str(uuid.uuid4())
 if "-p" not in args:
     terminal("Claude Code (stand-in)" + (" resumed %s" % sid if sid else ""))
 if args[args.index("--output-format") + 1] == "text":
@@ -140,7 +144,7 @@ fn python3() -> PathBuf {
 /// A machine (or this computer) with Claude Code and Codex in `home`'s
 /// `bin`, a project folder `w`, Claude Code's log of SID and Codex's
 /// rollout of TID.
-fn agents_in(home: &Path) {
+pub(crate) fn agents_in(home: &Path) {
     std::fs::create_dir_all(home.join("bin")).unwrap();
     for (name, body) in [("claude", CLAUDE), ("codex", CODEX)] {
         fake::write_program(
@@ -294,7 +298,7 @@ fn python3_that_fails(herdr: &Herdr, home: &Path, why: &str) -> PathBuf {
 }
 
 /// The helper's key in a `run` that started one (its `sheepy.helper` label).
-fn key_of(call: &[String]) -> String {
+pub(crate) fn key_of(call: &[String]) -> String {
     call.iter()
         .find_map(|a| a.strip_prefix("sheepy.helper="))
         .expect("a helper's run")
@@ -347,7 +351,7 @@ fn helper_run(
 }
 
 /// A helper's state on a machine, once it's written.
-fn state_of(home: &Path, key: &str) -> Value {
+pub(crate) fn state_of(home: &Path, key: &str) -> Value {
     let text = std::fs::read_to_string(home.join(format!(".sheepy/agents/{key}/state")))
         .unwrap_or_else(|_| "null".into());
     serde_json::from_str(&text).unwrap()
@@ -399,7 +403,7 @@ const LS: [&str; 2] = ["ls", "--json"];
 const LS_VPS: [&str; 4] = ["ls", "--json", "--on", "vps"];
 
 /// The `run`s herdr-core was asked: every start.
-fn starts(herdr: &Herdr) -> Vec<Vec<String>> {
+pub(crate) fn starts(herdr: &Herdr) -> Vec<Vec<String>> {
     herdr
         .calls()
         .into_iter()
@@ -422,7 +426,7 @@ fn alive(pid: u64) -> bool {
 /// the helpers there whose state has it and whose process runs, and the
 /// live terminals (all machines', each one's record) whose program in front
 /// has it, helpers' aside. Two in all is two agents on it.
-async fn agents_on(home: &Path, session: &str) -> (Vec<String>, Vec<String>) {
+pub(crate) async fn agents_on(home: &Path, session: &str) -> (Vec<String>, Vec<String>) {
     let mut helpers = vec![];
     if let Ok(all) = std::fs::read_dir(home.join(".sheepy/agents")) {
         for e in all.flatten() {
@@ -797,10 +801,11 @@ async fn a_helper_that_ends_before_its_first_word_is_seen_at_once() {
     assert!(!outside.running());
     let calls = herdr.calls();
     assert_eq!(calls.iter().filter(|c| c[0] == "run").count(), 2);
-    // It finished as its helper ended: nothing to kill, only to remove.
+    // It finished as its helper ended: the kill finds it finished
+    // (herdr-core kills only a live one, api.rs terminal_kill), and it's
+    // removed.
     assert!(
-        !calls.contains(&vec!["kill".to_string(), "t1".into()])
-            && calls.contains(&vec!["rm".to_string(), "t1".into()]),
+        calls.contains(&vec!["rm".to_string(), "t1".into()]),
         "the helper's terminal is cleared: {calls:?}"
     );
     let t1 = hc::run(&["get", "t1", "--json"]).await.unwrap();
@@ -1155,14 +1160,13 @@ async fn an_agent_in_a_terminal_goes_on_in_the_chat() {
         ["get", "t1", "--json"],
         "that it still runs {pid}"
     );
-    // The terminal it was in goes, as closing it does: keep off (else a
-    // shell takes the agent's place), killed, finished, removed.
+    // The terminal it was in goes, as closing it does: killed (final, kept
+    // or not), finished, removed.
     let rest: Vec<_> = calls[3..].iter().filter(|c| c[0] != "get").collect();
-    assert_eq!(rest.len(), 4, "{rest:?}");
-    assert_eq!(*rest[0], ["keep", "t1", "--off"]);
-    assert_eq!(*rest[1], ["kill", "t1"]);
-    assert_eq!(*rest[2], ["rm", "t1"]);
-    let run = rest[3];
+    assert_eq!(rest.len(), 3, "{rest:?}");
+    assert_eq!(*rest[0], ["kill", "t1"]);
+    assert_eq!(*rest[1], ["rm", "t1"]);
+    let run = rest[2];
     for label in ["sheepy.group=Shop", "sheepy.title=API work"] {
         assert!(run.iter().any(|a| a == label), "{label}: {run:?}");
     }

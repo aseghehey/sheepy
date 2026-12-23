@@ -386,8 +386,9 @@ pub async fn pass<H: Hands>(
     let mut out = Pass::default();
     let mut holds = HashSet::new();
     if decide::settled(m, t) {
+        let lately = record.finished_since(&m.name, t - act::HOLD_MS)?;
         out.violations = check::check(
-            &m.name, picture, helpers, &archive, &forks, &actions, &lp.before, t,
+            &m.name, picture, helpers, &archive, &forks, &actions, &lately, &lp.before, t,
         );
         lp.before = check::with_terminals(&m.name, picture, helpers);
         for v in &out.violations {

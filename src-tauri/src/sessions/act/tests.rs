@@ -178,6 +178,11 @@ impl Hands for Fake {
         Ok(address)
     }
 
+    async fn runs(&self, c: &Conversation) -> std::result::Result<bool, String> {
+        self.call("runs".into())?;
+        Ok(self.runs(&c.machine, &c.agent_session_id).is_some())
+    }
+
     async fn helper(&self, machine: &str, key: &str) -> std::result::Result<Option<Value>, String> {
         self.call(format!("helper {key}"))?;
         Ok(self
@@ -1071,6 +1076,113 @@ async fn a_reopen_left_part_way_starts_and_leaves_the_archive() {
     w.act("vps", &[]).await;
     assert!(w.hands.runs("vps", "c1").is_some());
     assert!(w.r.archived().unwrap().is_empty());
+}
+
+/// A person's action they were told Sheepy can't tell the end of
+/// (`UNSURE`), waiting in the journal: herdr-core's answer decides it.
+fn unsure(r: &mut Record, kind: &str, address: Option<&str>, c: &Conversation) {
+    let id = r
+        .action_begin(
+            Some(&c.agent_session_id),
+            &c.machine,
+            kind,
+            &detail(Owner::me(), address, Some(100), Some(c)),
+            By::Person,
+            NOW,
+        )
+        .unwrap()
+        .unwrap();
+    r.action_step(id, UNSURE).unwrap();
+    r.action_failed(id, "lost the line to vps during the call", NOW, false, NOW)
+        .unwrap();
+}
+
+/// A close whose kill went unanswered: its terminal ended (the kill was
+/// done), so it's closed; it still runs, so the close didn't happen and
+/// it's left as it is, nothing killed behind the person's back.
+#[tokio::test]
+async fn an_unsure_close_is_what_herdr_core_says_it_is() {
+    let c = conversation("vps", "c1");
+    let mut w = World::new();
+    w.hands.add(chat("vps/t1", Some("c1"), Some("killed")));
+    unsure(&mut w.r, CLOSE, Some("vps/t1"), &c);
+    let d = w.act("vps", &[]).await;
+    assert_eq!(d.acted, 1);
+    assert!(w.r.archived().unwrap()[0].closed);
+    assert!(w.hands.terminal("vps/t1").is_none());
+    assert!(w.r.actions().unwrap().is_empty());
+
+    let mut w = World::new();
+    w.hands.add(chat("vps/t1", Some("c1"), None));
+    unsure(&mut w.r, CLOSE, Some("vps/t1"), &c);
+    let d = w.act("vps", &[]).await;
+    assert_eq!(d.dropped, 1);
+    assert_eq!(w.hands.terminal("vps/t1").unwrap()["state"], "live");
+    assert!(!w.hands.calls().iter().any(|c| c.starts_with("end")));
+    assert!(w.r.archived().unwrap().is_empty());
+    assert!(w.r.actions().unwrap().is_empty());
+}
+
+/// A reopen whose start went unanswered: it runs, so it was reopened (out
+/// of the archive); it doesn't, so nothing is started and it stays closed.
+#[tokio::test]
+async fn an_unsure_reopen_is_what_herdr_core_says_it_is() {
+    let c = conversation("vps", "c1");
+    let mut w = World::new();
+    w.r.archive_put(&c.archived(true, "closed in Sheepy", 5), By::Person, NOW)
+        .unwrap();
+    w.hands.add(chat("vps/t3", Some("c1"), None));
+    unsure(&mut w.r, REOPEN, None, &c);
+    let d = w.act("vps", &[]).await;
+    assert_eq!(d.acted, 1);
+    assert!(w.r.archived().unwrap().is_empty());
+    assert!(!w.hands.calls().contains(&"start".to_string()));
+
+    let mut w = World::new();
+    w.r.archive_put(&c.archived(true, "closed in Sheepy", 5), By::Person, NOW)
+        .unwrap();
+    unsure(&mut w.r, REOPEN, None, &c);
+    let d = w.act("vps", &[]).await;
+    assert_eq!(d.dropped, 1);
+    assert!(w.hands.runs("vps", "c1").is_none(), "nothing started");
+    assert!(w.r.archived().unwrap()[0].closed);
+    assert!(w.r.actions().unwrap().is_empty());
+
+    // Unanswered again: it waits.
+    let mut w = World::new();
+    unsure(&mut w.r, REOPEN, None, &c);
+    w.hands.fail("runs", "vps is unreachable");
+    let d = w.act("vps", &[]).await;
+    assert_eq!(d.waiting, 1);
+    assert_eq!(w.r.actions().unwrap().len(), 1);
+}
+
+/// A reopen left part way whose conversation runs already (the start it
+/// made went through): reopened, so it's out of the archive.
+#[tokio::test]
+async fn a_reopen_left_part_way_that_runs_already_leaves_the_archive() {
+    let mut w = World::new();
+    let c = conversation("vps", "c1");
+    w.r.archive_put(&c.archived(true, "closed in Sheepy", 5), By::Person, NOW)
+        .unwrap();
+    w.hands.add(chat("vps/t3", Some("c1"), None));
+    let gone = Owner {
+        pid: u32::MAX,
+        since: 1,
+    };
+    w.r.action_begin(
+        Some("c1"),
+        "vps",
+        REOPEN,
+        &detail(gone, None, None, Some(&c)),
+        By::Person,
+        NOW,
+    )
+    .unwrap();
+    let d = w.act("vps", &[]).await;
+    assert_eq!(d.acted, 1);
+    assert!(w.r.archived().unwrap().is_empty());
+    assert_eq!(w.hands.terminals.borrow().len(), 1, "nothing else started");
 }
 
 #[tokio::test]

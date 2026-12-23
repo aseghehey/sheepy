@@ -88,17 +88,19 @@ async fn a_close_ends_archives_and_removes_on_the_stand_in() {
         Some(&"get"),
         "read again first: {kinds:?}"
     );
-    let kill = after_run.iter().position(|c| *c == "kill").expect("killed");
+    assert!(after_run.contains(&"kill"), "killed: {kinds:?}");
     assert_eq!(after_run.last(), Some(&"rm"), "removed last: {kinds:?}");
     assert!(
-        after_run[..kill].contains(&"keep"),
-        "kept no more, then killed: {kinds:?}"
+        !after_run.contains(&"keep"),
+        "a kill is final, kept or not: {kinds:?}"
     );
     assert_eq!(crate::Hands.get(&at).await.unwrap(), None);
 }
 
-/// The machine drops before the kill: the close fails, it still runs, and
-/// nothing is archived; back, closing it again closes it.
+/// The machine drops at the kill and stays away: Sheepy can't tell whether
+/// it closed, so nothing is archived and the close waits, unsure, in the
+/// journal. Back, it still runs, kept, as it was; closing it again finishes
+/// that close.
 #[tokio::test]
 async fn a_close_whose_machine_drops_changes_nothing() {
     let _home = fake::Home::new();
@@ -109,16 +111,21 @@ async fn a_close_whose_machine_drops_changes_nothing() {
     let e = crate::person::close(&mut r, &crate::Hands, &at, &super::record::now_ms)
         .await
         .unwrap_err();
-    assert!(e.starts_with("Couldn't close it"), "{e}");
+    assert!(e.starts_with("Sheepy can't tell whether it closed"), "{e}");
     assert!(r.archived().unwrap().is_empty());
-    assert!(r.actions().unwrap().is_empty());
+    let a = r.actions().unwrap();
+    assert_eq!(
+        (a.len(), a[0].step.as_deref()),
+        (1, Some(super::act::UNSURE))
+    );
     herdr.reconnect();
     let t = crate::Hands.get(&at).await.unwrap().unwrap();
-    assert_eq!(t["state"], "live");
+    assert_eq!((&t["state"], &t["keep"]), (&"live".into(), &true.into()));
     crate::person::close(&mut r, &crate::Hands, &at, &super::record::now_ms)
         .await
         .unwrap();
     assert!(r.archived().unwrap()[0].closed);
+    assert!(r.actions().unwrap().is_empty());
 }
 
 fn settled(name: &str, now: i64) -> MachineNow {
@@ -205,6 +212,70 @@ async fn real_machine_observed() {
             "{c:?}"
         );
     }
+}
+
+/// Against a real herdr-core and machine (scripts/real-machine.sh): the
+/// person's close of a kept chat on vps ends it for good. herdr-core makes
+/// an explicit kill final even for a kept terminal (api.rs:101), so the
+/// close sends no `keep --off`, and it isn't started again: it's removed,
+/// and its conversation is archived as closed.
+#[tokio::test]
+#[ignore]
+async fn real_close_ends_a_kept_chat_for_good() {
+    let Ok(hc) = std::env::var("SHEEPY_REAL_HC") else {
+        panic!("SHEEPY_REAL_HC");
+    };
+    let _home = fake::Home::new();
+    let herdr = Herdr::new(&format!("exec '{hc}' \"$@\""));
+    let id = "99999999-8888-4777-8666-555555555555";
+    let conversation = format!("{}={id}", crate::CONVERSATION_LABEL);
+    let out = crate::hc::run(&[
+        "run",
+        "--on",
+        "vps",
+        "--bg",
+        "--json",
+        "--no-parent",
+        "--keep",
+        "--label",
+        &conversation,
+        "--label",
+        "sheepy.agent=claude",
+        "--",
+        "sleep",
+        "600",
+    ])
+    .await
+    .unwrap();
+    let started: serde_json::Value = serde_json::from_str(out.stdout.trim()).unwrap();
+    let at = started["address"]
+        .as_str()
+        .expect("its address")
+        .to_string();
+    let t = crate::Hands.get(&at).await.unwrap().expect("it runs");
+    assert_eq!((&t["state"], &t["keep"]), (&"live".into(), &true.into()));
+    let mut r = Record::in_memory("t").unwrap();
+    crate::person::close(&mut r, &crate::Hands, &at, &super::record::now_ms)
+        .await
+        .unwrap();
+    assert!(
+        r.archived()
+            .unwrap()
+            .iter()
+            .any(|a| a.agent_session_id == id && a.closed)
+    );
+    assert!(r.actions().unwrap().is_empty());
+    // Not started again: gone, and it stays gone.
+    for _ in 0..6 {
+        assert_eq!(crate::Hands.get(&at).await.unwrap(), None);
+        let all = crate::hc::run(&["ls", "--json", "--all", "--on", "vps"])
+            .await
+            .unwrap();
+        assert!(!all.stdout.contains(&format!("\"{at}\"")), "{all:?}");
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+    let calls: Vec<String> = herdr.calls().iter().map(|c| c.join(" ")).collect();
+    assert!(!calls.iter().any(|c| c.starts_with("keep ")), "{calls:?}");
 }
 
 /// Against a real herdr-core and machine (scripts/real-update.sh sets them

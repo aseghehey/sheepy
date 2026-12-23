@@ -1050,9 +1050,17 @@ impl Herdr {
         let unreachable = unreachable_answer()
             .script()
             .replace("MACHINE", "'\"$on\"'");
+        let lost = lost_answer().script().replace("MACHINE", "'\"$on\"'");
         let mut herdr = Herdr::new(&format!(
             r#"if [ -f "$d/drop-on" ] && [ ! -f "$d/drop-at" ]; then read -r drop_cmd drop_after < "$d/drop-on"; [ "$1" = "$drop_cmd" ] && echo $((n + drop_after)) > "$d/drop-at"; fi
 if [ -f "$d/drop-on-argument" ] && [ ! -f "$d/drop-at" ]; then drop_text=$(cat "$d/drop-on-argument"); for a in "$@"; do case $a in *"$drop_text"*) echo "$n" > "$d/drop-at"; break ;; esac; done; fi
+line="$*"
+for f in drop lose delay; do
+  [ -f "$d/$f-on-call" ] || continue
+  IFS= read -r words < "$d/$f-on-call"
+  case $line in "$words"*) mkdir "$d/$f-on-call.came" 2> /dev/null || continue; echo "$n" > "$d/$f-on-call.came/n" ;; *) continue ;; esac
+  case $f in drop) echo "$n" > "$d/drop-at" ;; lose) echo "$n" > "$d/lose-at" ;; delay) echo "$n $(sed -n 2p "$d/delay-on-call")" > "$d/delay-at" ;; esac
+done
 {before}if [ "$1" = exec ]; then
   shift; json=0; on=
   while [ $# -gt 0 ]; do
@@ -1061,14 +1069,25 @@ if [ -f "$d/drop-on-argument" ] && [ ! -f "$d/drop-at" ]; then drop_text=$(cat "
   done
   export HERDR_STAND_IN_ON="$on"
   if [ -n "$on" ] && [ -f "$d/drop-at" ] && [ "$n" -ge "$(cat "$d/drop-at")" ] && {{ [ ! -f "$d/drop-for" ] || [ "$n" -lt $(( $(cat "$d/drop-at") + $(cat "$d/drop-for") )) ]; }}; then {unreachable}; fi
+  # As `lose_reply_at` and `delay_at` say: carried out, then its reply lost, or late.
+  lose=; [ -n "$on" ] && [ "$(cat "$d/lose-at" 2>/dev/null)" = "$n" ] && lose=1
+  late=; if [ -f "$d/delay-at" ]; then read -r late_n late_s < "$d/delay-at"; [ "$late_n" = "$n" ] && late=$late_s; fi
   cd "$HOME" || exit 1
   if [ $# = 1 ]; then case $1 in *[[:space:]\;\|\&\<\>\$\`\*\?\(\)\{{\}}~\'\"]*) set -- sh -c "$1" ;; esac; fi
   command -v -- "$1" > /dev/null 2>&1 || {{ {missing}; }}
   [ "$reads" = 1 ] || exec < /dev/null
-  [ "$json" = 1 ] || {{ "$@"; exit; }}
+  if [ "$json" != 1 ]; then
+    [ -n "$lose$late" ] || {{ "$@"; exit; }}
+    ("$@") > "$w/out" 2> "$w/err"; s=$?
+    [ -z "$late" ] || sleep "$late"
+    [ -z "$lose" ] || {{ {lost}; }}
+    cat "$w/out"; cat "$w/err" >&2; exit $s
+  fi
   (exec "$@" > "$w/out" 2> "$w/err") 2> /dev/null; s=$?
   code=$s; signal=null
   if [ $s -gt 128 ] && [ $s -le 192 ]; then code=null; signal=$((s - 128)); fi
+  [ -z "$late" ] || sleep "$late"
+  [ -z "$lose" ] || {{ {lost}; }}
   printf '{{"code":%s,"ms":{ms},"signal":%s,"stderr":"%s","stdout":"%s","timed_out":false,"truncated":false}}\n' "$code" "$signal" "$(base64 < "$w/err" | tr -d '\n')" "$(base64 < "$w/out" | tr -d '\n')"
   exit 0
 fi
@@ -1119,6 +1138,54 @@ fi
     /// `unavailable` "lost the line" (crates/herdr-core/src/remote.rs:165).
     pub fn lose_reply(&self) {
         std::fs::write(self.dir().join("lose-reply"), "").unwrap();
+    }
+
+    /// Call `call` (counted from 0, as in `calls`), when it's for a machine
+    /// (`--on m`, or an address `m/t<n>`; `exec`, and `with_terminals`'s
+    /// own), is carried out there, then its reply is lost on a line that
+    /// dropped: herdr-core's `unavailable` "lost the line"
+    /// (`lost_answer`). What it did, it did.
+    pub fn lose_reply_at(&self, call: usize) {
+        std::fs::write(self.dir().join("lose-at"), call.to_string()).unwrap();
+    }
+
+    /// Call `call` (as `lose_reply_at` counts them, for this computer too) is
+    /// carried out, then answers `secs` late: what it did can be seen
+    /// (`events`, `get`) before its reply comes.
+    pub fn delay_at(&self, call: usize, secs: f64) {
+        std::fs::write(self.dir().join("delay-at"), format!("{call} {secs}\n")).unwrap();
+    }
+
+    /// The first call from now on whose words, joined by spaces, start with
+    /// `words` is the one `drop_at` drops the machine at (`drop_for` still
+    /// says for how long): a call picked by what it is, not when it comes,
+    /// for calls Sheepy makes at once. Its number is noted when it comes
+    /// (`came`).
+    pub fn drop_on_call(&self, words: &str) {
+        std::fs::write(self.dir().join("drop-on-call"), format!("{words}\n")).unwrap();
+    }
+
+    /// As `drop_on_call`, for `lose_reply_at`.
+    pub fn lose_reply_on_call(&self, words: &str) {
+        std::fs::write(self.dir().join("lose-on-call"), format!("{words}\n")).unwrap();
+    }
+
+    /// As `drop_on_call`, for `delay_at`.
+    pub fn delay_on_call(&self, words: &str, secs: f64) {
+        std::fs::write(
+            self.dir().join("delay-on-call"),
+            format!("{words}\n{secs}\n"),
+        )
+        .unwrap();
+    }
+
+    /// The call `drop_on_call`, `lose_reply_on_call` or `delay_on_call`
+    /// picked, once it has come: its number.
+    pub fn came(&self) -> Option<usize> {
+        ["drop", "lose", "delay"].iter().find_map(|f| {
+            let n = self.dir().join(format!("{f}-on-call.came")).join("n");
+            std::fs::read_to_string(n).ok()?.trim().parse().ok()
+        })
     }
 
     /// The machine answers the list of every machine too slowly from now
@@ -1194,10 +1261,28 @@ fi
         let _ = std::fs::remove_file(self.dir().join("front-unseen"));
     }
 
-    /// The machine is back, for good: no drop is set any more.
+    /// The machine is back, for good: no drop, lost reply or delay is set
+    /// any more.
     pub fn reconnect(&self) {
-        for name in ["drop-at", "drop-on", "drop-on-argument", "drop-for"] {
+        for name in [
+            "drop-at",
+            "drop-on",
+            "drop-on-argument",
+            "drop-for",
+            "lose-at",
+            "delay-at",
+            "drop-on-call",
+            "lose-on-call",
+            "delay-on-call",
+        ] {
             let _ = std::fs::remove_file(self.dir().join(name));
+        }
+        for came in [
+            "drop-on-call.came",
+            "lose-on-call.came",
+            "delay-on-call.came",
+        ] {
+            let _ = std::fs::remove_dir_all(self.dir().join(came));
         }
     }
 
@@ -1321,6 +1406,17 @@ pub fn unreachable_answer() -> answer::Answer {
     )
 }
 
+/// What herdr-core says of a call for machine MACHINE whose line dropped
+/// after the call went through: `unavailable`, and that it may have
+/// happened (crates/herdr-core/src/remote.rs:143-147).
+pub fn lost_answer() -> answer::Answer {
+    answer::Answer::error(
+        answer::Kind::Unavailable,
+        "lost the line to MACHINE during the call",
+        "it may have happened there; check, then retry",
+    )
+}
+
 /// The terminals of `Herdr::with_terminals`: `run`, `ls`, `get`, `kill`,
 /// `rm`, `keep` and `label` as herdr-core answers them
 /// (crates/herdr-core/src/api.rs terminal_rm, terminals.rs resolve,
@@ -1344,7 +1440,7 @@ exec python3 -I "$HERDR_STAND_IN/terminals.py" ls --as "$HERDR_STAND_IN_ON" "$@"
 "#;
 
 const TERMINALS: &str = r#"
-import json, os, signal, subprocess, sys, threading, time
+import contextlib, io, json, os, signal, subprocess, sys, threading, time
 d = os.environ["HERDR_STAND_IN"]
 args = sys.argv[1:]
 cmd = args.pop(0)
@@ -1728,8 +1824,43 @@ def get():
         time.sleep(SLOW_GET_SECS)
     print(compact(record(find(args[0]))))
 
-{"run": run, "ls": ls, "get": get, "kill": kill, "rm": rm, "keep": keep,
- "label": label, "events": events, "hold": hold}[cmd]()
+def machine_of_call():
+    # The machine a call is for: its --on (run, ls), else its address's.
+    if cmd in ("run", "ls"):
+        head = args[:args.index("--")] if "--" in args else args
+        return head[head.index("--on") + 1] if "--on" in head[:-1] else None
+    return args[0].rpartition("/")[0] if args and "/" in args[0] else None
+
+def answer(f):
+    # Carried out, then answered as `lose_reply_at` and `delay_at` say: a
+    # reply that comes late, or one lost on a line that dropped after the
+    # call went through (herdr-core's words for it, remote.rs:143-147).
+    n = os.environ.get("HERDR_CALL")
+    machine = machine_of_call()
+    lose = machine and read(os.path.join(d, "lose-at"), "").strip() == n
+    late = read(os.path.join(d, "delay-at"), "").split()
+    late = float(late[1]) if late and late[0] == n else None
+    if not lose and late is None:
+        return f()
+    out, err, code = io.StringIO(), io.StringIO(), 0
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        try:
+            f()
+        except SystemExit as e:
+            code = e.code or 0
+    if late is not None:
+        time.sleep(late)
+    if lose:
+        fail("unavailable", "lost the line to %s during the call" % machine, "it may have happened there; check, then retry", 5)
+    sys.stdout.write(out.getvalue())
+    sys.stderr.write(err.getvalue())
+    sys.exit(code)
+
+commands = {"run": run, "ls": ls, "get": get, "kill": kill, "rm": rm, "keep": keep, "label": label}
+if cmd in commands:
+    answer(commands[cmd])
+else:
+    {"events": events, "hold": hold}[cmd]()
 "#;
 
 /// What every call of a stand-in in `dir` does before its script: start
@@ -3070,6 +3201,105 @@ mod tests {
             ok(run(&["rm", "t1"]).await.unwrap()),
             json!({"removed": "t1"})
         );
+    }
+
+    /// A call carried out, then answered as a test says: its reply lost on
+    /// a line that dropped (`lose_reply_at`: what it did is done, on that
+    /// call alone, and only for a machine), or late (`delay_at`: what it
+    /// did shows before its reply comes); `exec` too. The call is picked by
+    /// its number, or by its words (`lose_reply_on_call`).
+    #[tokio::test]
+    async fn a_reply_can_be_lost_or_late_after_the_call_went_through() {
+        use crate::hc::run;
+        use serde_json::json;
+        use std::time::{Duration, Instant};
+        let _home = Home::new();
+        let herdr = Herdr::with_terminals("");
+        let lost = lost_answer().stderr.replace("MACHINE", "vps");
+        let start = ["run", "--bg", "--json", "--on", "vps", "--", "sleep", "30"];
+        herdr.lose_reply_at(herdr.calls().len());
+        let out = run(&start).await.unwrap();
+        assert_eq!((out.code, out.stderr.as_str()), (5, lost.as_str()));
+        let t = run(&["get", "vps/t1", "--json"]).await.unwrap();
+        assert_eq!(t.code, 0, "it started all the same: {t:?}");
+        let killed = herdr.calls().len();
+        herdr.lose_reply_at(killed);
+        let out = run(&["kill", "vps/t1"]).await.unwrap();
+        assert_eq!((out.code, out.stderr.as_str()), (5, lost.as_str()));
+        let t: serde_json::Value = serde_json::from_str(
+            run(&["get", "vps/t1", "--json"])
+                .await
+                .unwrap()
+                .stdout
+                .trim(),
+        )
+        .unwrap();
+        assert_eq!(
+            (&t["state"], &t["reason"]),
+            (&json!("finished"), &json!("killed"))
+        );
+        // A file written by an exec whose reply was lost.
+        herdr.lose_reply_at(herdr.calls().len());
+        let wrote = ["exec", "--json", "--on", "vps", "--", "touch", "wrote"];
+        let out = run(&wrote).await.unwrap();
+        assert_eq!((out.code, out.stderr.as_str()), (5, lost.as_str()));
+        assert!(herdr.home().join("wrote").exists());
+        // This computer's calls have no line to lose.
+        herdr.lose_reply_at(herdr.calls().len());
+        let here = run(&["run", "--bg", "--json", "--", "sleep", "30"])
+            .await
+            .unwrap();
+        assert_eq!(here.code, 0, "{here:?}");
+        // Late: the terminal runs before its start answers.
+        let n = herdr.calls().len();
+        herdr.delay_at(n, 1.5);
+        let begun = Instant::now();
+        let late = tokio::spawn(async move { run(&start).await.unwrap() });
+        // Its call first, so it's the late one.
+        while herdr.calls().len() == n {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let mut seen = None;
+        while seen.is_none() && !late.is_finished() {
+            let t = run(&["get", "vps/t3", "--json"]).await.unwrap();
+            if t.code == 0 {
+                seen = Some(begun.elapsed());
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let out = late.await.unwrap();
+        assert_eq!(out.code, 0, "{out:?}");
+        assert!(out.stdout.contains("\"vps/t3\""), "{out:?}");
+        assert!(begun.elapsed() >= Duration::from_millis(1500));
+        assert!(seen.is_some(), "seen running before its reply came");
+        herdr.delay_at(herdr.calls().len(), 1.0);
+        let begun = Instant::now();
+        let out = run(&["exec", "--json", "--on", "vps", "--", "true"])
+            .await
+            .unwrap();
+        assert_eq!(out.code, 0);
+        assert!(begun.elapsed() >= Duration::from_secs(1));
+        // Picked by its words: the first call that starts with them, from
+        // now on, whenever it comes.
+        herdr.lose_reply_on_call("get vps/t3");
+        assert_eq!(herdr.came(), None);
+        let first = herdr.calls().len();
+        assert_eq!(run(&["get", "vps/t1", "--json"]).await.unwrap().code, 0);
+        let out = run(&["get", "vps/t3", "--json"]).await.unwrap();
+        assert_eq!((out.code, out.stderr.as_str()), (5, lost.as_str()));
+        assert_eq!(herdr.came(), Some(first + 1));
+        assert_eq!(
+            run(&["get", "vps/t3", "--json"]).await.unwrap().code,
+            0,
+            "that one only"
+        );
+        // Once back, nothing more is lost, late or dropped.
+        herdr.lose_reply_at(herdr.calls().len());
+        herdr.drop_on_call("kill");
+        herdr.reconnect();
+        assert_eq!(herdr.came(), None);
+        let out = run(&["kill", "vps/t3"]).await.unwrap();
+        assert_eq!(out.code, 0, "{out:?}");
     }
 
     /// What's in front shows only once herdr-core has looked: nothing in a

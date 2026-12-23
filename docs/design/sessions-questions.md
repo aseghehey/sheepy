@@ -218,3 +218,42 @@ live, against a real herdr-core and machine, with 500 ended sessions in the
 record. Two runs on Linux gave 9 ms for the first read, 53–55 ms for this
 computer and 114–116 ms for the machine. The app's own start and the
 window's paint aren't in it; a Mac review can time those.
+
+## 19. A close or a start whose answer never came
+
+A reply can be lost after herdr-core carried the call out ("lost the line
+to vps during the call; it may have happened there", remote.rs:143-147),
+or the machine can go away mid-action. Sheepy then doesn't know whether
+the kill or the start happened.
+
+**Chosen:** Sheepy reads the terminal again before saying anything. When
+it still can't tell, it says so ("Sheepy can't tell whether it closed …:
+it's shown as it is once vps answers"), and the action waits in the
+journal, marked unsure. Once the machine answers, herdr-core's picture
+decides. A close of a chat that still runs is dropped, not done later:
+the person may have gone on with the chat, and closing again is one
+click. A start that runs is done, and its archive row goes. A start
+that doesn't run is dropped, never started again, so there's no second
+copy.
+
+## 20. The check, just after an action
+
+herdr-core's events about a close or a start can come after the reply,
+so for a moment the picture still shows the conversation as it was.
+
+**Chosen:** for 30 s after an action finishes on a conversation (the
+hold the planner already keeps after acting), the check doesn't judge it
+closed-but-running or lost, as it already skipped conversations with an
+action in flight. Two copies of one conversation are judged as always.
+A real fault in that window is reported up to 30 s later.
+
+## 21. What "reorder" means in the fault tests
+
+Step 4 asks the tests to drop, delay and reorder herdr-core's answers.
+
+**Chosen:** besides dropped machines, single failed calls and lost
+replies, each step's reply is made 1.5 s late while the reconciler's
+passes run every 300 ms. The passes' answers then come before the
+action's own, and in a reopen, the calls it makes at once answer in
+another order. Random reordering over a long run is left to the soak
+(step 8).
