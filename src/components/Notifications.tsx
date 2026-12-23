@@ -83,7 +83,7 @@ export function useNotify({ terms, open, unread, onOpen, release }: {
   // each session it names is opened or gone (`about`: those still news); a
   // machine's sign-in, once none of its sessions waits on it.
   const sent = useRef<{ address: string; id: string; kind: string }[]>([]);
-  const folds = useRef<{ id: string; about: string[]; kind: string }[]>([]);
+  const folds = useRef<{ id: string; about: string[]; kind: string; machine?: string }[]>([]);
   // What macOS still shows from before Sheepy started: judged on the looks
   // below once each one's session is known (lib/notify.js adoptShown).
   const shown = useRef<{ address: string | null; id: string }[]>([]);
@@ -102,7 +102,7 @@ export function useNotify({ terms, open, unread, onOpen, release }: {
       told(n);
       if (n.to === "mac") {
         if (n.address) sent.current.push({ address: n.address, id: n.id, kind: n.kind });
-        else if (n.about) folds.current.push({ id: n.id, about: n.about, kind: n.kind });
+        else if (n.about) folds.current.push({ id: n.id, about: n.about, kind: n.kind, machine: n.machine });
         toMac(n).then(() => setTimeout(look, 1000)).catch((e) => logWarn(`notify: ${n.kind} for ${n.address ?? "several"} failed: ${e}`).catch(() => {}));
         if (n.kind === "needs") getCurrentWindow().requestUserAttention(UserAttentionType.Informational).catch(() => {});
       } else {
@@ -118,7 +118,7 @@ export function useNotify({ terms, open, unread, onOpen, release }: {
     const seen = front && open && sent.current.some((x) => x.address === open) ? open : null;
     folds.current = folds.current.map((f) => ({
       ...f,
-      about: (f.kind === "needs" ? stillSigningIn(f, terms) : f.about.filter((a) => terms.some((t) => t.address === a))).filter((a: string) => !(front && a === open)),
+      about: (f.kind === "needs" ? stillSigningIn(f, terms, muted) : f.about.filter((a) => terms.some((t) => t.address === a))).filter((a: string) => !(front && a === open)),
     }));
     const over = folds.current.filter((f) => !f.about.length);
     if (stale.length || seen || over.length || before.stale.length) {
@@ -132,7 +132,7 @@ export function useNotify({ terms, open, unread, onOpen, release }: {
       const keep = x.filter((n) => {
         if (front && n.address && n.address === open) return false;
         if (n.kind !== "needs") return true;
-        if (!n.address) return stillSigningIn(n, terms).length > 0;
+        if (!n.address) return stillSigningIn(n, terms, muted).length > 0;
         const t = terms.find((y) => y.address === n.address);
         return Boolean(t && stillAsks(t, n.id));
       });
