@@ -229,6 +229,37 @@ fn plain(v: &str) -> String {
     v.strip_prefix("hc ").unwrap_or(v).to_string()
 }
 
+/// How the rollout's action notes, in its journal step, that it updates
+/// `machine` (`""`: this computer, and every machine with it) from `now`:
+/// until when, past which a Sheepy that stopped part way doesn't hold the
+/// person's actions any more.
+pub fn updating_step(machine: &str, now: i64) -> String {
+    let limit = match machine {
+        "" => UPDATE_LIMIT,
+        _ => machine_limit(),
+    };
+    let until = now + limit.as_millis() as i64 + 60_000;
+    format!("updating {until} {machine}")
+}
+
+/// The machine an update runs on now (`""`: this computer) that holds an
+/// action on `machine`, as the journal's `actions` say (`updating_step`).
+pub fn updating_now(
+    actions: &[crate::sessions::record::Action],
+    machine: &str,
+    now: i64,
+) -> Option<String> {
+    actions.iter().find_map(|a| {
+        if a.kind != crate::sessions::act::CORE_UPDATE {
+            return None;
+        }
+        let rest = a.step.as_deref()?.strip_prefix("updating ")?;
+        let (until, on) = rest.split_once(' ').unwrap_or((rest, ""));
+        let live = until.parse::<i64>().is_ok_and(|u| now < u);
+        (live && (on.is_empty() || on == machine)).then(|| on.to_string())
+    })
+}
+
 /// One update done or tried: where (None: this computer), from which
 /// release, to which, or why it couldn't; and the terminals it lost, by
 /// address (it stopped the rollout).
@@ -317,7 +348,15 @@ pub async fn bring_up(wanted: &str, queue: &mut Queue, around: &dyn Around) -> V
             queue.here = true;
             return steps;
         };
+        // Told first, then looked at again: an action that began while it
+        // settled is seen now, and one beginning from now sees the update
+        // (person.rs `updating`), so the two never overlap.
         around.updating("", true);
+        if around.acting(None) {
+            around.updating("", false);
+            queue.here = true;
+            return steps;
+        }
         let mut step = update_here(&here, wanted).await;
         around.updating("", false);
         compare(&mut step, &before).await;
@@ -351,7 +390,12 @@ pub async fn bring_up(wanted: &str, queue: &mut Queue, around: &dyn Around) -> V
         let Some(before) = settled_live(around, &m.name).await else {
             continue;
         };
+        // As here: told, then looked at again.
         around.updating(&m.name, true);
+        if around.acting(Some(&m.name)) {
+            around.updating(&m.name, false);
+            continue;
+        }
         let mut step = machine_update(&m.name, &m.version, wanted).await;
         around.updating(&m.name, false);
         // Whatever the update said: one that failed may have swapped the
@@ -725,6 +769,10 @@ esac"#
     #[derive(Default)]
     struct Sheepy {
         acting: Vec<&'static str>,
+        /// An action begins (anywhere) once it has been looked for this
+        /// many times; 0: none does.
+        acting_after: usize,
+        looked: std::sync::atomic::AtomicUsize,
         live: std::collections::HashMap<&'static str, Vec<Identity>>,
         unsettled: Vec<&'static str>,
         updating: std::sync::Mutex<Vec<(String, bool)>>,
@@ -738,6 +786,12 @@ esac"#
 
     impl Around for Sheepy {
         fn acting(&self, machine: Option<&str>) -> bool {
+            let looked = self
+                .looked
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.acting_after > 0 && looked >= self.acting_after {
+                return true;
+            }
             machine.map_or(!self.acting.is_empty(), |m| self.acting.contains(&m))
         }
         fn live(&self, machine: &str) -> Option<Vec<Identity>> {
@@ -1269,6 +1323,46 @@ esac"#
         assert!(busy.updating().is_empty());
         assert_eq!(queue.waiting(), ["this computer"]);
         assert!(queue.pending());
+    }
+
+    /// An action that began while the machine settled for its update is
+    /// seen once the update is told, and holds it (decision 14): the
+    /// update is told off again, and nothing is updated there.
+    #[tokio::test]
+    async fn an_action_begun_while_it_settled_holds_its_update() {
+        let _home = Home::new();
+        let machines =
+            r#"{"machines":[{"name":"devdesk","state":"connected","version":"0.1.21"}]}"#;
+        let herdr = stand_in("0.1.23", "exit 9", machines, MACHINE_UPDATES);
+        let mut queue = Queue::default();
+        let begins = Sheepy {
+            acting_after: 1,
+            ..Default::default()
+        };
+        assert_eq!(bring_up("0.1.23", &mut queue, &begins).await, []);
+        assert!(!calls(&herdr).contains(&"machine update devdesk --json".to_string()));
+        assert_eq!(
+            begins.updating(),
+            [
+                ("devdesk".to_string(), true),
+                ("devdesk".to_string(), false)
+            ]
+        );
+        assert_eq!(queue.waiting(), ["devdesk"], "tried at the next look");
+        // Here, the same: nothing updated anywhere.
+        let herdr = stand_in("0.1.21", UPDATES, machines, MACHINE_UPDATES);
+        let mut queue = Queue::default();
+        let begins = Sheepy {
+            acting_after: 1,
+            ..Default::default()
+        };
+        assert_eq!(bring_up("0.1.23", &mut queue, &begins).await, []);
+        assert_eq!(calls(&herdr), ["--version"]);
+        assert_eq!(
+            begins.updating(),
+            [(String::new(), true), (String::new(), false)]
+        );
+        assert_eq!(queue.waiting(), ["this computer"]);
     }
 
     /// An update that failed may have swapped the release in all the same

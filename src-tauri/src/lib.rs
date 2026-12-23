@@ -1042,7 +1042,7 @@ async fn restart_timed(
         .pointer(&format!("/labels/{}", agentd::KEY_LABEL))
         .and_then(Value::as_str)
     {
-        let doing = person::at(&address, act::MOVE_HELPER).await;
+        let doing = person::at(&address, act::MOVE_HELPER).await?;
         let r = restart_in_helper(
             clock,
             &address,
@@ -1779,7 +1779,7 @@ async fn take_over_noted(
             title: title.clone(),
             grp: None,
         },
-    );
+    )?;
     let r = take_over_timed(clock, machine, pid, agent, session, cwd, title).await;
     person::ended(doing, &r, ended_there(&r));
     r
@@ -3873,7 +3873,7 @@ async fn reopen(
             title: title.clone(),
             grp: None,
         },
-    );
+    )?;
     let r = resume_timed(clock, machine, project, session, title, agent).await;
     person::ended(doing, &r, false);
     r
@@ -5051,7 +5051,7 @@ async fn agent_to_terminal(
         title,
         grp: group,
     };
-    let doing = person::conversation(act::TO_TERMINAL, &c);
+    let doing = person::conversation(act::TO_TERMINAL, &c)?;
     let r = to_terminal(&address, &key, &c).await;
     person::ended(doing, &r, ended_there(&r));
     if let Ok(new) = &r {
@@ -5122,7 +5122,7 @@ async fn agent_from_terminal(
             title: title.clone(),
             grp: group.clone(),
         },
-    );
+    )?;
     let r = from_terminal(address, pid, agent, session, cwd, title, group).await;
     person::ended(doing, &r, ended_there(&r));
     r
