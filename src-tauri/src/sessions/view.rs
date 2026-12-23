@@ -55,7 +55,39 @@ pub enum Change {
 }
 
 impl Picture {
-    /// Applies one line of `events --json`.
+    /// A snapshot from a fresh `events --json` of its own (the window's
+    /// refresh, lib.rs `refresh_now`), not the stream this picture follows:
+    /// applied only if it's at least as new as what's here. One taken
+    /// before a change the stream has applied since would take that change
+    /// back. Anything that isn't a snapshot isn't applied.
+    pub fn apply_aside(&mut self, v: &Value) -> Change {
+        let snapshot = if v["method"] == "missed" {
+            &v["params"]
+        } else {
+            v
+        };
+        if snapshot
+            .get("terminals")
+            .and_then(Value::as_array)
+            .is_none()
+        {
+            return Change::Nothing;
+        }
+        if self.whole && snapshot["seq"].as_i64().is_none_or(|seq| seq < self.seq) {
+            return Change::Nothing;
+        }
+        self.apply(v)
+    }
+
+    /// The stream this picture follows ended: herdr-core may have
+    /// restarted, its count of changes with it, so the next snapshot is
+    /// taken whatever its `seq`.
+    pub fn ended(&mut self) {
+        self.whole = false;
+    }
+
+    /// Applies one line of `events --json`, of the stream this picture
+    /// follows: a snapshot there is herdr-core's picture now.
     pub fn apply(&mut self, v: &Value) -> Change {
         let snapshot = if v["method"] == "missed" {
             &v["params"]
@@ -794,6 +826,54 @@ pub(crate) mod tests {
         );
         assert!(p.terminals.is_empty());
         assert_eq!(p.seq, 9);
+    }
+
+    /// A snapshot taken aside (the window's refresh) before a change the
+    /// stream applied since doesn't take that change back; one at least as
+    /// new does apply, and after the stream ended (herdr-core may have
+    /// restarted, its `seq` from 0) any does.
+    #[test]
+    fn a_snapshot_taken_aside_never_takes_the_picture_back() {
+        let mut p = Picture::default();
+        p.apply(&json!({"seq": 100, "terminals": []}));
+        p.apply(&json!({"jsonrpc": "2.0", "method": "event", "params": {
+            "type": "created", "terminal": "vps/t5", "seq": 101,
+            "data": terminal("vps/t5", json!({}), "live")}}));
+        let before = json!({"seq": 100, "terminals": []});
+        assert_eq!(
+            p.apply_aside(&before),
+            Change::Nothing,
+            "older than seq 101"
+        );
+        assert!(
+            p.terminals.contains_key("vps/t5"),
+            "the new chat is still there"
+        );
+        assert_eq!(p.seq, 101);
+        assert_eq!(
+            p.apply_aside(&json!({"jsonrpc": "2.0", "method": "event", "params": {
+                "type": "removed", "terminal": "vps/t5", "seq": 102, "data": {}}})),
+            Change::Nothing,
+            "only snapshots are taken aside"
+        );
+        assert!(p.terminals.contains_key("vps/t5"));
+        assert_eq!(
+            p.apply_aside(&json!({"seq": 101, "terminals": [terminal("vps/t5", json!({}), "live"), terminal("t1", json!({}), "live")]})),
+            Change::Whole
+        );
+        assert!(p.terminals.contains_key("t1"));
+        assert_eq!(
+            p.apply_aside(&json!({"terminals": []})),
+            Change::Nothing,
+            "no seq: no telling"
+        );
+        p.ended();
+        assert_eq!(
+            p.apply_aside(&json!({"seq": 3, "terminals": []})),
+            Change::Whole
+        );
+        assert!(p.terminals.is_empty());
+        assert_eq!(p.seq, 3);
     }
 
     #[test]

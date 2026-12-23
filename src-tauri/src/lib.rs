@@ -167,7 +167,7 @@ fn refresh_terminals(app: AppHandle) {
 #[tauri::command]
 async fn refresh_now<R: Runtime>(app: AppHandle<R>) -> Result<(), String> {
     let fresh = fresh_picture().await?;
-    sessions::watch::seen(&fresh);
+    sessions::watch::seen_aside(&fresh);
     if let Some(picture) = keep_if_full(&app, &fresh) {
         let _ = app.emit("terminals", picture);
     }

@@ -129,22 +129,35 @@ fn rt() -> Result<tokio::runtime::Runtime, String> {
 }
 
 fn run(args: &[String]) -> Result<String, String> {
+    run_as(args, act::acting())
+}
+
+/// `run`, as a Sheepy that acts (`acts`) or only watches.
+fn run_as(args: &[String], acts: bool) -> Result<String, String> {
     let a = parse(args, crate::hc::home())?;
     if matches!(a.command.as_str(), "resume" | "run") {
         return acting(&a, crate::hc::test_setup());
     }
-    let mut record = Record::open(
-        &a.db,
-        &format!("sheepy-sessions {}", env!("CARGO_PKG_VERSION")),
-    )
-    .map_err(|e| e.to_string())?;
+    // Commands that only read take the record as it is, beside the Sheepy
+    // that writes it: nothing checked, put back or written.
+    let mut record = if matches!(a.command.as_str(), "migrate" | "close") {
+        Record::open(
+            &a.db,
+            &format!("sheepy-sessions {}", env!("CARGO_PKG_VERSION")),
+        )
+    } else {
+        Record::reader(&a.db)
+    }
+    .map_err(|e| format!("{}: {e}", a.db.display()))?;
     let now = now_ms();
     let pretty = |v: &Value| serde_json::to_string_pretty(v).unwrap_or_default() + "\n";
     let e = |e: super::record::Error| e.to_string();
     match a.command.as_str() {
         "migrate" => {
-            // As the first Sheepy that acts migrates them: for the last time.
-            let s = migrate::catch_up(&mut record, &migrate::old_files(&a.old), true, now)
+            // As a Sheepy does: one that acts for the last time, one that
+            // only watches taking in what's new, so the app goes on taking
+            // in today's files until the first Sheepy that acts.
+            let s = migrate::catch_up(&mut record, &migrate::old_files(&a.old), acts, now)
                 .map_err(e)?;
             Ok(match s {
                 Some(s) => format!("{s:#?}\n"),
@@ -500,12 +513,66 @@ mod tests {
             v.extend(w.iter().map(|x| x.to_string()));
             v
         };
-        assert!(run(&args(&["migrate"])).unwrap().contains("archived: 0"));
-        assert_eq!(run(&args(&["migrate"])).unwrap(), "migrated already\n");
+        // Only watching: what's new is taken in, each time, and the
+        // catch-up isn't ended.
+        assert!(
+            run_as(&args(&["migrate"]), false)
+                .unwrap()
+                .contains("archived: 0")
+        );
+        assert!(
+            run_as(&args(&["migrate"]), false)
+                .unwrap()
+                .contains("archived: 0")
+        );
+        assert_eq!(run(&args(&["events"])).unwrap(), "");
+        // Acting: for the last time.
+        assert!(
+            run_as(&args(&["migrate"]), true)
+                .unwrap()
+                .contains("archived: 0")
+        );
+        assert_eq!(
+            run_as(&args(&["migrate"]), true).unwrap(),
+            "migrated already\n"
+        );
         let ev = run(&args(&["events"])).unwrap();
         assert_eq!(ev.lines().count(), 1, "{ev}");
         assert!(ev.contains(migrate::DONE));
         assert!(run(&args(&["close"])).unwrap_err().contains("address"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The commands that only read neither make, check nor put back the
+    /// record: a broken one is left as it is for the Sheepy that writes it.
+    #[test]
+    fn reading_commands_leave_the_record_as_it_is() {
+        let dir = tempdir();
+        let db = dir.join("sessions.db");
+        let args = |w: &str| {
+            vec![
+                "--db".to_string(),
+                db.to_string_lossy().into_owned(),
+                "--old".into(),
+                dir.to_string_lossy().into_owned(),
+                w.to_string(),
+            ]
+        };
+        assert!(run(&args("events")).is_err(), "no record: nothing made");
+        assert!(!db.exists());
+        drop(Record::open(&db, "t").unwrap());
+        let backups = dir.join("backups");
+        std::fs::create_dir_all(&backups).unwrap();
+        std::fs::copy(&db, backups.join("sessions-1.db")).unwrap();
+        crate::sessions::record::tests::forget_checked(&db);
+        std::fs::write(&db, b"SQLite format 3\0 but the rest is gone").unwrap();
+        assert!(run(&args("events")).is_err());
+        let names: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(!names.iter().any(|n| n.contains("broken")), "{names:?}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

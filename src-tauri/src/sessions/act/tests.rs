@@ -777,6 +777,28 @@ async fn an_end_isnt_archived_when_it_runs_again_by_then() {
     assert!(w.told.is_empty());
 }
 
+/// An end whose conversation the person resumed meanwhile, in a terminal
+/// the picture doesn't have yet: it runs, so nothing is archived and
+/// nobody is told it ended.
+#[tokio::test]
+async fn an_end_resumed_elsewhere_before_the_picture_shows_it_isnt_told() {
+    let mut w = World::new();
+    w.hands.add(chat("vps/t1", Some("c1"), Some("exited")));
+    let before = w.hands.picture();
+    // The person's Resume: a new terminal on the same conversation, not
+    // in the picture the plan came from.
+    w.hands.add(chat("vps/t2", Some("c1"), None));
+    let plan = Plan::Archive {
+        address: "vps/t1".into(),
+        created_ms: Some(100),
+        why: "its agent quit".into(),
+        stop: false,
+    };
+    w.act_from("vps", &[plan], &before).await;
+    assert!(w.r.archived().unwrap().is_empty(), "it runs: not archived");
+    assert!(w.told.is_empty(), "nobody is told it ended");
+}
+
 /// A helper herdr-core put a shell in place of (as it does for one killed
 /// by a signal) failed: its shell is read again and ended, and it's
 /// started again on its conversation (decision 11), nothing archived or
@@ -805,6 +827,35 @@ async fn a_helper_back_as_a_shell_is_ended_and_started_again() {
     assert!(w.r.archived().unwrap().is_empty());
     assert!(w.r.actions().unwrap().is_empty());
     assert!(w.told.is_empty());
+}
+
+/// A retry whose start found herdr-core busy ("execs are running
+/// already") started nothing: it isn't one of the tries (decision 20),
+/// though the shell Sheepy ended first is still known for its own.
+#[tokio::test]
+async fn a_retry_herdr_core_was_too_busy_for_isnt_counted() {
+    let mut w = World::new();
+    w.hands.add(view::tests::back_as_a_shell(chat(
+        "vps/t1",
+        Some("c1"),
+        None,
+    )));
+    w.hands.fail("start", "16 execs are running already");
+    let (plans, d) = w.pass("vps").await;
+    assert!(
+        matches!(plans[..], [Plan::Retry { stop: true, .. }]),
+        "{plans:?}"
+    );
+    assert_eq!(d.acted, 0);
+    let tries = crate::sessions::watch::retries(&w.r, "vps").unwrap();
+    let c1 = &tries["c1"];
+    assert_eq!(c1.len(), 1);
+    assert!(!c1[0].counted, "busy: not a try");
+    assert_eq!(
+        c1[0].ended,
+        Some(("vps/t1".into(), Some(100))),
+        "its shell, Sheepy's end"
+    );
 }
 
 /// A helper back as a shell whose start fails once its shell was ended:
@@ -1296,7 +1347,7 @@ async fn a_reopen_left_part_way_starts_and_leaves_the_archive() {
 
 /// A person's action they were told Sheepy can't tell the end of
 /// (`UNSURE`), waiting in the journal: herdr-core's answer decides it.
-fn unsure(r: &mut Record, kind: &str, address: Option<&str>, c: &Conversation) {
+pub(crate) fn unsure(r: &mut Record, kind: &str, address: Option<&str>, c: &Conversation) {
     let id = r
         .action_begin(
             Some(&c.agent_session_id),
@@ -1337,6 +1388,27 @@ async fn an_unsure_close_is_what_herdr_core_says_it_is() {
     assert!(!w.hands.calls().iter().any(|c| c.starts_with("end")));
     assert!(w.r.archived().unwrap().is_empty());
     assert!(w.r.actions().unwrap().is_empty());
+}
+
+/// A close finished from the journal once its address is another
+/// terminal's (a finished one, of another conversation): closed, and that
+/// other terminal left as it is.
+#[tokio::test]
+async fn a_close_finished_later_never_removes_another_terminal() {
+    let c = conversation("vps", "c1");
+    let mut w = World::new();
+    let mut other = chat("vps/t1", Some("c9"), Some("exited"));
+    other["created_ms"] = json!(300);
+    w.hands.add(other);
+    unsure(&mut w.r, CLOSE, Some("vps/t1"), &c);
+    let d = w.act("vps", &[]).await;
+    assert_eq!(d.acted, 1);
+    assert!(w.r.archived().unwrap()[0].closed);
+    assert!(
+        w.hands.terminal("vps/t1").is_some(),
+        "the other conversation's terminal is still there: {:?}",
+        w.hands.calls()
+    );
 }
 
 /// A reopen whose start went unanswered: it runs, so it was reopened (out
