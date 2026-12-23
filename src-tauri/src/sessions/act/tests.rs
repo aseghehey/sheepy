@@ -490,11 +490,25 @@ fn alive_tells_a_running_process() {
 #[test]
 fn a_conversation_is_named_by_its_title_else_its_folder() {
     let mut c = conversation("vps", "c1");
-    assert_eq!(c.name(), "Fix the build");
+    assert_eq!(c.named().as_deref(), Some("Fix the build"));
+    assert_eq!(called(Some(&c)), "“Fix the build”");
     c.title = Some("  ".into());
-    assert_eq!(c.name(), "shop");
+    assert_eq!(c.named().as_deref(), Some("shop"));
     c.cwd = "/".into();
-    assert_eq!(c.name(), "a session");
+    assert_eq!(c.named(), None);
+    // "a session" isn't a name: never in quotes, a capital where it begins.
+    assert_eq!(called(Some(&c)), "a session");
+    assert_eq!(called(None), "a session");
+    assert_eq!(what_it_does(CLOSE, &called(None)), "close a session");
+    assert_eq!(
+        ended_notice(&c, "its agent quit").text,
+        "A session ended on vps (its agent quit). Sheepy no longer runs it."
+    );
+    c.title = Some("shop fixes".into());
+    assert_eq!(
+        ended_notice(&c, "its agent quit").text,
+        "“shop fixes” ended on vps (its agent quit). Sheepy no longer runs it."
+    );
     assert_eq!(sentence("no route to host"), "No route to host.");
     assert_eq!(sentence("Done!"), "Done!");
     assert_eq!(sentence(""), ".");

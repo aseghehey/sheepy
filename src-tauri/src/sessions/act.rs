@@ -122,19 +122,17 @@ impl Conversation {
         }
     }
 
-    /// Its name for people: its title, else its folder's name.
-    pub fn name(&self) -> String {
-        self.title
-            .clone()
-            .filter(|t| !t.trim().is_empty())
-            .or_else(|| {
-                self.cwd
-                    .rsplit('/')
-                    .find(|p| !p.is_empty())
-                    .map(String::from)
-            })
-            .unwrap_or_else(|| "a session".into())
+    /// Its name for people (view.rs `name_of`), when it has one.
+    pub fn named(&self) -> Option<String> {
+        view::name_of(self.title.as_deref(), &self.cwd)
     }
+}
+
+/// How a notice calls conversation `c`: its name in quotes, else "a
+/// session", unquoted, as it isn't a name.
+pub fn called(c: Option<&Conversation>) -> String {
+    c.and_then(Conversation::named)
+        .map_or_else(|| "a session".into(), |n| format!("“{n}”"))
 }
 
 /// Where a conversation runs on its machine (`Hands::runs`).
@@ -410,10 +408,7 @@ fn settle(
             if state.told.get(&key) != Some(&e) {
                 state.told.insert(key.clone(), e.clone());
                 let c = conversation_of(a);
-                let name = c
-                    .as_ref()
-                    .map(Conversation::name)
-                    .unwrap_or("a session".into());
+                let name = called(c.as_ref());
                 tell(Notice {
                     key: format!("action:{key}"),
                     text: format!(
@@ -434,19 +429,20 @@ fn settle(
     Ok(())
 }
 
-/// What an action of `kind` does to the conversation named `name`, as
-/// "Couldn't …" says it (src/lib/reconciler.js says the same).
+/// What an action of `kind` does to the conversation `name` calls
+/// (`called`), as "Couldn't …" says it (src/lib/reconciler.js says the
+/// same).
 fn what_it_does(kind: &str, name: &str) -> String {
     match kind {
-        STOP_COPY => format!("stop a second copy of “{name}”"),
-        RETRY => format!("start “{name}” again"),
-        MOVE_HELPER => format!("move “{name}”"),
-        ARCHIVE => format!("end “{name}”"),
-        CLOSE => format!("close “{name}”"),
-        REOPEN => format!("reopen “{name}”"),
-        TAKE_OVER => format!("bring in “{name}”"),
-        TO_TERMINAL => format!("move “{name}” to a terminal"),
-        _ => format!("act on “{name}”"),
+        STOP_COPY => format!("stop a second copy of {name}"),
+        RETRY => format!("start {name} again"),
+        MOVE_HELPER => format!("move {name}"),
+        ARCHIVE => format!("end {name}"),
+        CLOSE => format!("close {name}"),
+        REOPEN => format!("reopen {name}"),
+        TAKE_OVER => format!("bring in {name}"),
+        TO_TERMINAL => format!("move {name} to a terminal"),
+        _ => format!("act on {name}"),
     }
 }
 
@@ -746,10 +742,8 @@ async fn carry_out<H: Hands>(
                 tell(Notice {
                     key: format!("action:{}", a.id),
                     text: format!(
-                        "Stopped a second copy of “{}” on {}: one copy runs.",
-                        c.as_ref()
-                            .map(Conversation::name)
-                            .unwrap_or("a session".into()),
+                        "Stopped a second copy of {} on {}: one copy runs.",
+                        called(c.as_ref()),
                         decide::place(machine)
                     ),
                     failed: false,
@@ -782,11 +776,11 @@ fn open_already(e: &str) -> bool {
 pub fn ended_notice(c: &Conversation, why: &str) -> Notice {
     Notice {
         key: format!("ended:{}:{}", c.machine, c.agent_session_id),
-        text: format!(
-            "“{}” ended on {} ({why}). Sheepy no longer runs it.",
-            c.name(),
+        text: sentence(&format!(
+            "{} ended on {} ({why}). Sheepy no longer runs it.",
+            called(Some(c)),
             decide::place(&c.machine)
-        ),
+        )),
         failed: true,
         conversation: Some(c.clone()),
         machine: c.machine.clone(),

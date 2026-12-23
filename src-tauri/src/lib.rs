@@ -4949,7 +4949,7 @@ pub(crate) fn sessions_state_of(known: &sessions::watch::Known) -> Result<Value,
         .map_err(|e| e.to_string())?
         .into_iter()
         .map(|a| {
-            let name = act::conversation_of(&a).map(|c| c.name());
+            let name = act::conversation_of(&a).and_then(|c| c.named());
             serde_json::json!({
                 "kind": a.kind, "state": a.state, "machine": a.machine,
                 "attempts": a.attempts, "retry_at": a.retry_at, "error": a.error,
@@ -10449,6 +10449,38 @@ echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --
             ),
         ]);
         cases
+    }
+
+    /// The window's list of unfinished actions names each by its
+    /// session's name, else null: the window then says "a session", never
+    /// in quotes (src/lib/reconciler.js).
+    #[test]
+    fn an_unfinished_action_is_named_for_the_window_or_null() {
+        let _here = fake::Home::new();
+        let mut r = person::record().expect("the record");
+        let named = act::Conversation {
+            machine: "vps".into(),
+            agent: "claude".into(),
+            agent_session_id: "c1".into(),
+            cwd: "/srv/shop".into(),
+            ..Default::default()
+        };
+        let nameless = act::Conversation {
+            agent_session_id: "c2".into(),
+            cwd: "/".into(),
+            ..named.clone()
+        };
+        for c in [&named, &nameless] {
+            assert!(person::begin(&mut r, act::REOPEN, c, None, None, 1).is_some());
+        }
+        let state = sessions_state_of(&sessions::watch::Known::default()).unwrap();
+        let names: Vec<&Value> = state["actions"]
+            .as_array()
+            .expect("the actions")
+            .iter()
+            .map(|a| &a["session"])
+            .collect();
+        assert_eq!(names, [&json!("shop"), &Value::Null]);
     }
 
     /// Open in terminal is in the session record's journal while it runs:

@@ -229,23 +229,23 @@ impl Session {
             .or_else(|| self.address.clone())
             .unwrap_or_default()
     }
-    /// Its name for people: its title, else its folder's name, when it has
-    /// either.
+    /// Its name for people (`name_of`), when it has one.
     pub fn named(&self) -> Option<String> {
-        self.title
-            .clone()
-            .filter(|t| !t.trim().is_empty())
-            .or_else(|| {
-                self.cwd
-                    .rsplit('/')
-                    .find(|p| !p.is_empty())
-                    .map(String::from)
-            })
+        name_of(self.title.as_deref(), &self.cwd)
     }
     /// `named`, else "a session".
     pub fn name(&self) -> String {
         self.named().unwrap_or_else(|| "a session".into())
     }
+}
+
+/// A session's name for people: its title, else its folder's name; None
+/// when it has neither.
+pub fn name_of(title: Option<&str>, cwd: &str) -> Option<String> {
+    title
+        .filter(|t| !t.trim().is_empty())
+        .or_else(|| cwd.rsplit('/').find(|p| !p.is_empty()))
+        .map(String::from)
 }
 
 /// The conversation `words` (a command line) resume: `claude --resume <id>`

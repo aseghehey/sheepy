@@ -614,7 +614,8 @@ whether this Sheepy acts, and the heartbeat.
     kind", its underscores as spaces.
 
   The name is the session's title, else its folder's name (view.rs
-  `Session::named`), found among the sessions by machine and conversation.
+  `name_of`, the one rule for every name a person reads), found among the
+  sessions by machine and conversation.
   Without one it's "a session", without quotes ("A session runs twice
   here."): always for `fork_mismatch`, which names no conversation, and
   mostly for `lost`, whose session has left both herdr-core's picture and
@@ -627,6 +628,8 @@ whether this Sheepy acts, and the heartbeat.
   “name” on vps…"); and "The Sheepy keeping sessions (sheepy-dev 0.1.0)
   hasn't answered since 14:02." when the heartbeat is over a minute old
   (`STALE_MS`). A failed one stays until dismissed; others go after 8 s.
+  A session with no name is "a session" there too, never in quotes ("A
+  session ended on vps (…)": act.rs `called`).
 - **Sign-in**: sessions waiting on a new sign-in are told as one notice for
   their machine, not one each (src/lib/notify.js).
 - **Fork** is dimmed until the chat's first message: "Send a message
