@@ -305,12 +305,27 @@ impl Record {
                 restored: None,
             });
         }
-        if let Err(problem) = checked(&conn) {
+        let checked_here = checked_once()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(path);
+        let check = if checked_here {
+            Ok(Ok(()))
+        } else {
+            checked(&conn)
+        };
+        // The check couldn't run (the file busy, an I/O error, no memory):
+        // that says nothing of the file, so it's left as it is.
+        let check =
+            check.map_err(|e| Error::Db(format!("{} couldn't be checked: {e}", path.display())))?;
+        if let Err(problem) = check {
             drop(conn);
             let aside = path.with_extension(format!("db.broken-{}", now_ms()));
             let _ = std::fs::rename(path, &aside);
+            // Its log goes with it: never beside the copy put back, whose
+            // pages it isn't, and kept, as it may hold changes.
             for x in ["-wal", "-shm"] {
-                let _ = std::fs::remove_file(with_suffix(path, x));
+                let _ = std::fs::rename(with_suffix(path, x), with_suffix(&aside, x));
             }
             let Some(good) = newest_good_backup(&backups_dir(path)) else {
                 return Err(Error::Db(format!(
@@ -338,7 +353,12 @@ impl Record {
             r.restored = Some(note);
             return Ok(r);
         }
-        Record::ready(conn, app)
+        let r = Record::ready(conn, app)?;
+        checked_once()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(path.to_path_buf());
+        Ok(r)
     }
 
     /// The record at `path` to read only, as it is: nothing made, checked
@@ -891,7 +911,7 @@ fn newest_good_backup(dir: &Path) -> Option<PathBuf> {
     backups_in(dir).into_iter().rev().map(|(_, p)| p).find(|p| {
         Connection::open_with_flags(p, OpenFlags::SQLITE_OPEN_READ_ONLY)
             .ok()
-            .is_some_and(|c| checked(&c).is_ok())
+            .is_some_and(|c| checked(&c) == Ok(Ok(())))
     })
 }
 
@@ -1038,25 +1058,45 @@ fn action_row(r: &rusqlite::Row) -> rusqlite::Result<Action> {
     })
 }
 
-/// SQLite's own checks of a file: its pages, and its foreign keys.
-fn checked(conn: &Connection) -> std::result::Result<(), String> {
-    let ok: String = conn
-        .query_row("PRAGMA integrity_check", [], |r| r.get(0))
-        .map_err(|e| e.to_string())?;
-    if ok != "ok" {
-        return Err(ok);
+/// The records this process has checked (`checked`) and opened: a full
+/// check reads every page, so it's made once per process, when the record
+/// is first opened, not on each of a person's actions.
+fn checked_once() -> &'static std::sync::Mutex<std::collections::HashSet<PathBuf>> {
+    static CHECKED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<PathBuf>>> =
+        std::sync::OnceLock::new();
+    CHECKED.get_or_init(Default::default)
+}
+
+/// SQLite's own checks of a file, its pages and its foreign keys: Ok(Err)
+/// with what's wrong when it fails them, Err when they couldn't be made
+/// (busy, I/O, memory), which says nothing of the file.
+fn checked(conn: &Connection) -> std::result::Result<std::result::Result<(), String>, String> {
+    let ran = (|| -> rusqlite::Result<std::result::Result<(), String>> {
+        let ok: String = conn.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
+        if ok != "ok" {
+            return Ok(Err(ok));
+        }
+        let mut st = conn.prepare("PRAGMA foreign_key_check")?;
+        let bad = st.query_map([], |r| r.get::<_, String>(0))?.count();
+        if bad > 0 {
+            return Ok(Err(format!("{bad} rows point at nothing")));
+        }
+        Ok(Ok(()))
+    })();
+    match ran {
+        Ok(found) => Ok(found),
+        Err(e) if broken(&e) => Ok(Err(e.to_string())),
+        Err(e) => Err(e.to_string()),
     }
-    let mut st = conn
-        .prepare("PRAGMA foreign_key_check")
-        .map_err(|e| e.to_string())?;
-    let bad = st
-        .query_map([], |r| r.get::<_, String>(0))
-        .map_err(|e| e.to_string())?
-        .count();
-    if bad > 0 {
-        return Err(format!("{bad} rows point at nothing"));
-    }
-    Ok(())
+}
+
+/// Whether SQLite's error `e` says the file itself is bad: not a database,
+/// or damaged.
+fn broken(e: &rusqlite::Error) -> bool {
+    matches!(
+        e.sqlite_error_code(),
+        Some(rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase)
+    )
 }
 
 pub fn now_ms() -> i64 {
@@ -1320,6 +1360,7 @@ pub(crate) mod tests {
             b"not a database",
         )
         .unwrap();
+        forget_checked(&path);
         std::fs::write(&path, b"SQLite format 3\0 but the rest is gone").unwrap();
         for x in ["-wal", "-shm"] {
             let _ = std::fs::remove_file(with_suffix(&path, x));
@@ -1340,6 +1381,53 @@ pub(crate) mod tests {
                 .any(|e| e.file_name().to_string_lossy().contains("broken")),
             "the broken one kept aside"
         );
+    }
+
+    /// A check that couldn't run (the file locked by another writer past
+    /// the wait) says nothing of the file: it's refused for now, left in
+    /// place, nothing set aside or put back.
+    #[test]
+    fn a_file_that_cant_be_checked_now_is_left_as_it_is() {
+        let dir = tempdir();
+        let path = dir.join("sessions.db");
+        let other = Connection::open(&path).unwrap();
+        other
+            .execute_batch("PRAGMA journal_mode = DELETE; CREATE TABLE x (a); BEGIN EXCLUSIVE; INSERT INTO x VALUES (1);")
+            .unwrap();
+        let got = Record::open(&path, "t");
+        assert!(
+            matches!(&got, Err(Error::Db(e)) if e.contains("couldn't be checked")),
+            "{:?}",
+            got.err()
+        );
+        let names: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(!names.iter().any(|n| n.contains("broken")), "{names:?}");
+        other.execute_batch("COMMIT").unwrap();
+        let n: i64 = other
+            .query_row("SELECT count(*) FROM x", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 1, "the file is as it was");
+    }
+
+    /// The full check is made once per process: a person's actions, which
+    /// open the record each time, don't read every page again.
+    #[test]
+    fn the_check_is_made_once_per_process() {
+        let dir = tempdir();
+        let path = dir.join("sessions.db");
+        drop(Record::open(&path, "t").unwrap());
+        assert!(checked_once().lock().unwrap().contains(&path));
+        drop(Record::open(&path, "t").unwrap());
+    }
+
+    /// As if this process hadn't opened `path` (a test that breaks a file
+    /// it opened).
+    pub(crate) fn forget_checked(path: &Path) {
+        checked_once().lock().unwrap().remove(path);
     }
 
     #[test]
