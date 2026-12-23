@@ -372,9 +372,31 @@ pub(super) fn retries(
     Ok(out)
 }
 
+/// Why a Sheepy that only watches lets an action go (`let_go`).
+pub const ONLY_WATCHING: &str = "this Sheepy only watches: nothing here carries it out";
+
+/// Watching only: the actions on `machine`'s conversations that are due
+/// (waiting and due, or left part way) are let go, written down as
+/// dropped. This Sheepy holds the lock, so no other carries them out
+/// while it runs, and one carried out long after, by the first Sheepy
+/// that acts, would start a conversation nobody asked for then (a
+/// person's move that failed after the chat stopped, say); left, each
+/// would also be shown stuck for good. A herdr-core update's stays: its
+/// look at the terminal list after is owed (decision 14).
+fn let_go(record: &mut Record, machine: &str, now: i64) -> Result<()> {
+    for a in record.actions()? {
+        if a.machine == machine && a.session.is_some() && act::due(&a, now) {
+            let why = json!({ "why": ONLY_WATCHING });
+            record.action_finished(a.id, "dropped", &why, By::Reconciler, now)?;
+        }
+    }
+    Ok(())
+}
+
 /// One pass on machine `m`, from `picture` and `helpers`: decides, then
-/// acts with `hands` (None: writes down what it would do), and checks when
-/// it has settled. `tell`: the window.
+/// acts with `hands` (None: writes down what it would do, and lets go of
+/// what's due in the journal, `let_go`), and checks when it has settled.
+/// `tell`: the window.
 #[allow(clippy::too_many_arguments)] // a pass's state, each one
 pub async fn pass<H: Hands>(
     record: &mut Record,
@@ -388,6 +410,9 @@ pub async fn pass<H: Hands>(
     tell: &mut (dyn FnMut(act::Notice) + Send),
 ) -> Result<Pass> {
     let t = now();
+    if hands.is_none() {
+        let_go(record, &m.name, t)?;
+    }
     let archive = record.archived()?;
     let forks = record.forks()?;
     let actions = record.actions()?;
@@ -1268,6 +1293,88 @@ mod tests {
         assert_eq!(r.events(None, Some("would"), 10).unwrap().len(), 2);
         assert_eq!(r.events(None, Some("violation"), 10).unwrap().len(), 2);
         assert!(told.is_empty());
+    }
+
+    /// Watching only, nothing here carries out what the journal holds:
+    /// what's due on a conversation (waiting and due, or left part way) is
+    /// let go, written down as dropped, before the check looks, so none is
+    /// shown stuck. What isn't due yet, a running one of this process's,
+    /// another machine's and a machine's own (a herdr-core update's) stay.
+    #[tokio::test]
+    async fn watching_only_lets_go_of_what_nothing_here_carries_out() {
+        fn begin(
+            r: &mut Record,
+            s: Option<&str>,
+            machine: &str,
+            kind: &str,
+            d: &Value,
+            at: i64,
+        ) -> i64 {
+            r.action_begin(s, machine, kind, d, By::Person, at)
+                .unwrap()
+                .unwrap()
+        }
+        let mut r = Record::in_memory("t").unwrap();
+        let mine = act::detail(act::Owner::me(), None, None, None);
+        let nobodys = json!({});
+        let long_ago = NOW - 2 * check::GRACE_MS;
+        let lately = NOW - 1_000;
+        // A move to a terminal that failed once the chat had stopped.
+        let waiting = begin(&mut r, Some("c1"), "vps", act::TO_TERMINAL, &mine, long_ago);
+        r.action_failed(waiting, "It ended in the chat.", NOW - 1, false, long_ago)
+            .unwrap();
+        let left = begin(
+            &mut r,
+            Some("c2"),
+            "vps",
+            act::TAKE_OVER,
+            &nobodys,
+            long_ago,
+        );
+        let later = begin(&mut r, Some("c3"), "vps", act::REOPEN, &mine, lately);
+        r.action_failed(later, "busy", NOW + act::WAIT_MS, false, lately)
+            .unwrap();
+        let running = begin(&mut r, Some("c4"), "vps", act::CLOSE, &mine, lately);
+        let other = begin(
+            &mut r,
+            Some("c5"),
+            "devdesk",
+            act::RETRY,
+            &nobodys,
+            long_ago,
+        );
+        let update = begin(&mut r, None, "vps", act::CORE_UPDATE, &nobodys, lately);
+        let hands = Fake::default();
+        let none: Option<&Fake> = None;
+        let p = pass(
+            &mut r,
+            &settled("vps"),
+            &hands.picture(),
+            &Helpers::new(),
+            none,
+            &mut Loop::default(),
+            8,
+            &|| NOW,
+            &mut |_| {},
+        )
+        .await
+        .unwrap();
+        let kept: Vec<i64> = r.actions().unwrap().iter().map(|a| a.id).collect();
+        assert_eq!(kept, [later, running, other, update]);
+        let dropped: Vec<(Option<i64>, Value)> = r
+            .events(None, Some("dropped"), 10)
+            .unwrap()
+            .into_iter()
+            .map(|e| (e.detail["id"].as_i64(), e.detail["detail"]["why"].clone()))
+            .collect();
+        let why = json!(ONLY_WATCHING);
+        assert_eq!(dropped, [(Some(waiting), why.clone()), (Some(left), why)]);
+        assert_eq!(p.violations, Some(vec![]), "let go before the check");
+        assert!(
+            hands.calls().is_empty(),
+            "nothing done: {:?}",
+            hands.calls()
+        );
     }
 
     /// Acting, the same: the later copy stopped, then nothing more.

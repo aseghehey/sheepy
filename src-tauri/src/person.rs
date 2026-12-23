@@ -1,7 +1,9 @@
 //! The person's actions on sessions (docs/design/sessions-plan.md,
 //! decisions 4 and 13): straight to herdr-core, in every Sheepy, written to
 //! the session record's journal while they run, so the reconciler leaves
-//! the session alone meanwhile and finishes one Sheepy left part way.
+//! the session alone meanwhile and finishes one Sheepy left part way (a
+//! reconciler that acts; one that only watches lets it go: watch.rs
+//! `let_go`).
 //!
 //!   - close: the terminal ends for good (`kill`, final), the conversation
 //!     is archived as closed, then the terminal is removed;

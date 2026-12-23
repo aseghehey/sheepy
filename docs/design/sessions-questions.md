@@ -463,3 +463,39 @@ say). If the conversation runs already, in Sheepy (the terminal started)
 or outside it, nothing more is started (act.rs `finish`). Without an
 acting reconciler, the action waits, and the check names it once it's
 stuck (`action_stuck`).
+
+*Superseded by question 32:* without an acting reconciler, the action is
+let go, not left waiting.
+
+## 32. What the journal holds while Sheepy only watches
+
+A person's actions are journaled in every Sheepy (decision 4), and only a
+Sheepy that acts finishes one that's waiting or left part way (act.rs
+`settle`, `finish`). The app ships watching only (decision 26, release 1),
+and the Sheepy that runs the loops holds the lock, so while it runs no
+other acts. A move to a terminal or to the chat, a reopen or a restart
+that failed once the old copy had stopped stays waiting; so does a close
+whose terminal couldn't be removed, and one Sheepy left part way. Each was
+then shown as stuck for good ("Sheepy's action on “name” hasn't
+finished."). It also hid the conversation from the check's `lost` and
+`closed_running`. And the first Sheepy that acts, weeks later, would
+finish it: a move to a terminal or a retry would start a conversation
+nobody had asked for since.
+
+**Chosen:** a Sheepy that only watches lets go of what's due on its
+machines' conversations on each pass. That covers an action left part way
+(its Sheepy gone), or one waiting whose time has come. Each is written
+down as `dropped`, why "this Sheepy only watches: nothing here carries it
+out" (watch.rs `let_go`). This runs before the check looks, so none is
+shown stuck. The person was told when it failed, and in this mode the
+window decides as `main` does. Untouched: an action not yet due, one that
+runs in a live Sheepy, and a herdr-core update's, whose look at the
+terminal list after is still owed (decision 14).
+
+Tenets: truthful, because the journal no longer holds what nothing will
+do; reliable, because nothing is started long after. The other ways: end a
+person's failed action as failed when the Sheepy doesn't act (person.rs
+`end`). That misses a close whose terminal couldn't be removed and one
+left part way. Or show `action_stuck` only while acting, which hides the
+journal instead of mending it.
+

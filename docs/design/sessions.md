@@ -455,17 +455,19 @@ lib.rs). A journaled one refuses while another action runs on the session:
   it ends it there and begins the chat on the same conversation. If
   anything fails before the end, it goes on running there. If the chat
   can't begin after the end, the action stays in the journal and the
-  conversation is started again; the error gives the command that goes on
-  with it ("… run `cd /srv/shop && claude --resume …` on vps").
+  conversation is started again (by a Sheepy that acts: "Reliability");
+  the error gives the command that goes on with it ("… run
+  `cd /srv/shop && claude --resume …` on vps").
 - **Open in terminal** (journaled as `to_terminal`): the helper stops,
   and the same conversation goes on in a kept terminal of its own, in its
   folder and group (lib.rs `agent_to_terminal`). If anything fails before
   the helper stopped, it goes on in the chat. Once the chat stopped, a
   terminal that can't start leaves the action in the journal, and the
   person reads "It ended in the chat, but couldn't go on in a terminal.
-  … The conversation is kept: resume it from Archived (⌘⇧F)." The
-  reconciler then starts it in a terminal, never in the chat, unless it
-  runs already (act.rs `finish`, question 31).
+  … The conversation is kept: resume it from Archived (⌘⇧F)." A
+  reconciler that acts then starts it in a terminal, never in the chat,
+  unless it runs already (act.rs `finish`, question 31); one that only
+  watches lets it go (question 32).
 
 A message the person sends to a terminal agent that herdr-core shows
 blocked by a sign-in error goes again with `--force`, only in a Sheepy
@@ -683,7 +685,14 @@ the record is kept. `sheepy-sessions migrate` does that last one by hand.
   conversation runs; a stopped copy is stopped. An unsure close of a chat
   that runs is dropped, not done later; an unsure start is done if the
   conversation runs, else dropped and never started again, so there's no
-  second copy (question 19).
+  second copy (question 19). Only a Sheepy that acts finishes them. One
+  that only watches holds the lock, so none would be finished while it
+  runs: each pass lets go of what's due on a machine's conversations (left
+  part way, or waiting and due), written down as `dropped`, why "this
+  Sheepy only watches: nothing here carries it out" (watch.rs `let_go`).
+  Kept, it would be done long after by the first Sheepy that acts (a move
+  to a terminal started weeks later), and shown stuck until then. A
+  herdr-core update's stays (question 32).
 - **The record** is written in full or not at all, checked on opening,
   and copied each day ("How it's written").
 - **Busy machines.** herdr-core runs at most 16 commands at once on a
@@ -871,7 +880,8 @@ In three releases (decision 26):
 
 1. **Watching only.** The app runs the loops, writes what it would do
    (`would` events) and the check's violations, shows the violations under
-   each machine, and changes nothing; the window decides as `main` does,
+   each machine, lets go of what's due in the journal ("Reliability"), and
+   changes nothing else; the window decides as `main` does,
    and each start takes what's new in today's files into the record. This
    is how the app runs today: acting needs `SHEEPY_RECONCILE=1`, which
    Sheepy Test, development builds and the soak set.
