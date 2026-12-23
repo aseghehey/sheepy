@@ -6,14 +6,24 @@
 /** How old the reconciler's heartbeat may be before it's said not to answer. */
 export const STALE_MS = 60_000;
 
-const DOING = {
-  resume: "Reopening", reopen: "Reopening", stop: "Stopping a copy of", close: "Closing",
-  move_helper: "Moving", take_over: "Bringing in",
-};
-const DO = {
-  resume: "reopen", reopen: "reopen", stop: "stop a copy of", close: "close",
-  move_helper: "move", take_over: "bring in",
-};
+/**
+ * What an action of each kind (sessions/act.rs, `actions.kind`) does to a
+ * conversation named `n`: as the window says it while it runs, and after
+ * "Couldn't" (act.rs `what_it_does` says the same).
+ * @type {Map<string, (n: string) => [string, string]>}
+ */
+const SAYS = new Map([
+  ["reopen", (n) => [`Reopening ${n}`, `reopen ${n}`]],
+  ["close", (n) => [`Closing ${n}`, `close ${n}`]],
+  ["take_over", (n) => [`Bringing in ${n}`, `bring in ${n}`]],
+  ["to_terminal", (n) => [`Moving ${n} to a terminal`, `move ${n} to a terminal`]],
+  ["move_helper", (n) => [`Moving ${n}`, `move ${n}`]],
+  ["retry", (n) => [`Starting ${n} again`, `start ${n} again`]],
+  ["stop_copy", (n) => [`Stopping a second copy of ${n}`, `stop a second copy of ${n}`]],
+  ["archive", (n) => [`Ending ${n}`, `end ${n}`]],
+]);
+/** @type {(n: string) => [string, string]} */
+const actingOn = (n) => [`Acting on ${n}`, `act on ${n}`];
 
 /** A time of day, as the window says one: 12:05. */
 export const timeOf = (ms) => {
@@ -46,11 +56,12 @@ export function reconcilerLines(state, now = Date.now()) {
       continue;
     }
     const name = a.session ? `“${a.session}”` : "a session";
+    const [doing, what] = (SAYS.get(a.kind) ?? actingOn)(name);
     if (a.state === "waiting" && a.error) {
       out.push({ id, failed: a.attempts > 0,
-        text: `Couldn't ${DO[a.kind] ?? a.kind} ${name} on ${where(a.machine)}: ${a.error}${a.retry_at ? ` Tried again at ${timeOf(a.retry_at)}.` : ""}` });
+        text: `Couldn't ${what} on ${where(a.machine)}: ${a.error}${a.retry_at ? ` Tried again at ${timeOf(a.retry_at)}.` : ""}` });
     } else {
-      out.push({ id, failed: false, text: `${DOING[a.kind] ?? a.kind} ${name} on ${where(a.machine)}…` });
+      out.push({ id, failed: false, text: `${doing} on ${where(a.machine)}…` });
     }
   }
   return out;

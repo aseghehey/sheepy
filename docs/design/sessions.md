@@ -204,9 +204,9 @@ the reconciler leaves its session alone meanwhile, and one a Sheepy left
 part way is finished.
 
 - `id`; `machine`; `kind`: `close`, `reopen`, `take_over` (a move to the
-  chat), `move_helper` (to another helper, or a restart in the chat),
-  `retry`, `stop_copy`, `archive` (a shell ended, then the archive row) or
-  `core_update`.
+  chat), `to_terminal` (Open in terminal), `move_helper` (to another
+  helper, or a restart in the chat), `retry`, `stop_copy`, `archive` (a
+  shell ended, then the archive row) or `core_update`.
 - `session`: the conversation, or the terminal's address before it has
   one. One unfinished action per session on a machine (the index
   `actions_one_per_session`).
@@ -442,9 +442,15 @@ lib.rs). A journaled one refuses while another action runs on the session:
   can't begin after the end, the action stays in the journal and the
   conversation is started again; the error gives the command that goes on
   with it ("… run `cd /srv/shop && claude --resume …` on vps").
-- **Open in terminal**: the helper stops, and the same conversation goes
-  on in a kept terminal of its own, in its folder and group (lib.rs
-  `agent_to_terminal`). It isn't journaled.
+- **Open in terminal** (journaled as `to_terminal`): the helper stops,
+  and the same conversation goes on in a kept terminal of its own, in its
+  folder and group (lib.rs `agent_to_terminal`). If anything fails before
+  the helper stopped, it goes on in the chat. Once the chat stopped, a
+  terminal that can't start leaves the action in the journal, and the
+  person reads "It ended in the chat, but couldn't go on in a terminal.
+  … The conversation is kept: resume it from Archived (⌘⇧F)." The
+  reconciler then starts it in a terminal, never in the chat, unless it
+  runs already (act.rs `finish`, question 31).
 
 A message the person sends to a terminal agent that herdr-core shows
 blocked by a sign-in error goes again with `--force`, only in a Sheepy
@@ -629,7 +635,8 @@ the record is kept. `sheepy-sessions migrate` does that last one by hand.
   `finish`): a close ends what still runs, archives it and removes it; a
   start (a retry, a move, a reopen, a move to the chat) goes on unless the
   conversation runs, a retry of a helper back as a shell ending the shell
-  first; a stopped copy is stopped. An unsure close of a chat
+  first; a move to a terminal goes on in a terminal of its own unless the
+  conversation runs; a stopped copy is stopped. An unsure close of a chat
   that runs is dropped, not done later; an unsure start is done if the
   conversation runs, else dropped and never started again, so there's no
   second copy (question 19).

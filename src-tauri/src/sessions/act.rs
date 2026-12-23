@@ -32,6 +32,9 @@ pub const ARCHIVE: &str = "archive";
 pub const CLOSE: &str = "close";
 pub const REOPEN: &str = "reopen";
 pub const TAKE_OVER: &str = "take_over";
+/// Open in terminal: the chat's helper stopped, then the conversation goes
+/// on in a terminal of its own (lib.rs `agent_to_terminal`).
+pub const TO_TERMINAL: &str = "to_terminal";
 pub const CORE_UPDATE: &str = "core_update";
 
 /// The step of a person's action once they were told Sheepy can't tell
@@ -168,6 +171,11 @@ pub trait Hands {
     /// folder, with its labels: the new terminal's address. Refused when it
     /// runs anywhere there already ("It's open in Sheepy already").
     async fn start(&self, c: &Conversation) -> std::result::Result<String, String>;
+    /// Starts conversation `c` again in a terminal of its own on its
+    /// machine (its agent's own screen, no helper), in its folder and
+    /// group: the new terminal's address. It looks for no copy: `runs`
+    /// does.
+    async fn start_in_terminal(&self, c: &Conversation) -> std::result::Result<String, String>;
     /// Where conversation `c` runs on its machine now, if anywhere there
     /// (the machine-wide copy check `start` makes).
     async fn runs(&self, c: &Conversation) -> std::result::Result<Runs, String>;
@@ -375,7 +383,7 @@ fn settle(
     done: &mut Done,
 ) -> Result<()> {
     let key = a.id.to_string();
-    let by = if matches!(a.kind.as_str(), CLOSE | REOPEN | TAKE_OVER) {
+    let by = if matches!(a.kind.as_str(), CLOSE | REOPEN | TAKE_OVER | TO_TERMINAL) {
         By::Person
     } else {
         By::Reconciler
@@ -409,8 +417,8 @@ fn settle(
                 tell(Notice {
                     key: format!("action:{key}"),
                     text: format!(
-                        "Couldn't {} “{name}” on {}: {} Sheepy tries again in {} minutes.",
-                        verb(&a.kind),
+                        "Couldn't {} on {}: {} Sheepy tries again in {} minutes.",
+                        what_it_does(&a.kind, &name),
                         decide::place(&a.machine),
                         sentence(&e),
                         backoff_ms(attempts) / 60_000
@@ -426,16 +434,19 @@ fn settle(
     Ok(())
 }
 
-fn verb(kind: &str) -> &'static str {
+/// What an action of `kind` does to the conversation named `name`, as
+/// "Couldn't …" says it (src/lib/reconciler.js says the same).
+fn what_it_does(kind: &str, name: &str) -> String {
     match kind {
-        STOP_COPY => "stop a second copy of",
-        RETRY => "start again",
-        MOVE_HELPER => "move",
-        ARCHIVE => "end",
-        CLOSE => "close",
-        REOPEN => "reopen",
-        TAKE_OVER => "bring in",
-        _ => "act on",
+        STOP_COPY => format!("stop a second copy of “{name}”"),
+        RETRY => format!("start “{name}” again"),
+        MOVE_HELPER => format!("move “{name}”"),
+        ARCHIVE => format!("end “{name}”"),
+        CLOSE => format!("close “{name}”"),
+        REOPEN => format!("reopen “{name}”"),
+        TAKE_OVER => format!("bring in “{name}”"),
+        TO_TERMINAL => format!("move “{name}” to a terminal"),
+        _ => format!("act on “{name}”"),
     }
 }
 
@@ -1017,6 +1028,21 @@ async fn finish<H: Hands>(
                 Err(e) => Outcome::Failed(e),
             }
         }
+        // A move to a terminal left part way, its chat stopped: the
+        // conversation goes on in a terminal of its own, unless it runs
+        // (that terminal started, or a copy outside Sheepy did).
+        TO_TERMINAL => match hands.runs(&c).await {
+            Ok(Runs::Nowhere) => match hands.start_in_terminal(&c).await {
+                Ok(to) => Outcome::Acted(json!({"started": to})),
+                Err(e) if busy(&e) => Outcome::Wait(e),
+                Err(e) => Outcome::Failed(e),
+            },
+            Ok(Runs::InSheepy) => Outcome::Acted(json!({"already": "it runs"})),
+            Ok(Runs::Outside) => {
+                Outcome::Dropped("it runs outside Sheepy: nothing was started".into())
+            }
+            Err(e) => Outcome::Wait(e),
+        },
         _ => Outcome::Dropped(format!("Sheepy doesn't finish a {}", a.kind)),
     }
 }

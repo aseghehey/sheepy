@@ -66,6 +66,10 @@ left running without `keep`, so herdr-core wouldn't recover it after a crash.
 **Chosen:** a close that fails turns `keep` back on for a terminal that had it
 (lib.rs `end_terminal`), so a failed close leaves the session as it was.
 
+*Superseded in step 4 (be4565e):* a close is a plain kill, which is final
+whether the terminal is kept or not (decision 4), so `keep` is never turned
+off and a failed close leaves it untouched (lib.rs `end_terminal`).
+
 ## 7. When a machine's connection began
 
 herdr-core's `machine ls --json` says when a machine that isn't connected went
@@ -406,3 +410,28 @@ terminal, and the next pass starts it again rather than taking it for a
 stop outside Sheepy. herdr-core's
 part is an upstream proposal (sessions.md): start a kept program killed by a
 signal again from its OSC 7577 command, with a limit on how often.
+
+
+## 31. Open in terminal, left part way
+
+The plan says how a move to the chat goes when it fails part way (decision
+7), but not Open in terminal. Until now Open in terminal wasn't journaled.
+It stopped the helper, removed the chat's terminal, then started the
+terminal. A Sheepy killed between the remove and the start left no
+terminal and no archive row, so the session was gone from Sheepy (tenet
+2). Meanwhile the reconciler could also take the chat's end for an end
+outside Sheepy and archive it, with an "ended" notice.
+
+**Chosen:** Open in terminal is journaled as `to_terminal`, like a move to
+the chat. While it runs, the reconciler leaves the session alone. A
+failure before the helper stopped finishes it: nothing changed, and the
+chat runs on. Once the chat stopped, a terminal that can't start leaves
+the action waiting. The person reads "It ended in the chat, but couldn't
+go on in a terminal. … The conversation is kept: resume it from Archived
+(⌘⇧F)." The acting reconciler finishes it in a terminal of its own, which
+is what the person asked for, never in the chat (decision 18's lesson: a
+session isn't moved between the chat and a terminal without the person's
+say). If the conversation runs already, in Sheepy (the terminal started)
+or outside it, nothing more is started (act.rs `finish`). Without an
+acting reconciler, the action waits, and the check names it once it's
+stuck (`action_stuck`).

@@ -12,16 +12,38 @@ test("nothing when the reconciler doesn't act", () => {
 
 test("an action running, and one waiting after a failure, with when it's tried again", () => {
   const lines = reconcilerLines({ acting: true, beat: { app: "sheepy 0.2.1", pid: 7, beat: now - 1000 }, actions: [
-    { kind: "resume", state: "running", machine: "devdesk", session: "shop", attempts: 0 },
+    { kind: "reopen", state: "running", machine: "devdesk", session: "shop", attempts: 0 },
     { kind: "move_helper", state: "waiting", machine: "", session: "docs", attempts: 2, error: "it didn't start.", retry_at: new Date(2026, 11, 22, 12, 5).getTime() },
-    { kind: "stop", state: "waiting", machine: "vps", session: "api", attempts: 0, error: "16 execs are running already" },
+    { kind: "stop_copy", state: "waiting", machine: "vps", session: "api", attempts: 0, error: "16 execs are running already" },
   ] }, now);
   assert.deepEqual(lines.map((l) => [l.text, l.failed]), [
     ["Reopening “shop” on devdesk…", false],
     ["Couldn't move “docs” on this computer: it didn't start. Tried again at 12:05.", true],
-    ["Couldn't stop a copy of “api” on vps: 16 execs are running already", false],
+    ["Couldn't stop a second copy of “api” on vps: 16 execs are running already", false],
   ]);
   assert.equal(new Set(lines.map((l) => l.id)).size, 3);
+});
+
+test("each kind of action in its own words, and one Sheepy doesn't know in plain words, never its code", () => {
+  const says = (kind, state) => reconcilerLines({ acting: true, actions: [
+    { kind, state, machine: "vps", session: "shop", attempts: 1, error: state === "waiting" ? "No route to host." : null },
+  ] }, now)[0].text;
+  assert.deepEqual(
+    ["reopen", "close", "take_over", "to_terminal", "move_helper", "retry", "stop_copy", "archive", "constructor", "made_up"]
+      .map((k) => [says(k, "running"), says(k, "waiting")]),
+    [
+      ["Reopening “shop” on vps…", "Couldn't reopen “shop” on vps: No route to host."],
+      ["Closing “shop” on vps…", "Couldn't close “shop” on vps: No route to host."],
+      ["Bringing in “shop” on vps…", "Couldn't bring in “shop” on vps: No route to host."],
+      ["Moving “shop” to a terminal on vps…", "Couldn't move “shop” to a terminal on vps: No route to host."],
+      ["Moving “shop” on vps…", "Couldn't move “shop” on vps: No route to host."],
+      ["Starting “shop” again on vps…", "Couldn't start “shop” again on vps: No route to host."],
+      ["Stopping a second copy of “shop” on vps…", "Couldn't stop a second copy of “shop” on vps: No route to host."],
+      ["Ending “shop” on vps…", "Couldn't end “shop” on vps: No route to host."],
+      ["Acting on “shop” on vps…", "Couldn't act on “shop” on vps: No route to host."],
+      ["Acting on “shop” on vps…", "Couldn't act on “shop” on vps: No route to host."],
+    ],
+  );
 });
 
 test("a herdr-core update, and a reconciler that stopped answering", () => {

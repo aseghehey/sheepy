@@ -4869,6 +4869,10 @@ impl act::Hands for Hands {
         .await
     }
 
+    async fn start_in_terminal(&self, c: &act::Conversation) -> Result<String, String> {
+        in_a_terminal(c).await
+    }
+
     async fn runs(&self, c: &act::Conversation) -> Result<act::Runs, String> {
         let on = machine_opt(&c.machine);
         let found = open_in(on.as_deref(), &c.agent_session_id, &[])
@@ -4980,7 +4984,10 @@ async fn agent_events(machine: Option<String>, key: String) -> Result<String, St
 
 /// Open in terminal: the helper stops (and the agent with it; the
 /// conversation stays in its log), then the same conversation goes on in a
-/// terminal of its own, in its folder and group. Its address.
+/// terminal of its own, in its folder and group. Its address. Written to
+/// the session record's journal while it runs (person.rs): one that
+/// stopped the chat and couldn't go on stays in it, for the reconciler to
+/// finish in a terminal (act.rs `TO_TERMINAL`).
 #[tauri::command]
 async fn agent_to_terminal(
     address: String,
@@ -4995,18 +5002,56 @@ async fn agent_to_terminal(
     if !valid_session_id(&session) {
         return Err("not a session".into());
     }
-    let machine = address.split_once('/').map(|(m, _)| m.to_string());
-    let _moving = Moving::start(machine.as_deref(), &session)?;
-    before_ending(machine.as_deref(), &session, &address).await?;
-    agentd::stop(machine.as_deref(), &key).await?;
-    remove_terminal(&address)
+    let c = act::Conversation {
+        machine: sessions::view::machine_of(&address).to_string(),
+        agent,
+        agent_session_id: session,
+        cwd,
+        title,
+        grp: group,
+    };
+    let doing = person::conversation(act::TO_TERMINAL, &c);
+    let r = to_terminal(&address, &key, &c).await;
+    person::ended(doing, &r, ended_there(&r));
+    if let Ok(new) = &r {
+        log::info!("moved {address} ({}) to a terminal: {new}", kind.program());
+    }
+    r
+}
+
+/// `agent_to_terminal`'s steps, for conversation `c` in the chat of helper
+/// `key` at `address`: once that chat stopped, an error says "It ended".
+async fn to_terminal(address: &str, key: &str, c: &act::Conversation) -> Result<String, String> {
+    let machine = machine_opt(&c.machine);
+    let _moving = Moving::start(machine.as_deref(), &c.agent_session_id)?;
+    before_ending(machine.as_deref(), &c.agent_session_id, address).await?;
+    agentd::stop(machine.as_deref(), key).await?;
+    remove_terminal(address)
         .await
-        .map_err(|e| not_closed(&address, &e))?;
-    let new = resume_in_terminal(machine.clone(), cwd, session, title, Some(agent)).await?;
-    if let Some(g) = group.filter(|g| !g.trim().is_empty()) {
+        .map_err(|e| not_closed(address, &e))?;
+    in_a_terminal(c).await.map_err(|e| {
+        format!(
+            "It ended in the chat, but couldn't go on in a terminal. {} The conversation is \
+             kept: resume it from Archived (⌘⇧F).",
+            sentence(&e)
+        )
+    })
+}
+
+/// Conversation `c` going on in a terminal of its own (its agent's own
+/// screen), in its folder and group: the new terminal's address.
+async fn in_a_terminal(c: &act::Conversation) -> Result<String, String> {
+    let new = resume_in_terminal(
+        machine_opt(&c.machine),
+        c.cwd.clone(),
+        c.agent_session_id.clone(),
+        c.title.clone(),
+        Some(c.agent.clone()),
+    )
+    .await?;
+    if let Some(g) = c.grp.clone().filter(|g| !g.trim().is_empty()) {
         let _ = set_group(new.clone(), g).await;
     }
-    log::info!("moved {address} ({}) to a terminal: {new}", kind.program());
     Ok(new)
 }
 
@@ -10339,6 +10384,83 @@ echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --
             argv(&["label", "ot/t7", "sheepy.group=Shop"]),
         ]);
         assert_eq!(got[3..], then[..]);
+    }
+
+    /// What herdr-core answers Open in terminal of chat ot/t3 (helper
+    /// abc12345, in group Shop): `run` answering `run`.
+    fn to_terminal_answers(run: String) -> Vec<(&'static str, String)> {
+        let mut cases = helper_stops("abc12345");
+        cases.extend(closes("ot/t3", "/srv/shop", labels(&[])));
+        cases.extend([
+            no_process_runs_it(),
+            (LOOKS_FOR_PROGRAM, program_found("claude")),
+            (r#""run "*"#, run),
+            (
+                r#""label "*"#,
+                Answer::ok(&answers::terminal(
+                    "ot/t7",
+                    "live",
+                    "/srv/shop",
+                    labels(&[("sheepy.group", "Shop")]),
+                    Value::Null,
+                ))
+                .script(),
+            ),
+        ]);
+        cases
+    }
+
+    /// Open in terminal is in the session record's journal while it runs:
+    /// done, it's finished as acted; once the chat stopped, a terminal
+    /// that couldn't start leaves it waiting there, for the reconciler to
+    /// start in a terminal, and the person reads that it ended and is kept.
+    #[tokio::test]
+    async fn open_in_terminal_is_journaled_and_waits_once_the_chat_stopped() {
+        let _here = fake::Home::new();
+        let open_in_terminal = || {
+            agent_to_terminal(
+                "ot/t3".into(),
+                "abc12345".into(),
+                "claude".into(),
+                CLAUDE_SESSION.into(),
+                "/srv/shop".into(),
+                Some("Brie".into()),
+                Some("Shop".into()),
+            )
+        };
+        let _herdr = core_answering(&to_terminal_answers(started_as("ot/t7")));
+        assert_eq!(open_in_terminal().await, Ok("ot/t7".to_string()));
+        let record = person::record().expect("the record");
+        assert_eq!(record.actions().unwrap(), vec![]);
+        let acted = record
+            .events(Some(CLAUDE_SESSION), Some("acted"), 5)
+            .unwrap();
+        assert_eq!(acted.len(), 1, "{acted:?}");
+        assert_eq!(acted[0].detail["kind"], act::TO_TERMINAL);
+        assert_eq!(acted[0].machine, "ot");
+
+        let _herdr = core_answering(&to_terminal_answers(
+            Answer::error(Kind::Internal, "the pty couldn't be opened", "").script(),
+        ));
+        let e = open_in_terminal().await.unwrap_err();
+        assert!(
+            e.starts_with("It ended in the chat, but couldn't go on in a terminal. ")
+                && e.ends_with(" The conversation is kept: resume it from Archived (⌘⇧F)."),
+            "{e}"
+        );
+        assert!(ended_there(&Err::<(), _>(e)));
+        let waiting = record.actions().unwrap();
+        assert_eq!(waiting.len(), 1, "{waiting:?}");
+        assert_eq!(
+            (waiting[0].kind.as_str(), waiting[0].state.as_str()),
+            (act::TO_TERMINAL, "waiting")
+        );
+        let c = act::conversation_of(&waiting[0]).expect("its conversation");
+        assert_eq!(
+            (c.machine.as_str(), c.cwd.as_str(), c.grp.as_deref()),
+            ("ot", "/srv/shop", Some("Shop")),
+            "all a start in a terminal needs"
+        );
     }
 
     /// The moves that end the conversation where it runs, then start it

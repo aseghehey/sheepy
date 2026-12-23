@@ -17,8 +17,10 @@
 //!   - `session` in `actions` and `events`: that conversation id, or
 //!     the terminal's address while it has none yet;
 //!   - `actions`: a journal of the actions that take more than one step
-//!     (a close, a move to the chat, a helper move, a herdr-core update),
-//!     so one left part way is finished;
+//!     (the person's close, reopen, move to the chat and move to a
+//!     terminal; the reconciler's helper move, start again, second copy
+//!     stopped, end then archive, and herdr-core update: act.rs names each
+//!     kind), so one left part way is finished;
 //!   - `events`: what happened, for "why";
 //!   - `reconciler`: which Sheepy acts on its own, and its heartbeat.
 //!

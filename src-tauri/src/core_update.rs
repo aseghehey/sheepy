@@ -1,6 +1,6 @@
 //! Keeps herdr-core at least at the release this Sheepy was checked with
-//! (`herdr-core.json`: the release workflow stamps herdr-core's latest
-//! published release of the protocol generation Sheepy speaks into it): on
+//! (`herdr-core.json`, kept by hand: that release and the protocol
+//! generation Sheepy speaks; scripts/real-update.sh updates to it): on
 //! this computer first, with herdr-core's own `update --version`, then on
 //! each machine it reaches that's older, with `machine update` (which
 //! copies this computer's herdr-core there over its ssh line). Both keep

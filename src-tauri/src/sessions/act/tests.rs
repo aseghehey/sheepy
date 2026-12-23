@@ -87,6 +87,17 @@ impl Fake {
         }
     }
 
+    /// A terminal's address on `machine` no other has had: with its number.
+    fn new_address(&self, machine: &str) -> (u32, String) {
+        let n = self.made.get() + 1;
+        self.made.set(n);
+        let address = match machine {
+            "" => format!("n{n}"),
+            m => format!("{m}/n{n}"),
+        };
+        (n, address)
+    }
+
     fn runs(&self, machine: &str, conversation: &str) -> Option<String> {
         self.terminals
             .borrow()
@@ -161,12 +172,7 @@ impl Hands for Fake {
         if self.outside.borrow().contains(&c.agent_session_id) {
             return Err("Another copy of it runs there already, as process 4242.".into());
         }
-        let n = self.made.get() + 1;
-        self.made.set(n);
-        let address = match c.machine.as_str() {
-            "" => format!("n{n}"),
-            m => format!("{m}/n{n}"),
-        };
+        let (n, address) = self.new_address(&c.machine);
         let mut labels = json!({
             HELPER_LABEL: format!("k{n}"),
             view::AGENT_LABEL: c.agent,
@@ -179,6 +185,18 @@ impl Hands for Fake {
             "address": address, "argv": ["python3"], "cwd": c.cwd, "state": "live",
             "created_ms": NOW + i64::from(n), "keep": true, "pid": 7, "labels": labels,
             "status": {"state": "idle"}, "agent": "python3",
+        }));
+        Ok(address)
+    }
+
+    async fn start_in_terminal(&self, c: &Conversation) -> std::result::Result<String, String> {
+        self.call("start in a terminal".into())?;
+        let (n, address) = self.new_address(&c.machine);
+        self.add(json!({
+            "address": address, "argv": ["claude", "--resume", c.agent_session_id],
+            "cwd": c.cwd, "state": "live", "created_ms": NOW + i64::from(n), "keep": true,
+            "pid": 8, "labels": {CONVERSATION_LABEL: c.agent_session_id},
+            "status": {"state": "idle"}, "agent": c.agent,
         }));
         Ok(address)
     }
@@ -1413,6 +1431,80 @@ async fn a_move_to_chat_left_part_way_goes_on_only_once_the_copy_there_ended() {
     assert_eq!(d.acted, 1, "the move went through");
     assert!(!w.hands.calls().contains(&"start".to_string()));
     assert_eq!(w.hands.terminals.borrow().len(), 1, "nothing else started");
+}
+
+/// A move to a terminal its Sheepy left part way, the chat stopped: the
+/// conversation goes on in a terminal of its own, never in the chat; one
+/// that runs already (its terminal started) is done, nothing more started;
+/// one that runs outside Sheepy is left to it; a start that fails is tried
+/// again, the person told what it does in its words.
+#[tokio::test]
+async fn a_move_to_a_terminal_left_part_way_goes_on_in_a_terminal() {
+    let gone = Owner {
+        pid: u32::MAX,
+        since: 1,
+    };
+    let c = conversation("vps", "c1");
+    let left = |w: &mut World| {
+        w.r.action_begin(
+            Some("c1"),
+            "vps",
+            TO_TERMINAL,
+            &detail(gone, None, None, Some(&c)),
+            By::Person,
+            NOW,
+        )
+        .unwrap();
+    };
+    let starts = |w: &World| {
+        w.hands
+            .calls()
+            .into_iter()
+            .filter(|c| c.starts_with("start"))
+            .collect::<Vec<_>>()
+    };
+
+    let mut w = World::new();
+    left(&mut w);
+    let d = w.act("vps", &[]).await;
+    assert_eq!(d.acted, 1, "on in a terminal");
+    assert_eq!(starts(&w), ["start in a terminal"], "never in the chat");
+    let at = w.hands.runs("vps", "c1").expect("it runs");
+    assert_eq!(w.hands.terminal(&at).unwrap()["argv"][0], "claude");
+    assert!(w.r.actions().unwrap().is_empty());
+    let acted = w.r.events(Some("c1"), Some("acted"), 5).unwrap();
+    assert_eq!(acted[0].by, "person", "the person's move, finished");
+
+    let mut w = World::new();
+    w.hands.add(chat("vps/t3", Some("c1"), None));
+    left(&mut w);
+    let d = w.act("vps", &[]).await;
+    assert_eq!(d.acted, 1, "the move went through");
+    assert_eq!(starts(&w), Vec::<String>::new());
+    assert_eq!(w.hands.terminals.borrow().len(), 1, "nothing else started");
+
+    let mut w = World::new();
+    w.hands.outside.borrow_mut().insert("c1".into());
+    left(&mut w);
+    let d = w.act("vps", &[]).await;
+    assert_eq!(d.dropped, 1, "it runs outside Sheepy");
+    assert_eq!(starts(&w), Vec::<String>::new());
+    assert!(w.r.actions().unwrap().is_empty());
+
+    let mut w = World::new();
+    w.hands
+        .fail("start in a terminal", "Claude Code isn't installed on vps");
+    left(&mut w);
+    let d = w.act("vps", &[]).await;
+    assert_eq!(d.waiting, 1, "tried again");
+    assert_eq!(w.r.actions().unwrap()[0].kind, TO_TERMINAL);
+    assert_eq!(
+        w.told.iter().map(|n| n.text.as_str()).collect::<Vec<_>>(),
+        [
+            "Couldn't move “Fix the build” to a terminal on vps: Claude Code isn't installed on \
+             vps. Sheepy tries again in 2 minutes."
+        ]
+    );
 }
 
 #[tokio::test]
