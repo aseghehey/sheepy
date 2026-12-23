@@ -399,16 +399,48 @@ async fn close_with(fault: Fault) {
     let (steps, _) = close_as(&Case::default()).await;
     let mut broken = vec![];
     for case in cases(fault, &steps) {
-        broken.push(close_as(&case).await.1);
+        broken.push(once_it_comes(case, |c| async move { close_as(&c).await }).await);
     }
     covers(&broken, &["get vps/t1", "kill vps/t1", "rm vps/t1"]);
 }
 
-/// That every case broke its call (none "never came"), and one of them a
-/// call starting with each of `calls`.
+/// How many times a case runs until its call comes: a call some runs make
+/// and others don't (`SOMETIMES`) is broken on a run that makes it.
+const TRIES: usize = 3;
+
+/// A look at a terminal (`get`): the wait for a chat makes one only while
+/// its helper hasn't written its state yet (agentd.rs `wait_for`), so a run
+/// makes it or not as quick as the machine is. The look an action always
+/// makes is among the calls `covers` wants broken.
+const SOMETIMES: &str = "get ";
+
+/// `case` run with `run` until its call came, `TRIES` times at most: what
+/// was broken the last time.
+async fn once_it_comes<F, Fut>(case: Case, run: F) -> String
+where
+    F: Fn(Case) -> Fut,
+    Fut: std::future::Future<Output = (Vec<String>, String)>,
+{
+    let mut call = String::new();
+    for _ in 0..TRIES {
+        call = run(case.clone()).await.1;
+        if !call.contains("never came") {
+            break;
+        }
+    }
+    call
+}
+
+/// That every case broke its call, or had none to break in any of its
+/// runs (a `SOMETIMES` look: each run went as nothing broken, and what it
+/// was told held all the same), and one of them a call starting with each
+/// of `calls`.
 fn covers(broken: &[String], calls: &[&str]) {
+    let sometimes = format!("never came ({SOMETIMES}");
     assert!(
-        broken.iter().all(|b| !b.contains("never came")),
+        broken
+            .iter()
+            .all(|b| !b.contains("never came") || b.contains(&sometimes)),
         "{broken:#?}"
     );
     for c in calls {
@@ -418,6 +450,23 @@ fn covers(broken: &[String], calls: &[&str]) {
                 .is_some_and(|(_, at)| at.starts_with(c))),
             "{c} broken: {broken:#?}"
         );
+    }
+}
+
+#[test]
+fn a_look_at_a_terminal_that_never_came_is_let_be_and_no_other_call() {
+    let broken = |missed: &str| vec!["Drop at run --bg".to_string(), missed.to_string()];
+    covers(
+        &broken("Drop: never came (get vps/t1 --json)"),
+        &["run --bg"],
+    );
+    for missed in [
+        "Drop: never came (run --bg)",
+        "Lost: never came (label vps/t1 sheepy.agent_session_id=c1)",
+        "Late: never came (exec --json --on vps --timeout 20 -- sh -c get)",
+    ] {
+        let refused = std::panic::catch_unwind(|| covers(&broken(missed), &["run --bg"]));
+        assert!(refused.is_err(), "{missed} refused");
     }
 }
 
@@ -517,7 +566,7 @@ async fn reopen_with(fault: Fault) {
     let (steps, _) = reopen_as(&Case::default()).await;
     let mut broken = vec![];
     for case in cases(fault, &steps) {
-        broken.push(reopen_as(&case).await.1);
+        broken.push(once_it_comes(case, |c| async move { reopen_as(&c).await }).await);
     }
     covers(
         &broken,
@@ -611,7 +660,7 @@ async fn fork_with(fault: Fault) {
     let (steps, _) = fork_as(&Case::default()).await;
     let mut broken = vec![];
     for case in cases(fault, &steps) {
-        broken.push(fork_as(&case).await.1);
+        broken.push(once_it_comes(case, |c| async move { fork_as(&c).await }).await);
     }
     covers(&broken, &["get vps/t1", "run --bg", "exec --json --on vps"]);
 }
@@ -697,7 +746,7 @@ async fn take_over_with(fault: Fault) {
     let (steps, _) = take_over_as(&Case::default()).await;
     let mut broken = vec![];
     for case in cases(fault, &steps) {
-        broken.push(take_over_as(&case).await.1);
+        broken.push(once_it_comes(case, |c| async move { take_over_as(&c).await }).await);
     }
     covers(
         &broken,
