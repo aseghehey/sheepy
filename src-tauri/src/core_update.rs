@@ -43,36 +43,47 @@ const UPDATE_LIMIT: Duration = Duration::from_secs(600);
 /// stalled, say): its own, so one that hangs holds up no other. herdr-core
 /// swaps the new release in whole or not at all, so one stopped part way
 /// still runs its old release, and is tried again later.
-const MACHINE_LIMIT: Duration = if cfg!(test) {
-    Duration::from_secs(2)
-} else {
-    Duration::from_secs(300)
-};
+fn machine_limit() -> Duration {
+    limit(Duration::from_secs(2), Duration::from_secs(300))
+}
 
 /// How long the machines may take to come back after this computer's
 /// herdr-core restarted (they're "connecting" meanwhile), and how often
 /// it looks. One that isn't back by then is in the queue (`Queue`).
-const RECONNECT_LIMIT: Duration = if cfg!(test) {
-    Duration::from_secs(30)
-} else {
-    Duration::from_secs(90)
-};
+fn reconnect_limit() -> Duration {
+    limit(Duration::from_secs(30), Duration::from_secs(90))
+}
 const RECONNECT_EVERY: Duration = Duration::from_secs(2);
 
 /// How long a machine may take to settle in Sheepy's picture before its
 /// update (just reconnected after this computer's), and how long its
 /// terminals may take to answer after it: past it, it waits for the next
 /// look, or the rollout stops (its terminals can't be checked).
-const SETTLE_LIMIT: Duration = if cfg!(test) {
-    Duration::from_secs(3)
-} else {
-    Duration::from_secs(120)
-};
-const LOOK_EVERY: Duration = if cfg!(test) {
-    Duration::from_millis(100)
-} else {
-    Duration::from_secs(2)
-};
+fn settle_limit() -> Duration {
+    limit(Duration::from_secs(3), Duration::from_secs(120))
+}
+fn look_every() -> Duration {
+    limit(Duration::from_millis(100), Duration::from_secs(2))
+}
+
+/// A limit: `short` in the unit tests, whose herdr-core is a stand-in that
+/// answers at once; else `real`, also in the tests that run a real
+/// herdr-core (`SHEEPY_REAL_HC` set: scripts/real-update.sh), where a
+/// machine's update downloads, swaps and restarts for real.
+fn limit(short: Duration, real: Duration) -> Duration {
+    chosen(
+        cfg!(test),
+        std::env::var_os("SHEEPY_REAL_HC").is_some(),
+        short,
+        real,
+    )
+}
+
+/// `limit`'s choice: `short` only in a unit test (`test`) with no real
+/// herdr-core (`real_core`).
+fn chosen(test: bool, real_core: bool, short: Duration, real: Duration) -> Duration {
+    if test && !real_core { short } else { real }
+}
 
 /// How a terminal ends when an update lost it, not when its program ended
 /// (herdr-core's terminals.rs, `reason`): its holder died, or nothing ran
@@ -320,7 +331,7 @@ pub async fn bring_up(wanted: &str, queue: &mut Queue, around: &dyn Around) -> V
     let wait = if steps.is_empty() {
         Duration::ZERO
     } else {
-        RECONNECT_LIMIT
+        reconnect_limit()
     };
     let mut older = older_machines(wanted, wait).await;
     older.sort_by(|a, b| a.name.cmp(&b.name));
@@ -394,26 +405,26 @@ async fn update_here(here: &str, wanted: &str) -> Step {
 }
 
 /// The terminals live on `machine` once Sheepy's picture of it has
-/// settled, waiting for at most `SETTLE_LIMIT`: None if it hasn't.
+/// settled, waiting for at most `settle_limit`: None if it hasn't.
 async fn settled_live(around: &dyn Around, machine: &str) -> Option<Vec<Identity>> {
-    let until = Instant::now() + SETTLE_LIMIT;
+    let until = Instant::now() + settle_limit();
     loop {
         if let Some(live) = around.live(machine) {
             return Some(live);
         }
-        if Instant::now() + LOOK_EVERY > until {
+        if Instant::now() + look_every() > until {
             return None;
         }
-        tokio::time::sleep(LOOK_EVERY).await;
+        tokio::time::sleep(look_every()).await;
     }
 }
 
 /// After `step`'s update, each terminal live before it (`before`) as
 /// herdr-core has it now: the ones it lost go in the step, and one that
-/// can't be looked at within `SETTLE_LIMIT` is its error. Either stops the
+/// can't be looked at within `settle_limit` is its error. Either stops the
 /// rollout.
 async fn compare(step: &mut Step, before: &[Identity]) {
-    let until = Instant::now() + SETTLE_LIMIT;
+    let until = Instant::now() + settle_limit();
     for t in before {
         loop {
             match kept(t).await {
@@ -422,14 +433,14 @@ async fn compare(step: &mut Step, before: &[Identity]) {
                     step.lost.push(t.address.clone());
                     break;
                 }
-                Err(e) if Instant::now() + LOOK_EVERY > until => {
+                Err(e) if Instant::now() + look_every() > until => {
                     step.error = Some(format!(
                         "its terminals couldn't be checked after it ({}: {e})",
                         t.address
                     ));
                     return;
                 }
-                Err(_) => tokio::time::sleep(LOOK_EVERY).await,
+                Err(_) => tokio::time::sleep(look_every()).await,
             }
         }
     }
@@ -464,7 +475,7 @@ async fn machine_update(name: &str, from: &str, wanted: &str) -> Step {
         error,
         ..Default::default()
     };
-    match run_for(&["machine", "update", name, "--json"], MACHINE_LIMIT).await {
+    match run_for(&["machine", "update", name, "--json"], machine_limit()).await {
         Ok(out) if out.ok() => {
             let now = serde_json::from_str::<Value>(out.stdout.trim())
                 .ok()
@@ -481,7 +492,7 @@ async fn machine_update(name: &str, from: &str, wanted: &str) -> Step {
             None,
             Some(format!(
                 "no answer within {} s; it's tried again later",
-                MACHINE_LIMIT.as_secs()
+                machine_limit().as_secs()
             )),
         ),
     }
@@ -614,6 +625,24 @@ mod tests {
         assert_eq!(v.split('.').count(), 3, "{v}");
         let pinned: Value = serde_json::from_str(PINNED).unwrap();
         assert!(pinned["generation"].as_u64().is_some(), "{pinned}");
+    }
+
+    /// The short limits are the stand-in's alone: a test against a real
+    /// herdr-core (scripts/real-update.sh sets SHEEPY_REAL_HC) waits as
+    /// long as Sheepy does, as a real machine's update takes longer than
+    /// the stand-in's 2 s; and Sheepy itself always does.
+    #[test]
+    fn a_real_herdr_core_gets_the_real_limits() {
+        let (short, real) = (Duration::from_secs(2), Duration::from_secs(300));
+        assert_eq!(chosen(true, false, short, real), short);
+        assert_eq!(chosen(true, true, short, real), real);
+        assert_eq!(chosen(false, false, short, real), real);
+        assert_eq!(chosen(false, true, short, real), real);
+        if std::env::var_os("SHEEPY_REAL_HC").is_none() {
+            assert_eq!(machine_limit(), Duration::from_secs(2));
+        } else {
+            assert_eq!(machine_limit(), Duration::from_secs(300));
+        }
     }
 
     #[test]
