@@ -106,14 +106,15 @@ test("each machine's check violations, by name: kind and session's name only; a 
 test("each violation in its words: its session's name in quotes, else a session; any other kind said plainly", () => {
   const said = (kind, session) => violationText({ kind, session });
   assert.equal(said("two_copies", "Fix the build"), "“Fix the build” runs twice here.");
-  assert.equal(said("closed_running", "Fix the build"), "“Fix the build” was closed in Sheepy, but it runs here.");
+  // What the record holds, not who closed it: the migration closes a session only the development build knew.
+  assert.equal(said("closed_running", "Fix the build"), "“Fix the build” is closed in Sheepy's record, but it runs here.");
   assert.equal(said("lost", "Fix the build"), "“Fix the build” had a terminal here, and now has neither a terminal nor a record of its end.");
   assert.equal(said("action_stuck", "Fix the build"), "Sheepy's action on “Fix the build” hasn't finished.");
   assert.equal(said("fork_mismatch", "Fix the build"), "“Fix the build”'s terminal names another parent than Sheepy's record.");
   assert.equal(said("helper_gone_twice", "Fix the build"), "Sheepy's check found a problem with “Fix the build”: helper gone twice");
   // No name: "A session" where it begins the sentence, without quotes.
   assert.equal(said("two_copies", null), "A session runs twice here.");
-  assert.equal(said("closed_running", null), "A session was closed in Sheepy, but it runs here.");
+  assert.equal(said("closed_running", null), "A session is closed in Sheepy's record, but it runs here.");
   assert.equal(said("lost", null), "A session had a terminal here, and now has neither a terminal nor a record of its end.");
   assert.equal(said("action_stuck", null), "Sheepy's action on a session hasn't finished.");
   assert.equal(said("fork_mismatch", null), "A session's terminal names another parent than Sheepy's record.");

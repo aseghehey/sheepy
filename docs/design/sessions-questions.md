@@ -48,6 +48,11 @@ violation until it ends or is reopened.
 **Chosen:** as decision 23 says. The violation is the honest picture of a
 record that disagrees with herdr-core.
 
+*Note, once the window showed violations (db1963b):* its words said "“name”
+was closed in Sheepy", which nobody did for one of these. They now say what
+the record holds: "“name” is closed in Sheepy's record, but it runs here."
+The violation itself stays, as chosen.
+
 ## 5. An end's notice when Sheepy stops between the archive and the notice
 
 The archive row of a final end is written, then the notice goes to the

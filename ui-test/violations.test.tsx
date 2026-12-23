@@ -48,7 +48,7 @@ describe("each machine's check violations, under it", () => {
     await waitFor(() => expect(linesUnder("vps")).toHaveLength(5));
     expect(linesUnder("vps")).toEqual([
       "“Fix the build” runs twice here.",
-      "“Old docs” was closed in Sheepy, but it runs here.",
+      "“Old docs” is closed in Sheepy's record, but it runs here.",
       "A session had a terminal here, and now has neither a terminal nor a record of its end.",
       "Sheepy's action on “Fix the build” hasn't finished.",
       "A session's terminal names another parent than Sheepy's record.",

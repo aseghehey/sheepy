@@ -600,7 +600,9 @@ whether this Sheepy acts, and the heartbeat.
   note's look, with a line for each violation its last check found. It
   shows whatever the machine's state, and while the machine is folded:
   - `two_copies`: "“name” runs twice here."
-  - `closed_running`: "“name” was closed in Sheepy, but it runs here."
+  - `closed_running`: "“name” is closed in Sheepy's record, but it runs here."
+    The record's, not "was closed": the migration closes a session only
+    the development build knew, which nobody closed (question 4).
   - `lost`: "“name” had a terminal here, and now has neither a terminal
     nor a record of its end."
   - `action_stuck`: "Sheepy's action on “name” hasn't finished."

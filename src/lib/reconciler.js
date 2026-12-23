@@ -118,12 +118,14 @@ const sessionName = (name) => (typeof name === "string" && name.trim()) || null;
 
 /**
  * What each kind of violation (src-tauri/src/sessions/check.rs) says of
- * the session named `name`.
+ * the session named `name`. A closed row may be the migration's, not a
+ * person's (a session only the development build knew: question 4), so
+ * `closed_running` says what the record holds, not who closed it.
  * @type {Map<string, (name: string) => string>}
  */
 const VIOLATION_WORDS = new Map([
   ["two_copies", (name) => `${name} runs twice here.`],
-  ["closed_running", (name) => `${name} was closed in Sheepy, but it runs here.`],
+  ["closed_running", (name) => `${name} is closed in Sheepy's record, but it runs here.`],
   ["lost", (name) => `${name} had a terminal here, and now has neither a terminal nor a record of its end.`],
   ["action_stuck", (name) => `Sheepy's action on ${name} hasn't finished.`],
   ["fork_mismatch", (name) => `${name}'s terminal names another parent than Sheepy's record.`],
