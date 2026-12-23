@@ -18,7 +18,7 @@
 
 use super::record::{Archived, By, Fork, Record, Result};
 use rusqlite::{Connection, OpenFlags};
-use serde_json::json;
+use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -220,7 +220,22 @@ pub fn migrate(record: &mut Record, files: &[PathBuf]) -> Result<Summary> {
             _ => why_of(old, closed),
         };
         let ended = close.unwrap_or(old.changed);
-        record.archive_put(
+        // Its history, from both files, once.
+        let mut seen = HashSet::new();
+        let mut history = history;
+        history.sort_by_key(|e| e.at);
+        let history: Vec<(&str, Value, i64)> = history
+            .into_iter()
+            .filter(|e| seen.insert((e.at, e.from.clone(), e.to.clone(), e.why.clone())))
+            .map(|e| {
+                let detail = json!({"from": e.from, "to": e.to, "why": e.why, "file": e.file});
+                ("migrated", detail, e.at)
+            })
+            .collect();
+        // The row and its history in one transaction: a migration stopped
+        // part way leaves a conversation with both or neither, and one
+        // with neither is migrated again next time.
+        record.archive_put_with(
             &Archived {
                 machine: old.machine.clone(),
                 agent: agent.clone(),
@@ -234,26 +249,10 @@ pub fn migrate(record: &mut Record, files: &[PathBuf]) -> Result<Summary> {
             },
             By::Migration,
             ended,
+            &history,
         )?;
         summary.archived += 1;
-        // Its history, from both files, once.
-        let mut seen = HashSet::new();
-        let mut history = history;
-        history.sort_by_key(|e| e.at);
-        for e in history {
-            if !seen.insert((e.at, e.from.clone(), e.to.clone(), e.why.clone())) {
-                continue;
-            }
-            record.note(
-                Some(&old.session),
-                &old.machine,
-                "migrated",
-                &json!({"from": e.from, "to": e.to, "why": e.why, "file": e.file}),
-                By::Migration,
-                e.at,
-            )?;
-            summary.events += 1;
-        }
+        summary.events += history.len();
     }
     // Forks: both files' (the release's first); a link is written once,
     // and one the record has already stays as it is.
@@ -463,6 +462,31 @@ mod tests {
             (false, "its agent quit", 400),
             "reopened at 300, after the close at 200"
         );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A conversation's row and its history are written together: when
+    /// its history can't be written, its row isn't either, so the next
+    /// migration takes it in whole instead of passing over it as kept.
+    #[test]
+    fn a_row_and_its_history_are_migrated_together_or_not_at_all() {
+        let dir = tempdir();
+        let release = old_file(&dir, RELEASE, &[("a1", "", "quit", 300)], &[]);
+        add_history(&release, &[("a1", 100, "open")]);
+        let mut r = Record::in_memory("t").unwrap();
+        r.exec(
+            "CREATE TEMP TRIGGER no_history BEFORE INSERT ON events WHEN NEW.what = 'migrated'
+             BEGIN SELECT RAISE(ABORT, 'stopped part way'); END;",
+        );
+        assert!(migrate(&mut r, std::slice::from_ref(&release)).is_err());
+        assert!(
+            r.archived().unwrap().is_empty(),
+            "no row without its history"
+        );
+        r.exec("DROP TRIGGER no_history;");
+        let s = migrate(&mut r, &[release]).unwrap();
+        assert_eq!((s.archived, s.kept, s.events), (1, 0, 2));
+        assert_eq!(r.events(Some("a1"), Some("migrated"), 10).unwrap().len(), 2);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

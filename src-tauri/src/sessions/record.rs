@@ -375,6 +375,12 @@ impl Record {
         })
     }
 
+    /// Runs `sql` on the record's own connection (tests that break it).
+    #[cfg(test)]
+    pub(crate) fn exec(&self, sql: &str) {
+        self.conn.execute_batch(sql).unwrap();
+    }
+
     /// A record in memory (tests; trying things out).
     #[cfg(test)]
     pub fn in_memory(app: &str) -> Result<Record> {
@@ -429,7 +435,31 @@ impl Record {
     /// Conversation `a` has no terminal any more: archived, replacing the
     /// row it had.
     pub fn archive_put(&mut self, a: &Archived, by: By, now: i64) -> Result<()> {
+        self.archive_put_with(a, by, now, &[])
+    }
+
+    /// `archive_put`, and `history` (what, detail, when) written under the
+    /// conversation in the same transaction: both, or neither.
+    pub fn archive_put_with(
+        &mut self,
+        a: &Archived,
+        by: By,
+        now: i64,
+        history: &[(&str, Value, i64)],
+    ) -> Result<()> {
         self.tx(|tx, app| {
+            for (what, detail, at) in history {
+                event_in(
+                    tx,
+                    app,
+                    *at,
+                    Some(&a.agent_session_id),
+                    &a.machine,
+                    what,
+                    detail,
+                    by,
+                )?;
+            }
             tx.execute(
                 "INSERT OR REPLACE INTO archive (machine, agent, agent_session_id, cwd, title, grp,
                    closed, why, ended)
