@@ -95,6 +95,77 @@ export function reachOf(state) {
 export const checking = (state) => (state?.machines ?? []).some((m) => m?.reach?.now === "checking");
 
 /**
+ * Each machine's check violations in `state` (sessions_state), by name
+ * ("": this computer), as its last settled check found them (decision 22):
+ * `{ kind, session }`, `session` the name of the session it's about, or
+ * null. A list that isn't one, and an entry without a kind, are passed over.
+ * @returns {Record<string, { kind: string, session: string | null }[]>}
+ */
+export function violationsOf(state) {
+  /** @type {Record<string, { kind: string, session: string | null }[]>} */
+  const out = {};
+  for (const m of state?.machines ?? []) {
+    if (!m || typeof m.machine !== "string" || !Array.isArray(m.violations)) continue;
+    out[m.machine] = m.violations
+      .filter((v) => typeof v?.kind === "string" && v.kind)
+      .map((v) => ({ kind: v.kind, session: sessionName(v.session) }));
+  }
+  return out;
+}
+
+/** A violation's session name as sessions_state gives it, or null for none. */
+const sessionName = (name) => (typeof name === "string" && name.trim()) || null;
+
+/**
+ * What each kind of violation (src-tauri/src/sessions/check.rs) says of
+ * the session named `name`.
+ * @type {Map<string, (name: string) => string>}
+ */
+const VIOLATION_WORDS = new Map([
+  ["two_copies", (name) => `${name} runs twice here.`],
+  ["closed_running", (name) => `${name} was closed in Sheepy, but it runs here.`],
+  ["lost", (name) => `${name} had a terminal here, and now has neither a terminal nor a record of its end.`],
+  ["action_stuck", (name) => `Sheepy's action on ${name} hasn't finished.`],
+  ["fork_mismatch", (name) => `${name}'s terminal names another parent than Sheepy's record.`],
+]);
+/**
+ * What any other kind says: that the check found a problem, and the kind,
+ * its underscores as spaces.
+ * @type {(kind: string) => (name: string) => string}
+ */
+const otherProblem = (kind) => (name) => `Sheepy's check found a problem with ${name}: ${kind.replace(/_/g, " ")}`;
+
+/** How many of a machine's violations are listed under it; the rest are counted. */
+export const VIOLATIONS_LISTED = 5;
+
+/**
+ * What the window says of violation `v` ({ kind, session }), naming its
+ * session in quotes, or "a session" when it has no name (capitalized at
+ * the start of a sentence).
+ * @param {{ kind: string, session: string | null }} v
+ * @returns {string}
+ */
+export function violationText(v) {
+  const name = v.session ? `“${v.session}”` : "a session";
+  const words = VIOLATION_WORDS.get(v.kind) ?? otherProblem(v.kind);
+  const sentence = words(name);
+  return sentence.charAt(0).toUpperCase() + sentence.slice(1);
+}
+
+/**
+ * The lines under a machine for its violations (`violationsOf`'s list):
+ * the first VIOLATIONS_LISTED, each in its words, then how many more.
+ * @param {{ kind: string, session: string | null }[] | undefined} list
+ * @returns {string[]}
+ */
+export function violationLines(list) {
+  const all = list ?? [];
+  const lines = all.slice(0, VIOLATIONS_LISTED).map(violationText);
+  const more = all.length - VIOLATIONS_LISTED;
+  return more > 0 ? [...lines, `and ${more} more`] : lines;
+}
+
+/**
  * Conversation `id` on `machine` ("": this computer) as the record has it
  * once it no longer runs (the archive's row: why it ended, or that it was
  * closed), in the shape the chat's ended banner takes; null while it runs

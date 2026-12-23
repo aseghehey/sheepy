@@ -10,7 +10,8 @@
 //! states (within the machine's budget), decides (decide.rs), acts when
 //! this Sheepy acts (act.rs, `SHEEPY_RECONCILE=1`) or else writes down
 //! what it would do, and runs the check (check.rs), writing down each
-//! violation once while it holds. A slow or unreachable machine keeps its
+//! violation once while it holds; what the last check found stays in
+//! `Known` for the window. A slow or unreachable machine keeps its
 //! error for its sessions and is tried again after 5 s, 15 s, 30 s, then
 //! every minute; no other machine waits for it.
 //!
@@ -66,6 +67,9 @@ pub struct Known {
     pub helpers: Helpers,
     /// Machines being updated: nothing is decided there meanwhile.
     pub updating: HashSet<String>,
+    /// Each machine's violations, as its last settled pass found them
+    /// (`keep_violations`): the window shows them under the machine.
+    pub violations: BTreeMap<String, Vec<Violation>>,
 }
 
 /// What's known, shared by the loops and the window: Sheepy's own
@@ -335,7 +339,9 @@ pub struct Loop {
 #[derive(Debug, Default)]
 pub struct Pass {
     pub plans: Vec<Plan>,
-    pub violations: Vec<Violation>,
+    /// What the check found. None: it didn't check, the machine not
+    /// settled (which isn't the same as finding nothing).
+    pub violations: Option<Vec<Violation>>,
     /// Plans and violations written down this pass.
     pub new: usize,
     /// What was done, when this Sheepy acts.
@@ -399,11 +405,11 @@ pub async fn pass<H: Hands>(
     let mut holds = HashSet::new();
     if decide::settled(m, t) {
         let lately = record.finished_since(&m.name, t - act::HOLD_MS)?;
-        out.violations = check::check(
+        let found = check::check(
             &m.name, picture, helpers, &archive, &forks, &actions, &lately, &lp.before, t,
         );
         lp.before = check::with_terminals(&m.name, picture, helpers);
-        for v in &out.violations {
+        for v in &found {
             let key = format!("violation {} {:?} {}", v.kind, v.conversation, v.about);
             if !lp.said.0.contains(&key) {
                 let detail = json!({"kind": v.kind, "about": v.about});
@@ -419,6 +425,7 @@ pub async fn pass<H: Hands>(
             }
             holds.insert(key);
         }
+        out.violations = Some(found);
     } else {
         // Not settled: what was said of it still holds.
         holds.extend(
@@ -473,6 +480,18 @@ pub async fn pass<H: Hands>(
     lp.said.0 = holds;
     out.plans = plans;
     Ok(out)
+}
+
+/// What `pass` found on machine `machine`, kept in `known` for the window:
+/// a pass that checked replaces the machine's list (one that found nothing
+/// empties it); one that didn't (not settled) leaves the last list, as
+/// what was said of it still holds then.
+fn keep_violations(known: Shared, machine: &str, pass: &Pass) {
+    if let Some(found) = &pass.violations {
+        lock(known)
+            .violations
+            .insert(machine.to_string(), found.clone());
+    }
 }
 
 /// herdr-core updates, as the reconciler's action (core_update.rs): asked
@@ -926,7 +945,12 @@ async fn machine_loop(
             let k = lock(known);
             (k.machines.get(&name).cloned(), k.updating.contains(&name))
         };
-        let Some(m) = m else { return };
+        let Some(m) = m else {
+            // Gone from herdr-core's list: what its checks found goes with
+            // its loop, as the loop's own memory does.
+            lock(known).violations.remove(&name);
+            return;
+        };
         let mut wait = EVERY;
         if m.state == "connected" && !updating {
             match read_helpers(&name, HELPERS_WAIT).await {
@@ -976,6 +1000,9 @@ async fn machine_loop(
                         for n in told {
                             t(n);
                         }
+                    }
+                    if let Ok(p) = &r {
+                        keep_violations(known, &name, p);
                     }
                     match r {
                         Ok(p) if p.done.as_ref().is_some_and(|d| d.acted + d.dropped > 0) => {
@@ -1178,7 +1205,11 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(
-            p.violations.iter().map(|v| v.kind).collect::<Vec<_>>(),
+            p.violations
+                .iter()
+                .flatten()
+                .map(|v| v.kind)
+                .collect::<Vec<_>>(),
             ["two_copies"]
         );
         assert_eq!(p.plans.len(), 1);
@@ -1278,7 +1309,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(p.plans.is_empty() && p.violations.is_empty(), "{p:?}");
+        assert!(p.plans.is_empty() && p.violations == Some(vec![]), "{p:?}");
     }
 
     /// A machine not settled: nothing decided or checked, and what was
@@ -1304,7 +1335,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(p.plans.is_empty() && p.violations.is_empty());
+        assert!(p.plans.is_empty() && p.violations.is_none());
         assert!(hands.calls().is_empty());
         assert!(r.archived().unwrap().is_empty());
     }
@@ -1312,6 +1343,224 @@ mod tests {
     /// What's known, a test's own.
     fn own() -> Shared {
         Box::leak(Box::default())
+    }
+
+    /// Conversations, whose ids must never reach the window (decision 1).
+    const ID: &str = "5791b893-935c-4c6e-a1d2-3b4c5d6e7f80";
+    const UNTITLED: &str = "6802c904-a46d-4d7f-b2e3-4c5d6e7f8091";
+    const IN_FOLDER: &str = "7913da15-b57e-4e80-83f4-5d6e7f8091a2";
+    const GONE: &str = "8a24eb26-c68f-4f91-94a5-6e7f8091a2b3";
+    const HERE: &str = "9b35fc37-d79a-4aa2-a5b6-7f8091a2b3c4";
+
+    fn violation(kind: &'static str, conversation: Option<&str>, about: &str) -> Violation {
+        Violation {
+            kind,
+            conversation: conversation.map(String::from),
+            machine: "vps".into(),
+            about: about.into(),
+        }
+    }
+
+    /// What `sessions_state` gives the window of machine `machine`'s
+    /// violations (Null: the machine isn't there).
+    fn violations_in_state(known: Shared, machine: &str) -> Value {
+        let state = crate::sessions_state_of(&now_in(known)).unwrap();
+        state["machines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["machine"] == machine)
+            .map_or(Value::Null, |m| m["violations"].clone())
+    }
+
+    /// A pass on `m` over `hands`' terminals, watching only, as machine
+    /// `m`'s loop makes it: what it found kept in `known`, which has
+    /// herdr-core's picture and the machine as the loops keep them.
+    async fn pass_kept(r: &mut Record, m: &MachineNow, hands: &Fake, lp: &mut Loop, known: Shared) {
+        let picture = hands.picture();
+        let none: Option<&Fake> = None;
+        let p = pass(
+            r,
+            m,
+            &picture,
+            &Helpers::new(),
+            none,
+            lp,
+            8,
+            &|| NOW,
+            &mut |_| {},
+        )
+        .await
+        .unwrap();
+        keep_violations(known, &m.name, &p);
+        let mut k = lock(known);
+        k.picture = picture;
+        k.machines.insert(m.name.clone(), m.clone());
+    }
+
+    /// The check's findings reach the window (decision 22): a settled
+    /// pass's, each with its session's name and nothing else (no id, no
+    /// address); kept while the machine isn't settled, even once mended
+    /// meanwhile; emptied by a settled pass that finds nothing. The event
+    /// is written once, as before.
+    #[tokio::test]
+    async fn the_window_gets_what_the_last_settled_check_found() {
+        let mut r = Record::in_memory("t").unwrap();
+        let hands = Fake::default();
+        hands.add(chat("vps/t1", Some(ID), None));
+        let mut t2 = chat("vps/t2", Some(ID), None);
+        t2["created_ms"] = json!(200);
+        hands.add(t2);
+        let known = own();
+        let mut lp = Loop::default();
+        let m = settled("vps");
+        let kinds = || -> Vec<&'static str> {
+            lock(known).violations["vps"]
+                .iter()
+                .map(|v| v.kind)
+                .collect()
+        };
+        pass_kept(&mut r, &m, &hands, &mut lp, known).await;
+        assert_eq!(kinds(), ["two_copies"]);
+        let shown = violations_in_state(known, "vps");
+        assert_eq!(
+            shown,
+            json!([{"kind": "two_copies", "session": "Fix the build"}])
+        );
+        let text = shown.to_string();
+        for leak in [ID, "vps/t1", "vps/t2", "about"] {
+            assert!(!text.contains(leak), "{leak} in {text}");
+        }
+        // Mended while the machine's connection is new: what it last found
+        // holds till it has settled.
+        hands.terminals.borrow_mut().remove("vps/t2");
+        let unsettled = MachineNow {
+            since: Some(NOW - 1_000),
+            ..m.clone()
+        };
+        pass_kept(&mut r, &unsettled, &hands, &mut lp, known).await;
+        assert_eq!(kinds(), ["two_copies"]);
+        pass_kept(&mut r, &m, &hands, &mut lp, known).await;
+        assert_eq!(kinds(), Vec::<&str>::new());
+        assert_eq!(violations_in_state(known, "vps"), json!([]));
+        assert_eq!(r.events(None, Some("violation"), 10).unwrap().len(), 1);
+    }
+
+    /// Each violation's session, as the window names it: its title, else
+    /// its folder's last part, found on the violation's own machine by its
+    /// conversation. None when it has neither, when the violation names no
+    /// conversation (`fork_mismatch`), or when the session isn't known (a
+    /// `lost` one is in neither herdr-core's picture nor the archive). A
+    /// machine with none has an empty list; this computer is `""`.
+    #[test]
+    fn each_violation_names_its_session_as_the_window_does_or_none() {
+        let mut untitled = chat("vps/t3", Some(UNTITLED), None);
+        untitled["labels"][view::TITLE_LABEL] = json!("");
+        untitled["cwd"] = json!("/");
+        untitled["foreground"]["cwd"] = json!("/");
+        let mut in_folder = chat("vps/t4", Some(IN_FOLDER), None);
+        in_folder["labels"][view::TITLE_LABEL] = json!("");
+        let mut here = chat("t1", Some(HERE), None);
+        here["labels"][view::TITLE_LABEL] = json!("Write the docs");
+        let mut p = Picture::default();
+        p.apply(&json!({"seq": 1, "terminals": [
+            chat("vps/t1", Some(ID), None), untitled, in_folder, here,
+            // Its id is on vps's lost one: another machine's isn't it.
+            chat("devdesk/t1", Some(GONE), None),
+        ]}));
+        let known = own();
+        {
+            let mut k = lock(known);
+            k.picture = p;
+            for name in ["", "vps", "devdesk"] {
+                k.machines.insert(name.into(), settled(name));
+            }
+            k.violations.insert(
+                "vps".into(),
+                vec![
+                    violation("closed_running", Some(ID), "vps/t1"),
+                    violation("two_copies", Some(UNTITLED), "vps/t3,vps/t5"),
+                    violation("action_stuck", Some(IN_FOLDER), "action 4 (close)"),
+                    violation("lost", Some(GONE), "claude conversation"),
+                    violation("fork_mismatch", None, "vps/t4: label x, record y"),
+                ],
+            );
+            k.violations.insert(
+                "".into(),
+                vec![Violation {
+                    machine: "".into(),
+                    ..violation("two_copies", Some(HERE), "t1,t2")
+                }],
+            );
+        }
+        let vps = violations_in_state(known, "vps");
+        assert_eq!(
+            vps,
+            json!([
+                {"kind": "closed_running", "session": "Fix the build"},
+                {"kind": "two_copies", "session": null},
+                {"kind": "action_stuck", "session": "shop"},
+                {"kind": "lost", "session": null},
+                {"kind": "fork_mismatch", "session": null},
+            ])
+        );
+        let here = violations_in_state(known, "");
+        assert_eq!(
+            here,
+            json!([{"kind": "two_copies", "session": "Write the docs"}])
+        );
+        assert_eq!(violations_in_state(known, "devdesk"), json!([]));
+        let text = format!("{vps}{here}");
+        for leak in [
+            ID, UNTITLED, IN_FOLDER, GONE, HERE, "vps/t", "t1,t2", "action 4", "label x",
+        ] {
+            assert!(!text.contains(leak), "{leak} in {text}");
+        }
+    }
+
+    /// With the record there, as `sessions_state` usually finds it: a
+    /// violation about a session only the archive has (a reopen that's
+    /// stuck) is named from its archive row.
+    #[test]
+    fn a_violation_about_an_archived_session_is_named_from_its_row() {
+        let _home = crate::hc::fake::Home::new();
+        let dir = crate::hc::sheepy_dir().unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut r = Record::open(&dir.join("sessions.db"), "t").unwrap();
+        let row = Archived {
+            machine: "vps".into(),
+            title: Some("Old one".into()),
+            ..crate::sessions::record::tests::archived(ID, true)
+        };
+        r.archive_put(&row, By::Person, NOW).unwrap();
+        let known = own();
+        {
+            let mut k = lock(known);
+            k.machines.insert("vps".into(), settled("vps"));
+            k.violations.insert(
+                "vps".into(),
+                vec![violation("action_stuck", Some(ID), "action 4 (reopen)")],
+            );
+        }
+        assert_eq!(
+            violations_in_state(known, "vps"),
+            json!([{"kind": "action_stuck", "session": "Old one"}])
+        );
+    }
+
+    /// A machine gone from herdr-core's list: its loop ends, and what its
+    /// checks found goes with it, as the loop's own memory does.
+    #[tokio::test]
+    async fn a_machine_gone_takes_its_violations_with_it() {
+        let known = own();
+        lock(known).violations.insert(
+            "vps".into(),
+            vec![violation("lost", Some(ID), "claude conversation")],
+        );
+        let tell: Tell = std::sync::Arc::new(Mutex::new(|_: act::Notice| {}));
+        let path = tempdir().join("sessions.db");
+        machine_loop("vps".into(), path, "t".into(), false, tell, known).await;
+        assert!(lock(known).violations.is_empty());
     }
 
     #[test]

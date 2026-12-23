@@ -412,6 +412,29 @@ part is an upstream proposal (sessions.md): start a kept program killed by a
 signal again from its OSC 7577 command, with a limit on how often.
 
 
+## 30. Where a check violation shows
+
+Decision 22 says a violation is recorded and shown, never mended. The
+check wrote each one once as a `violation` event, but the window didn't
+show them: only `sheepy-sessions check` and `events` did, in a terminal.
+
+**Chosen:** under its machine in the sidebar, where the machine's reach
+shows (question 28): a note in the reach note's look, with a line for
+each violation the machine's last check found, its session named in
+quotes: "“name” runs twice here." Each kind has its own words; a kind the
+window doesn't know reads "Sheepy's check found a problem with “name”:
+its kind". A violation without a session's name says "a session"
+(`fork_mismatch` always, `lost` mostly). At most 5 lines, then "and N
+more". The list is the last check's: a machine that hasn't settled keeps
+it, a check that finds nothing empties it, and it goes when herdr-core no
+longer lists the machine. It shows whatever the machine's state, and
+while the machine is folded, so nothing found is hidden. Nothing is
+fixed, stopped or hidden because of one, the `violation` events are as
+they were, and there's no new notice. No ids or addresses (decision 1):
+the session is named as the record names it, and a violation's `about`
+stays in its event.
+
+
 ## 31. Open in terminal, left part way
 
 The plan says how a move to the chat goes when it fails part way (decision

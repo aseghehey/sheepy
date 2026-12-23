@@ -8,7 +8,7 @@ import { ErrorBoundary } from "./ErrorBoundary";
 import { core, machineOf } from "../lib/core";
 import { subagentRow, visibleSubagents, orderGroups, moveGroup, sidebarSessions, stepSession } from "../lib/sessions.js";
 import { nestForks } from "../lib/forks.js";
-import { timeOf } from "../lib/reconciler.js";
+import { timeOf, violationLines } from "../lib/reconciler.js";
 import { useShortcutHint } from "./Shortcuts";
 import { feature } from "../lib/features.js";
 import { Machines, useHealth, Health } from "./Machines";
@@ -95,7 +95,7 @@ function SubAgents({ session, file, target, onSelect }: { session: Session; file
 
 interface Host { id: string; name: string; machine: string | null; status: string; groups: Win[] }
 
-export function Sidebar({ hosts, target, logs, forked, forkParents, onSelect, onRegroup, unread = () => false, onMarkRead, onMarkUnread, onClosed, onCloseFailed, error, machines, reach = {}, hidden = false, onHide, width = 280, onResize, elsewhere = {} }: {
+export function Sidebar({ hosts, target, logs, forked, forkParents, onSelect, onRegroup, unread = () => false, onMarkRead, onMarkUnread, onClosed, onCloseFailed, error, machines, reach = {}, violations = {}, hidden = false, onHide, width = 280, onResize, elsewhere = {} }: {
   hosts: Host[]; target: Target | null; logs: Record<string, string>; onSelect: (t: Target) => void;
   // The addresses of sessions that are forks of another (lib/forks.js).
   forked?: Set<string>;
@@ -106,6 +106,8 @@ export function Sidebar({ hosts, target, logs, forked, forkParents, onSelect, on
   elsewhere?: Record<string, any[]>;
   // What Sheepy knows of each machine's sessions (lib/reconciler.js reachOf), by name ("": this computer).
   reach?: Record<string, { now: string; why?: string; retry_at?: number | null }>;
+  // What Sheepy's check last found wrong on each machine (lib/reconciler.js violationsOf), by name ("": this computer).
+  violations?: Record<string, { kind: string; session: string | null }[]>;
   unread?: (t: any) => boolean; onMarkRead?: (addresses: string[]) => void; onMarkUnread?: (address: string) => void;
   onClosed: (addresses: string[]) => void; onCloseFailed?: (addresses: string[], why: string) => void; error: string | null; machines: { name: string; state: string }[];
 }) {
@@ -350,6 +352,9 @@ export function Sidebar({ hosts, target, logs, forked, forkParents, onSelect, on
           // Sheepy's own knowledge of its sessions, once herdr-core reaches
           // it: not known yet, or its last look failed (decision 8).
           const known = st === "connected" ? reach[h.machine ?? ""] : undefined;
+          // What Sheepy's check last found wrong there (decision 22), whatever
+          // its state now: a violation is never hidden.
+          const checkLines = violationLines(violations[h.machine ?? ""]);
           return (
             <div key={h.id} className="host">
               <div className="host-head"
@@ -379,6 +384,9 @@ export function Sidebar({ hosts, target, logs, forked, forkParents, onSelect, on
                 <div className="host-note">
                   {st === "needs_login" ? <>Needs a login: refresh your credentials, then <Reconnect machine={h.machine} onConnected={() => core.refreshNow().catch(() => {})} /></> : <>Out of reach ({st})</>}
                 </div>
+              )}
+              {checkLines.length > 0 && (
+                <div className="host-note" role="status">{checkLines.map((line, i) => <div key={i}>{line}</div>)}</div>
               )}
               {open && orderGroups(h.groups, order[h.id]).map((w: Win) => group(h, w))}
               {open && !h.groups.length && !hosts.every((x) => !x.groups.length) && <div className="hint indent">No sessions</div>}

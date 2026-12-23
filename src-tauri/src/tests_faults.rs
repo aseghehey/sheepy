@@ -223,7 +223,8 @@ impl Reconciler {
         )
         .await
         .expect("a pass");
-        self.violations.extend(p.violations.iter().cloned());
+        self.violations
+            .extend(p.violations.iter().flatten().cloned());
         self.told.extend(told);
         Some(p)
     }

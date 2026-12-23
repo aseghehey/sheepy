@@ -4916,10 +4916,11 @@ fn sessions_acting() -> bool {
 
 /// The reconciler as the window shows it: whether it acts, its heartbeat
 /// (which Sheepy, since when, its last beat), each machine as its loop
-/// last found it (with what's known of its sessions: `reach`), its
-/// unfinished actions, each with its session's name (never its id), and
-/// every session, each with its machine's `reach`. Nothing waits on
-/// herdr-core: what's known now, and the record, read as it is.
+/// last found it (with what's known of its sessions: `reach`, and the
+/// violations its last check found), its unfinished actions, each with its
+/// session's name (never its id), and every session, each with its
+/// machine's `reach`. Nothing waits on herdr-core: what's known now, and
+/// the record, read as it is.
 #[tauri::command]
 fn sessions_state() -> Result<Value, String> {
     sessions_state_of(&sessions::watch::now_known())
@@ -4927,18 +4928,6 @@ fn sessions_state() -> Result<Value, String> {
 
 /// `sessions_state`, from what `known` says.
 pub(crate) fn sessions_state_of(known: &sessions::watch::Known) -> Result<Value, String> {
-    let machines: Vec<Value> = known
-        .machines
-        .values()
-        .map(|m| {
-            serde_json::json!({
-                "machine": m.name, "state": m.state, "why": m.why, "error": m.error,
-                "retry_at": m.retry_at,
-                "settled": sessions::decide::settled(m, sessions::record::now_ms()),
-                "reach": sessions::watch::reach(known, &m.name),
-            })
-        })
-        .collect();
     let path = hc::sheepy_dir().map(|d| d.join("sessions.db"));
     let Some(r) = path
         .filter(|p| p.exists())
@@ -4948,7 +4937,8 @@ pub(crate) fn sessions_state_of(known: &sessions::watch::Known) -> Result<Value,
     else {
         let sessions = sessions::watch::shown(known, &[], &[]);
         return Ok(serde_json::json!({
-            "acting": act::acting(), "machines": machines, "sessions": sessions,
+            "acting": act::acting(), "machines": machines_shown(known, &sessions),
+            "sessions": sessions,
         }));
     };
     let archive = r.archived().map_err(|e| e.to_string())?;
@@ -4970,10 +4960,61 @@ pub(crate) fn sessions_state_of(known: &sessions::watch::Known) -> Result<Value,
     Ok(serde_json::json!({
         "acting": act::acting(),
         "beat": r.heartbeat().map_err(|e| e.to_string())?,
-        "machines": machines,
+        "machines": machines_shown(known, &sessions),
         "actions": actions,
         "sessions": sessions,
     }))
+}
+
+/// Each machine in `known` as its loop last found it, with what's known
+/// of its sessions (`reach`) and its violations, named from `shown` (the
+/// sessions `sessions_state` gives).
+fn machines_shown(known: &sessions::watch::Known, shown: &[sessions::watch::Shown]) -> Vec<Value> {
+    known
+        .machines
+        .values()
+        .map(|m| {
+            serde_json::json!({
+                "machine": m.name, "state": m.state, "why": m.why, "error": m.error,
+                "retry_at": m.retry_at,
+                "settled": sessions::decide::settled(m, sessions::record::now_ms()),
+                "reach": sessions::watch::reach(known, &m.name),
+                "violations": violations_shown(known, &m.name, shown),
+            })
+        })
+        .collect()
+}
+
+/// Machine `machine`'s violations, as its last settled pass found them
+/// (decision 22), for the window to show under it: each one's kind, and
+/// the name of its session (`view::Session::named`), found in `shown` by
+/// its conversation. The name is null when the violation names no
+/// conversation (`fork_mismatch`), when `shown` doesn't have that session
+/// (a `lost` one has left herdr-core's picture and has no archive row), or
+/// when it has no name. Never an id or an address (decision 1): `about`
+/// stays in the record's `violation` events.
+fn violations_shown(
+    known: &sessions::watch::Known,
+    machine: &str,
+    shown: &[sessions::watch::Shown],
+) -> Vec<Value> {
+    let name_of = |conversation: &str| {
+        shown
+            .iter()
+            .map(|s| &s.session)
+            .find(|s| s.machine == machine && s.agent_session_id.as_deref() == Some(conversation))
+            .and_then(sessions::view::Session::named)
+    };
+    known
+        .violations
+        .get(machine)
+        .into_iter()
+        .flatten()
+        .map(|v| {
+            let session = v.conversation.as_deref().and_then(name_of);
+            serde_json::json!({"kind": v.kind, "session": session})
+        })
+        .collect()
 }
 
 /// Where a helper writes its events, on its machine: followed like a log.

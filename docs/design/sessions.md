@@ -311,7 +311,8 @@ then, nor while herdr-core is updated there.
 
 1. Decide (decide.rs `decide`): a plan for each of the machine's sessions
    that needs one. A session with an action under way is skipped.
-2. Check (check.rs), on a settled machine.
+2. Check (check.rs), on a settled machine. What it finds is kept for the
+   window ("The check on every pass").
 3. Act on the plans (act.rs `act`), or write them as `would` events.
 
 The plans:
@@ -404,8 +405,14 @@ On a settled machine, every pass checks (check.rs):
 Conversations with an action under way, or one finished in the last 30 s,
 aren't judged closed-but-running or lost (question 20); two copies are
 judged always. Each violation is written once as a `violation` event while
-it holds; nothing mends it. The window doesn't show them;
-`sheepy-sessions check` and `events` do, and the soak counts them.
+it holds; nothing mends it. `sheepy-sessions check` and `events` show
+them, and the soak counts them.
+
+What each machine's last check found is kept for the window (watch.rs
+`keep_violations`, in `Known`). A pass on a machine that hasn't settled
+leaves the list as it is; a check that finds nothing empties it. When
+herdr-core no longer lists the machine, the list goes with its loop. The
+window shows each violation under its machine ("The window"; question 30).
 
 ## What the person does
 
@@ -572,7 +579,7 @@ Chat.tsx), named by title, folder or agent, never a pid
 
 The window reads `sessions_state` (lib.rs `sessions_state_of`) every 5 s,
 every second while a machine is being checked (App.tsx): each machine's
-state and reach, the sessions (herdr-core's picture with the archive and
+state, reach and violations, the sessions (herdr-core's picture with the archive and
 the forks: watch.rs `shown`), the journal's actions by conversation name,
 whether this Sheepy acts, and the heartbeat.
 
@@ -588,6 +595,28 @@ whether this Sheepy acts, and the heartbeat.
   checked, and under a machine that's down, a note: "vps isn't answering:
   Sheepy looks again at 14:05." herdr-core's own note shows when it can't
   reach the machine (Sidebar.tsx; question 28).
+- **Violations** (lib.rs `violations_shown`, reconciler.js
+  `violationsOf`, Sidebar.tsx): under each machine, a note in the reach
+  note's look, with a line for each violation its last check found. It
+  shows whatever the machine's state, and while the machine is folded:
+  - `two_copies`: "“name” runs twice here."
+  - `closed_running`: "“name” was closed in Sheepy, but it runs here."
+  - `lost`: "“name” had a terminal here, and now has neither a terminal
+    nor a record of its end."
+  - `action_stuck`: "Sheepy's action on “name” hasn't finished."
+  - `fork_mismatch`: "“name”'s terminal names another parent than
+    Sheepy's record."
+  - any other kind: "Sheepy's check found a problem with “name”: its
+    kind", its underscores as spaces.
+
+  The name is the session's title, else its folder's name (view.rs
+  `Session::named`), found among the sessions by machine and conversation.
+  Without one it's "a session", without quotes ("A session runs twice
+  here."): always for `fork_mismatch`, which names no conversation, and
+  mostly for `lost`, whose session has left both herdr-core's picture and
+  the archive. At most 5 lines (`VIOLATIONS_LISTED`), then "and 3 more".
+  Nothing is fixed, stopped or hidden because of one, and there's no
+  notice (question 30).
 - **Notices** at the top (App.tsx, reconciler.js), in a Sheepy that acts:
   the reconciler's (what it did, once; what it couldn't, once per error,
   with when it tries again); a line for each unfinished action ("Reopening
@@ -603,7 +632,8 @@ whether this Sheepy acts, and the heartbeat.
   `linksOf`, `recordsIn`): a fork's Forked tag, its place under its
   parent, and its chat's "Forked from …" with its parent's name; a parent
   that isn't running is resumed in the folder and group the record has.
-- **No ids**: sessions are shown by name only.
+- **No ids**: sessions are shown by name only, in a violation's line too;
+  its conversation id and `about` stay in its `violation` event.
 
 When this Sheepy doesn't act, the window decides as `main` does:
 src/lib/revive.js brings back sessions lost to a restart, from `sheepy.db`
@@ -838,11 +868,11 @@ them, not verified against its source here.
 In three releases (decision 26):
 
 1. **Watching only.** The app runs the loops, writes what it would do
-   (`would` events) and the check's violations, and changes nothing; the
-   window decides as `main` does, and each start takes what's new in
-   today's files into the record. This is how the app runs today:
-   acting needs `SHEEPY_RECONCILE=1`, which Sheepy Test, development
-   builds and the soak set.
+   (`would` events) and the check's violations, shows the violations under
+   each machine, and changes nothing; the window decides as `main` does,
+   and each start takes what's new in today's files into the record. This
+   is how the app runs today: acting needs `SHEEPY_RECONCILE=1`, which
+   Sheepy Test, development builds and the soak set.
 2. **Acting behind a setting.** Not built yet: there's no setting, only
    `SHEEPY_RECONCILE=1`.
 3. **The only path**, with today's deciding code removed:

@@ -1,7 +1,8 @@
 // What the window shows of the session reconciler (src/lib/reconciler.js).
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { reconcilerLines, STALE_MS, conversationName, reachOf, checking, endedIn, timeOf } from "../src/lib/reconciler.js";
+import { reconcilerLines, STALE_MS, conversationName, reachOf, checking, endedIn, timeOf,
+  violationsOf, violationText, violationLines, VIOLATIONS_LISTED } from "../src/lib/reconciler.js";
 
 const now = new Date(2026, 11, 22, 12, 0).getTime();
 
@@ -79,6 +80,57 @@ test("each machine's reach, by name; checking while any is", () => {
   assert.deepEqual(reachOf(null), {});
   assert.equal(checking(null), false);
   assert.equal(timeOf(new Date(2026, 11, 22, 9, 5).getTime()), "09:05");
+});
+
+test("each machine's check violations, by name: kind and session's name only; a missing or malformed list is passed over", () => {
+  const ID = "5791b893-935c-4c6e-a1d2-3b4c5d6e7f80";
+  const state = { machines: [
+    { machine: "", violations: [{ kind: "two_copies", session: "Fix the build", about: "t1,t2", conversation: ID }] },
+    { machine: "vps", violations: [{ kind: "lost", session: null }, { kind: "action_stuck", session: "  docs " }, { kind: "fork_mismatch", session: "  " },
+      { kind: "closed_running", session: 7 }, null, 3, { kind: 7 }, { kind: "" }, { session: "Fix the build" }] },
+    { machine: "devdesk", violations: [] },
+    { machine: "box" },
+    { machine: "old", violations: "two_copies" },
+    { machine: 7, violations: [{ kind: "lost", session: null }] }, null,
+  ] };
+  assert.deepEqual(violationsOf(state), {
+    "": [{ kind: "two_copies", session: "Fix the build" }],
+    vps: [{ kind: "lost", session: null }, { kind: "action_stuck", session: "docs" }, { kind: "fork_mismatch", session: null },
+      { kind: "closed_running", session: null }],
+    devdesk: [],
+  });
+  assert.deepEqual(violationsOf(null), {});
+  assert.deepEqual(violationsOf({ acting: false }), {});
+});
+
+test("each violation in its words: its session's name in quotes, else a session; any other kind said plainly", () => {
+  const said = (kind, session) => violationText({ kind, session });
+  assert.equal(said("two_copies", "Fix the build"), "“Fix the build” runs twice here.");
+  assert.equal(said("closed_running", "Fix the build"), "“Fix the build” was closed in Sheepy, but it runs here.");
+  assert.equal(said("lost", "Fix the build"), "“Fix the build” had a terminal here, and now has neither a terminal nor a record of its end.");
+  assert.equal(said("action_stuck", "Fix the build"), "Sheepy's action on “Fix the build” hasn't finished.");
+  assert.equal(said("fork_mismatch", "Fix the build"), "“Fix the build”'s terminal names another parent than Sheepy's record.");
+  assert.equal(said("helper_gone_twice", "Fix the build"), "Sheepy's check found a problem with “Fix the build”: helper gone twice");
+  // No name: "A session" where it begins the sentence, without quotes.
+  assert.equal(said("two_copies", null), "A session runs twice here.");
+  assert.equal(said("closed_running", null), "A session was closed in Sheepy, but it runs here.");
+  assert.equal(said("lost", null), "A session had a terminal here, and now has neither a terminal nor a record of its end.");
+  assert.equal(said("action_stuck", null), "Sheepy's action on a session hasn't finished.");
+  assert.equal(said("fork_mismatch", null), "A session's terminal names another parent than Sheepy's record.");
+  assert.equal(said("helper_gone", null), "Sheepy's check found a problem with a session: helper gone");
+  // A name is as it is: not capitalized.
+  assert.equal(said("two_copies", "shop"), "“shop” runs twice here.");
+});
+
+test("at most five lines for a machine's violations, then how many more", () => {
+  const many = (n) => Array.from({ length: n }, (_, i) => ({ kind: "two_copies", session: `S${i + 1}` }));
+  assert.equal(VIOLATIONS_LISTED, 5);
+  assert.deepEqual(violationLines(many(5)), ["“S1” runs twice here.", "“S2” runs twice here.", "“S3” runs twice here.",
+    "“S4” runs twice here.", "“S5” runs twice here."]);
+  assert.deepEqual(violationLines(many(6)).slice(4), ["“S5” runs twice here.", "and 1 more"]);
+  assert.deepEqual(violationLines(many(12)).slice(5), ["and 7 more"]);
+  assert.deepEqual(violationLines([]), []);
+  assert.deepEqual(violationLines(undefined), []);
 });
 
 test("a conversation the record has as ended: from its archive row, only while it runs nowhere", () => {

@@ -229,8 +229,9 @@ impl Session {
             .or_else(|| self.address.clone())
             .unwrap_or_default()
     }
-    /// Its name for people: its title, else its folder's name.
-    pub fn name(&self) -> String {
+    /// Its name for people: its title, else its folder's name, when it has
+    /// either.
+    pub fn named(&self) -> Option<String> {
         self.title
             .clone()
             .filter(|t| !t.trim().is_empty())
@@ -240,7 +241,10 @@ impl Session {
                     .find(|p| !p.is_empty())
                     .map(String::from)
             })
-            .unwrap_or_else(|| "a session".into())
+    }
+    /// `named`, else "a session".
+    pub fn name(&self) -> String {
+        self.named().unwrap_or_else(|| "a session".into())
     }
 }
 

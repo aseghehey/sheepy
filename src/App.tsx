@@ -27,7 +27,7 @@ import { ShellPanel } from "./components/ShellPanel";
 import { EMPTY_HISTORY, navigate, goBack, goForward, forget, moved } from "./lib/history.js";
 import { newLinks, forkOf, forkedAddresses, forkParents, parentAddress, sessionOf, linksOf, recordsIn } from "./lib/forks.js";
 import { checkDue, UPDATE_EVERY } from "./lib/update.js";
-import { reconcilerLines, conversationName, endedIn, reachOf, checking } from "./lib/reconciler.js";
+import { reconcilerLines, conversationName, endedIn, reachOf, checking, violationsOf } from "./lib/reconciler.js";
 import { plainError } from "./lib/errors.js";
 import type { Machine } from "./lib/core";
 
@@ -364,9 +364,9 @@ export default function App() {
   }, [reachable.join(",")]);
   const openNow = useMemo(() => openSessions(terms, logs, found), [terms, logs, found]);
   // The session record as the loops know it now (src-tauri/src/lib.rs
-  // `sessions_state`): each machine's reach, every session (the archive's
-  // too), and what the reconciler is doing. Looked at every 5 s, every
-  // second while a machine is still being checked.
+  // `sessions_state`): each machine's reach and what its check found, every
+  // session (the archive's too), and what the reconciler is doing. Looked
+  // at every 5 s, every second while a machine is still being checked.
   const [reconciler, setReconciler] = useState<{ id: string; text: string; failed: boolean }[]>([]);
   const [record, setRecord] = useState<any>(null);
   useEffect(() => {
@@ -380,6 +380,7 @@ export default function App() {
     return () => { alive = false; clearTimeout(timer); };
   }, []);
   const reach = useMemo(() => reachOf(record), [record]);
+  const violations = useMemo(() => violationsOf(record), [record]);
   // Which sessions are forks of which (lib/forks.js): kept once a fork has
   // its own id; its sidebar row says it's one, its chat links to its parent.
   // Today's store keeps them whether Sheepy acts or not, for when it only
@@ -698,6 +699,7 @@ export default function App() {
         error={coreError}
         machines={machines}
         reach={reach}
+        violations={violations}
         hidden={!view.sidebar}
         onHide={() => setView({ sidebar: false })}
         width={view.sidebarWidth}
