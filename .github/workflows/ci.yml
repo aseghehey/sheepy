@@ -109,3 +109,41 @@ jobs:
           toolchain: 1.100.1
       - name: Check against a real herdr-core and machine
         run: sh scripts/real-machine.sh
+  # Temporary, removed before this pull request is ready: proof that the
+  # release's Intel fallback (release.yml's app-intel) works, by doing what
+  # app.yml does there on an Intel Mac, short of publishing. No token
+  # rights, no cache.
+  app-intel-proof:
+    if: github.event_name == 'pull_request'
+    runs-on: macos-15-intel
+    permissions: {}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      # app.yml's toolchain (stable), with the action pinned as the rust job pins it.
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-10
+        with:
+          toolchain: stable
+      - run: rustup target add aarch64-apple-darwin
+      - run: npm ci
+      - run: npx tauri build --bundles app --target aarch64-apple-darwin
+      - name: Check it's an Apple-silicon app, and show it
+        run: |
+          uname -m
+          cd src-tauri/target/aarch64-apple-darwin/release/bundle/macos
+          for binary in Sheepy.app/Contents/MacOS/*; do
+            archs=$(lipo -archs "$binary")
+            echo "$binary: $archs"
+            file "$binary"
+            if [ "$archs" != arm64 ]; then
+              echo "::error::$binary is built for $archs, not arm64."
+              exit 1
+            fi
+          done
+          ditto -c -k --keepParent Sheepy.app "$RUNNER_TEMP/Sheepy-aarch64.zip"
+          ls -l "$RUNNER_TEMP/Sheepy-aarch64.zip"
+          shasum -a 256 "$RUNNER_TEMP/Sheepy-aarch64.zip"
