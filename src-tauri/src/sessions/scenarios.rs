@@ -585,6 +585,26 @@ fn about(plan: &decide::Plan, at: &str, id: &str) -> bool {
 /// conversation, and the helper's status comes back (OSC 7501); and at every
 /// look while that happens, Sheepy would do nothing: no retry, no archive,
 /// no second copy (decision 3).
+/// Whether `argv0` is a Python: `python3` as started, or on macOS the
+/// framework's own program it becomes (`…/Python.app/Contents/MacOS/Python`).
+fn a_python(argv0: &str) -> bool {
+    std::path::Path::new(argv0)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.to_ascii_lowercase().starts_with("python"))
+}
+
+#[test]
+fn a_python_is_python3_or_macos_frameworks_own() {
+    assert!(a_python("python3"));
+    assert!(a_python("/usr/bin/python3.12"));
+    assert!(a_python(
+        "/Library/Developer/CommandLineTools/Library/Frameworks/Python3.framework/Versions/3.9/Resources/Python.app/Contents/MacOS/Python"
+    ));
+    assert!(!a_python("/bin/sh"));
+    assert!(!a_python("claude"));
+}
+
 #[tokio::test]
 #[ignore]
 async fn real_helper_lost_with_its_holder_comes_back_on_its_conversation() {
@@ -697,7 +717,7 @@ async fn real_helper_lost_with_its_holder_comes_back_on_its_conversation() {
             && state.is_some_and(|h| h["state"] == "idle" && h["pid"] == t["pid"])
             && t["status"]["state"] == "idle"
             && t["foreground"]["pid"] == t["pid"]
-            && t["foreground"]["argv"][0] == "python3"
+            && t["foreground"]["argv"][0].as_str().is_some_and(a_python)
         {
             break t.clone();
         }
@@ -714,10 +734,10 @@ async fn real_helper_lost_with_its_holder_comes_back_on_its_conversation() {
         .iter()
         .filter_map(Value::as_str)
         .collect();
+    assert!(a_python(front[0]), "{front:?}");
     assert_eq!(
-        front[..6],
+        front[1..6],
         [
-            "python3",
             "-I",
             copy.to_str().unwrap(),
             folder.to_str().unwrap(),

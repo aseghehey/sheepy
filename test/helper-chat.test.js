@@ -10,7 +10,7 @@ import { test as nodeTest, after } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, renameSync, chmodSync, existsSync, readdirSync, rmSync, statSync } from "node:fs";
+import { mkdtempSync, realpathSync, mkdirSync, writeFileSync, readFileSync, renameSync, chmodSync, existsSync, readdirSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { helperArgs } from "./python.js";
@@ -167,7 +167,9 @@ const readLines = (file) => (existsSync(file) ? jsonLines(readFileSync(file, "ut
  * test `t` is done. `terminal()`: what it wrote on its terminal so far.
  */
 function chat(t, agent, plan, { args = [], home, cwd, env = {}, folder: inFolder } = {}) {
-  const root = mkdtempSync(join(tmpdir(), `sheepy-chat-${agent}-`));
+  // Resolved: on macOS the temporary folder is a link (/var to /private/var),
+  // and what the helper reports is where it really runs.
+  const root = realpathSync(mkdtempSync(join(tmpdir(), `sheepy-chat-${agent}-`)));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const program = join(root, agent);
   writeFileSync(program, agent === "claude" ? CLAUDE : CODEX);
