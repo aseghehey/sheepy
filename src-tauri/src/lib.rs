@@ -923,6 +923,46 @@ async fn remove_terminal(address: &str) -> Result<(), String> {
     }
 }
 
+/// Terminal `address`'s record as herdr-core has it, checked to be helper
+/// `key`'s chat, before anything of it is stopped:
+/// the window's address is from its last look, and once that terminal was
+/// removed, herdr-core may have given the address to another (decision
+/// 10). Else why nothing was done.
+async fn helpers_terminal(address: &str, key: &str) -> Result<Value, String> {
+    let got = hc::run(&["get", address, "--json"]).await?;
+    let gone = || "Its chat isn't there any more, so nothing was done: try again.".to_string();
+    if is_not_found(&got) {
+        return Err(gone());
+    }
+    if !got.ok() {
+        return Err(format!(
+            "Sheepy couldn't check its chat: {}",
+            core_error(&got)
+        ));
+    }
+    let t: Value = serde_json::from_str(got.stdout.trim()).map_err(|_| core_error(&got))?;
+    if t["labels"][agentd::KEY_LABEL].as_str() != Some(key) || t["state"] != "live" {
+        return Err(gone());
+    }
+    Ok(t)
+}
+
+/// Removes terminal `address` (`remove_terminal`) only while it's the one
+/// started at `created` (`helpers_terminal`): another there now is left
+/// alone, as is one that isn't there.
+async fn remove_if_same(address: &str, created: Option<i64>) -> Result<(), String> {
+    let got = hc::run(&["get", address, "--json"]).await?;
+    if is_not_found(&got) {
+        return Ok(());
+    }
+    let t: Value = serde_json::from_str(got.stdout.trim()).unwrap_or(Value::Null);
+    if created.is_some() && t["created_ms"].as_i64() != created {
+        log::info!("{address} is another terminal now: left alone");
+        return Ok(());
+    }
+    remove_terminal(address).await
+}
+
 /// What herdr-core's answer with a terminal's record says of it.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TerminalNow {
@@ -4791,10 +4831,18 @@ async fn agent_restart(
     }
     let machine = address.split_once('/').map(|(m, _)| m.to_string());
     let _moving = Moving::start(machine.as_deref(), &session)?;
-    let ended = before_ending(machine.as_deref(), &session, &address).await?;
+    let t = helpers_terminal(&address, &key).await?;
+    let ended = nothing_else_runs(
+        machine.as_deref(),
+        &session,
+        &own_processes(&t),
+        &LEFT_AS_IT_WAS,
+        IfServed::Refuse,
+    )
+    .await?;
     let last = agentd::stop(machine.as_deref(), &key).await?;
     let (model, effort) = settings_of(last.as_ref(), kind);
-    remove_terminal(&address)
+    remove_if_same(&address, t["created_ms"].as_i64())
         .await
         .map_err(|e| not_closed(&address, &e))?;
     let new = chat_else_terminal(
@@ -5076,9 +5124,17 @@ async fn agent_to_terminal(
 async fn to_terminal(address: &str, key: &str, c: &act::Conversation) -> Result<String, String> {
     let machine = machine_opt(&c.machine);
     let _moving = Moving::start(machine.as_deref(), &c.agent_session_id)?;
-    before_ending(machine.as_deref(), &c.agent_session_id, address).await?;
+    let t = helpers_terminal(address, key).await?;
+    nothing_else_runs(
+        machine.as_deref(),
+        &c.agent_session_id,
+        &own_processes(&t),
+        &LEFT_AS_IT_WAS,
+        IfServed::Refuse,
+    )
+    .await?;
     agentd::stop(machine.as_deref(), key).await?;
-    remove_terminal(address)
+    remove_if_same(address, t["created_ms"].as_i64())
         .await
         .map_err(|e| not_closed(address, &e))?;
     in_a_terminal(c).await.map_err(|e| {
@@ -6829,6 +6885,23 @@ echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --
     /// answers it finished, so it isn't looked at again), rm.
     fn closing(address: &str) -> Vec<Vec<String>> {
         vec![argv(&["kill", address]), argv(&["rm", address])]
+    }
+
+    /// The labels of sx/t3 for move `mv`: a chat's (helper abc12345) for
+    /// a chat's moves, else none.
+    fn chats_labels(mv: &str) -> Value {
+        match mv {
+            "helper restart" | "to a terminal" => labels(&[(agentd::KEY_LABEL, "abc12345")]),
+            _ => labels(&[]),
+        }
+    }
+
+    /// `closing`, of a chat's terminal checked to be the one that was
+    /// there before (`remove_if_same`).
+    fn closing_checked(address: &str) -> Vec<Vec<String>> {
+        let mut calls = vec![argv(&["get", address, "--json"])];
+        calls.extend(closing(address));
+        calls
     }
 
     /// RUNNING_WITH's own words: it reads which helpers run a conversation.
@@ -8593,7 +8666,11 @@ echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --
             "abc12345",
             r#", "model": "claude-opus-5-5", "effort": "high""#,
         );
-        cases.extend(closes("ar/t3", "/srv/shop", labels(&[])));
+        cases.extend(closes(
+            "ar/t3",
+            "/srv/shop",
+            labels(&[(agentd::KEY_LABEL, "abc12345")]),
+        ));
         cases.extend([
             no_process_runs_it(),
             (LOOKS_FOR_PROGRAM, program_found("claude")),
@@ -8657,7 +8734,7 @@ echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --
             None,
         ));
         assert_stopped_first(&got, "ar");
-        let mut then = closing("ar/t3");
+        let mut then = closing_checked("ar/t3");
         then.extend([look_for("ar", "claude"), run, read_state("ar", &key)]);
         assert_eq!(got[3..], then[..]);
         assert_eq!(
@@ -10370,7 +10447,11 @@ echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --
     #[tokio::test]
     async fn open_in_terminal_stops_the_helper_then_resumes_there_in_its_group() {
         let mut cases = helper_stops("abc12345");
-        cases.extend(closes("ot/t3", "/srv/shop", labels(&[])));
+        cases.extend(closes(
+            "ot/t3",
+            "/srv/shop",
+            labels(&[(agentd::KEY_LABEL, "abc12345")]),
+        ));
         cases.extend([
             no_process_runs_it(),
             (LOOKS_FOR_PROGRAM, program_found("claude")),
@@ -10429,7 +10510,7 @@ echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --
         );
         let got = got[2..].to_vec();
         assert_stopped_first(&got, "ot");
-        let mut then = closing("ot/t3");
+        let mut then = closing_checked("ot/t3");
         then.extend([
             look_for("ot", "claude"),
             terminal,
@@ -10442,7 +10523,11 @@ echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --
     /// abc12345, in group Shop): `run` answering `run`.
     fn to_terminal_answers(run: String) -> Vec<(&'static str, String)> {
         let mut cases = helper_stops("abc12345");
-        cases.extend(closes("ot/t3", "/srv/shop", labels(&[])));
+        cases.extend(closes(
+            "ot/t3",
+            "/srv/shop",
+            labels(&[(agentd::KEY_LABEL, "abc12345")]),
+        ));
         cases.extend([
             no_process_runs_it(),
             (LOOKS_FOR_PROGRAM, program_found("claude")),
@@ -10593,7 +10678,7 @@ echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --
             for mv in ["restart", "back", "helper restart", "to a terminal"] {
                 let mut cases = vec![copy.clone()];
                 cases.extend(helper_stops("abc12345"));
-                cases.extend(closes("sx/t3", "/srv/shop", labels(&[])));
+                cases.extend(closes("sx/t3", "/srv/shop", chats_labels(mv)));
                 cases.push((STOPS_A_PROCESS, stop_said(0, "stopped\n", "")));
                 let herdr = core_answering(&cases);
                 let at = |s: &str| s.to_string();
@@ -10706,7 +10791,12 @@ echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --
         ] {
             let mut cases = vec![codexs_server_runs_it()];
             cases.extend(helper_stops("abc12345"));
-            cases.extend(closes_running("codex", "sx/t3", "/srv/shop", labels(&[])));
+            cases.extend(closes_running(
+                "codex",
+                "sx/t3",
+                "/srv/shop",
+                chats_labels(mv),
+            ));
             cases.push((STOPS_A_PROCESS, stop_said(0, "stopped\n", "")));
             let herdr = core_answering(&cases);
             let at = |s: &str| s.to_string();
@@ -10878,7 +10968,7 @@ echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --
                 Exec::exited(0, &listing, "").answer().script(),
             )];
             cases.extend(helper_stops("abc12345"));
-            cases.extend(closes("sx/t3", "/srv/shop", labels(&[])));
+            cases.extend(closes("sx/t3", "/srv/shop", chats_labels(mv)));
             cases.extend([
                 (STOPS_A_PROCESS, stop_said(0, "stopped\n", "")),
                 (LOOKS_FOR_PROGRAM, program_found("claude")),
@@ -10918,9 +11008,11 @@ echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --
         }
     }
 
-    /// The terminal a chat's move ends is read first (`processes_of`): gone
-    /// already, nothing of it is left out of the look; a record that
-    /// doesn't come stops the move before it looks or ends anything.
+    /// The terminal a chat's move ends is read first (`helpers_terminal`):
+    /// gone already, or not that helper's chat (the window's address is
+    /// from its last look, and herdr-core may have given it to another
+    /// terminal since), nothing is looked at, stopped or removed; a record
+    /// that doesn't come stops the move before it looks or ends anything.
     #[tokio::test]
     async fn a_chats_move_reads_its_terminal_before_it_looks() {
         let listing = format!("U 7\nA 77 7 claude --resume {CLAUDE_SESSION}\n");
@@ -10942,25 +11034,38 @@ echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --
                 Exec::exited(0, &listing, "").answer().script(),
             ),
         ]);
-        assert_eq!(
-            to_terminal().await,
-            Err("Another copy of it runs on pq already, as process 77, so it was left running as it was: quit that copy, then try again.".to_string())
-        );
-        assert_eq!(
-            herdr.calls(),
-            [
-                argv(&["get", "pq/t3", "--json"]),
-                looking_for_processes("pq", CLAUDE_SESSION, &[])
-            ]
-        );
+        let gone =
+            Err("Its chat isn't there any more, so nothing was done: try again.".to_string());
+        assert_eq!(to_terminal().await, gone);
+        assert_eq!(herdr.calls(), [argv(&["get", "pq/t3", "--json"])]);
         drop(herdr);
+        // Another terminal at its address now: a shell, or another chat.
+        for other in [labels(&[]), labels(&[(agentd::KEY_LABEL, "def67890")])] {
+            let herdr = core_answering(&[(
+                r#""get "*"#,
+                Answer::ok(&answers::terminal(
+                    "pq/t3",
+                    "live",
+                    "/w",
+                    other,
+                    Value::Null,
+                ))
+                .script(),
+            )]);
+            assert_eq!(to_terminal().await, gone);
+            assert_eq!(
+                herdr.calls(),
+                [argv(&["get", "pq/t3", "--json"])],
+                "nothing stopped"
+            );
+        }
         let herdr = core_answering(&[(
             r#""get "*"#,
             answers::unreachable("pq", "ssh: connect to host pq port 22: Connection refused")
                 .script(),
         )]);
         let r = to_terminal().await.unwrap_err();
-        assert!(r.starts_with("couldn't check pq/t3: "), "{r}");
+        assert!(r.starts_with("Sheepy couldn't check its chat: "), "{r}");
         assert_eq!(herdr.calls(), [argv(&["get", "pq/t3", "--json"])]);
     }
 
@@ -11015,7 +11120,7 @@ echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --
                     "ou/t3",
                     "live",
                     "/w",
-                    labels(&[]),
+                    labels(&[(agentd::KEY_LABEL, "abc12345")]),
                     Value::Null,
                 ))
                 .script(),
