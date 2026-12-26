@@ -42,6 +42,12 @@ pub const VERSION: i64 = 2;
 pub const KEEP_BACKUPS: usize = 7;
 /// How old the newest copy may be before another is made.
 pub const BACKUP_EVERY_MS: i64 = 24 * 3600 * 1000;
+/// How long the record keeps an event (`Record::trim`); the event log keeps
+/// every one (`Record::log_events`).
+pub const KEEP_EVENTS_MS: i64 = 30 * 24 * 3600 * 1000;
+/// Events the record reads however old they are: kept. `migrated_files`
+/// says today's files were taken in for the last time (migrate.rs `DONE`).
+pub const KEPT_EVENTS: [&str; 1] = ["migrated_files"];
 
 pub const SCHEMA: &str = r#"
 CREATE TABLE archive (
@@ -275,6 +281,9 @@ pub struct Record {
     app: String,
     /// What opening it did besides (a copy put back): for the log.
     pub restored: Option<String>,
+    /// Where every event is written too, as it's recorded (`events_dir`):
+    /// None for a record only read, or in memory.
+    log: Option<PathBuf>,
 }
 
 impl Record {
@@ -303,6 +312,7 @@ impl Record {
                 read_only: true,
                 app: app.into(),
                 restored: None,
+                log: None,
             });
         }
         let checked_here = checked_once()
@@ -353,7 +363,11 @@ impl Record {
             r.restored = Some(note);
             return Ok(r);
         }
-        let r = Record::ready(conn, app)?;
+        let mut r = Record::ready(conn, app)?;
+        r.log = Some(events_dir(path));
+        // What's in it and not in the event log yet (all of it, the first
+        // time): written there before anything else happens.
+        r.log_events();
         checked_once()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -372,6 +386,7 @@ impl Record {
             read_only: true,
             app: String::new(),
             restored: None,
+            log: None,
         })
     }
 
@@ -406,6 +421,7 @@ impl Record {
             read_only: false,
             app: app.into(),
             restored: None,
+            log: None,
         })
     }
 
@@ -429,7 +445,119 @@ impl Record {
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let out = f(&tx, &app)?;
         tx.commit()?;
+        self.log_events();
         Ok(out)
+    }
+
+    /// Writes every event recorded since the event log's last one to it
+    /// (`<folder>/events/<year>-<month>.jsonl`, a JSON line each, by the
+    /// month it happened in), so the whole timeline can be read again from
+    /// those files once the record has let old events go (`trim`). Under
+    /// the log's own lock, so two Sheepys (or a Sheepy and
+    /// `sheepy-sessions`) never write the same event twice; after the
+    /// event's commit, so an event rolled back is never in it. A failure
+    /// is logged and tried again with the next event: nothing is trimmed
+    /// until it's written (`logged`).
+    fn log_events(&self) {
+        let Some(dir) = &self.log else { return };
+        if let Err(e) = self.log_events_to(dir) {
+            log::warn!("the event log in {}: {e}", dir.display());
+        }
+    }
+
+    fn log_events_to(&self, dir: &Path) -> std::io::Result<()> {
+        use std::io::Write;
+        std::fs::create_dir_all(dir)?;
+        let lock = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(dir.join(".lock"))?;
+        lock.lock()?;
+        let from = logged(dir);
+        let io = |e: rusqlite::Error| std::io::Error::other(e.to_string());
+        let mut q = self
+            .conn
+            .prepare(
+                "SELECT id, at, session, machine, what, detail, by, app FROM events
+                 WHERE id > ?1 ORDER BY id",
+            )
+            .map_err(io)?;
+        let rows = q
+            .query_map([from], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    json!({
+                        "id": r.get::<_, i64>(0)?,
+                        "at": r.get::<_, i64>(1)?,
+                        "session": r.get::<_, Option<String>>(2)?,
+                        "machine": r.get::<_, String>(3)?,
+                        "what": r.get::<_, String>(4)?,
+                        "detail": serde_json::from_str::<Value>(&r.get::<_, String>(5)?)
+                            .unwrap_or(Value::Null),
+                        "by": r.get::<_, String>(6)?,
+                        "app": r.get::<_, String>(7)?,
+                    }),
+                ))
+            })
+            .map_err(io)?;
+        let mut last = from;
+        let mut files: std::collections::BTreeMap<String, std::fs::File> = Default::default();
+        for row in rows {
+            let (id, at, line) = row.map_err(io)?;
+            let name = format!("{}.jsonl", year_month(at));
+            let f = match files.entry(name) {
+                std::collections::btree_map::Entry::Occupied(f) => f.into_mut(),
+                std::collections::btree_map::Entry::Vacant(v) => {
+                    let path = dir.join(v.key());
+                    v.insert(
+                        std::fs::OpenOptions::new()
+                            .create(true)
+                            .append(true)
+                            .open(path)?,
+                    )
+                }
+            };
+            writeln!(f, "{line}")?;
+            last = id;
+        }
+        if last == from {
+            return Ok(());
+        }
+        for f in files.values() {
+            f.sync_all()?;
+        }
+        // Then how far it got: written whole, so it's never half a number.
+        // Stopped between the two, the next one writes those events again
+        // (each line has its id: read them once each).
+        let tmp = dir.join(".logged");
+        std::fs::write(&tmp, last.to_string())?;
+        std::fs::rename(&tmp, dir.join("logged"))?;
+        Ok(())
+    }
+
+    /// Lets go of the events older than `KEEP_EVENTS_MS` at `now` that are
+    /// in the event log already (`log_events`), but for the ones the record
+    /// still reads however old (`KEPT_EVENTS`). How many went. A record
+    /// without an event log keeps all of them.
+    pub fn trim(&mut self, now: i64) -> Result<usize> {
+        let Some(dir) = self.log.clone() else {
+            return Ok(0);
+        };
+        self.log_events();
+        let upto = logged(&dir);
+        let kept = KEPT_EVENTS
+            .iter()
+            .map(|w| format!("'{w}'"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        self.tx(|tx, _| {
+            Ok(tx.execute(
+                &format!("DELETE FROM events WHERE at < ?1 AND id <= ?2 AND what NOT IN ({kept})"),
+                params![now - KEEP_EVENTS_MS, upto],
+            )?)
+        })
     }
 
     /// Conversation `a` has no terminal any more: archived, replacing the
@@ -909,6 +1037,33 @@ impl Record {
         }
         Ok(Some(to))
     }
+}
+
+/// Where the event log of the record at `path` is: `events/` beside it.
+pub fn events_dir(path: &Path) -> PathBuf {
+    path.parent().unwrap_or(Path::new(".")).join("events")
+}
+
+/// The id of the last event written to the event log in `dir` (0: none).
+fn logged(dir: &Path) -> i64 {
+    std::fs::read_to_string(dir.join("logged"))
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(0)
+}
+
+/// `ms` (Unix time, UTC) as `YYYY-MM`.
+fn year_month(ms: i64) -> String {
+    // Howard Hinnant's days-to-civil.
+    let z = ms.div_euclid(86_400_000) + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!("{y:04}-{m:02}")
 }
 
 /// Where the copies of the record at `path` are kept.
@@ -1586,5 +1741,288 @@ INSERT INTO events VALUES (1, 1, 'p', '', 'created', '{}', 'person', 'old');
         assert_eq!(whats, ["created", "schema"]);
         // Each old event under its conversation now.
         assert_eq!(r.events(Some("c-p"), None, 10).unwrap().len(), 1);
+    }
+
+    /// The event log's lines in `dir`, every file's, in the order written.
+    fn log_lines(dir: &Path) -> Vec<Value> {
+        let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
+            .map(|d| d.flatten().map(|e| e.path()).collect())
+            .unwrap_or_default();
+        files.retain(|p| p.extension().is_some_and(|x| x == "jsonl"));
+        files.sort();
+        files
+            .iter()
+            .flat_map(|f| {
+                std::fs::read_to_string(f)
+                    .unwrap()
+                    .lines()
+                    .map(|l| serde_json::from_str(l).unwrap())
+                    .collect::<Vec<Value>>()
+            })
+            .collect()
+    }
+
+    fn ids(lines: &[Value]) -> Vec<i64> {
+        let mut v: Vec<i64> = lines.iter().map(|l| l["id"].as_i64().unwrap()).collect();
+        v.sort();
+        v
+    }
+
+    fn all_ids(r: &Record) -> Vec<i64> {
+        let mut v: Vec<i64> = r
+            .events(None, None, 10_000)
+            .unwrap()
+            .iter()
+            .map(|e| e.id)
+            .collect();
+        v.sort();
+        v
+    }
+
+    /// 2026-11-30 and 2026-12-01, UTC, at noon.
+    const NOV: i64 = 1_796_040_000_000;
+    const DEC: i64 = 1_796_126_400_000;
+
+    #[test]
+    fn months_are_read_in_utc() {
+        assert_eq!(year_month(0), "1970-01");
+        assert_eq!(year_month(NOV), "2026-11");
+        assert_eq!(year_month(DEC), "2026-12");
+        assert_eq!(
+            year_month(DEC - 12 * 3600 * 1000 - 1),
+            "2026-11",
+            "a ms before midnight"
+        );
+        assert_eq!(year_month(DEC - 12 * 3600 * 1000), "2026-12");
+        assert_eq!(year_month(951_782_400_000), "2000-02", "2000-02-29");
+        assert_eq!(year_month(951_868_800_000), "2000-03");
+        assert_eq!(year_month(1_709_164_800_000), "2024-02", "2024-02-29");
+        assert_eq!(year_month(4_102_444_800_000), "2100-01");
+    }
+
+    /// Every event recorded is in the event log once, with all it says, in
+    /// the file of the month it happened in; what's recorded before the
+    /// log is there (an older Sheepy's) goes in when the record is opened.
+    #[test]
+    fn every_event_is_in_the_event_log_once_by_its_month() {
+        let dir = tempdir();
+        let path = dir.join("sessions.db");
+        let log = events_dir(&path);
+        {
+            let mut r = Record::open(&path, "first").unwrap();
+            r.note(
+                Some("c1"),
+                "vps",
+                "would",
+                &json!({"kind": "retry"}),
+                By::Reconciler,
+                NOV,
+            )
+            .unwrap();
+        }
+        // As if from a Sheepy without the log: none of it there yet.
+        std::fs::remove_dir_all(&log).unwrap();
+        let mut r = Record::open(&path, "second").unwrap();
+        assert_eq!(ids(&log_lines(&log)), all_ids(&r), "all of it, at open");
+        let id = r
+            .action_begin(
+                Some("c2"),
+                "",
+                "close",
+                &json!({"why": "asked"}),
+                By::Person,
+                DEC,
+            )
+            .unwrap()
+            .unwrap();
+        r.action_step(id, "ended").unwrap();
+        r.note(
+            None,
+            "devdesk",
+            "violation",
+            &json!({"kind": "two_copies"}),
+            By::Reconciler,
+            DEC,
+        )
+        .unwrap();
+        let lines = log_lines(&log);
+        assert_eq!(ids(&lines), all_ids(&r), "each once");
+        for e in r.events(None, None, 100).unwrap() {
+            let l = lines.iter().find(|l| l["id"] == e.id).unwrap();
+            assert_eq!(
+                (
+                    l["at"].as_i64(),
+                    l["session"].as_str(),
+                    l["machine"].as_str(),
+                    l["what"].as_str(),
+                    &l["detail"],
+                    l["by"].as_str(),
+                    l["app"].as_str()
+                ),
+                (
+                    Some(e.at),
+                    e.session.as_deref(),
+                    Some(e.machine.as_str()),
+                    Some(e.what.as_str()),
+                    &e.detail,
+                    Some(e.by.as_str()),
+                    Some(e.app.as_str())
+                ),
+            );
+        }
+        let nov = std::fs::read_to_string(log.join("2026-11.jsonl")).unwrap();
+        assert!(
+            nov.contains("\"would\"") && !nov.contains("violation"),
+            "{nov}"
+        );
+        let dec = std::fs::read_to_string(log.join("2026-12.jsonl")).unwrap();
+        assert!(
+            dec.contains("violation") && !dec.contains("\"would\""),
+            "{dec}"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// What a transaction wrote and then rolled back never reaches the log.
+    #[test]
+    fn an_event_rolled_back_isnt_logged() {
+        let dir = tempdir();
+        let path = dir.join("sessions.db");
+        let mut r = Record::open(&path, "t").unwrap();
+        let failed: Result<()> = r.tx(|tx, app| {
+            event_in(
+                tx,
+                app,
+                DEC,
+                Some("c1"),
+                "",
+                "acted",
+                &json!({}),
+                By::Reconciler,
+            )?;
+            Err(Error::Missing)
+        });
+        assert!(failed.is_err());
+        r.note(Some("c1"), "", "would", &json!({}), By::Reconciler, DEC)
+            .unwrap();
+        let lines = log_lines(&events_dir(&path));
+        assert_eq!(ids(&lines), all_ids(&r));
+        assert!(lines.iter().all(|l| l["what"] != "acted"), "{lines:?}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Two Sheepys on one record (or a Sheepy and sheepy-sessions), each
+    /// writing: every event once in the log, whichever wrote it.
+    #[test]
+    fn two_writers_log_each_event_once() {
+        let dir = tempdir();
+        let path = dir.join("sessions.db");
+        let mut a = Record::open(&path, "a").unwrap();
+        let mut b = Record::open(&path, "b").unwrap();
+        let threads: Vec<_> = [("a", 0), ("b", 1)]
+            .into_iter()
+            .map(|(name, n)| {
+                let mut r = if n == 0 {
+                    std::mem::replace(&mut a, Record::in_memory("x").unwrap())
+                } else {
+                    std::mem::replace(&mut b, Record::in_memory("x").unwrap())
+                };
+                std::thread::spawn(move || {
+                    for i in 0..40 {
+                        r.note(
+                            Some(name),
+                            "",
+                            "would",
+                            &json!({"i": i}),
+                            By::Reconciler,
+                            DEC,
+                        )
+                        .unwrap();
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        let r = Record::open(&path, "c").unwrap();
+        let lines = log_lines(&events_dir(&path));
+        assert_eq!(all_ids(&r).len(), 80);
+        assert_eq!(ids(&lines), all_ids(&r), "each once");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A record only read, or a newer Sheepy's, writes no log.
+    #[test]
+    fn a_record_only_read_writes_no_log() {
+        let dir = tempdir();
+        let path = dir.join("sessions.db");
+        drop(Record::open(&path, "t").unwrap());
+        std::fs::remove_dir_all(events_dir(&path)).unwrap();
+        let r = Record::reader(&path).unwrap();
+        assert!(r.events(None, None, 10).is_ok());
+        assert!(!events_dir(&path).exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A month on, events go from the record, but not before they're in the
+    /// log, nor the ones it reads however old; the log keeps them all.
+    #[test]
+    fn the_record_lets_go_of_month_old_events_once_logged() {
+        let dir = tempdir();
+        let path = dir.join("sessions.db");
+        let mut r = Record::open(&path, "t").unwrap();
+        let now = DEC + KEEP_EVENTS_MS;
+        let note = |r: &mut Record, what: &str, at: i64| {
+            r.note(Some("c1"), "", what, &json!({}), By::Reconciler, at)
+                .unwrap();
+        };
+        note(&mut r, "would", DEC - 1);
+        note(&mut r, KEPT_EVENTS[0], DEC - 1);
+        note(&mut r, "acted", DEC);
+        note(&mut r, "retried", now - 1);
+        let logged_before = log_lines(&events_dir(&path));
+        // The log can't be written now (its month's file can't be opened):
+        // what isn't in it stays.
+        let log = events_dir(&path);
+        let blocked = log.join(format!("{}.jsonl", year_month(DEC - 2)));
+        std::fs::rename(&blocked, dir.join("kept.jsonl")).unwrap();
+        std::fs::create_dir(&blocked).unwrap();
+        note(&mut r, "would", DEC - 2);
+        assert_eq!(r.trim(now).unwrap(), 1, "only what the log had");
+        assert!(
+            r.events(None, Some("would"), 10)
+                .unwrap()
+                .iter()
+                .any(|e| e.at == DEC - 2),
+            "not logged: kept"
+        );
+        std::fs::remove_dir(&blocked).unwrap();
+        std::fs::rename(dir.join("kept.jsonl"), &blocked).unwrap();
+        assert_eq!(r.trim(now).unwrap(), 1, "logged now, so it goes too");
+        let left: Vec<String> = r
+            .events(None, None, 10)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.what)
+            .collect();
+        assert_eq!(left.len(), 3, "{left:?}");
+        for w in [KEPT_EVENTS[0], "acted", "retried"] {
+            assert!(left.iter().any(|x| x == w), "{w} kept: {left:?}");
+        }
+        let lines = log_lines(&log);
+        assert_eq!(
+            lines.len(),
+            logged_before.len() + 1,
+            "the log keeps every one"
+        );
+        assert_eq!(ids(&lines).len(), 5);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The events the record reads however old: the migration's last one.
+    #[test]
+    fn the_migrations_end_is_kept_however_old() {
+        assert!(KEPT_EVENTS.contains(&crate::sessions::migrate::DONE));
     }
 }

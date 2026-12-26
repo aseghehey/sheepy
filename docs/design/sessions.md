@@ -249,6 +249,20 @@ that only watches would do), `migrated`, `migrated_new`,
 `migrated_files` and `restored`. `sheepy-sessions events CONVERSATION`
 prints one session's.
 
+Every event is also written, as it's recorded, to the event log beside
+the record: `events/<year>-<month>.jsonl` (UTC), one JSON line each with
+all its fields and its `id`, in the order recorded. It's written after
+the event's commit, under the log's own lock, so two writers never write
+one twice and an event rolled back is never in it; `events/logged` says
+how far it got (a Sheepy stopped between the two may write a few again:
+read each `id` once). A record opened by a Sheepy from before the log
+writes everything it holds there first. Sheepy never removes the log.
+Once a day, after the copy, the record lets go of events over 30 days old
+(`trim`, `KEEP_EVENTS_MS`) that are in the log already, but for
+`migrated_files`, which it reads however old. So the whole timeline is
+the log's files; the record holds the last month and what it still
+reads.
+
 ### How it's written
 
 SQLite in WAL mode with `synchronous=FULL`: a write that returned is on
