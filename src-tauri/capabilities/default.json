@@ -81,6 +81,7 @@
     "allow-restart-session",
     "allow-fork-session",
     "allow-codex-models",
+    "allow-claude-agents",
     "allow-setup-status",
     "allow-setup-install",
     "allow-ensure-encontra",

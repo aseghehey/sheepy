@@ -19,6 +19,9 @@
 #   python3 agents.py discover          -> {"sessions": [...]} as JSON
 #   python3 agents.py codex-models <codex path>
 #                                       -> {"models": [{slug, name, efforts, effort}], "default": slug}
+#   python3 agents.py claude-agents <folder>
+#                                       -> {"agents": [{name, description, source, plugin, path}],
+#                                           "skipped": [{path, why}], "partial": bool}
 import functools, glob, json, math, os, re, subprocess, sys, time
 from datetime import datetime, timezone
 
@@ -1127,6 +1130,297 @@ def codex_models(codex):
     return out
 
 
+# ------------------------------------------------------------ Claude Code's agents
+
+# Claude Code's agents (`claude --agent <name>`), as Claude Code finds them
+# for a session in a folder: it has no command that lists them, so they're
+# read from their files, read-only. What Claude Code 2.1 does, as tried in a
+# home of its own (`claude --agent <none> -p`, which lists the ones it has,
+# and the `agents` of its stream-json initialize answer):
+#   - yours: ~/.claude/agents/**/*.md, a name and a description in the
+#     frontmatter (a file without either isn't an agent), its subfolders not
+#     part of its name;
+#   - the folder's: <folder>/.claude/agents/**/*.md, and each folder above it
+#     (the nearest first), the same way; one of these goes before one of
+#     yours with the same name;
+#   - each enabled plugin's (settings.json `enabledPlugins`, the folder's own
+#     settings after yours): <plugin>/agents/**/*.md, named
+#     "<plugin>:<subfolders>:<name>", its name the frontmatter's or the
+#     file's, its description optional. A plugin from a marketplace that's a
+#     folder (`claude plugin marketplace add <folder>`) runs from that folder,
+#     not from its copy in installed_plugins.json; any other from its copy.
+#   - two files with one name in the same place: the later (by path) counts;
+#   - symbolic links followed; a file that can't be read, or whose
+#     frontmatter doesn't end, is passed over.
+# The frontmatter is read as Claude Code reads it, forgivingly: `key: value`
+# lines, quoted or not, block scalars (| and >), other keys and lists
+# passed over.
+CLAUDE_HOME = "~/.claude"
+# A name Sheepy passes to `claude --agent` (lib.rs valid_agent_name,
+# sheepy_agent.py AGENT_NAME): a plugin's own, then a name, each letters,
+# digits, ".", "_" or "-", starting with a letter or digit. Claude Code takes
+# names with spaces or slashes too; those are listed as skipped.
+AGENT_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}(?::[A-Za-z0-9][A-Za-z0-9._-]{0,63}){0,3}\Z")
+# How much of each file is read (the frontmatter is at its start), how deep
+# folders are looked into, how many files each place may have, how long a
+# description is kept, and how long the whole look may take before it stops
+# with what it has (partial).
+AGENT_FILE_BYTES = 64 * 1024
+AGENT_DEPTH = 6
+AGENT_FILES = 400
+AGENT_DESCRIPTION = 300
+AGENT_SECONDS = 8
+
+
+def frontmatter(text):
+    """The top-level `key: value`s of a markdown file's frontmatter (between a
+    first line `---` and the next), as strings; None when it has none, or it
+    doesn't end."""
+    if text.startswith("\ufeff"):
+        text = text[1:]
+    lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    if not lines or lines[0].strip() != "---":
+        return None
+    try:
+        end = next(i for i in range(1, len(lines)) if lines[i].strip() in ("---", "..."))
+    except StopIteration:
+        return None
+    body, out, i = lines[1:end], {}, 0
+    while i < len(body):
+        m = re.match(r"([A-Za-z_][\w-]*)\s*:(?:\s+(.*?))?\s*\Z", body[i])
+        i += 1
+        if not m:
+            continue
+        key, value = m.group(1), m.group(2) or ""
+        # The lines that go on with it: indented ones (and blank ones between).
+        more = []
+        while i < len(body) and (not body[i].strip() or body[i][:1] in (" ", "\t")):
+            more.append(body[i])
+            i += 1
+        while more and not more[-1].strip():
+            more.pop()
+        out[key] = scalar(value, more)
+    return out
+
+
+def scalar(value, more):
+    """A YAML scalar as Claude Code's agents write them: a block (| keeps the
+    lines, > folds them), quoted ('' and "" with escapes), or plain (its
+    lines folded with spaces). A list or a mapping (a value on the lines
+    below) is None."""
+    if value[:1] in ("|", ">"):
+        lines = [l.strip() for l in more]
+        return ("\n" if value[0] == "|" else " ").join(lines).strip()
+    if value[:1] == '"':
+        whole = " ".join([value] + [l.strip() for l in more])
+        end = whole.rfind('"')
+        try:
+            return json.loads(whole[:end + 1]) if end > 0 else whole[1:]
+        except ValueError:
+            return whole[1:end] if end > 0 else whole[1:]
+    if value[:1] == "'":
+        whole = " ".join([value] + [l.strip() for l in more])
+        end = whole.rfind("'")
+        return (whole[1:end] if end > 0 else whole[1:]).replace("''", "'")
+    lines = [l.strip() for l in more if not l.strip().startswith("#")]
+    if not value and (not lines or lines[0].startswith("- ") or lines[0] == "-" or re.match(r"[\w-]+\s*:(\s|\Z)", lines[0])):
+        return None
+    # A comment ends a plain line (" #"); a "#" inside a word doesn't.
+    return " ".join(re.sub(r"(^|\s)#.*\Z", "", l).strip() for l in [value] + lines if l).strip()
+
+
+def one_line(text, n=AGENT_DESCRIPTION):
+    text = " ".join(str(text or "").split())
+    return text if len(text) <= n else text[:n - 1].rstrip() + "…"
+
+
+class AgentLook:
+    """One look for a folder's agents: what's found and passed over, its files
+    counted per place and its time kept, so no folder holds it up."""
+
+    def __init__(self):
+        self.until = time.monotonic() + patience(AGENT_SECONDS)
+        self.skipped = []
+        self.partial = False
+
+    def skip(self, path, why):
+        self.skipped.append({"path": path, "why": why})
+
+    def late(self):
+        if time.monotonic() > self.until:
+            self.partial = True
+        return self.partial
+
+    def files(self, root):
+        """The .md files under `root`, with the folders between, by path;
+        links followed, each folder once."""
+        found, seen = [], set()
+
+        def walk(folder, parts):
+            if len(parts) > AGENT_DEPTH or len(found) >= AGENT_FILES or self.late():
+                if len(found) >= AGENT_FILES or len(parts) > AGENT_DEPTH:
+                    self.partial = True
+                return
+            try:
+                real = os.path.realpath(folder)
+                if real in seen:
+                    return
+                seen.add(real)
+                names = sorted(os.listdir(folder))
+            except OSError as e:
+                if parts:
+                    self.skip(folder, "can't be read (%s)" % (e.strerror or e))
+                return
+            for name in names:
+                path = os.path.join(folder, name)
+                if name.startswith("."):
+                    continue
+                if os.path.isdir(path):
+                    walk(path, parts + [name])
+                elif name.endswith(".md"):
+                    if len(found) >= AGENT_FILES:
+                        self.partial = True
+                        return
+                    found.append((path, parts))
+        walk(root, [])
+        return found
+
+    def read(self, path, bare):
+        """The frontmatter of `path`, or None (passed over, saying why). `bare`:
+        a file without one counts, with none ({}), as a plugin's does."""
+        try:
+            with open(path, "rb") as f:
+                text = f.read(AGENT_FILE_BYTES).decode("utf-8", "replace")
+        except OSError as e:
+            self.skip(path, "can't be read (%s)" % (e.strerror or e))
+            return None
+        fm = frontmatter(text)
+        if fm is None and not bare:
+            self.skip(path, "has no frontmatter")
+        return {} if fm is None and bare else fm
+
+    def place(self, root, source, plugin=None):
+        """The agents in `root` for `source` ("user", "project", "plugin"), by
+        name, a later file's over an earlier one's."""
+        out = {}
+        for path, parts in self.files(root):
+            fm = self.read(path, plugin is not None)
+            if fm is None:
+                continue
+            name = fm.get("name") if isinstance(fm.get("name"), str) else None
+            description = fm.get("description") if isinstance(fm.get("description"), str) else None
+            if plugin is not None:
+                name = ":".join([plugin] + parts + [(name or os.path.basename(path)[:-3]).strip()])
+            elif not name or not name.strip():
+                self.skip(path, "has no name")
+                continue
+            elif not description or not description.strip():
+                self.skip(path, "has no description")
+                continue
+            name = name.strip()
+            if not AGENT_NAME.match(name):
+                self.skip(path, "its name (%s) isn't one Sheepy starts" % one_line(name, 80))
+                continue
+            if name in out:
+                self.skip(out[name]["path"], "another file, %s, names the same agent" % path)
+            out[name] = {"name": name, "description": one_line(description), "source": source,
+                         "plugin": plugin, "path": path}
+        return out
+
+
+def read_json(path):
+    try:
+        with open(os.path.expanduser(path)) as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def project_folders(folder):
+    """`folder` and each folder above it, nearest first; the home folder's own
+    .claude is yours, not a project's."""
+    home = os.path.realpath(os.path.expanduser("~"))
+    here = os.path.abspath(os.path.expanduser(folder or "~"))
+    out = []
+    while True:
+        if os.path.realpath(here) != home:
+            out.append(here)
+        up = os.path.dirname(here)
+        if up == here:
+            return out
+        here = up
+
+
+def enabled_plugins(folder):
+    """The plugins enabled for a session in `folder`: "<plugin>@<marketplace>"
+    keys, as settings.json's `enabledPlugins` says, the folder's own settings
+    (.claude/settings.json, then settings.local.json) after yours."""
+    on = {}
+    folder = os.path.abspath(os.path.expanduser(folder or "~"))
+    for path in (CLAUDE_HOME + "/settings.json", os.path.join(folder, ".claude", "settings.json"),
+                 os.path.join(folder, ".claude", "settings.local.json")):
+        said = read_json(path).get("enabledPlugins")
+        if isinstance(said, dict):
+            on.update({k: v for k, v in said.items() if isinstance(k, str)})
+    return [k for k, v in on.items() if v is True]
+
+
+def plugin_folder(key, installed, markets):
+    """Where plugin `key` ("<plugin>@<marketplace>") runs from: its
+    marketplace's folder for a marketplace that's a folder, else its copy."""
+    plugin, _, market = key.partition("@")
+    source = ((markets.get(market) or {}).get("source") or {}) if isinstance(markets.get(market), dict) else {}
+    if isinstance(source, dict) and source.get("source") == "directory" and isinstance(source.get("path"), str):
+        listing = read_json(os.path.join(source["path"], ".claude-plugin", "marketplace.json"))
+        for p in listing.get("plugins") or []:
+            if isinstance(p, dict) and p.get("name") == plugin and isinstance(p.get("source"), str):
+                return os.path.normpath(os.path.join(source["path"], p["source"]))
+    for copy in (installed.get(key) or []) if isinstance(installed.get(key), list) else []:
+        if isinstance(copy, dict) and isinstance(copy.get("installPath"), str) and os.path.isdir(copy["installPath"]):
+            return copy["installPath"]
+    return None
+
+
+def claude_agents(folder):
+    """Claude Code's agents for a session in `folder`: yours, the folder's (and
+    those above it), and the enabled plugins', each once, as Claude Code
+    would choose between two of one name; and the files passed over, why."""
+    look = AgentLook()
+    chosen = {}
+
+    def keep(found):
+        for name, a in found.items():
+            if name in chosen:
+                look.skip(a["path"], "%s agent of the same name counts" % ("the project's" if chosen[name]["source"] == "project" else "another"))
+            else:
+                chosen[name] = a
+
+    for here in project_folders(folder):
+        if look.late():
+            break
+        root = os.path.join(here, ".claude", "agents")
+        if os.path.isdir(root):
+            keep(look.place(root, "project"))
+    if not look.late():
+        keep(look.place(os.path.expanduser(CLAUDE_HOME + "/agents"), "user"))
+    installed = read_json(CLAUDE_HOME + "/plugins/installed_plugins.json").get("plugins") or {}
+    markets = read_json(CLAUDE_HOME + "/plugins/known_marketplaces.json")
+    for key in sorted(enabled_plugins(folder)):
+        if look.late():
+            break
+        where = plugin_folder(key, installed if isinstance(installed, dict) else {}, markets)
+        if not where:
+            continue
+        name = read_json(os.path.join(where, ".claude-plugin", "plugin.json")).get("name")
+        name = name if isinstance(name, str) and name.strip() else key.partition("@")[0]
+        if os.path.isdir(os.path.join(where, "agents")):
+            keep(look.place(os.path.join(where, "agents"), "plugin", name.strip()))
+    order = {"project": 0, "user": 1, "plugin": 2}
+    agents = sorted(chosen.values(), key=lambda a: (order[a["source"]], a["plugin"] or "", a["name"].lower()))
+    return {"agents": agents, "skipped": look.skipped, "partial": look.partial}
+
+
 if __name__ == "__main__":
     mode, rest = sys.argv[1], [int(a) for a in sys.argv[2:] if a.isdigit()]  # pids, for the modes that take them
     if mode == "locate":
@@ -1136,6 +1430,8 @@ if __name__ == "__main__":
         print(found)
     elif mode == "codex-models":
         print(json.dumps({"models": codex_models(sys.argv[2]) if len(sys.argv) > 2 else [], "default": codex_default()}))
+    elif mode == "claude-agents":
+        print(json.dumps(claude_agents(sys.argv[2] if len(sys.argv) > 2 else "~")))
     elif mode == "discover":
         print(json.dumps({"sessions": discover()}))
     elif mode == "codex-tasks":

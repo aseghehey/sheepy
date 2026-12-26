@@ -11,8 +11,10 @@
 #                          messages), session (its id and log, once known),
 #                          status, ask, asked, commands, queue, notice, error, exit
 #   <dir>/state            the latest of it, for the sidebar: agent, state,
-#                          session, log, model, effort, title, turns (finished,
-#                          for unread), pid, updated; and for notifications:
+#                          session, log, model, effort, agent_name (Claude
+#                          Code's agent it runs as, --agent), title, turns
+#                          (finished, for unread), pid, updated; and for
+#                          notifications:
 #                          state_at (when state last changed), asks (the
 #                          questions it's waiting on: id, text), background
 #                          (work still running: kind agent|command, since),
@@ -30,7 +32,11 @@
 # terminal once this has stopped.
 #
 #   python3 sheepy_agent.py <dir> claude|codex <cwd> <program> [--resume <id> [--fork 1 [--fork-at <point>]]]
-#                           [--model <m>] [--effort <e>] [--name <n>] [--hold 1]
+#                           [--model <m>] [--effort <e>] [--agent <a>] [--name <n>] [--hold 1]
+#
+# --agent: Claude Code's agent the session runs as (`claude --agent <a>`).
+# A conversation resumed (or forked) without one runs as the agent its log
+# says it ran as, so it keeps it however it's started again.
 #
 # Sheepy starts it in a terminal kept by herdr-core (`--keep`), as
 # `python3 -I -c <helper_boot.py> <n> <this source, in n parts> <dir> …`:
@@ -40,7 +46,7 @@
 #
 #   OSC 7577   how to start it again when herdr-core loses it (its holder
 #              died, the computer restarted): `python3 -I <dir>/helper.py`
-#              on the conversation it has now, with its model and effort,
+#              on the conversation it has now, with its model, effort and agent,
 #              signed with the terminal's OSC7577_TOKEN; again whenever
 #              those change, and every RESUME_EVERY seconds;
 #   OSC 7501   its state as herdr-core's status: idle, working, blocked
@@ -116,7 +122,7 @@ def resume_argv(script, folder, agent, program, start, state):
     """What starts this helper again where it was (OSC 7577): its copy
     (`script`), with the options it started with (`start`), on the
     conversation it has now (`state`'s, no longer a fork once it has its
-    own) with its model and effort now. Until it has a conversation (a new
+    own) with its model and effort now, and the agent it runs as. Until it has a conversation (a new
     session or a fork, before its first message): as it started. A held
     start's --hold stays until it's told to begin (Helper.begin), so one
     started again while held waits again, and never resumes its
@@ -127,8 +133,10 @@ def resume_argv(script, folder, agent, program, start, state):
     for field in ("model", "effort"):
         if state.get(field):
             opts["--" + field] = state[field]
+    if plausible_agent(state.get("agent_name")):
+        opts["--agent"] = state["agent_name"]
     argv = ["python3", "-I", script, folder, agent, ".", program]
-    for flag in ("--resume", "--fork", "--fork-at", "--model", "--effort", "--name", "--hold"):
+    for flag in ("--resume", "--fork", "--fork-at", "--model", "--effort", "--agent", "--name", "--hold"):
         if opts.get(flag):
             argv += [flag, opts[flag]]
     return argv
@@ -205,7 +213,7 @@ class Helper:
         # Reentrant: a change of state writes its status event while it holds it.
         self.lock = threading.RLock()
         self.state = {"agent": agent, "state": "starting", "session": None, "log": None, "model": None,
-                      "effort": None, "title": None, "turns": 0, "pid": os.getpid(), "updated": 0, "version": VERSION,
+                      "effort": None, "agent_name": None, "title": None, "turns": 0, "pid": os.getpid(), "updated": 0, "version": VERSION,
                       "state_at": None, "asks": [], "background": [], "queued": 0, "input_at": None, "stopped": False,
                       "reply": None, "failed": None, "named": False, "held": False}
         # Started again in its own folder (herdr-core lost it): its turns go on
@@ -328,7 +336,7 @@ class Helper:
         # Its status events in the order its state changed, whichever thread changed it.
         with self.lock:
             changed = "state" in fields and fields["state"] != self.state.get("state")
-            moved = any(k in fields and fields[k] != self.state.get(k) for k in ("session", "model", "effort"))
+            moved = any(k in fields and fields[k] != self.state.get(k) for k in ("session", "model", "effort", "agent_name"))
             self.state.update(fields)
             self.state["updated"] = int(time.time() * 1000)
             if changed:
@@ -441,6 +449,37 @@ def say(text):
 def claude_log(session):
     hits = glob.glob(os.path.expanduser("~/.claude/projects/*/%s.jsonl" % session))
     return hits[0] if hits else None
+
+
+# A name passed on to `claude --agent` (lib.rs valid_agent_name, agents.py
+# AGENT_NAME): a plugin's own and its folders, then a name, each letters,
+# digits, ".", "_" or "-", starting with a letter or digit.
+AGENT_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}(?::[A-Za-z0-9][A-Za-z0-9._-]{0,63}){0,3}\Z")
+
+
+def plausible_agent(name):
+    return isinstance(name, str) and bool(AGENT_NAME.match(name))
+
+
+def log_agent(log):
+    """The agent a Claude Code log's conversation runs as: its latest
+    agent-setting record (Claude Code writes one as a session with --agent
+    starts, and again as it ends); None for none."""
+    agent = None
+    try:
+        with open(log) as f:
+            for line in f:
+                if '"agent-setting"' not in line:
+                    continue
+                try:
+                    d = json.loads(line)
+                except ValueError:
+                    continue
+                if d.get("type") == "agent-setting" and isinstance(d.get("agentSetting"), str):
+                    agent = d["agentSetting"].strip() or None
+    except (OSError, TypeError):
+        pass
+    return agent
 
 
 def upto(data, at):
@@ -642,7 +681,22 @@ def short(text, n=48):
     return (cut or text[:n]) + "…"
 
 
-def run_claude(h, cwd, program, resume, model, effort, name=None, fork=False, fork_at=None):
+# Why a session doesn't start when Claude Code has no agent of the name it
+# runs as (it would start without one, saying nothing, in stream-json mode).
+AGENT_GONE = "Claude Code has no agent \u2018%s\u2019 here (it was removed or renamed)"
+
+
+def agent_listed(name, listed):
+    """Whether Claude Code's agents (its initialize answer's `agents`) have
+    `name`: as listed, or a plugin's agent by its own name, as `claude
+    --agent` takes it too. True when it doesn't say (an older one)."""
+    if not isinstance(listed, list):
+        return True
+    names = [a.get("name") for a in listed if isinstance(a, dict) and isinstance(a.get("name"), str)]
+    return name in names or any(n.endswith(":" + name) for n in names)
+
+
+def run_claude(h, cwd, program, resume, model, effort, name=None, fork=False, fork_at=None, agent_name=None):
     argv = [program, "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
             "--permission-prompt-tool", "stdio", "--dangerously-skip-permissions"]
     if resume:
@@ -666,6 +720,15 @@ def run_claude(h, cwd, program, resume, model, effort, name=None, fork=False, fo
         argv += ["--model", model]
     if effort:
         argv += ["--effort", effort]
+    # The agent it runs as: the one asked for, else the one its conversation
+    # (a fork's, the one it's forked from) ran as, so a session started again
+    # any way keeps it.
+    if not agent_name and resume:
+        agent_name = log_agent(claude_log(resume))
+    if plausible_agent(agent_name):
+        argv += ["--agent", agent_name]
+    # Its agent missing: why it stopped (it never took a message).
+    refused = [None]
     # A fork's conversation as it is now, before Claude Code starts on it.
     frozen = fork_point(claude_log(resume), h.dir, fork_at, name) if fork else None
     # Claude Code says when it's running, waiting on the person, or idle with
@@ -742,7 +805,7 @@ def run_claude(h, cwd, program, resume, model, effort, name=None, fork=False, fo
     # ended, and its last words are why.
     init = control("initialize", hooks=None)
     h.set(state="starting", session=None if fork else resume, fork=resume if fork else None,
-          fork_at=fork_at if fork else None, model=model, effort=effort)
+          fork_at=fork_at if fork else None, model=model, effort=effort, agent_name=agent_name)
     naming = {"named": False, "asked": False, "done": False}
     beside = Beside()
     # A fork's name is the one Sheepy gave it, not the log's it came from.
@@ -827,6 +890,15 @@ def run_claude(h, cwd, program, resume, model, effort, name=None, fork=False, fo
                     else:
                         # Reconnected: the list again, with its new state.
                         ask_mcp()
+                elif r.get("request_id") == init and r.get("subtype") == "success" and agent_name and \
+                        not agent_listed(agent_name, (r.get("response") or {}).get("agents")):
+                    # Not a default session in its place: it ends, saying why.
+                    refused[0] = AGENT_GONE % agent_name
+                    h.emit("error", text=refused[0])
+                    try:
+                        p.stdin.close()
+                    except Exception:
+                        pass
                 elif r.get("request_id") == init and r.get("subtype") == "success":
                     h.set(state="idle", ready_ms=since_start())
                     if resume:
@@ -988,7 +1060,11 @@ def run_claude(h, cwd, program, resume, model, effort, name=None, fork=False, fo
     # All it said and sent, before saying why it ended.
     heard.join(2)
     reading.join(2)
-    h.exited(**ended(h, p, said[0]))
+    # A Claude Code that refuses an agent it doesn't have, as it does
+    # outside stream-json mode ("--agent 'x' not found"), says so too.
+    if not refused[0] and agent_name and h.state.get("state") == "starting" and "--agent" in (said[0] or "") and "not found" in said[0]:
+        refused[0] = AGENT_GONE % agent_name
+    h.exited(**({"error": refused[0], "agent_missing": agent_name} if refused[0] else ended(h, p, said[0])))
 
 
 def to_agent(h, p, lock, obj):
@@ -2219,17 +2295,25 @@ def hold(h, agent, program, cwd):
     return 0
 
 
+USAGE = ("usage: sheepy_agent.py <dir> claude|codex <cwd> <program> [--resume id [--fork 1 [--fork-at p]]] [--model m] "
+         "[--effort e] [--agent a] [--name n] [--hold 1]\n")
+
+
 def main(argv):
     if len(argv) < 4 or argv[1] not in ("claude", "codex"):
-        sys.stderr.write("usage: sheepy_agent.py <dir> claude|codex <cwd> <program> [--resume id [--fork 1 [--fork-at p]]] [--model m] [--effort e] [--name n] [--hold 1]\n")
+        sys.stderr.write(USAGE)
         return 2
     folder, agent, cwd, program = argv[0], argv[1], argv[2], argv[3]
-    opts = {"--resume": None, "--fork": None, "--fork-at": None, "--model": None, "--effort": None, "--name": None,
-            "--hold": None}
+    opts = {"--resume": None, "--fork": None, "--fork-at": None, "--model": None, "--effort": None, "--agent": None,
+            "--name": None, "--hold": None}
     rest = argv[4:]
     for i in range(0, len(rest) - 1, 2):
         if rest[i] in opts:
             opts[rest[i]] = rest[i + 1] or None
+    # An agent only Claude Code has, by a name that can't be taken for anything else.
+    if opts["--agent"] and (agent != "claude" or not plausible_agent(opts["--agent"])):
+        sys.stderr.write("not an agent Sheepy starts %s with: %r\n" % (agent, opts["--agent"]))
+        return 2
     h = Helper(os.path.expanduser(folder), agent)
     # Started by Sheepy, its source came as arguments (helper_boot.py):
     # kept as helper.py, which herdr-core starts it again from; started
@@ -2246,9 +2330,12 @@ def main(argv):
             code = hold(h, agent, program, os.path.expanduser(cwd))
             if code is not None:
                 return code
-        (run_claude if agent == "claude" else run_codex)(h, os.path.expanduser(cwd), program,
-                                                          opts["--resume"], opts["--model"], opts["--effort"], opts["--name"],
-                                                          fork=fork, fork_at=opts["--fork-at"] if fork else None)
+        if agent == "claude":
+            run_claude(h, os.path.expanduser(cwd), program, opts["--resume"], opts["--model"], opts["--effort"], opts["--name"],
+                       fork=fork, fork_at=opts["--fork-at"] if fork else None, agent_name=opts["--agent"])
+        else:
+            run_codex(h, os.path.expanduser(cwd), program, opts["--resume"], opts["--model"], opts["--effort"], opts["--name"],
+                      fork=fork, fork_at=opts["--fork-at"] if fork else None)
     except FileNotFoundError:
         h.emit("error", text="%s isn't installed there (%s)" % (agent, program))
         h.exited(error="%s isn't installed there (%s)" % (agent, program))

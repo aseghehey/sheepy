@@ -126,6 +126,23 @@ pub async fn codex_models(on: Option<&str>, codex: &str) -> Result<Value, String
     )
 }
 
+/// Claude Code's agents on `on` for a session in `folder` (src/agents.py
+/// claude_agents): { agents: [{ name, description, source, plugin, path }],
+/// skipped: [{ path, why }], partial }. Read-only, and quick: agents.py stops
+/// looking after a few seconds, and Sheepy waits 20 s for it all.
+pub async fn claude_agents(on: Option<&str>, folder: &str) -> Result<Value, String> {
+    let out = hc::sh(on, PYTHON, &[AGENTS_PY, "claude-agents", folder], 20).await?;
+    if out.code == PYTHON_MISSING {
+        return Err("python3 isn't installed there, so Sheepy can't read its agents".into());
+    }
+    agents_answer(
+        "claude-agents",
+        on,
+        &out,
+        "couldn't read Claude Code's agents",
+    )
+}
+
 /// What was last logged of each agents.py call that failed ("agents.py
 /// discover on vps"), until it answers again. Sessions are looked for every
 /// few seconds, and the log is kept to 2 MB.

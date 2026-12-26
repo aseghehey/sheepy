@@ -423,8 +423,16 @@ async fn real_an_existing_users_sessions_are_left_alone() {
     let closed = "77777777-9999-4aaa-8bbb-cccccccccccc";
     // The idle chat, its helper today's release's (version 7).
     let key = crate::agentd::new_key();
-    let mut argv =
-        crate::agentd::helper_argv(&key, "claude", "claude", Some(older), None, None, None);
+    let mut argv = crate::agentd::helper_argv(
+        &key,
+        "claude",
+        "claude",
+        Some(older),
+        None,
+        None,
+        None,
+        None,
+    );
     let parts: usize = argv[4].parse().unwrap();
     let now_version = format!("\nVERSION = {}\n", watch::helper_version());
     assert!(crate::agentd::HELPER.contains(&now_version));
@@ -960,7 +968,8 @@ async fn real_helper_lost_with_its_holder_comes_back_on_its_conversation() {
         Some("Kept"),
         crate::Start::Resume,
         None,
-        (None, None),
+        // As a Claude Code agent: herdr-core starts it again as one too.
+        (None, None, Some("oncall")),
     )
     .await
     .expect("started");
@@ -1078,7 +1087,10 @@ async fn real_helper_lost_with_its_holder_comes_back_on_its_conversation() {
         ],
         "its copy, in its folder: {front:?}"
     );
-    assert_eq!(front[front.len() - 2..], ["--resume", id], "{front:?}");
+    // Started again on its conversation, as the agent it ran as (OSC 7577).
+    let after_flag = |flag: &str| front.iter().position(|a| *a == flag).map(|i| front[i + 1]);
+    assert_eq!(after_flag("--resume"), Some(id), "{front:?}");
+    assert_eq!(after_flag("--agent"), Some("oncall"), "{front:?}");
     let starts: Vec<Vec<String>> =
         std::fs::read_to_string(format!("{}/claude-starts", var("SHEEPY_REAL_MACHINE_HOME")))
             .unwrap()
@@ -1089,6 +1101,8 @@ async fn real_helper_lost_with_its_holder_comes_back_on_its_conversation() {
     for s in &starts {
         let i = s.iter().position(|a| a == "--resume").expect("resumed");
         assert_eq!(s[i + 1], id, "{s:?}");
+        let i = s.iter().position(|a| a == "--agent").expect("as its agent");
+        assert_eq!(s[i + 1], "oncall", "{s:?}");
     }
     let p = picture().await;
     let helpers: Helpers = crate::agentd::states(Some("vps"))
@@ -1097,6 +1111,11 @@ async fn real_helper_lost_with_its_holder_comes_back_on_its_conversation() {
         .into_iter()
         .filter_map(|h| Some((("vps".into(), h["key"].as_str()?.to_string()), h)))
         .collect();
+    // Its state says so, for the window's label and the next restart.
+    assert_eq!(
+        helpers[&("vps".to_string(), key.clone())]["agent_name"],
+        "oncall"
+    );
     let all = view::sessions(&p, &helpers, &[], &[]);
     let s = all
         .iter()

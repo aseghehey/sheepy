@@ -8,10 +8,10 @@
 # Sheepy's own code: open on vps, not open, and (with B's herdr-core
 # stopped) a machine that doesn't answer; the sessions' view
 # (src/sessions/view.rs) finds the agent there; and a chat Sheepy starts
-# on vps (its helper, on a stand-in Claude Code that speaks its protocol)
-# comes back on its conversation when vps's holder is killed, herdr-core
-# starting it again as the helper said (OSC 7577), with nothing for Sheepy
-# to do meanwhile. A Claude Code started on vps outside herdr-core (as
+# on vps (its helper, on a stand-in Claude Code that speaks its protocol,
+# run as an agent) comes back on its conversation and as that agent when
+# vps's holder is killed, herdr-core starting it again as the helper said
+# (OSC 7577), with nothing for Sheepy to do meanwhile. A Claude Code started on vps outside herdr-core (as
 # over plain ssh, in a test folder) is found there and moved to Sheepy's
 # chat on its conversation (Move to chat), left running at each failure
 # before its end. It measures a start too: the window's first look, then
