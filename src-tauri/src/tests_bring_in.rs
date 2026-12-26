@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 /// The conversations the stand-ins have: Claude Code's, and Codex's thread.
-const SID: &str = "0412402d-2239-43de-b2a4-2e360538da88";
+pub(crate) const SID: &str = "0412402d-2239-43de-b2a4-2e360538da88";
 const TID: &str = "01a23391-ddb5-7183-a25d-c6052d8c7d86";
 
 /// Why Sheepy gave up on each chat it waited for in this test since the
@@ -33,30 +33,73 @@ const WAIT: Duration = Duration::from_secs(15);
 /// machine: `quit` (it quits as it starts in Sheepy's chat, with its reason
 /// on stderr), `ignore-term` (in a terminal, SIGTERM doesn't end it),
 /// `uninstall-on-term` (in a terminal, SIGTERM ends it and its program is
-/// gone, as when an update moved it). Without a conversation's log it can't
-/// resume it, and says so as the agent does. Every start is noted in
-/// `~/agent-runs` (its arguments).
+/// gone, as when an update moved it), `signed-out` (it isn't signed in, as
+/// its sign-in check says), `broken` (its `--version` fails: an install
+/// half gone). Without a conversation's log it can't resume it, and says so
+/// as the agent does. Every start is noted in `~/agent-runs` (its
+/// arguments); the checks a held chat makes before it begins
+/// (`--version`, the sign-in's) in `~/agent-checks` instead.
 const AGENT_COMMON: &str = r#"
-import glob, json, os, signal, sys, time
+import glob, json, os, shutil, signal, sys, time
 args = sys.argv[1:]
 home = os.environ["HOME"]
-with open(os.path.join(home, "agent-runs"), "a") as f:
-    f.write(json.dumps([os.path.basename(sys.argv[0])] + args) + "\n")
+name = os.path.basename(sys.argv[0])
 try:
     does = open(os.path.join(home, "agent-does")).read().split()
 except OSError:
     does = []
+if args in (["--version"], ["auth", "status"], ["login", "status"]):
+    with open(os.path.join(home, "agent-checks"), "a") as f:
+        f.write(json.dumps([name] + args) + "\n")
+    # The person typed in the copy a move readies a chat for: its record
+    # says it's working from now on.
+    if "turns-busy" in does:
+        for path in glob.glob(os.path.join(home, ".claude/sessions/*.json")):
+            with open(path) as f:
+                record = json.load(f)
+            record["status"] = "busy"
+            with open(path, "w") as f:
+                json.dump(record, f)
+    if args == ["--version"]:
+        if "broken" in does:
+            sys.stderr.write("Error: Cannot find module '../lib/cli.js'\n")
+            sys.exit(1)
+        print("2.1.351 (Claude Code)" if name == "claude" else "codex-cli 0.178.0")
+        sys.exit(0)
+    signed_in = "signed-out" not in does
+    if args[0] == "auth":
+        print(json.dumps({"loggedIn": signed_in, "authMethod": "claude.ai" if signed_in else "none"}))
+    else:
+        print("Logged in using ChatGPT" if signed_in else "Not logged in")
+    sys.exit(0 if signed_in else 1)
+with open(os.path.join(home, "agent-runs"), "a") as f:
+    f.write(json.dumps([name] + args) + "\n")
 def out(o):
     sys.stdout.write(json.dumps(o) + "\n")
     sys.stdout.flush()
+def gone(*_):
+    # A process that ends leaves its machine's list of processes, as it
+    # leaves /proc: the stand-in's (fake::remove_process).
+    pid = str(os.getpid())
+    shutil.rmtree(os.path.join(home, ".harness/proc", pid), ignore_errors=True)
+    listed = os.path.join(home, ".harness/processes")
+    try:
+        with open(listed) as f:
+            lines = f.read().splitlines(True)
+        with open(listed, "w") as f:
+            f.write("".join(l for l in lines if l.split(" ")[0] != pid))
+    except OSError:
+        pass
+    sys.exit(0)
 def terminal(said):
     # In a terminal: its own screen, until it's ended.
+    signal.signal(signal.SIGTERM, gone)
     if "ignore-term" in does:
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
     if "uninstall-on-term" in does:
         def uninstalled(*_):
             os.remove(sys.argv[0])
-            sys.exit(0)
+            gone()
         signal.signal(signal.SIGTERM, uninstalled)
     print(said, flush=True)
     while True:
@@ -66,12 +109,16 @@ def terminal(said):
 /// Claude Code: `-p` with stream-json is Sheepy's chat (initialize answered
 /// with its commands, then system/init, a reply and the result for each
 /// message); without it, a terminal. `--resume <id>` needs the id's log in
-/// ~/.claude/projects.
+/// ~/.claude/projects; with `--fork-session`, the conversation it goes on
+/// with is a new one, its id Claude Code's own.
 const CLAUDE: &str = r#"
+import uuid
 sid = args[args.index("--resume") + 1] if "--resume" in args else None
 if sid and not glob.glob(os.path.join(home, ".claude/projects/*/%s.jsonl" % sid)):
     sys.stderr.write("No conversation found with session ID: %s\n" % sid)
     sys.exit(1)
+if "--fork-session" in args:
+    sid = str(uuid.uuid4())
 if "-p" not in args:
     terminal("Claude Code (stand-in)" + (" resumed %s" % sid if sid else ""))
 if args[args.index("--output-format") + 1] == "text":
@@ -129,7 +176,7 @@ for line in sys.stdin:
 
 /// The python3 this test runs with: the stand-ins' own, by its full path,
 /// so a `python3` a test puts first on a machine's PATH isn't theirs.
-fn python3() -> PathBuf {
+pub(crate) fn python3() -> PathBuf {
     let path = std::env::var_os("PATH").unwrap_or_default();
     std::env::split_paths(&path)
         .map(|d| d.join("python3"))
@@ -140,7 +187,7 @@ fn python3() -> PathBuf {
 /// A machine (or this computer) with Claude Code and Codex in `home`'s
 /// `bin`, a project folder `w`, Claude Code's log of SID and Codex's
 /// rollout of TID.
-fn agents_in(home: &Path) {
+pub(crate) fn agents_in(home: &Path) {
     std::fs::create_dir_all(home.join("bin")).unwrap();
     for (name, body) in [("claude", CLAUDE), ("codex", CODEX)] {
         fake::write_program(
@@ -185,10 +232,10 @@ fn rollout_of(home: &Path, id: &str) -> PathBuf {
 /// `program` with `args`, in a machine's environment. Ended when dropped,
 /// if nothing ended it, and no longer listed on its machine
 /// (`fake::processes`) from then.
-struct Outside(std::process::Child, PathBuf);
+pub(crate) struct Outside(std::process::Child, PathBuf);
 
 impl Outside {
-    fn start(home: &Path, program: &Path, args: &[&str]) -> Outside {
+    pub(crate) fn start(home: &Path, program: &Path, args: &[&str]) -> Outside {
         Outside::holding(home, program, args, &[])
     }
 
@@ -227,12 +274,12 @@ impl Outside {
         outside
     }
 
-    fn pid(&self) -> u64 {
+    pub(crate) fn pid(&self) -> u64 {
         self.0.id().into()
     }
 
     /// Whether it's still running (not ended, not waiting to be reaped).
-    fn running(&mut self) -> bool {
+    pub(crate) fn running(&mut self) -> bool {
         self.0.try_wait().unwrap().is_none()
     }
 }
@@ -294,7 +341,7 @@ fn python3_that_fails(herdr: &Herdr, home: &Path, why: &str) -> PathBuf {
 }
 
 /// The helper's key in a `run` that started one (its `sheepy.helper` label).
-fn key_of(call: &[String]) -> String {
+pub(crate) fn key_of(call: &[String]) -> String {
     call.iter()
         .find_map(|a| a.strip_prefix("sheepy.helper="))
         .expect("a helper's run")
@@ -311,9 +358,17 @@ fn helper_run(
     program: &str,
     session: &str,
 ) -> Vec<String> {
-    let mut call: Vec<String> = ["run", "--bg", "--json", "--no-parent", "--cwd", cwd]
-        .map(String::from)
-        .to_vec();
+    let mut call: Vec<String> = [
+        "run",
+        "--bg",
+        "--json",
+        "--no-parent",
+        "--keep",
+        "--cwd",
+        cwd,
+    ]
+    .map(String::from)
+    .to_vec();
     if let Some(m) = machine {
         call.extend(["--on".into(), m.into()]);
     }
@@ -323,7 +378,7 @@ fn helper_run(
         "--label".into(),
         format!("sheepy.agent={agent}"),
         "--label".into(),
-        format!("sheepy.session={session}"),
+        format!("sheepy.agent_session_id={session}"),
         "--".into(),
     ]);
     call.extend(agentd::helper_argv(
@@ -338,8 +393,46 @@ fn helper_run(
     call
 }
 
+/// The `run` that starts Sheepy's helper held for a move to the chat
+/// (`Start::Held`): as `helper_run`'s, but not labelled with the
+/// conversation (that comes as it begins), and held (`agentd::HOLD`).
+fn held_run(
+    key: &str,
+    machine: Option<&str>,
+    cwd: &str,
+    agent: &str,
+    program: &str,
+    session: &str,
+) -> Vec<String> {
+    let mut call = helper_run(key, machine, cwd, agent, program, session);
+    let label = format!("sheepy.agent_session_id={session}");
+    let at = call.iter().position(|a| *a == label).unwrap();
+    call.drain(at - 1..=at);
+    call.extend(agentd::HOLD.map(String::from));
+    call
+}
+
+/// The label that makes a held chat the conversation's, as it begins.
+fn begun(address: &str, session: &str) -> Vec<String> {
+    vec![
+        "label".into(),
+        address.into(),
+        format!("sheepy.agent_session_id={session}"),
+    ]
+}
+
+/// The checks the stand-in agents on a machine were asked (`agent-checks`):
+/// a held chat's, before it begins.
+fn checks(home: &Path) -> Vec<Vec<String>> {
+    std::fs::read_to_string(home.join("agent-checks"))
+        .unwrap_or_default()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+
 /// A helper's state on a machine, once it's written.
-fn state_of(home: &Path, key: &str) -> Value {
+pub(crate) fn state_of(home: &Path, key: &str) -> Value {
     let text = std::fs::read_to_string(home.join(format!(".sheepy/agents/{key}/state")))
         .unwrap_or_else(|_| "null".into());
     serde_json::from_str(&text).unwrap()
@@ -391,7 +484,7 @@ const LS: [&str; 2] = ["ls", "--json"];
 const LS_VPS: [&str; 4] = ["ls", "--json", "--on", "vps"];
 
 /// The `run`s herdr-core was asked: every start.
-fn starts(herdr: &Herdr) -> Vec<Vec<String>> {
+pub(crate) fn starts(herdr: &Herdr) -> Vec<Vec<String>> {
     herdr
         .calls()
         .into_iter()
@@ -414,7 +507,7 @@ fn alive(pid: u64) -> bool {
 /// the helpers there whose state has it and whose process runs, and the
 /// live terminals (all machines', each one's record) whose program in front
 /// has it, helpers' aside. Two in all is two agents on it.
-async fn agents_on(home: &Path, session: &str) -> (Vec<String>, Vec<String>) {
+pub(crate) async fn agents_on(home: &Path, session: &str) -> (Vec<String>, Vec<String>) {
     let mut helpers = vec![];
     if let Ok(all) = std::fs::read_dir(home.join(".sheepy/agents")) {
         for e in all.flatten() {
@@ -465,19 +558,29 @@ async fn a_claude_code_session_here_is_continued_in_sheepys_chat() {
     let calls = without_gets(herdr.calls(), "t1");
     let key = key_of(&calls[1]);
     let w = home.join("w");
+    // Its chat readied, held, while the session there ran; then begun.
     assert_eq!(
         calls,
         [
             LS.map(String::from).to_vec(),
-            helper_run(
+            held_run(
                 &key,
                 None,
                 w.to_str().unwrap(),
                 "claude",
                 claude.to_str().unwrap(),
                 SID
-            )
+            ),
+            begun("t1", SID),
         ]
+    );
+    assert_eq!(
+        checks(&home),
+        [
+            vec!["claude", "--version"],
+            vec!["claude", "auth", "status"]
+        ],
+        "the program runs there, and is signed in"
     );
     assert_eq!(agents_on(&home, SID).await, (vec![key.clone()], vec![]));
     let state = state_of(&home, &key);
@@ -523,7 +626,7 @@ async fn a_codex_session_on_a_machine_is_continued_in_sheepys_chat() {
     let w = m.join("w");
     assert_eq!(
         *run,
-        helper_run(
+        held_run(
             &key,
             Some("vps"),
             w.to_str().unwrap(),
@@ -535,8 +638,13 @@ async fn a_codex_session_on_a_machine_is_continued_in_sheepys_chat() {
     assert!(
         calls
             .iter()
-            .all(|c| c[0] == "run" || c[0] == "exec" || *c == LS_VPS),
-        "only scripts run there, its list, and the one start: {calls:?}"
+            .all(|c| c[0] == "run" || c[0] == "exec" || *c == LS_VPS || *c == begun("vps/t1", TID)),
+        "only scripts run there, its list, the one start and its label: {calls:?}"
+    );
+    assert!(calls.contains(&begun("vps/t1", TID)), "{calls:?}");
+    assert_eq!(
+        checks(&m),
+        [vec!["codex", "--version"], vec!["codex", "login", "status"]]
     );
     let state = state_of(&m, &key);
     assert_eq!(
@@ -635,7 +743,184 @@ async fn a_session_that_ignores_sigterm_is_left_running_and_said() {
     // At least its 10 s; how much more depends on the computer's load.
     assert!(took >= Duration::from_secs(9), "its 10 s: {took:?}");
     assert!(outside.running());
-    assert_eq!(herdr.calls(), [LS]);
+    called_off(&herdr, "t1").await;
+    assert_eq!(runs(&home).len(), 1, "the agent never started here");
+}
+
+/// Claude Code's own record says what it's doing: moved only while it's
+/// idle (decision 7). Working, or waiting for the person to answer it
+/// there, it's left running, nothing started; idle, it moves.
+#[tokio::test]
+async fn a_session_thats_working_or_waiting_is_left_running() {
+    let home = Home::new();
+    agents_in(&home);
+    let herdr = Herdr::with_terminals("");
+    let mut outside = Outside::start(&home, &home.join("bin/claude"), &["--resume", SID]);
+    let pid = outside.pid();
+    let record = |status: &str| {
+        home.write(
+            &format!(".claude/sessions/{pid}.json"),
+            &serde_json::json!({ "pid": pid, "sessionId": SID, "kind": "interactive", "status": status })
+                .to_string(),
+        );
+    };
+    let w = home.join("w");
+    for (status, said) in [
+        (
+            "busy",
+            "It's working on this computer now, so it was left running there: move it to the chat once it's idle.",
+        ),
+        (
+            "waiting",
+            "It's waiting for an answer on this computer, so it was left running there: answer it there, then move it to the chat.",
+        ),
+    ] {
+        record(status);
+        let r = take_over_of(None, &outside, "claude", SID, &w).await;
+        assert_eq!(r, Err(said.into()), "{status}");
+        assert!(outside.running(), "{status}");
+        assert_eq!(
+            starts(&herdr),
+            Vec::<Vec<String>>::new(),
+            "{status}: nothing started"
+        );
+    }
+    record("idle");
+    let r = take_over_of(None, &outside, "claude", SID, &w).await;
+    assert_eq!(r.as_deref(), Ok("t1"));
+    assert!(!outside.running());
+}
+
+/// Readying the chat takes seconds, and the person may type in the copy
+/// meanwhile: just before a move ends it, it looks again (decision 10). One
+/// that's working by then is left running, and the readied chat is called
+/// off. Before, it was ended mid-turn, its tools with it.
+#[tokio::test]
+async fn a_session_that_starts_working_while_its_chat_readies_is_left_running() {
+    let home = Home::new();
+    agents_in(&home);
+    let herdr = Herdr::with_terminals("");
+    let mut outside = Outside::start(&home, &home.join("bin/claude"), &["--resume", SID]);
+    let pid = outside.pid();
+    home.write(
+        &format!(".claude/sessions/{pid}.json"),
+        &serde_json::json!({ "pid": pid, "sessionId": SID, "kind": "interactive", "status": "idle" })
+            .to_string(),
+    );
+    home.write("agent-does", "turns-busy");
+    let r = take_over_of(None, &outside, "claude", SID, &home.join("w")).await;
+    assert_eq!(
+        r,
+        Err("It's working on this computer now, so it was left running there: move it to the chat once it's idle.".into())
+    );
+    assert!(outside.running(), "not ended mid-turn");
+    assert!(!checks(&home).is_empty(), "its chat was readied first");
+    assert!(
+        herdr.calls().iter().any(|c| c[0] == "rm"),
+        "and called off: {:?}",
+        herdr.calls()
+    );
+}
+
+/// Codex keeps no record of what it's doing: its log's last turn says. One
+/// started and not complete is running, so the session is left running;
+/// once it's complete, it moves.
+#[tokio::test]
+async fn a_codex_session_mid_turn_is_left_running() {
+    let _home = Home::new();
+    let herdr = Herdr::with_terminals("");
+    let m = herdr.home();
+    agents_in(&m);
+    let rollout = rollout_of(&m, TID);
+    let turn = |event: &str| {
+        let line = format!(
+            "{{\"timestamp\":\"2026-12-01T15:46:00Z\",\"type\":\"event_msg\",\"payload\":{{\"type\":\"{event}\",\"turn_id\":\"1\"}}}}\n"
+        );
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&rollout)
+            .unwrap();
+        std::io::Write::write_all(&mut f, line.as_bytes()).unwrap();
+    };
+    turn("task_started");
+    let mut outside = Outside::codex(&m, &["resume", TID], TID);
+    let w = m.join("w");
+    let r = take_over_of(Some("vps"), &outside, "codex", TID, &w).await;
+    assert_eq!(
+        r,
+        Err("It's working on vps now, so it was left running there: move it to the chat once it's idle.".into())
+    );
+    assert!(outside.running());
+    assert_eq!(starts(&herdr), Vec::<Vec<String>>::new(), "nothing started");
+    turn("task_complete");
+    let r = take_over_of(Some("vps"), &outside, "codex", TID, &w).await;
+    assert_eq!(r.as_deref(), Ok("vps/t1"));
+    assert!(!outside.running());
+}
+
+/// The agent isn't signed in where it would go on, or its program doesn't
+/// run there: the chat's checks say so before anything ends (decision 7),
+/// and the session there goes on. The agent never started here.
+#[tokio::test]
+async fn a_chat_whose_agent_cant_go_on_leaves_it_running() {
+    for (does, why) in [
+        ("signed-out", "isn't signed in"),
+        ("broken", "Cannot find module"),
+    ] {
+        let home = Home::new();
+        agents_in(&home);
+        std::fs::write(home.join("agent-does"), does).unwrap();
+        let herdr = Herdr::with_terminals("");
+        let mut outside = Outside::start(&home, &home.join("bin/claude"), &["--resume", SID]);
+        let r = take_over_of(None, &outside, "claude", SID, &home.join("w")).await;
+        let e = r.unwrap_err();
+        assert!(
+            e.starts_with(
+                "Its chat couldn't get ready on this computer (the chat stopped as it started: "
+            ) && e.contains(why)
+                && e.ends_with("), so it was left running there."),
+            "{does}: {e}"
+        );
+        assert!(outside.running(), "{does}");
+        called_off(&herdr, "t1").await;
+        assert_eq!(runs(&home).len(), 1, "{does}: the agent never started here");
+    }
+}
+
+/// STOP's answer is lost on a line that dropped: whether it ended is read
+/// again. Ended, the move goes on; the person isn't told it may have.
+#[tokio::test]
+async fn a_lost_answer_as_it_ends_is_looked_at_again() {
+    let _home = Home::new();
+    let herdr = Herdr::with_terminals("");
+    let m = herdr.home();
+    agents_in(&m);
+    let mut outside = Outside::start(&m, &m.join("bin/claude"), &["--resume", SID]);
+    let stop = STOP.lines().next().unwrap();
+    herdr.lose_reply_on_call(&format!(
+        "exec --json --on vps --timeout 30 -- sh -c {stop}"
+    ));
+    let r = take_over_of(Some("vps"), &outside, "claude", SID, &m.join("w")).await;
+    assert!(herdr.came().is_some(), "the end's answer was lost");
+    assert_eq!(r.as_deref(), Ok("vps/t1"));
+    assert!(!outside.running());
+    assert_eq!(agents_on(&m, SID).await.0.len(), 1);
+}
+
+/// A chat readied for a move that was called off (`call_off`): never
+/// labelled with the conversation, ended and removed.
+async fn called_off(herdr: &Herdr, address: &str) {
+    let calls = herdr.calls();
+    assert!(
+        calls.iter().all(|c| c[0] != "label"),
+        "never the conversation's: {calls:?}"
+    );
+    assert!(
+        calls.contains(&vec!["rm".to_string(), address.into()]),
+        "removed: {calls:?}"
+    );
+    let got = hc::run(&["get", address, "--json"]).await.unwrap();
+    assert_eq!((got.code, got.stdout.as_str()), (3, ""), "gone");
 }
 
 /// "Continue in Sheepy" twice at once (a double click, two windows): one
@@ -686,7 +971,7 @@ async fn a_retry_after_it_was_continued_starts_no_second_session() {
     let again = take_over_of(None, &outside, "claude", SID, &w).await;
     assert_eq!(
         again,
-        Err("It's open in Sheepy already (in t1), so it was left running there.".into()),
+        Err("It's open in Sheepy already, so it was left running there.".into()),
         "not resumed a second time"
     );
     let runs = starts(&herdr);
@@ -695,79 +980,84 @@ async fn a_retry_after_it_was_continued_starts_no_second_session() {
     assert_eq!((helpers, terminals), (vec![key_of(&runs[0])], vec![]));
 }
 
-/// A retry once the first take-over went on in a terminal (its chat
-/// couldn't start): the conversation runs in that terminal, so the retry
-/// starts nothing, and says where it is.
+/// Its chat can't get ready (a python3 that can't run): nothing ends, the
+/// session goes on where it runs, and nothing of it is left here. Once the
+/// chat can run, the move goes through, once.
 #[tokio::test]
-async fn a_retry_after_it_went_on_in_a_terminal_starts_no_second_session() {
+async fn a_chat_that_cant_get_ready_leaves_it_running_till_it_can() {
     let home = Home::new();
     agents_in(&home);
     let herdr = Herdr::with_terminals("");
     let python3 = python3_that_fails(&herdr, &home, "xcrun: error: invalid active developer path");
-    let outside = Outside::start(&home, &home.join("bin/claude"), &["--resume", SID]);
+    let mut outside = Outside::start(&home, &home.join("bin/claude"), &["--resume", SID]);
     let w = home.join("w");
     let first = take_over_of(None, &outside, "claude", SID, &w).await;
-    assert_eq!(first.as_deref(), Ok("t2"), "in a terminal");
     assert_eq!(
-        screen_says(&herdr, "t2", "resumed").await,
-        format!("Claude Code (stand-in) resumed {SID}\n")
+        first,
+        Err("Its chat couldn't get ready on this computer (the chat's helper ended before it started (exit code 1)), so it was left running there.".into())
     );
-    // The chat could start now: it still mustn't.
+    assert!(outside.running(), "the session there goes on");
+    called_off(&herdr, "t1").await;
     std::fs::remove_file(python3).unwrap();
     let again = take_over_of(None, &outside, "claude", SID, &w).await;
+    assert_eq!(again.as_deref(), Ok("t2"));
+    assert!(!outside.running());
+    let runs = starts(&herdr);
     assert_eq!(
-        again,
-        Err("It's open in Sheepy already (in t2), so it was left running there.".into())
+        runs.len(),
+        2,
+        "the chat that couldn't, then the one that did"
     );
-    assert_eq!(starts(&herdr).len(), 2, "the chat, then its terminal");
-    assert_eq!(agents_on(&home, SID).await, (vec![], vec!["t2".into()]));
+    assert_eq!(
+        agents_on(&home, SID).await,
+        (vec![key_of(&runs[1])], vec![])
+    );
 }
 
 // ------------------------------------------------- a chat that can't start
 
-/// python3 isn't on the machine: the chat's helper can't start, so the
-/// conversation goes on in a terminal of its own, at once.
+/// python3 isn't on the machine: the chat's helper can't start, so nothing
+/// ends there, and the person reads why at once.
 #[tokio::test]
-async fn without_python3_on_the_machine_it_goes_on_in_a_terminal_at_once() {
+async fn without_python3_on_the_machine_nothing_is_moved() {
     let _home = Home::new();
     let herdr = Herdr::with_terminals("");
     let m = herdr.home();
     agents_in(&m);
     herdr.terminal_path(m.join("bin").to_str().unwrap());
     let mut outside = Outside::start(&m, &m.join("bin/claude"), &["--resume", SID]);
-    let r = take_over_of(Some("vps"), &outside, "claude", SID, &m.join("w")).await;
-    assert_eq!(r.as_deref(), Ok("vps/t1"));
-    assert_eq!(gave_up(), Vec::<String>::new(), "it never reached the wait");
-    assert!(!outside.running());
-    let starts: Vec<_> = herdr
-        .calls()
-        .into_iter()
-        .filter(|c| c[0] == "run")
-        .collect();
-    assert_eq!(starts.len(), 2, "the chat, then a terminal: {starts:?}");
-    let claude = m.join("bin/claude");
-    let terminal = &starts[1];
-    let tail = &terminal[terminal.iter().position(|a| a == "--").unwrap() + 1..];
+    let w = m.join("w");
+    let r = take_over_of(Some("vps"), &outside, "claude", SID, &w).await;
+    // herdr-core can't start the helper's python3 (spawn_failed), which it
+    // can't tell from a missing folder: so both are named.
     assert_eq!(
-        [&tail[..2], &tail[tail.len() - 2..]].concat(),
-        [
-            claude.to_str().unwrap(),
-            "--dangerously-skip-permissions",
-            "--resume",
-            SID
-        ]
+        r,
+        Err(format!(
+            "Its chat couldn't get ready on vps (There's no folder {} on vps (or python3 isn't installed there).), so it was left running there.",
+            w.display()
+        ))
     );
+    assert!(outside.running());
+    assert_eq!(gave_up(), Vec::<String>::new(), "it never reached the wait");
+    assert_eq!(
+        starts(&herdr).len(),
+        1,
+        "its chat alone, which couldn't start"
+    );
+    assert!(labels_asked(&herdr).is_empty(), "nothing labelled");
     assert!(
-        screen_says(&herdr, "vps/t1", "resumed")
-            .await
-            .contains(&format!("Claude Code (stand-in) resumed {SID}")),
-        "the terminal has the conversation"
+        herdr
+            .calls()
+            .iter()
+            .all(|c| !c.iter().any(|a| a.contains(STOP))),
+        "nothing ended there"
     );
 }
 
 /// A python3 that's there but can't run (macOS's own before its developer
 /// tools are installed: it prints why and exits): the helper ends before it
-/// writes anything, which Sheepy sees from its terminal, not 20 s later.
+/// writes anything, which Sheepy sees from its terminal, not 20 s later,
+/// and the session there is left running.
 #[tokio::test]
 async fn a_helper_that_ends_before_its_first_word_is_seen_at_once() {
     let home = Home::new();
@@ -780,27 +1070,26 @@ async fn a_helper_that_ends_before_its_first_word_is_seen_at_once() {
     );
     let mut outside = Outside::start(&home, &home.join("bin/claude"), &["--resume", SID]);
     let r = take_over_of(None, &outside, "claude", SID, &home.join("w")).await;
-    assert_eq!(r.as_deref(), Ok("t2"), "in a terminal");
+    assert_eq!(
+        r,
+        Err("Its chat couldn't get ready on this computer (the chat's helper ended before it started (exit code 1)), so it was left running there.".into())
+    );
     assert_eq!(
         gave_up(),
         ["the chat's helper ended before it started (exit code 1)"],
         "seen from its terminal, not the wait's end"
     );
-    assert!(!outside.running());
-    let calls = herdr.calls();
-    assert_eq!(calls.iter().filter(|c| c[0] == "run").count(), 2);
-    // It finished as its helper ended: nothing to kill, only to remove.
-    assert!(
-        !calls.contains(&vec!["kill".to_string(), "t1".into()])
-            && calls.contains(&vec!["rm".to_string(), "t1".into()]),
-        "the helper's terminal is cleared: {calls:?}"
-    );
-    let t1 = hc::run(&["get", "t1", "--json"]).await.unwrap();
-    assert_eq!((t1.code, t1.stdout.as_str()), (3, ""), "removed");
+    assert!(outside.running());
+    assert_eq!(starts(&herdr).len(), 1);
+    // It finished as its helper ended: the kill finds it finished
+    // (herdr-core kills only a live one, api.rs terminal_kill), and it's
+    // removed.
+    called_off(&herdr, "t1").await;
 }
 
-/// The agent quits as it starts in the chat (a login that expired, a bad
-/// config): its reason is in the helper's state at once, and the
+/// The agent quits as it starts in the chat, once the session there has
+/// ended (a login that expired since its check, a bad config): its reason
+/// is in the helper's state at once, the chat is tried once more, and the
 /// conversation goes on in a terminal, where the agent's own screen says it.
 #[tokio::test]
 async fn an_agent_that_quits_as_the_chat_starts_goes_on_in_a_terminal_at_once() {
@@ -819,16 +1108,21 @@ async fn an_agent_that_quits_as_the_chat_starts_goes_on_in_a_terminal_at_once() 
             _ => Outside::codex(&m, &args, TID),
         };
         let r = take_over_of(Some("vps"), &outside, agent, session, &m.join("w")).await;
-        assert_eq!(r.as_deref(), Ok("vps/t2"), "{agent}: in a terminal");
+        assert_eq!(
+            r.as_deref(),
+            Ok("vps/t3"),
+            "{agent}: the held chat, the chat again, then a terminal"
+        );
         let run = herdr.calls().into_iter().find(|c| c[0] == "run").unwrap();
         let state = state_of(&m, &key_of(&run));
         let why = match agent {
             "claude" => "Invalid API key · Please run /login",
             _ => "Error: failed to load config: ~/.codex/config.toml: invalid type",
         };
+        let said = format!("the chat stopped as it started: {why}");
         assert_eq!(
             gave_up(),
-            [format!("the chat stopped as it started: {why}")],
+            [said.clone(), said],
             "{agent}: its own reason, not the wait's end"
         );
         assert_eq!(
@@ -873,10 +1167,15 @@ async fn a_conversation_the_agent_cant_resume_shows_its_words_at_once() {
             );
         }
         let r = take_over_of(None, &outside, agent, session, &home.join("w")).await;
-        assert_eq!(r.as_deref(), Ok("t2"), "{agent}");
+        assert_eq!(
+            r.as_deref(),
+            Ok("t3"),
+            "{agent}: the held chat, the chat again, then a terminal"
+        );
+        let said = format!("the chat stopped as it started: {why}");
         assert_eq!(
             gave_up(),
-            [format!("the chat stopped as it started: {why}")],
+            [said.clone(), said],
             "{agent}: its own reason, not the wait's end"
         );
         let run = herdr.calls().into_iter().find(|c| c[0] == "run").unwrap();
@@ -888,7 +1187,7 @@ async fn a_conversation_the_agent_cant_resume_shows_its_words_at_once() {
             state["error"]
         );
         assert!(
-            screen_says(&herdr, "t2", why).await.contains(why),
+            screen_says(&herdr, "t3", why).await.contains(why),
             "{agent}: the terminal says why"
         );
     }
@@ -915,13 +1214,10 @@ async fn a_machine_that_cant_be_reached_ends_nothing() {
     assert!(herdr.calls().iter().all(|c| c[0] == "exec" || *c == LS_VPS));
 }
 
-/// The machine drops once the session there was ended, as its chat is
-/// started: the person is told it ended there, and that Sheepy can't tell
-/// whether the chat started (herdr-core doesn't count `unreachable` among
-/// the errors that prove nothing started, remote/run.rs:76-90), so nothing
-/// else is started.
+/// The machine drops as the chat is readied there, before anything ends:
+/// the session there goes on, and the person reads why.
 #[tokio::test]
-async fn a_machine_that_drops_after_the_end_says_so() {
+async fn a_machine_that_drops_as_its_chat_gets_ready_leaves_it_running() {
     let _home = Home::new();
     let herdr = Herdr::with_terminals("");
     let m = herdr.home();
@@ -930,17 +1226,99 @@ async fn a_machine_that_drops_after_the_end_says_so() {
     herdr.drop_on("run", 0);
     let r = take_over_of(Some("vps"), &outside, "claude", SID, &m.join("w")).await;
     assert_eq!(gave_up(), Vec::<String>::new(), "no chat was waited for");
-    assert!(!outside.running());
+    assert!(outside.running());
     assert_eq!(
         r,
-        Err("It ended there. Sheepy can't tell whether its chat started on vps (vps is unreachable: cannot reach vps: ssh: connect to host vps port 22: Connection refused), so nothing else was started: look for it in the sidebar before starting it again.".into())
+        Err("Its chat couldn't get ready on vps (vps is unreachable: cannot reach vps: ssh: connect to host vps port 22: Connection refused), so it was left running there.".into())
     );
     assert_eq!(starts(&herdr).len(), 1, "the chat's only");
 }
 
+/// The machine drops once the session there has ended, as its chat is
+/// labelled to begin: the chat can't be begun or removed, and the person
+/// reads that it ended there, and how to go on with it once the machine
+/// answers. Resuming it then starts it here, once: the chat that held,
+/// never labelled, holds nothing of it.
+#[tokio::test]
+async fn a_machine_that_drops_after_the_end_says_so() {
+    let _home = Home::new();
+    let herdr = Herdr::with_terminals("");
+    let m = herdr.home();
+    agents_in(&m);
+    let w = m.join("w");
+    let mut outside = Outside::start(&m, &m.join("bin/claude"), &["--resume", SID]);
+    herdr.drop_on("label", 0);
+    let r = take_over_of(Some("vps"), &outside, "claude", SID, &w).await;
+    assert!(!outside.running());
+    assert_eq!(
+        r,
+        Err(format!(
+            "It ended there. Its chat here couldn't begin (vps is unreachable: cannot reach vps: ssh: connect to host vps port 22: Connection refused). Once vps answers, resume it from Archived (⌘⇧F), or run `cd {} && claude --resume {SID}` on vps.",
+            w.display()
+        ))
+    );
+    assert_eq!(starts(&herdr).len(), 1, "the chat's only");
+    herdr.reconnect();
+    assert_eq!(resume_sid(Some("vps"), &w).await.as_deref(), Ok("vps/t2"));
+    let runs = starts(&herdr);
+    assert_eq!(
+        runs.len(),
+        2,
+        "the chat that held, then the one resumed: {runs:?}"
+    );
+    assert_eq!(agents_on(&m, SID).await, (vec![key_of(&runs[1])], vec![]));
+}
+
+/// The machine drops once the chat is labelled with the conversation, as
+/// it's told to begin: it's in the sidebar, holding. Resuming it once the
+/// machine answers begins that chat, rather than starting another.
+#[tokio::test]
+async fn a_chat_whose_begin_didnt_come_is_begun_by_a_resume() {
+    let _home = Home::new();
+    let herdr = Herdr::with_terminals("");
+    let m = herdr.home();
+    agents_in(&m);
+    let w = m.join("w");
+    let mut outside = Outside::start(&m, &m.join("bin/claude"), &["--resume", SID]);
+    herdr.drop_on("label", 1);
+    let r = take_over_of(Some("vps"), &outside, "claude", SID, &w).await;
+    assert!(!outside.running());
+    let e = r.unwrap_err();
+    assert!(
+        e.starts_with("It ended there. Its chat here couldn't begin (vps is unreachable")
+            && e.ends_with(&format!(
+                "Once vps answers, resume it from Archived (⌘⇧F), or run `cd {} && claude --resume {SID}` on vps.",
+                w.display()
+            )),
+        "{e}"
+    );
+    herdr.reconnect();
+    let runs = starts(&herdr);
+    assert_eq!(runs.len(), 1, "the chat's only: {runs:?}");
+    let key = key_of(&runs[0]);
+    assert_eq!(state_of(&m, &key)["state"], "held", "labelled, not begun");
+    assert_eq!(
+        agents_on(&m, SID).await,
+        (vec![], vec![]),
+        "nothing runs it"
+    );
+    assert_eq!(resume_sid(Some("vps"), &w).await.as_deref(), Ok("vps/t1"));
+    assert_eq!(starts(&herdr).len(), 1, "nothing else started");
+    assert_eq!(
+        agents_on(&m, SID).await,
+        (vec![key], vec![]),
+        "it runs, once"
+    );
+    assert_eq!(
+        resume_sid(Some("vps"), &w).await,
+        Err("It's open in Sheepy already.".into())
+    );
+}
+
 /// The agent's program goes as the session there ends (an update replaced
 /// it): neither the chat nor a terminal can start it, and the person reads
-/// that the program is missing, not its folder, in whole sentences.
+/// that the program is missing, not its folder, in whole sentences, with
+/// the command that goes on with it (decision 7).
 #[tokio::test]
 async fn a_program_gone_once_it_ended_there_is_said_to_be_missing() {
     let home = Home::new();
@@ -955,18 +1333,24 @@ async fn a_program_gone_once_it_ended_there_is_said_to_be_missing() {
     assert_eq!(
         r,
         Err(format!(
-            "It ended there, but couldn't start here. Claude Code isn't installed on this computer ({} wasn't found). The conversation is kept: resume it from Archived (⌘⇧F).",
-            claude.display()
+            "It ended there, but couldn't start here. Claude Code isn't installed on this computer ({} wasn't found). To go on with it, resume it from Archived (⌘⇧F), or run `cd {} && claude --resume {SID}` on this computer.",
+            claude.display(),
+            home.join("w").display()
         ))
     );
-    assert_eq!(starts(&herdr).len(), 2, "the chat, then a terminal");
+    assert_eq!(
+        starts(&herdr).len(),
+        3,
+        "the held chat, the chat again, then a terminal"
+    );
     assert_eq!(agents_on(&home, SID).await, (vec![], vec![]));
 }
 
-/// The machine drops while the session there is being ended: it may have
-/// ended or not, so the person reads that, and nothing starts.
+/// The machine drops as the session there is to be ended, before the call
+/// reaches it: it runs on there, its chat here is called off, and the
+/// person reads that nothing ended.
 #[tokio::test]
-async fn a_machine_that_drops_while_it_ends_says_it_may_have_ended() {
+async fn a_machine_that_drops_before_it_ends_leaves_it_running() {
     let _home = Home::new();
     let herdr = Herdr::with_terminals("");
     let m = herdr.home();
@@ -976,10 +1360,11 @@ async fn a_machine_that_drops_while_it_ends_says_it_may_have_ended() {
     let r = take_over_of(Some("vps"), &outside, "claude", SID, &m.join("w")).await;
     assert_eq!(
         r,
-        Err("Sheepy lost touch with vps while ending it, so it may have ended there or still be running: vps is unreachable: cannot reach vps: ssh: connect to host vps port 22: Connection refused; hc machine ls shows when it comes back".into())
+        Err("Sheepy couldn't reach vps to end it (vps is unreachable: cannot reach vps: ssh: connect to host vps port 22: Connection refused; hc machine ls shows when it comes back), so it was left running there.".into())
     );
     assert!(outside.running(), "the stand-in dropped before it ran");
-    assert_eq!(starts(&herdr), Vec::<Vec<String>>::new(), "nothing started");
+    assert_eq!(starts(&herdr).len(), 1, "its held chat alone");
+    assert!(herdr.calls().iter().all(|c| c[0] != "label"), "never begun");
 }
 
 /// The machine is away for a moment (Wi-Fi roaming, a VPN reconnecting)
@@ -1005,51 +1390,63 @@ async fn a_blip_as_the_chat_starts_is_waited_out() {
     assert_eq!(agents_on(&m, SID).await, (vec![key_of(&runs[0])], vec![]));
 }
 
-/// The machine drops as the chat starts there, and stays away: Sheepy waits
-/// its while (2 s here), can't end the chat it started, so it starts
-/// nothing else and says the chat may still run there (not "resume it from
-/// Archived"). Once the machine is back, resuming the conversation is
-/// refused, as the chat runs.
+/// The machine drops once the chat started there, held, and stays away:
+/// Sheepy waits its while (2 s here) for the chat to be ready, then leaves
+/// the session running there, as nothing was ended. The chat can't be
+/// removed while the machine is away, and it holds nothing of the
+/// conversation: never begun, it ends on its own. Once the machine is
+/// back, the move goes on.
 #[tokio::test]
-async fn a_machine_that_drops_as_the_chat_starts_starts_nothing_else() {
+async fn a_machine_that_drops_once_its_chat_started_leaves_it_running() {
     let _home = Home::new();
     let herdr = Herdr::with_terminals("");
     let m = herdr.home();
     agents_in(&m);
-    let outside = Outside::start(&m, &m.join("bin/claude"), &["--resume", SID]);
+    let mut outside = Outside::start(&m, &m.join("bin/claude"), &["--resume", SID]);
     herdr.drop_on("run", 1);
     ready_watch::SECS.with(|s| s.set(2));
     let r = take_over_of(Some("vps"), &outside, "claude", SID, &m.join("w")).await;
+    let waited = "the chat didn't get ready in 2 s: vps is unreachable: cannot reach vps: ssh: connect to host vps port 22: Connection refused; hc machine ls shows when it comes back";
     assert_eq!(
         r,
-        Err("It ended there. Its chat may still be running on vps, as Sheepy couldn't end it (vps is unreachable: cannot reach vps: ssh: connect to host vps port 22: Connection refused): nothing else was started. Look for it in the sidebar before starting it again.".into())
+        Err(format!(
+            "Its chat couldn't get ready on vps ({waited}), so it was left running there."
+        ))
     );
     assert_eq!(
         gave_up(),
-        [
-            "the chat didn't start in 2 s: vps is unreachable: cannot reach vps: ssh: connect to host vps port 22: Connection refused; hc machine ls shows when it comes back"
-        ],
+        [waited],
         "the wait's end, as nothing could be read"
     );
+    assert!(outside.running(), "left running");
     let runs = starts(&herdr);
     assert_eq!(runs.len(), 1, "the chat only: {runs:?}");
-    let key = key_of(&runs[0]);
+    let held = key_of(&runs[0]);
     herdr.reconnect();
-    assert_eq!(agents_on(&m, SID).await, (vec![key], vec![]), "it runs");
-    let again = resume_timed(
-        &mut timing::Clock::new(),
-        Some("vps".into()),
-        m.join("w").to_str().unwrap().into(),
-        SID.into(),
-        None,
-        Some("claude".into()),
-    )
-    .await;
     assert_eq!(
-        again,
-        Err("It's open in Sheepy already (in vps/t1).".into())
+        agents_on(&m, SID).await,
+        (vec![], vec![]),
+        "nothing of Sheepy's runs it"
     );
-    assert_eq!(starts(&herdr).len(), 1, "nothing else started");
+    let r = take_over_of(Some("vps"), &outside, "claude", SID, &m.join("w")).await;
+    assert_eq!(r.as_deref(), Ok("vps/t2"));
+    assert!(!outside.running(), "ended there");
+    let runs = starts(&herdr);
+    assert_eq!(
+        runs.len(),
+        2,
+        "the chat held, then the one moved to: {runs:?}"
+    );
+    assert_eq!(
+        agents_on(&m, SID).await,
+        (vec![key_of(&runs[1])], vec![]),
+        "one agent on it"
+    );
+    assert_eq!(
+        state_of(&m, &held)["state"],
+        "held",
+        "the first never began"
+    );
 }
 
 // ------------------------------------------------------------ resuming
@@ -1147,14 +1544,13 @@ async fn an_agent_in_a_terminal_goes_on_in_the_chat() {
         ["get", "t1", "--json"],
         "that it still runs {pid}"
     );
-    // The terminal it was in goes, as closing it does: keep off (else a
-    // shell takes the agent's place), killed, finished, removed.
+    // The terminal it was in goes, as closing it does: killed (final, kept
+    // or not), finished, removed.
     let rest: Vec<_> = calls[3..].iter().filter(|c| c[0] != "get").collect();
-    assert_eq!(rest.len(), 4, "{rest:?}");
-    assert_eq!(*rest[0], ["keep", "t1", "--off"]);
-    assert_eq!(*rest[1], ["kill", "t1"]);
-    assert_eq!(*rest[2], ["rm", "t1"]);
-    let run = rest[3];
+    assert_eq!(rest.len(), 3, "{rest:?}");
+    assert_eq!(*rest[0], ["kill", "t1"]);
+    assert_eq!(*rest[1], ["rm", "t1"]);
+    let run = rest[2];
     for label in ["sheepy.group=Shop", "sheepy.title=API work"] {
         assert!(run.iter().any(|a| a == label), "{label}: {run:?}");
     }
@@ -1191,9 +1587,7 @@ async fn an_agent_in_a_terminal_that_changed_is_left_as_it_is() {
     .await;
     assert_eq!(
         new,
-        Err(format!(
-            "t1 doesn't run process {stale} any more, so nothing was moved: try again"
-        ))
+        Err("Its terminal doesn't run that agent any more, so nothing was moved: try again".into())
     );
     // Only the check of what runs there.
     assert_eq!(herdr.calls()[before..], [["get", "t1", "--json"]]);
@@ -1248,7 +1642,7 @@ async fn a_terminal_that_cant_be_closed_starts_nothing_else() {
     assert_eq!(
         new,
         Err(format!(
-            "It ended in vps/t1, but Sheepy couldn't close that terminal ({unreachable}), so nothing else was started: resume it from Archived (⌘⇧F) to go on."
+            "It ended, but Sheepy couldn't close its terminal ({unreachable}), so nothing else was started: resume it from Archived (⌘⇧F) to go on."
         ))
     );
     assert_eq!(starts(&herdr).len(), 1, "only the terminal's own");
@@ -1269,7 +1663,9 @@ async fn a_terminal_that_cant_be_closed_starts_nothing_else() {
             Agent::Claude,
             SID,
             None,
+            Start::Resume,
             None,
+            (None, None),
         )
         .await
         .unwrap();
@@ -1308,7 +1704,7 @@ async fn a_terminal_that_cant_be_closed_starts_nothing_else() {
         assert_eq!(
             new,
             Err(format!(
-                "It ended in {chat}, but Sheepy couldn't close that terminal ({unreachable}), so nothing else was started: resume it from Archived (⌘⇧F) to go on."
+                "It ended, but Sheepy couldn't close its terminal ({unreachable}), so nothing else was started: resume it from Archived (⌘⇧F) to go on."
             )),
             "{moved}"
         );
@@ -1379,7 +1775,9 @@ async fn a_helper_restarted_whose_chat_cant_start_goes_on_in_a_terminal() {
         Agent::Claude,
         SID,
         None,
+        Start::Resume,
         None,
+        (None, None),
     )
     .await
     .unwrap();
@@ -1496,7 +1894,9 @@ async fn moved_once(moved: &str) {
         Agent::Claude,
         SID,
         None,
+        Start::Resume,
         None,
+        (None, None),
     )
     .await
     .unwrap();
@@ -1541,8 +1941,10 @@ async fn moved_once(moved: &str) {
 
 /// The line to the machine drops after the chat's start went out, before
 /// its reply: herdr-core says "lost the line" (remote.rs:165-170), and the
-/// chat may have started (remote/run.rs:9). It did here: so nothing else
-/// starts, and the person is told where to look.
+/// chat may have started (remote/run.rs:9). It did here, held: nothing
+/// ended there, and that chat, never begun, holds nothing of the
+/// conversation (it ends on its own, as nothing comes to begin it). So a
+/// move again goes on as if it never was.
 #[tokio::test]
 async fn a_lost_reply_to_the_chats_start_starts_nothing_else() {
     let _home = Home::new();
@@ -1554,20 +1956,40 @@ async fn a_lost_reply_to_the_chats_start_starts_nothing_else() {
     let r = take_over_of(Some("vps"), &outside, "claude", SID, &m.join("w")).await;
     assert_eq!(
         r,
-        Err("It ended there. Its chat may still be starting on vps (in vps/t1), so nothing else was started: look for it in the sidebar.".into())
+        Err("Its chat couldn't get ready on vps (lost the line to vps during the call), so it was left running there.".into())
     );
-    assert!(!outside.running());
+    assert!(outside.running(), "left running");
     let runs = starts(&herdr);
     assert_eq!(runs.len(), 1, "the chat only: {runs:?}");
-    let key = key_of(&runs[0]);
+    let held = key_of(&runs[0]);
     let until = Instant::now() + WAIT;
-    while state_of(&m, &key)["state"] != "idle" && Instant::now() < until {
+    while state_of(&m, &held)["state"] != "held" && Instant::now() < until {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
+    assert_eq!(state_of(&m, &held)["state"], "held", "it started, held");
     assert_eq!(
         agents_on(&m, SID).await,
-        (vec![key], vec![]),
-        "the chat runs"
+        (vec![], vec![]),
+        "nothing of Sheepy's runs it"
+    );
+    let r = take_over_of(Some("vps"), &outside, "claude", SID, &m.join("w")).await;
+    assert_eq!(r.as_deref(), Ok("vps/t2"));
+    assert!(!outside.running(), "ended there");
+    let runs = starts(&herdr);
+    assert_eq!(
+        runs.len(),
+        2,
+        "the chat held, then the one moved to: {runs:?}"
+    );
+    assert_eq!(
+        agents_on(&m, SID).await,
+        (vec![key_of(&runs[1])], vec![]),
+        "one agent on it"
+    );
+    assert_eq!(
+        state_of(&m, &held)["state"],
+        "held",
+        "the first never began"
     );
 }
 
@@ -1594,7 +2016,7 @@ async fn a_lost_reply_going_back_to_the_chat_says_it_ended_there() {
     .await;
     assert_eq!(
         new,
-        Err("It ended there. Its chat may still be starting on vps (in vps/t2), so nothing else was started: look for it in the sidebar.".into())
+        Err("It ended there. Its chat may still be starting on vps, so nothing else was started: look for it in the sidebar.".into())
     );
     let runs = starts(&herdr);
     assert_eq!(runs.len(), 2, "the terminal's, then the chat: {runs:?}");
@@ -1670,10 +2092,7 @@ async fn slow_to_list(ls_on: bool) {
             .await
         }
     };
-    assert_eq!(
-        resume().await,
-        Err("It's open in Sheepy already (in vps/t1).".into())
-    );
+    assert_eq!(resume().await, Err("It's open in Sheepy already.".into()));
     assert!(herdr.calls().contains(&LS_VPS.map(String::from).to_vec()));
     let asked_there = herdr
         .calls()
@@ -1734,7 +2153,7 @@ async fn a_machine_listed_by_its_own_herdr_core_gives_its_live_terminals_only() 
 async fn lose_the_agent_of(t: &str, pid: u64) -> Value {
     let labels = record_of(t).await["labels"].clone();
     assert!(
-        labels[SESSION_LABEL].is_string(),
+        labels[CONVERSATION_LABEL].is_string() || labels[OLD_CONVERSATION_LABEL].is_string(),
         "a terminal of Sheepy's on a conversation: {labels}"
     );
     let killed = fake::command("kill")
@@ -1823,16 +2242,23 @@ async fn left_running(t: &str, before: &Value, labels: Value) {
 fn untied(labels: &Value) -> Value {
     let mut labels = labels.clone();
     let all = labels.as_object_mut().unwrap();
-    let session = all.remove(SESSION_LABEL).unwrap();
-    all.insert(LEFT_LABEL.into(), session);
+    let new = all.remove(CONVERSATION_LABEL);
+    let old = all.remove(OLD_CONVERSATION_LABEL);
+    all.insert(LEFT_LABEL.into(), new.or(old).unwrap());
     labels
 }
 
 /// The `label` call that unties terminal `t` from SID (`untie`).
 fn untying(t: &str) -> Vec<String> {
-    ["label", t, "sheepy.session=", &format!("sheepy.left={SID}")]
-        .map(String::from)
-        .to_vec()
+    [
+        "label",
+        t,
+        "sheepy.agent_session_id=",
+        "sheepy.session=",
+        &format!("sheepy.left={SID}"),
+    ]
+    .map(String::from)
+    .to_vec()
 }
 
 /// Resumes SID on `machine` from `w`, as Archived and the reopen after a
@@ -1853,8 +2279,9 @@ async fn resume_sid(machine: Option<&str>, w: &Path) -> Result<String, String> {
 /// its prompt: the window doesn't show it, and nothing runs the conversation
 /// there. But the shell may run the person's work (jobs stopped or in the
 /// background), which ending it would end (runtime.rs:484-522). So it's
-/// only untied from the conversation, its `sheepy.session` label removed
-/// (`label t1 sheepy.session=`, cli.rs:59) and marked as left on it
+/// only untied from the conversation, its conversation's labels removed
+/// (`label t1 sheepy.agent_session_id= sheepy.session=`, cli.rs:59) and
+/// marked as left on it
 /// (`sheepy.left`, for the window to list it), and left running as it is,
 /// kept, named and placed as it was; then the conversation goes on.
 #[tokio::test]
@@ -1868,7 +2295,7 @@ async fn a_terminal_left_with_only_a_shell_is_untied_and_the_conversation_resume
     left_running(
         &t,
         &shell,
-        serde_json::json!({"where": "Resumed / 0412402d", "sheepy.left": SID}),
+        serde_json::json!({"where": "Resumed / w", "sheepy.left": SID}),
     )
     .await;
     nothing_ended(&herdr);
@@ -1891,7 +2318,7 @@ async fn a_terminal_left_with_only_a_shell_is_untied_and_the_conversation_resume
     // the chat's open, and asks nothing of the shell.
     assert_eq!(
         resume_sid(None, &w).await,
-        Err("It's open in Sheepy already (in t2).".into())
+        Err("It's open in Sheepy already.".into())
     );
     assert_eq!(labels_asked(&herdr).len(), 1);
 }
@@ -1943,7 +2370,11 @@ async fn a_take_over_beside_a_terminal_left_with_only_a_shell_goes_on() {
             .count(),
         1
     );
-    assert_eq!(labels_asked(&herdr), [label.clone(), label], "each try's");
+    assert_eq!(
+        labels_asked(&herdr),
+        [label.clone(), label, begun("vps/t2", SID)],
+        "each try's untying, then the chat's as it began"
+    );
     let runs = starts(&herdr);
     assert_eq!(agents_on(&m, SID).await, (vec![key_of(&runs[1])], vec![]));
 }
@@ -2013,7 +2444,7 @@ async fn a_shell_left_on_another_conversation_is_left_tied_to_it() {
     assert!(screen_says(&herdr, &t, "resumed").await.contains(TID));
     let pid = seen_in_front(&t).await;
     let shell = lose_the_agent_of(&t, pid).await;
-    assert_eq!(shell["labels"][SESSION_LABEL], TID);
+    assert_eq!(shell["labels"][CONVERSATION_LABEL], TID);
     assert_eq!(resume_sid(None, &w).await.as_deref(), Ok("t2"));
     left_running(&t, &shell, shell["labels"].clone()).await;
     assert_eq!(labels_asked(&herdr), Vec::<Vec<String>>::new());
@@ -2060,7 +2491,7 @@ async fn a_conversation_resumed_by_hand_in_a_terminal_is_open_there() {
     herdr.in_front("t1", by_hand.id(), &["claude", "--resume", SID]);
     assert_eq!(
         resume_sid(None, &home.join("w")).await,
-        Err("It's open in Sheepy already (in t1).".into())
+        Err("It's open in Sheepy already.".into())
     );
     assert_eq!(starts(&herdr).len(), 1, "nothing else started");
     let _ = by_hand.kill();
@@ -2100,7 +2531,7 @@ async fn a_terminal_started_resuming_it_holds_it_whatever_is_in_front() {
         herdr.in_front("t1", u32::try_from(pid).unwrap(), argv);
         assert_eq!(
             resume_sid(None, &home.join("w")).await,
-            Err("It's open in Sheepy already (in t1).".into()),
+            Err("It's open in Sheepy already.".into()),
             "{argv:?}"
         );
     }
@@ -2136,7 +2567,7 @@ async fn an_agent_started_again_in_a_terminals_shell_has_it_open() {
         }
         assert_eq!(
             resume_sid(None, &w).await,
-            Err(format!("It's open in Sheepy already (in {t}).")),
+            Err("It's open in Sheepy already.".into()),
             "{name:?} {argv:?}"
         );
         assert_eq!(starts(&herdr).len(), 1, "nothing else started");
@@ -2231,17 +2662,15 @@ async fn a_leftover_is_untouched_by_a_move_that_doesnt_go_ahead() {
     left_running(&t, &shell, shell["labels"].clone()).await;
     assert_eq!(labels_asked(&herdr), Vec::<Vec<String>>::new());
     // Open in a terminal of its own, beside the leftover.
-    let (open, _) = resume_in_terminal_of(&herdr, None, &w).await;
+    let _ = resume_in_terminal_of(&herdr, None, &w).await;
     assert_eq!(
         resume_sid(None, &w).await,
-        Err(format!("It's open in Sheepy already (in {open})."))
+        Err("It's open in Sheepy already.".into())
     );
     let r = take_over_of(None, &outside, "claude", SID, &w).await;
     assert_eq!(
         r,
-        Err(format!(
-            "It's open in Sheepy already (in {open}), so it was left running there."
-        ))
+        Err("It's open in Sheepy already, so it was left running there.".into())
     );
     assert!(outside.running(), "left running");
     left_running(&t, &shell, shell["labels"].clone()).await;
@@ -2261,7 +2690,7 @@ async fn a_record_that_cant_be_read_is_cant_tell() {
         "hidden_finished": 0,
         "terminals": [{"address": "t1", "agent": "claude", "state": "live", "turn": 0}]
     }));
-    let record = "herdr-core's record of t1 couldn't be read";
+    let record = "herdr-core's record of a terminal there couldn't be read";
     let list = "herdr-core's list of terminals couldn't be read";
     for (ls, get, why) in [
         (live.script(), "echo 'not a record'", record),
@@ -2316,20 +2745,18 @@ async fn a_terminal_just_started_with_nothing_in_front_yet_has_it_open() {
     assert!(screen_says(&herdr, &t, "resumed").await.contains(SID));
     let before = record_of(&t).await;
     assert_eq!(
-        (&before["foreground"], &before["labels"][SESSION_LABEL]),
+        (&before["foreground"], &before["labels"][CONVERSATION_LABEL]),
         (&Value::Null, &Value::from(SID)),
         "nothing in front yet"
     );
     assert_eq!(
         resume_sid(None, &w).await,
-        Err(format!("It's open in Sheepy already (in {t})."))
+        Err("It's open in Sheepy already.".into())
     );
     let mut outside = Outside::start(&home, &home.join("bin/claude"), &["--resume", SID]);
     assert_eq!(
         take_over_of(None, &outside, "claude", SID, &w).await,
-        Err(format!(
-            "It's open in Sheepy already (in {t}), so it was left running there."
-        ))
+        Err("It's open in Sheepy already, so it was left running there.".into())
     );
     assert!(outside.running());
     assert_eq!(record_of(&t).await["foreground"], Value::Null, "still");
@@ -2395,7 +2822,7 @@ async fn an_agent_started_resuming_it_has_it_open_whatever_it_shows_in_front() {
     );
     assert_eq!(
         resume_sid(None, &home.join("w")).await,
-        Err(format!("It's open in Sheepy already (in {t})."))
+        Err("It's open in Sheepy already.".into())
     );
     assert_eq!(starts(&herdr).len(), 1, "no second agent");
 }
@@ -2419,7 +2846,9 @@ async fn a_restart_whose_fallback_cant_untie_a_leftover_says_what_to_do() {
         Agent::Claude,
         SID,
         None,
+        Start::Resume,
         None,
+        (None, None),
     )
     .await
     .unwrap();
@@ -2506,7 +2935,7 @@ async fn an_agent_in_a_shell_sheepy_left_is_quit_there_first() {
         };
         assert_eq!(
             r,
-            Err("Claude Code runs in a shell in t1: quit it there (/exit), then resume it from Archived (⌘⇧F).".into()),
+            Err("Claude Code runs in a shell in its terminal: quit it there (/exit), then resume it from Archived (⌘⇧F).".into()),
             "restart: {restart}"
         );
         nothing_ended(&herdr);
@@ -2578,7 +3007,7 @@ async fn an_agent_under_a_program_of_the_persons_is_left_running() {
         };
         assert_eq!(
             r,
-            Err("Claude Code runs under sleep in t1: quit it there (/exit), then resume it from Archived (⌘⇧F).".into()),
+            Err("Claude Code runs under sleep in its terminal: quit it there (/exit), then resume it from Archived (⌘⇧F).".into()),
             "restart: {restart}"
         );
         nothing_ended(&herdr);
@@ -2607,7 +3036,7 @@ async fn a_copy_nothing_shows_stops_a_resume() {
     fake::processes(&home, &[stopped.as_process(), theirs.as_process()]);
     assert_eq!(
         resume_sid(None, &w).await,
-        Err("Another copy of it runs on this computer already, as process 4200, so nothing was started: quit that copy, then resume it again.".into())
+        Err("Another copy of it runs on this computer already, outside Sheepy, so nothing was started: quit that copy, then resume it again.".into())
     );
     assert_eq!(starts(&herdr).len(), 1, "nothing else started");
     assert_eq!(labels_asked(&herdr), Vec::<Vec<String>>::new());
@@ -2745,7 +3174,7 @@ async fn a_record_of_a_running_session_stops_a_resume() {
     running.start = 77;
     fake::processes(&home, &[running]);
     let w = home.join("w");
-    let refused = "Another copy of it runs on this computer already, as process 4300, so nothing was started: quit that copy, then resume it again.";
+    let refused = "Another copy of it runs on this computer already, outside Sheepy, so nothing was started: quit that copy, then resume it again.";
     assert_eq!(resume_sid(None, &w).await, Err(refused.into()));
     // On macOS, where its start isn't read, it counts the same.
     fake::runs_on(&home, "Darwin");
@@ -2807,10 +3236,11 @@ async fn a_take_over_of_a_pid_another_program_has_now_ends_nothing() {
     .await;
     assert_eq!(
         r,
-        Err(format!(
-            "Sheepy can't confirm that process {pid} on this computer still runs it, so it was \
+        Err(
+            "Sheepy can't confirm that the copy on this computer still runs it, so it was \
              left running there: quit it where it runs, then resume it from Archived (⌘⇧F)."
-        ))
+                .into()
+        )
     );
     assert!(editor.try_wait().unwrap().is_none(), "left running");
     assert_eq!(starts(&herdr), Vec::<Vec<String>>::new());
@@ -2829,13 +3259,13 @@ async fn a_take_over_of_a_codex_without_its_log_open_ends_nothing() {
     let herdr = Herdr::with_terminals("");
     let mut outside = Outside::start(&home, &home.join("bin/codex"), &["resume", TID]);
     let r = take_over_of(None, &outside, "codex", TID, &home.join("w")).await;
-    let pid = outside.pid();
     assert_eq!(
         r,
-        Err(format!(
-            "Sheepy can't confirm that process {pid} on this computer still runs it, so it was \
+        Err(
+            "Sheepy can't confirm that the copy on this computer still runs it, so it was \
              left running there: quit it where it runs, then resume it from Archived (⌘⇧F)."
-        ))
+                .into()
+        )
     );
     assert!(outside.running(), "left running");
     assert_eq!(starts(&herdr), Vec::<Vec<String>>::new());
@@ -2900,14 +3330,14 @@ async fn a_take_over_of_a_codex_that_runs_another_conversation_too_ends_nothing(
     let codex = home.join("bin/codex");
     let mut outside = Outside::holding(&home, &codex, &["resume", TID], &open);
     let r = take_over_of(None, &outside, "codex", TID, &home.join("w")).await;
-    let pid = outside.pid();
     assert_eq!(
         r,
-        Err(format!(
-            "Process {pid} on this computer runs other Codex conversations besides this one \
+        Err(
+            "The copy on this computer runs other Codex conversations besides this one \
              (after /new or /resume in it), so Sheepy can't end just this one, and it was left \
              running there: quit it where it runs, then resume it from Archived (⌘⇧F)."
-        ))
+                .into()
+        )
     );
     assert!(outside.running(), "left running");
     assert_eq!(starts(&herdr), Vec::<Vec<String>>::new());
@@ -2937,10 +3367,7 @@ async fn a_take_over_beside_another_copy_ends_nothing() {
     let r = take_over_of(None, &first, "claude", SID, &home.join("w")).await;
     assert_eq!(
         r,
-        Err(format!(
-            "Another copy of it runs on this computer already, as process {}, so it was left running there: quit that copy, then take it over again.",
-            second.pid()
-        ))
+        Err("Another copy of it runs on this computer already, outside Sheepy, so it was left running there: quit that copy, then take it over again.".into())
     );
     assert!(first.running() && second.running(), "both left running");
     assert_eq!(starts(&herdr), Vec::<Vec<String>>::new());
@@ -2960,7 +3387,7 @@ async fn a_take_over_beside_another_copy_ends_nothing() {
 /// on it, beside any there already. Its address and record.
 async fn another_shell_left(home: &Path, machine: Option<&str>) -> (String, Value) {
     let claude = home.join("bin/claude");
-    let label = format!("{SESSION_LABEL}={SID}");
+    let label = format!("{CONVERSATION_LABEL}={SID}");
     let mut run = vec!["run", "--bg", "--json", "--keep", "--label", &label];
     if let Some(m) = machine {
         run.extend(["--on", m]);

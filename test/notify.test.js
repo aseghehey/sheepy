@@ -1,7 +1,7 @@
 // Notifications' rules (src/lib/notify.js): signals, not noise.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { adoptShown, decide, prime, dismissed, parseSettings, asksOf, waitingCount, doneState, fold, releaseNote, muteKey, offerOf, DEFAULTS, MIN_WORK, COMMAND_HOLD, FOLD, STARTUP } from "../src/lib/notify.js";
+import { adoptShown, decide, prime, dismissed, parseSettings, asksOf, waitingCount, doneState, fold, releaseNote, endedNote, muteKey, offerOf, needsSignIn, stillSigningIn, DEFAULTS, MIN_WORK, COMMAND_HOLD, FOLD, STARTUP } from "../src/lib/notify.js";
 import { withHelperStates } from "../src/lib/helper.js";
 
 const T0 = 1_000_000;
@@ -237,11 +237,13 @@ test("asking to turn on Mac notifications: only when something goes to the Mac, 
   for (const status of ["allowed", "unknown", "unsupported", null, undefined]) assert.equal(offerOf({ status, settings: on, declined: false }), null);
   assert.equal(offerOf({ status: "off", settings: on, declined: true }), null);
   // Everything in Sheepy only, or off: the Mac isn't wanted.
-  const none = parseSettings(JSON.stringify({ needs: { how: "app" }, done: { how: "off" }, stopped: { how: "app" }, release: { how: "app" } }));
+  const none = parseSettings(JSON.stringify({ needs: { how: "app" }, done: { how: "off" }, stopped: { how: "app" }, ended: { how: "app" }, release: { how: "app" } }));
   assert.equal(offerOf({ status: "off", settings: none, declined: false }), null);
   // One kind to the Mac is enough.
-  const one = parseSettings(JSON.stringify({ needs: { how: "app" }, done: { how: "off" }, stopped: { how: "both" }, release: { how: "app" } }));
+  const one = parseSettings(JSON.stringify({ needs: { how: "app" }, done: { how: "off" }, stopped: { how: "both" }, ended: { how: "app" }, release: { how: "app" } }));
   assert.equal(offerOf({ status: "off", settings: one, declined: false }), "settings");
+  const ends = parseSettings(JSON.stringify({ needs: { how: "app" }, done: { how: "off" }, stopped: { how: "app" }, release: { how: "app" } }));
+  assert.equal(offerOf({ status: "off", settings: ends, declined: false }), "settings", "ends go to the Mac by default");
   assert.equal(offerOf({ status: "off", settings: undefined, declined: false }), null);
 });
 
@@ -432,3 +434,113 @@ test("stopped: nothing for the session the person is looking at; told once they 
   assert.deepEqual(decide(seen.memo, [s("a", { failed })], ctx({ focused: false })).out, [], "and it isn't told later");
   assert.deepEqual(kinds(decide(memo, [s("a", { failed })], ctx({ focused: true, open: "b" })).out), ["stopped:app:a"], "another session in view: a notice");
 });
+
+// A session the helper doesn't run, as herdr-core shows it: blocked, of
+// `kind` (the program's own report: permission, question or auth), or at
+// work.
+const blocked = (address, kind, more = {}) => ({
+  address, state: "live", title: `Plain ${address}`, agent: "claude", cwd: "/srv/shop", labels: {},
+  status: { state: "blocked", kind, msg: kind === "auth" ? "Please run /login" : "Approve the edit?" }, status_ms: T0, ...more,
+});
+const atWork = (address) => ({ ...blocked(address, null), status: { state: "working" } });
+
+test("expired credentials on a machine: one notice for the machine, naming its sessions, not one each", () => {
+  const all = ["vps/t1", "vps/t2", "vps/t3", "vps/t4", "devdesk/t1", "t9"];
+  const memo = prime({}, all.map(atWork));
+  const terms = [blocked("vps/t1", "auth"), blocked("vps/t2", "auth"), blocked("vps/t3", "question"), blocked("devdesk/t1", "auth"), blocked("t9", "auth"), atWork("vps/t4")];
+  const got = decide(memo, terms, ctx());
+  assert.deepEqual(got.out.map((n) => [n.kind, n.to, n.title, n.body, n.address]), [
+    ["needs", "mac", "shop needs you", "It asks a question", "vps/t3"],
+    ["needs", "mac", "Sign in again on vps", "2 sessions wait for it", null],
+    ["needs", "mac", "Sign in again on devdesk", "1 session waits for it", null],
+    ["needs", "mac", "Sign in again on this computer", "1 session waits for it", null],
+  ], "a question is still the session's own");
+  assert.deepEqual(got.out[1].about, ["vps/t1", "vps/t2"]);
+  assert.equal(got.out[1].sound, true);
+  assert.equal(new Set(got.out.map((n) => n.id)).size, 4, "ids differ");
+  assert.equal(waitingCount(terms), 5, "the badge still counts each session");
+  // Another session there blocked later: still the one notice.
+  const later = [...terms.slice(0, 5), blocked("vps/t4", "auth", { status_ms: T0 + 4000 })];
+  const more = decide(got.memo, later, ctx({ now: T0 + 5000 }));
+  assert.deepEqual(more.out, [], "told once while any of its sessions waits");
+  // Signed in again everywhere, then expired again: news again.
+  const back = decide(more.memo, all.map(atWork), ctx({ now: T0 + 6000 }));
+  assert.deepEqual(back.out, []);
+  const again = decide(back.memo, [blocked("vps/t1", "auth", { status_ms: T0 + 7000 })], ctx({ now: T0 + 7000 }));
+  assert.deepEqual(again.out.map((n) => [n.title, n.about]), [["Sign in again on vps", ["vps/t1"]]]);
+  // A session the helper runs isn't one: its own failure says it.
+  assert.equal(needsSignIn({ ...blocked("vps/t1", "auth"), helper: { key: "k" } }), false);
+  assert.equal(needsSignIn(blocked("vps/t1", "permission")), false);
+});
+
+test("expired credentials: in the window when Sheepy is in front, by name; once on the Mac on leaving; not if dismissed or muted", () => {
+  const memo = prime({}, ["vps/t1", "vps/t2"].map(atWork));
+  const terms = [blocked("vps/t1", "auth"), blocked("vps/t2", "auth")];
+  const front = decide(memo, terms, ctx({ focused: true }));
+  assert.deepEqual(front.out.map((n) => [n.to, n.title, n.body, n.machine]), [["app", "Sign in again on vps", "Plain vps/t1, Plain vps/t2 wait for it", "vps"]]);
+  const away = decide(front.memo, terms, ctx());
+  assert.deepEqual(away.out.map((n) => [n.to, n.title, n.body]), [["mac", "Sign in again on vps", "2 sessions wait for it"]], "once on the Mac, not once per session");
+  assert.deepEqual(decide(away.memo, terms, ctx()).out, [], "and only once");
+  const seen = dismissed(front.memo, front.out[0]);
+  assert.deepEqual(decide(seen, terms, ctx()).out, [], "dismissed in the window: not sent on leaving");
+  const one = decide(memo, terms, ctx({ muted: [muteKey(terms[0])] }));
+  assert.deepEqual(one.out.map((n) => [n.body, n.about]), [["1 session waits for it", ["vps/t2"]]], "a muted session isn't told or named");
+  assert.deepEqual(decide(memo, terms, ctx({ muted: terms.map(muteKey) })).out, [], "all muted: nothing");
+});
+
+test("expired credentials: the notice stands while any session on its machine waits on a sign-in", () => {
+  const memo = prime({}, ["vps/t1", "vps/t2", "vps/t4", "devdesk/t1"].map(atWork));
+  const terms = [blocked("vps/t1", "auth"), blocked("vps/t2", "auth")];
+  const n = decide(memo, terms, ctx()).out[0];
+  assert.deepEqual(stillSigningIn(n, terms), ["vps/t1", "vps/t2"]);
+  assert.deepEqual(stillSigningIn(n, [atWork("vps/t1"), terms[1]]), ["vps/t2"], "signed in there");
+  assert.deepEqual(stillSigningIn(n, [atWork("vps/t1"), { ...terms[1], state: "finished" }]), [], "ended");
+  assert.deepEqual(stillSigningIn(n, []), [], "gone");
+  // One blocked after the notice was told: it's about that one too, so the
+  // notice isn't taken back while it waits.
+  const later = [atWork("vps/t1"), atWork("vps/t2"), blocked("vps/t4", "auth", { status_ms: T0 + 4000 })];
+  assert.deepEqual(stillSigningIn(n, later), ["vps/t4"], "a session blocked later on the same machine");
+  assert.deepEqual(stillSigningIn(n, [blocked("devdesk/t1", "auth")]), [], "another machine's isn't");
+  assert.deepEqual(stillSigningIn(n, terms, [muteKey(terms[0])]), ["vps/t2"], "a muted one isn't");
+});
+
+test("expired credentials: the window's notice names who waits now, as that changes, without a sound", () => {
+  const memo = prime({}, ["vps/t1", "vps/t2", "vps/t4"].map(atWork));
+  const first = decide(memo, [blocked("vps/t1", "auth")], ctx({ focused: true }));
+  assert.deepEqual(first.out.map((n) => [n.to, n.body, n.about]), [["app", "Plain vps/t1 waits for it", ["vps/t1"]]]);
+  const terms = [blocked("vps/t1", "auth"), blocked("vps/t4", "auth", { status_ms: T0 + 4000 })];
+  const more = decide(first.memo, terms, ctx({ focused: true, now: T0 + 5000 }));
+  assert.deepEqual(more.out.map((n) => [n.to, n.body, n.about, n.sound, n.machine]), [["app", "Plain vps/t1, Plain vps/t4 wait for it", ["vps/t1", "vps/t4"], false, "vps"]], "one more waits");
+  const same = decide(more.memo, terms, ctx({ focused: true, now: T0 + 6000 }));
+  assert.deepEqual(same.out, [], "nothing changed: nothing told");
+  const fewer = decide(same.memo, [atWork("vps/t1"), terms[1]], ctx({ focused: true, now: T0 + 7000 }));
+  assert.deepEqual(fewer.out.map((n) => [n.body, n.about]), [["Plain vps/t4 waits for it", ["vps/t4"]]], "one signed in: no longer named");
+  // Through prime, as the window calls it before each decide.
+  const primed = prime(fewer.memo, [atWork("vps/t1"), terms[1]], { now: T0 + 8000 });
+  assert.deepEqual(decide(primed, [atWork("vps/t1"), terms[1]], ctx({ focused: true, now: T0 + 8000 })).out, [], "prime keeps who it named");
+  // Dismissed: not told again because who waits changed.
+  const seen = dismissed(more.memo, more.out[0]);
+  assert.deepEqual(decide(seen, [atWork("vps/t1"), terms[1]], ctx({ focused: true, now: T0 + 7000 })).out, [], "dismissed stays dismissed");
+});
+
+test("a session that ended without a close: on the Mac in the background, its name and where, never why", () => {
+  const n = { key: "ended:vps:c1", resume: true, machine: "vps", failed: true,
+    text: "“Fix the build” ended on vps (its agent stopped with code 1: token sk-123 expired). Sheepy no longer runs it.",
+    conversation: { machine: "vps", agent: "claude", agent_session_id: "c1", cwd: "/srv/shop", title: "Fix the build", grp: null } };
+  const settings = parseSettings(null);
+  assert.deepEqual(settings.ended, { how: "both", sound: false });
+  const note = endedNote(n, { focused: false, settings });
+  assert.deepEqual(note, { kind: "ended", to: "mac", address: null, id: "ended:vps:c1", title: "Fix the build",
+    body: "It ended on vps: Sheepy no longer runs it.", sound: false });
+  assert.ok(!JSON.stringify(note).includes("sk-123"), "not its error");
+  assert.equal(endedNote({ ...n, conversation: { ...n.conversation, machine: "", title: null } }, { focused: false, settings }).body,
+    "It ended on this computer: Sheepy no longer runs it.");
+  assert.equal(endedNote({ ...n, conversation: { ...n.conversation, title: null } }, { focused: false, settings }).title, "shop");
+  assert.equal(endedNote(n, { focused: true, settings }), null, "in front: the window shows it");
+  assert.equal(endedNote(n, { focused: false, settings: { ...settings, ended: { how: "app", sound: false } } }), null, "kept in Sheepy");
+  assert.equal(endedNote(n, { focused: false, settings: { ...settings, ended: { how: "both", sound: true } } }).sound, true);
+  assert.equal(endedNote({ ...n, resume: false }, { focused: false, settings }), null, "not an end");
+  assert.equal(endedNote({ ...n, conversation: null }, { focused: false, settings }), null);
+  assert.deepEqual(parseSettings(JSON.stringify({ ended: { how: "app", sound: true } })).ended, { how: "app", sound: true });
+});
+

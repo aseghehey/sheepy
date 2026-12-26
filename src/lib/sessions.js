@@ -63,7 +63,12 @@ export function activityOf(t) {
   return typeof t?.status === "object" ? (t.status?.msg ?? null) : null;
 }
 
-/** A session's name: its terminal's title (Claude Code sets it from the session's name), else its folder's last part. */
+/**
+ * A session's name: its terminal's title (Claude Code sets it from the
+ * session's name), else its folder's last part, else its agent's name.
+ * Never an id (a terminal's address, a conversation's): none is shown to
+ * the person (decision 1).
+ */
 export function sessionTitle(t) {
   // Status glyphs off, but not a path's leading ~ or /; nor the folder some
   // titles end with ("Respond to greeting | me").
@@ -75,7 +80,7 @@ export function sessionTitle(t) {
   const named = String(t?.labels?.["sheepy.title"] ?? "").trim();
   if (named) return named;
   const cwd = t?.foreground?.cwd ?? t?.cwd ?? "";
-  return cwd.split("/").filter(Boolean).pop() ?? t?.address ?? "Session";
+  return cwd.split("/").filter(Boolean).pop() ?? AGENTS[agentOf(t) ?? t?.agent]?.label ?? "Session";
 }
 
 /** The window ("space / tab") and its parts. */
@@ -156,7 +161,8 @@ export function subagentRow(s) {
   return {
     id: s.id,
     file: s.file,
-    title: (typeof m.description === "string" && m.description.trim()) || `Agent ${s.id.slice(0, 7)}`,
+    // Never its id (decision 1): what it was asked, else its type.
+    title: (typeof m.description === "string" && m.description.trim()) || (typeof m.agentType === "string" && m.agentType.trim() ? `${m.agentType.trim()} agent` : "A sub-agent"),
     type: typeof m.agentType === "string" ? m.agentType : null,
     finished: m.finished === true,
     toolUseId: typeof m.toolUseId === "string" ? m.toolUseId : null,

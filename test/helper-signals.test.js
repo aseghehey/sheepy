@@ -827,7 +827,7 @@ test("Claude Code's question, as recorded: waiting once it has asked, with the q
   assert.deepEqual(trail(events), ["status idle", "status working", "ask r1", "status waiting", "asked r1", "status working", "status idle"],
     "waiting once the question is here, not at requires_action");
   assert.deepEqual([...new Set(states.filter((s) => s.state === "waiting").map((s) => JSON.stringify(s.asks)))],
-    [JSON.stringify([{ id: "r1", text: "Tea or coffee?" }])], "never waiting without the question");
+    [JSON.stringify([{ id: "r1", text: "Tea or coffee?", kind: "question" }])], "never waiting without the question");
   assert.deepEqual(settled(states.at(-1)), idle(1));
   assert.equal(events.find((e) => e.t === "ask").blocking, true);
   assert.deepEqual(requests.filter((r) => r.type === "control_response"),
@@ -853,7 +853,7 @@ test("Claude Code: a question it withdraws goes (its protocol's control_cancel_r
     state("running"), bash("r1", "npm publish"), gate("waiting"),
     { type: "control_cancel_request", request_id: "r1" }, said("ok"), result(), state("idle"),
   ]], [send()], { gates: { waiting: (s) => s.state === "waiting" } });
-  assert.deepEqual(settled(states.find((s) => s.state === "waiting")), { ...idle(0), state: "waiting", asks: [{ id: "r1", text: "Wants to run npm publish" }] });
+  assert.deepEqual(settled(states.find((s) => s.state === "waiting")), { ...idle(0), state: "waiting", asks: [{ id: "r1", text: "Wants to run npm publish", kind: "permission" }] });
   assert.deepEqual(trail(events), ["status idle", "status working", "ask r1", "status waiting", "asked r1 cancelled", "status working", "status idle"]);
   assert.deepEqual(settled(states.at(-1)), idle(1));
 });
@@ -1038,7 +1038,7 @@ test("Codex: a withdrawn question goes, and a turn that ended stays idle", async
     note("turn/completed", { threadId: "main", turn: { id: "T1", status: "completed" } }),
     note("serverRequest/resolved", { threadId: "main", requestId: 0 }),
   ]], [send()], { gates: { waiting: (s) => s.state === "waiting", second: (s) => s.asks.some((a) => a.id === 0) } });
-  assert.deepEqual(states.find((s) => s.state === "waiting").asks, [{ id: 90, text: "Wants to run make deploy" }]);
+  assert.deepEqual(states.find((s) => s.state === "waiting").asks, [{ id: 90, text: "Wants to run make deploy", kind: "permission" }]);
   assert.equal(events.find((e) => e.t === "ask" && e.id === 91).blocking, false);
   assert.ok(!states.some((s) => s.asks.some((a) => a.id === 91)), "one it goes on without isn't asked");
   assert.deepEqual(trail(events), ["status idle", "status working", "ask 90", "status waiting", "asked 90 cancelled", "status working",
@@ -1051,7 +1051,7 @@ test("Codex: the main turn's end withdraws its own questions; a sub-agent's stil
     turn("main", "T1"), turn("sub-1", "S1"), approval(0, "make main"), subApproval(5, "make sub"), gate("both"),
     turn("main", "T1", "completed"), "answer", turn("sub-1", "S1", "completed"), note("serverRequest/resolved", { threadId: "main", requestId: 0 }),
   ]], [send(), { c: "answer", id: 5, behavior: "allow", when: (s) => s.state === "waiting" && s.turns === 1 }], { gates: { both: (s) => s.asks.length === 2 } });
-  assert.deepEqual(settled(states.find((s) => s.turns === 1)), { ...idle(1), state: "waiting", asks: [{ id: 5, text: "Wants to run make sub" }], background: ["agent"] },
+  assert.deepEqual(settled(states.find((s) => s.turns === 1)), { ...idle(1), state: "waiting", asks: [{ id: 5, text: "Wants to run make sub", kind: "permission" }], background: ["agent"] },
     "never idle while it lists a question");
   assert.deepEqual(trail(events), ["status idle", "status working", "ask 0", "status waiting", "ask 5", "asked 0 cancelled", "asked 5", "status idle"]);
   assert.deepEqual(settled(states.at(-1)), idle(1));
@@ -1299,7 +1299,7 @@ test("Codex: a turn's end withdraws only the questions that turn asked; an MCP s
     turn("main", "T1"), approval(6, "make deploy"), elicitation(7), gate("both"), turn("main", "T1", "completed"), "answer",
   ]], [send(), { c: "answer", id: 7, behavior: "allow", result: { action: "accept", content: null }, when: (s) => s.state === "waiting" && s.turns === 1 }],
   { gates: { both: (s) => s.asks.length === 2 } });
-  assert.deepEqual(settled(states.find((s) => s.turns === 1)), { ...idle(1), state: "waiting", asks: [{ id: 7, text: "Sign in to auth" }] },
+  assert.deepEqual(settled(states.find((s) => s.turns === 1)), { ...idle(1), state: "waiting", asks: [{ id: 7, text: "Sign in to auth", kind: "question" }] },
     "the turn's own approval went with it; the MCP server's question is still listed");
   assert.deepEqual(trail(events), ["status idle", "status working", "ask 6", "status waiting", "ask 7", "asked 6 cancelled", "asked 7", "status idle"]);
   assert.deepEqual(answers(requests), [{ jsonrpc: "2.0", id: 7, result: { action: "accept", content: null } }], "the person's answer reached it");
@@ -1314,7 +1314,7 @@ test("Codex: a sub-agent's turn end withdraws its questions too: idle once the m
     run("codex", [[turn("main", "T1"), turn("sub-1", "S1"), subApproval(5, "make sub"), gate("waiting"), turn("sub-1", "S1", "completed"), gate("subDone"),
       turn("main", "T1", "completed")]], [send()], { gates: { waiting, subDone: (s) => s.background.length === 0 && s.asks.length === 0 }, done: (s) => s.turns === 1 }),
   ]);
-  assert.deepEqual(settled(afterMain.states.find((s) => s.turns === 1)), { ...idle(1), state: "waiting", asks: [{ id: 5, text: "Wants to run make sub" }], background: ["agent"] });
+  assert.deepEqual(settled(afterMain.states.find((s) => s.turns === 1)), { ...idle(1), state: "waiting", asks: [{ id: 5, text: "Wants to run make sub", kind: "permission" }], background: ["agent"] });
   assert.deepEqual(trail(afterMain.events), ["status idle", "status working", "ask 5", "status waiting", "asked 5 cancelled", "status idle"]);
   assert.deepEqual(trail(duringMain.events), ["status idle", "status working", "ask 5", "status waiting", "asked 5 cancelled", "status working", "status idle"]);
   for (const { states } of [afterMain, duringMain]) assert.deepEqual(settled(states.at(-1)), idle(1));
@@ -1329,7 +1329,7 @@ test("Codex: a refused turn says why and still waits while a sub-agent's questio
     run("codex", [refused], [send("/compact")]),
   ]);
   assert.deepEqual(settled(message.states.find((s) => s.title === "Refused")),
-    { ...idle(1), state: "waiting", asks: [{ id: 5, text: "Wants to run make sub" }], background: ["agent"] }, "never idle while it lists a question");
+    { ...idle(1), state: "waiting", asks: [{ id: 5, text: "Wants to run make sub", kind: "permission" }], background: ["agent"] }, "never idle while it lists a question");
   assert.deepEqual(trail(message.events), ["status idle", "status working", "status idle", "ask 5", "status waiting", `error ${REFUSED}`, "asked 5", "status idle"]);
   assert.deepEqual(settled(message.states.at(-1)), idle(1, { background: ["agent"] }));
   assert.deepEqual(trail(compact.events), ["status idle", "status working", `error ${REFUSED}`, "status idle"]);

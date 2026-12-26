@@ -1,6 +1,7 @@
 // The window's side of Sheepy's Rust commands (src-tauri/src/lib.rs).
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { loopsOf } from "./reconciler.js";
 
 export interface Foreground { argv?: string[]; cwd?: string; name?: string; pid?: number }
 export interface Terminal {
@@ -91,7 +92,8 @@ export const core = {
   machineLogin: (machine: string) => invoke<string>("machine_login", { machine }),
   machineAdd: (target: string, name?: string) => invoke<unknown>("machine_add", { target, name: name ?? null }),
   codexTasks: (machine: string | null) => invoke<{ sessions: any[] }>("codex_tasks", { machine }),
-  resume: (machine: string | null, project: string, session: string, title?: string, agent?: "claude" | "codex") =>
+  // `agent`: the conversation's ("claude", "codex"); Sheepy says it can't for any other.
+  resume: (machine: string | null, project: string, session: string, title?: string, agent?: string) =>
     invoke<string>("resume", { machine, project, session, title: title ?? null, agent: agent ?? null }),
   models: (machine: string | null, pids: number[]) =>
     invoke<{ pid: number; model: string | null; effort: string | null; at: string | null }[]>("models", { machine, pids }),
@@ -115,6 +117,12 @@ export const core = {
     invoke<{ state: "dir" | "missing" | "file" | "denied"; path: string; dirs: string[] }>("list_dirs", { machine, folder }),
   sshHosts: () => invoke<string[]>("ssh_hosts"),
   closeSession: (address: string) => invoke<void>("close_session", { address }),
+  // Who runs the session loops on this Sheepy's folder, and whether that
+  // one acts (src-tauri/src/sessions/watch.rs `loops`; lib/reconciler.js
+  // loopsOf, windowRole); null: not known.
+  sessionsActing: () => invoke<unknown>("sessions_acting").then(loopsOf),
+  // The reconciler as the window shows it (src/lib/reconciler.js).
+  sessionsState: () => invoke<any>("sessions_state"),
   // Each session's record and state, kept in SQLite (src-tauri/src/store.rs).
   storeSessions: () => invoke<any[]>("store_sessions"),
   storeApply: (changes: { record: any; from: string | null }[]) => invoke<void>("store_apply", { changes }),

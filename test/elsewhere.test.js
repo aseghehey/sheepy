@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { elsewhere, elsewhereTarget } from "../src/lib/elsewhere.js";
+import { elsewhere, elsewhereTarget, notYet } from "../src/lib/elsewhere.js";
 
 const found = [
   { agent: "claude", pid: 101, ancestors: [100, 50, 1], cwd: "/w/shop", session: "s1", log: "/l/s1.jsonl", title: "Fix checkout", status: "idle", app: "iTerm" },
@@ -25,6 +25,13 @@ test("busy ones first, then by name; labels from the name or the folder", () => 
   assert.equal(elsewhere(found, null, [])[0].address, "elsewhere:local:201");
 });
 
+test("one with no title or folder is named by its agent, never its process id", () => {
+  const bare = (agent, pid) => ({ agent, pid, ancestors: [1], cwd: "/", session: `x${pid}`, log: `/l/${pid}.jsonl`, title: "", status: "idle", app: null });
+  assert.deepEqual(elsewhere([bare("claude", 4242), bare("codex", 4343), bare("kiro", 4444)], null, []).map((s) => s.label).sort(),
+    ["Claude Code", "Codex", "Kiro"]);
+  assert.equal(elsewhere([bare("other", 4545)], null, [])[0].label, "Session");
+});
+
 test("odd answers give nothing rather than breaking", () => {
   assert.deepEqual(elsewhere(null, null, null), []);
   assert.deepEqual(elsewhere([null, { log: "/l" }], null, []), []);
@@ -34,8 +41,17 @@ test("opening one: a read-only target with what continuing it needs", () => {
   const [s] = elsewhere([found[0]], "vps", []);
   assert.deepEqual(elsewhereTarget(s), {
     kind: "external", address: "elsewhere:vps:101", machine: "vps", pid: 101, file: "/l/s1.jsonl", agent: "claude",
-    title: "Fix checkout", app: "iTerm", cwd: "/w/shop", session: "s1", duplicate: false,
+    title: "Fix checkout", app: "iTerm", cwd: "/w/shop", session: "s1", duplicate: false, status: "idle",
   });
+});
+
+test("a session moves to the chat only while its agent is idle, as its record says", () => {
+  assert.equal(notYet({ status: "idle" }), null);
+  assert.equal(notYet({ status: null }), null, "Codex keeps no record: Sheepy checks its log");
+  assert.equal(notYet(null), null);
+  assert.match(notYet({ status: "gone" }), /isn't running there as it was any more/, "not in the latest look");
+  assert.match(notYet({ status: "busy" }), /working there: move it to the chat once it's idle/);
+  assert.match(notYet({ status: "waiting" }), /waiting for an answer there: answer it, then move it/);
 });
 
 test("a conversation running outside and in Sheepy at once is marked, and listed first", () => {

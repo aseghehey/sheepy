@@ -19,7 +19,8 @@ test("a session's label: its name, title, or how it began", () => {
   assert.equal(sessionLabel({ name: " ", title: "Fix login", first: "F" }), "Fix login");
   assert.equal(sessionLabel({ first: "line one\n  line two" }), "line one line two");
   assert.equal(sessionLabel({ first: "x".repeat(120) }).length, 90);
-  assert.equal(sessionLabel({ session: "5791b893-935c" }), "5791b893");
+  assert.equal(sessionLabel({ session: "5791b893-935c", project: "/srv/shop/" }), "shop", "its folder's name, never its id");
+  assert.equal(sessionLabel({ session: "5791b893-935c" }), "Session");
 });
 
 test("snippet highlights as parts, bad ranges ignored", () => {

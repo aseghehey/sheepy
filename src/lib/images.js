@@ -66,7 +66,7 @@ export async function readImage(file) {
 }
 
 // A path withImagePaths added: an image Sheepy saved for a terminal's agent.
-const SAVED = /(^|\s)((?:~|\/\S*)\/\.sheepy\/images\/pasted-\d+\.(?:png|jpeg|gif|webp))(?=\s|$)/g;
+const SAVED = /(^|\s)((?:~|\/\S*)\/\.sheepy(?:-[A-Za-z0-9_]+)?\/images\/pasted-\d+\.(?:png|jpeg|gif|webp))(?=\s|$)/g;
 
 /** A message's text without the saved images' paths, and those paths: { text, paths }. */
 export function savedImages(text) {

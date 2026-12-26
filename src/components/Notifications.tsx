@@ -4,13 +4,13 @@ import { getCurrentWindow, UserAttentionType } from "@tauri-apps/api/window";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { info as logInfo, warn as logWarn } from "@tauri-apps/plugin-log";
-import { adoptShown, decide, prime, dismissed, parseSettings, waitingCount, muteKey, releaseNote, stillAsks, offerOf, WAITS, DEFAULTS } from "../lib/notify.js";
+import { adoptShown, decide, prime, dismissed, parseSettings, waitingCount, muteKey, releaseNote, endedNote, endedId, stillAsks, stillSigningIn, offerOf, WAITS, DEFAULTS } from "../lib/notify.js";
 import { sessionTitle } from "../lib/sessions.js";
 import { useReturnFocus } from "./focus";
 import { BellIcon, BellOffIcon, CloseIcon } from "./icons";
 import { useShortcutHint } from "./Shortcuts";
 
-type Note = { kind: string; to: string; address: string | null; title: string; body: string; sound: boolean; id: string; about?: string[] };
+type Note = { kind: string; to: string; address: string | null; title: string; body: string; sound: boolean; id: string; about?: string[]; machine?: string };
 type Settings = ReturnType<typeof parseSettings>;
 
 // macOS's own notification sound.
@@ -80,9 +80,10 @@ export function useNotify({ terms, open, unread, onOpen, release }: {
 
   // What went to the Mac, so it can be taken back once stale: a question
   // answered, or a session the person has opened. A fold of several, once
-  // each session it names is opened or gone (`about`: those still news).
+  // each session it names is opened or gone (`about`: those still news); a
+  // machine's sign-in, once none of its sessions waits on it.
   const sent = useRef<{ address: string; id: string; kind: string }[]>([]);
-  const folds = useRef<{ id: string; about: string[] }[]>([]);
+  const folds = useRef<{ id: string; about: string[]; kind: string; machine?: string }[]>([]);
   // What macOS still shows from before Sheepy started: judged on the looks
   // below once each one's session is known (lib/notify.js adoptShown).
   const shown = useRef<{ address: string | null; id: string }[]>([]);
@@ -101,11 +102,11 @@ export function useNotify({ terms, open, unread, onOpen, release }: {
       told(n);
       if (n.to === "mac") {
         if (n.address) sent.current.push({ address: n.address, id: n.id, kind: n.kind });
-        else if (n.about) folds.current.push({ id: n.id, about: n.about });
+        else if (n.about) folds.current.push({ id: n.id, about: n.about, kind: n.kind, machine: n.machine });
         toMac(n).then(() => setTimeout(look, 1000)).catch((e) => logWarn(`notify: ${n.kind} for ${n.address ?? "several"} failed: ${e}`).catch(() => {}));
         if (n.kind === "needs") getCurrentWindow().requestUserAttention(UserAttentionType.Informational).catch(() => {});
       } else {
-        setNotices((x) => [...x.filter((y) => !(y.address === n.address && y.kind === n.kind)), n].slice(-3));
+        setNotices((x) => [...x.filter((y) => !(y.address === n.address && y.kind === n.kind && y.machine === n.machine)), n].slice(-3));
       }
     }
     // From before Sheepy started: the stale ones go now, the rest as the ones sent since.
@@ -115,7 +116,10 @@ export function useNotify({ terms, open, unread, onOpen, release }: {
     // On the Mac: taken back the same way.
     const stale = sent.current.filter((x) => x.kind === "needs" && !(front && x.address === open) && !terms.some((t) => t.address === x.address && stillAsks(t, x.id)));
     const seen = front && open && sent.current.some((x) => x.address === open) ? open : null;
-    folds.current = folds.current.map((f) => ({ ...f, about: f.about.filter((a) => !(front && a === open) && terms.some((t) => t.address === a)) }));
+    folds.current = folds.current.map((f) => ({
+      ...f,
+      about: (f.kind === "needs" ? stillSigningIn(f, terms, muted) : f.about.filter((a) => terms.some((t) => t.address === a))).filter((a: string) => !(front && a === open)),
+    }));
     const over = folds.current.filter((f) => !f.about.length);
     if (stale.length || seen || over.length || before.stale.length) {
       sent.current = sent.current.filter((x) => !stale.includes(x) && x.address !== seen);
@@ -126,8 +130,9 @@ export function useNotify({ terms, open, unread, onOpen, release }: {
     // In the window: gone once the session is opened, or its question answered.
     setNotices((x) => {
       const keep = x.filter((n) => {
-        if (front && n.address === open) return false;
+        if (front && n.address && n.address === open) return false;
         if (n.kind !== "needs") return true;
+        if (!n.address) return stillSigningIn(n, terms, muted).length > 0;
         const t = terms.find((y) => y.address === n.address);
         return Boolean(t && stillAsks(t, n.id));
       });
@@ -169,6 +174,22 @@ export function useNotify({ terms, open, unread, onOpen, release }: {
     toMac(n as Note).catch(() => {});
   }, [release, settings, tick]);
 
+  // A session that ended without a close (the reconciler's notice): on the
+  // Mac while Sheepy is in the background; the window shows the notice itself.
+  const endedSent = useRef<Set<string>>(new Set());
+  const ended = (n: any) => {
+    const note = endedNote(n, { focused: focused(), settings }) as Note | null;
+    if (!note) return;
+    told(note);
+    endedSent.current.add(note.id);
+    toMac(note).catch((e) => logWarn(`notify: ended failed: ${e}`).catch(() => {}));
+  };
+  // That conversation runs again: its "ended" on the Mac is no longer so.
+  const endedOver = (c: { machine?: string | null; agent_session_id: string }) => {
+    const id = endedId(c);
+    if (!endedSent.current.delete(id)) return;
+    invoke("notify_withdraw", { sent: [{ address: null, id }], session: null }).catch(() => {});
+  };
   const toggleMute = (t: any) => {
     const k = muteKey(t);
     if (!k) return;
@@ -181,7 +202,7 @@ export function useNotify({ terms, open, unread, onOpen, release }: {
     if (n) memo.current = dismissed(memo.current, n);
     expire(id);
   };
-  return { offer, permission, turnOn, notNow, notices, dismiss, expire, settings, setSettings, muted, setMuted, toggleMute };
+  return { offer, permission, turnOn, notNow, notices, dismiss, expire, settings, setSettings, muted, setMuted, toggleMute, ended, endedOver };
 }
 
 /** Asks the person to turn on Mac notifications: macOS's prompt, or System Settings when they're off. Stays until done or "Not now". */
@@ -230,6 +251,7 @@ const ROWS: { kind: keyof typeof DEFAULTS; name: string; help: string; hows: [st
   { kind: "needs", name: "Needs you", help: "A question, or an OK it waits on", hows: HOWS },
   { kind: "done", name: "Done", help: "Work of 30 s or more, finished", hows: HOWS },
   { kind: "stopped", name: "Stopped", help: "A turn failed", hows: HOWS },
+  { kind: "ended", name: "Ended", help: "A session ended without a close: Sheepy no longer runs it", hows: HOWS.slice(0, 2) },
   { kind: "release", name: "New release", help: "A new Sheepy is ready", hows: HOWS.slice(0, 2) },
 ];
 const WAIT_LABEL: Record<number, string> = { 0: "At once", 30000: "30 s", 60000: "1 min", 300000: "5 min" };
@@ -250,7 +272,7 @@ export function NotificationSettings({ settings, onChange, muted, onUnmute, term
 }) {
   useReturnFocus(true);
   const set = (kind: string, change: any) => onChange({ ...settings, [kind]: { ...(settings as any)[kind], ...change } });
-  const names = useMemo(() => Object.fromEntries(terms.map((t) => [muteKey(t), sessionTitle(t) || t.address])), [terms]);
+  const names = useMemo(() => Object.fromEntries(terms.map((t) => [muteKey(t), sessionTitle(t)])), [terms]);
   const paletteHint = useShortcutHint("palette"); // the person can move ⌘K
   return (
     <div className="palette-backdrop" onMouseDown={(e) => { if (e.target === e.currentTarget) onClose(); }}

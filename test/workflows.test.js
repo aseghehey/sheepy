@@ -2,7 +2,7 @@
 // workflows are read as text (no YAML parser needed for these lines).
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync } from "node:fs";
 
 const read = (p) => readFileSync(new URL(`../${p}`, import.meta.url), "utf8");
 const ci = read(".github/workflows/ci.yml");
@@ -69,25 +69,38 @@ test("the real herdr-core check runs a pinned release in a job of its own: no to
   // Nothing it leaves behind is saved for the jobs and runs after it.
   assert.doesNotMatch(real, /cache/);
   assert.ok(real.includes("run: sh scripts/real-machine.sh"), "the check");
+  assert.ok(real.includes("run: sh scripts/real-update.sh"), "the update's check, and a machine added from scratch");
   // Only the ignored `real_machine` tests, which the stand-in can't stand in for, each core in a home of its own.
   const script = read("scripts/real-machine.sh");
   assert.match(script, /cargo test --locked real_machine_open_and_not_open -- --ignored/);
   assert.match(script, /cargo test --locked real_machine_not_answering -- --ignored/);
+  assert.match(script, /cargo test --locked real_machine_observed -- --ignored/, "the session record's observer, too");
   assert.match(script, /env -i HOME=/, "a home of its own, none of the caller's HC_ variables");
-  // 0.1.23 by default, the release's tarball checked against the sha256 kept in the script; no manifest or installer.
+  // 0.1.23 by default, the release's tarball checked against the sha256 kept in
+  // scripts/herdr-release.sh, which every script that runs a real one sources;
+  // no manifest or installer.
   assert.match(script, /^version=\$\{1:-0\.1\.23\}$/m);
+  const pins = read("scripts/herdr-release.sh");
   const pinned = {
     "linux-x86_64": "c2779a183d8dae5183e08a3492b7fcb24e95d5da26386428365a884a9c02066d",
     "linux-aarch64": "7ea2d4a3ed1d5b8b93331f72666aabf6e219dc73c1791a84ab4ff4a6ef93483d",
     "macos-aarch64": "42627cb9328d181b80aaa82f64e4f404fd7df12f9f8c723269d7208d5ea76d09",
     "macos-x86_64": "e0fb56a1ed6209bfff082ad78344e2b5847fbe3122db55df355d5bbb4c2a8e33",
   };
-  for (const [target, hash] of Object.entries(pinned)) assert.ok(script.includes(`  0.1.23/${target}) want=${hash} ;;\n`), target);
-  assert.match(script, /^ {2}\*\) echo "no pinned sha256 for herdr-core \$version on \$target.*exit 1 ;;$/m, "any other version fails");
-  assert.ok(script.includes('curl -fsSL --retry 3 "https://releases.herdr.dev/core/$version/$tarball"'), "the tarball itself");
-  assert.ok(script.includes('[ "$got" = "$want" ] || {'), "checked before it's unpacked");
-  assert.ok(script.indexOf('[ "$got" = "$want" ]') < script.indexOf("tar -xzf"));
-  assert.doesNotMatch(script, /latest\.json|install\.sh/);
+  for (const [target, hash] of Object.entries(pinned)) assert.ok(pins.includes(`    0.1.23/${target}) echo ${hash} ;;\n`), target);
+  assert.match(pins, /^ {4}\*\) return 1 ;;$/m, "any other version has no pin");
+  assert.ok(pins.includes('echo "no pinned sha256 for herdr-core $1 on $target'), "and fails, said");
+  assert.ok(pins.includes('curl -fsSL --retry 3 "https://releases.herdr.dev/core/$1/$tarball"'), "the tarball itself");
+  assert.ok(pins.includes('[ "$got" = "$want" ] || {'), "checked before it's unpacked");
+  assert.ok(pins.indexOf('[ "$got" = "$want" ]') < pins.indexOf("tar -xzf"));
+  for (const name of ["real-machine", "real-update", "soak"]) {
+    const it = read(`scripts/${name}.sh`);
+    assert.ok(it.includes('. "$root/scripts/herdr-release.sh"'), `${name} sources the pins`);
+    // The version's pin is checked before anything is made.
+    assert.ok(it.indexOf("pinned_or_exit") > 0 && it.indexOf("pinned_or_exit") < it.indexOf("mktemp"), `${name} checks first`);
+    assert.ok(it.includes('release_into "$'), `${name} fetches through it`);
+    assert.doesNotMatch(it, /latest\.json|install\.sh|curl /, name);
+  }
 });
 
 test("a release builds nothing unless the checks passed on its commit", () => {
@@ -96,4 +109,28 @@ test("a release builds nothing unless the checks passed on its commit", () => {
   assert.match(checks, /needs: version/);
   const app = job(release, "app");
   assert.match(app, /needs: \[version, checks\]/);
+});
+
+// The Rust files under src-tauri/src, every one.
+function rustFiles(dir = "src-tauri/src") {
+  return readdirSync(new URL(`../${dir}`, import.meta.url), { withFileTypes: true })
+    .flatMap((e) => (e.isDirectory() ? rustFiles(`${dir}/${e.name}`) : e.name.endsWith(".rs") ? [`${dir}/${e.name}`] : []));
+}
+
+test("every real herdr-core test runs in CI, and every one a script names exists", () => {
+  // The ignored tests that need a real herdr-core: `real_…`.
+  const ignored = rustFiles().flatMap((f) => [...read(f).matchAll(/#\[ignore\]\s*\n(?:\s*#\[[^\n]*\]\s*\n)*\s*(?:pub(?:\(crate\))? )?(?:async )?fn (real_\w+)/g)].map((m) => m[1]));
+  assert.ok(ignored.length >= 10, `found ${ignored.length}`);
+  const ci = read(".github/workflows/ci.yml");
+  const real = job(ci, "real-machine");
+  const named = [];
+  for (const name of ["real-machine", "real-update"]) {
+    assert.ok(real.includes(`run: sh scripts/${name}.sh`), `CI runs scripts/${name}.sh`);
+    const filters = [...read(`scripts/${name}.sh`).matchAll(/cargo test --locked (\S+) -- --ignored/g)].map((m) => m[1]);
+    assert.ok(filters.length, `${name} runs some`);
+    // cargo runs every test whose name holds the filter, and passes with none: a filter that names none is a test lost.
+    for (const f of filters) assert.ok(ignored.some((t) => t.includes(f)), `${name}: \`${f}\` names no ignored real test`);
+    named.push(...filters);
+  }
+  for (const t of ignored) assert.ok(named.some((f) => t.includes(f)), `${t} runs in no script CI runs`);
 });

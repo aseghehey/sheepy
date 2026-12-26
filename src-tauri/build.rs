@@ -59,6 +59,8 @@ const COMMANDS: &[&str] = &[
     "new_session",
     "ssh_hosts",
     "close_session",
+    "sessions_acting",
+    "sessions_state",
     "log_dir",
     "restart",
     "newer_installed",

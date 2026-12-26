@@ -361,7 +361,7 @@ button { font: inherit; color: inherit; background: none; border: 0; cursor: poi
 .row.closing { opacity: 0.5; pointer-events: none; }
 .window-toggle[draggable="true"] { cursor: default; }
 .banner.info { background: var(--selected); color: var(--fg); }
-.head-btn:disabled { opacity: 0.4; }
+.head-btn:disabled, .head-btn[aria-disabled="true"] { opacity: 0.4; }
 
 /* Code blocks: Copy */
 .code-block { position: relative; }
@@ -657,6 +657,7 @@ kbd { display: inline-block; min-width: 18px; padding: 0 4px; margin-right: 2px;
 .host:first-child { margin-top: 4px; }
 .host-toggle { text-transform: none; letter-spacing: 0; font-size: 12px; font-weight: 600; color: var(--dim); height: 26px; }
 .host-note { margin: 2px 8px 6px 26px; font-size: 12px; color: var(--blocked); line-height: 1.4; }
+.host-checking { margin-left: 6px; font-size: 11px; color: var(--dim); font-weight: 400; }
 .host .window { margin-left: 4px; margin-top: 4px; }
 .window-toggle { font-size: 12px; font-weight: 500; color: var(--muted); height: 26px; }
 .window-toggle .count:not(.unread-count) { opacity: 0; transition: opacity 0.12s; }

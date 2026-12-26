@@ -10,8 +10,37 @@ use crate::hc;
 use serde_json::Value;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// The helper, run with `python3 -I -c`: always the one this Sheepy came with.
+/// The helper: always the one this Sheepy came with.
 pub const HELPER: &str = include_str!("sheepy_agent.py");
+/// What `python3 -I -c` runs: the helper's source, which comes as the
+/// arguments after it (how many, then its parts: `source_parts`), with that
+/// source at hand, so the helper keeps a copy of itself (helper.py in its
+/// folder) that herdr-core starts it again from (OSC 7577: a command line
+/// short enough to report).
+pub const BOOT: &str = include_str!("helper_boot.py");
+
+/// The most bytes in one of the source's parts: Linux takes no single
+/// argument longer than 128 KiB (MAX_ARG_STRLEN), whatever the whole
+/// command line may be, and the helper's source has grown past 100 KB.
+const PART: usize = 64 * 1024;
+
+/// The helper's `source` as `BOOT` takes it: how many parts, then the
+/// parts, each at most `PART` bytes, cut between characters.
+pub(crate) fn source_parts(source: &str) -> Vec<String> {
+    let mut parts = vec![];
+    let mut rest = source;
+    while !rest.is_empty() {
+        let mut cut = rest.len().min(PART);
+        while !rest.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        parts.push(rest[..cut].to_string());
+        rest = &rest[cut..];
+    }
+    let mut out = vec![parts.len().to_string()];
+    out.extend(parts);
+    out
+}
 
 /// The label naming a terminal's helper (its folder's key), and its agent's.
 pub const KEY_LABEL: &str = "sheepy.helper";
@@ -49,12 +78,15 @@ pub fn helper_argv(
         // `json.py` in a cloned repository would run as the helper started.
         "-I".into(),
         "-c".into(),
-        HELPER.into(),
+        BOOT.into(),
+    ];
+    argv.extend(source_parts(HELPER));
+    argv.extend([
         format!("~/.sheepy/agents/{key}"),
         agent.into(),
         ".".into(),
         program.into(),
-    ];
+    ]);
     for (flag, value) in [
         ("--resume", resume),
         ("--model", model),
@@ -72,8 +104,9 @@ pub fn helper_argv(
 }
 
 // A command into the inbox, written whole before it's named .json, so the
-// helper never reads half of one.
-pub(crate) const SEND: &str = r#"d="$HOME/.sheepy/agents/$1/inbox"; mkdir -p "$d" && cat > "$d/.$2" && mv "$d/.$2" "$d/$2.json""#;
+// helper never reads half of one; the person's alone (umask 077), as all of
+// a helper's folder is.
+pub(crate) const SEND: &str = r#"umask 077; d="$HOME/.sheepy/agents/$1/inbox"; mkdir -p "$d" && cat > "$d/.$2" && mv "$d/.$2" "$d/$2.json""#;
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -90,8 +123,40 @@ fn command_name() -> String {
     )
 }
 
+/// How long a command for a machine's helper is held while herdr-core
+/// can't carry it there (this computer's or the machine's core restarting
+/// for an update, decision 14), and how often it's tried again meanwhile.
+const SEND_HOLD: std::time::Duration = if cfg!(test) {
+    std::time::Duration::from_secs(2)
+} else {
+    std::time::Duration::from_secs(90)
+};
+const SEND_AGAIN: std::time::Duration = if cfg!(test) {
+    std::time::Duration::from_millis(100)
+} else {
+    std::time::Duration::from_secs(2)
+};
+
+/// Whether herdr-core's error `e` for a command means it couldn't carry it
+/// now, the line being down or restarting, and it may be tried again: its
+/// words in remote.rs (`line`, `call`) and client.rs (`explain_closed`).
+/// Not a login a person must type, nor a machine it doesn't know.
+fn held(e: &str) -> bool {
+    e.starts_with("still connecting to ")
+        || e.contains(" is unreachable: ")
+        || e.contains(" is not connected")
+        || e.starts_with("lost the line to ")
+        || e.contains(" didn't answer within ")
+        || e.starts_with("the core restarted while this ran")
+        || e.starts_with("lost the core")
+        || crate::sessions::act::busy(e)
+}
+
 /// Gives the helper of `key` on `machine` a command (send, answer,
-/// interrupt, model, effort, mode, stop).
+/// interrupt, model, effort, mode, stop). On a machine, one herdr-core
+/// can't carry now is held and tried again for up to `SEND_HOLD`, under the same
+/// name: the helper takes a name once, so it's acted on once however many
+/// tries got there.
 pub async fn command(machine: Option<&str>, key: &str, cmd: &Value) -> Result<(), String> {
     if !valid_key(key) {
         return Err(format!("not a session key: {key}"));
@@ -103,19 +168,30 @@ pub async fn command(machine: Option<&str>, key: &str, cmd: &Value) -> Result<()
     let input = cmd.to_string();
     let code = match machine {
         Some(m) => {
-            hc::exec_with_input(
-                m,
-                &["sh", "-c", SEND, "sh", key, &name],
-                input.as_bytes(),
-                30,
-            )
-            .await?
+            let until = std::time::Instant::now() + SEND_HOLD;
+            loop {
+                match hc::exec_with_input(
+                    m,
+                    &["sh", "-c", SEND, "sh", key, &name],
+                    input.as_bytes(),
+                    30,
+                )
+                .await
+                {
+                    Ok(code) => break code,
+                    Err(e) if held(&e) && std::time::Instant::now() + SEND_AGAIN < until => {
+                        log::info!("a command for {key} on {m}, held: {e}");
+                        tokio::time::sleep(SEND_AGAIN).await;
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
         }
         None => {
             use tokio::io::AsyncWriteExt;
             let mut child = hc::spawn_local(
                 hc::local_command("sh")
-                    .args(["-c", SEND, "sh", key, &name])
+                    .args(["-c", &hc::in_dir(SEND), "sh", key, &name])
                     .stdin(std::process::Stdio::piped())
                     .stdout(std::process::Stdio::null())
                     .stderr(std::process::Stdio::null()),
@@ -168,7 +244,7 @@ pub fn parse_states(text: &str) -> Vec<Value> {
 
 // The events file, made if it isn't there yet (the helper may not have
 // started): a log that isn't there can't be followed. Its path.
-pub(crate) const ENSURE: &str = r#"d="$HOME/.sheepy/agents/$1"; mkdir -p "$d" && touch "$d/events.jsonl" && printf '%s' "$d/events.jsonl""#;
+pub(crate) const ENSURE: &str = r#"umask 077; d="$HOME/.sheepy/agents/$1"; mkdir -p "$d" && touch "$d/events.jsonl" && printf '%s' "$d/events.jsonl""#;
 
 /// The events file of `key` on `machine`, as a path there (followed like a log).
 pub async fn events_file(machine: Option<&str>, key: &str) -> Result<String, String> {
@@ -184,27 +260,50 @@ pub async fn events_file(machine: Option<&str>, key: &str) -> Result<String, Str
 }
 
 /// Stops the helper of `key` (and with it the agent), waiting up to 20 s for
-/// it to say so. The conversation stays in the agent's log.
-pub async fn stop(machine: Option<&str>, key: &str) -> Result<(), String> {
+/// it to say so. The conversation stays in the agent's log. Its last state
+/// (the model and effort it ran with), when it still has one.
+pub async fn stop(machine: Option<&str>, key: &str) -> Result<Option<Value>, String> {
     command(machine, key, &serde_json::json!({ "c": "stop" })).await?;
     let until = std::time::Instant::now() + hc::patience(std::time::Duration::from_secs(20));
     while std::time::Instant::now() < until {
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         let all = states(machine).await.unwrap_or_default();
-        let gone = all
-            .iter()
-            .find(|s| s.get("key").and_then(Value::as_str) == Some(key))
-            .is_none_or(|s| s.get("state").and_then(Value::as_str) == Some("exited"));
-        if gone {
-            return Ok(());
+        let last = all
+            .into_iter()
+            .find(|s| s.get("key").and_then(Value::as_str) == Some(key));
+        if last
+            .as_ref()
+            .is_none_or(|s| s.get("state").and_then(Value::as_str) == Some("exited"))
+        {
+            return Ok(last);
         }
     }
     Err("the session didn't stop in 20 s".into())
 }
 
 // Removes the folders of helpers that ended: not among the keys still
-// running ($@), and stopped or not heard from in an hour.
-pub(crate) const CLEAN: &str = r#"now=$(date +%s); for d in "$HOME"/.sheepy/agents/*/; do [ -d "$d" ] || continue; k=${d%/}; k=${k##*/}; keep=0; for a in "$@"; do [ "$a" = "$k" ] && keep=1; done; [ $keep = 1 ] && continue; s="$d/state"; if [ ! -f "$s" ] || grep -q '"state": "exited"' "$s" || [ $(( now - $(date -r "$s" +%s 2>/dev/null || stat -c %Y "$s" 2>/dev/null || echo $now) )) -gt 3600 ]; then rm -rf -- "$d" && echo "$k"; fi; done"#;
+// running ($@), and either stopped (their state says "exited"), or with
+// their process gone and not heard from in 25 hours (herdr-core keeps a
+// finished terminal 24 hours, and may start a kept helper again from its
+// folder until then: an idle helper never writes its state, so its age
+// alone says nothing), or never started (no state) an hour on.
+pub(crate) const CLEAN: &str = r#"now=$(date +%s)
+age() { echo $(( now - $(date -r "$1" +%s 2>/dev/null || stat -c %Y "$1" 2>/dev/null || echo $now) )); }
+for d in "$HOME"/.sheepy/agents/*/; do
+  [ -d "$d" ] || continue; k=${d%/}; k=${k##*/}
+  keep=0; for a in "$@"; do [ "$a" = "$k" ] && keep=1; done; [ $keep = 1 ] && continue
+  s="$d/state"
+  if [ -f "$s" ]; then
+    if ! grep -q '"state": "exited"' "$s"; then
+      pid=$(sed -n 's/.*"pid": *\([0-9][0-9]*\).*/\1/p' "$s")
+      [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null && continue
+      [ "$(age "$s")" -gt 90000 ] || continue
+    fi
+  else
+    [ "$(age "${d%/}")" -gt 3600 ] || continue
+  fi
+  rm -rf -- "$d" && echo "$k"
+done"#;
 
 /// Clears the folders of helpers that ended on `machine`, keeping those of
 /// `running` (the live terminals' keys). The keys cleared.
@@ -246,6 +345,54 @@ pub async fn wait_ready(
     terminal: &str,
     secs: u64,
 ) -> Result<Option<u64>, String> {
+    wait_for(machine, key, terminal, secs, ready_of, "start").await
+}
+
+/// The words a helper's command line ends with to start held: it readies
+/// all its chat needs (its agent's program, the agent signed in), says so
+/// (its state `held`), and resumes the conversation only once it's told to
+/// (`begin`); else it ends, nothing of the conversation started
+/// (sheepy_agent.py `hold`).
+pub const HOLD: [&str; 2] = ["--hold", "1"];
+
+/// Waits, as `wait_ready` does, for the helper of `key`, started held
+/// (`HOLD`), to be ready to begin; an error as soon as it's known it won't
+/// (its agent's program doesn't run there, the agent isn't signed in).
+pub async fn wait_held(
+    machine: Option<&str>,
+    key: &str,
+    terminal: &str,
+    secs: u64,
+) -> Result<(), String> {
+    wait_for(machine, key, terminal, secs, held_of, "get ready")
+        .await
+        .map(|_| ())
+}
+
+/// Tells the held helper of `key` (`HOLD`) to resume its conversation.
+pub async fn begin(machine: Option<&str>, key: &str) -> Result<(), String> {
+    command(machine, key, &serde_json::json!({ "c": "begin" })).await
+}
+
+/// What a helper's state says of its start, as `ready_of` or `held_of`
+/// reads it: as wanted (with how long its agent took, when it says), why
+/// it won't be, or not yet (None).
+pub type Said = Option<Result<Option<u64>, String>>;
+
+/// How a wait reads a helper's state (`ready_of`, `held_of`).
+type ReadsState = fn(&str) -> Said;
+
+/// What `wait_ready` and `wait_held` share: the helper's state read until
+/// `of` says it's as wanted, or why it won't be; `doing`, what it waits
+/// for, as its error says ("the chat didn't {doing} in 9 s").
+async fn wait_for(
+    machine: Option<&str>,
+    key: &str,
+    terminal: &str,
+    secs: u64,
+    of: ReadsState,
+    doing: &str,
+) -> Result<Option<u64>, String> {
     if !valid_key(key) {
         return Err("not a helper's key".into());
     }
@@ -262,10 +409,10 @@ pub async fn wait_ready(
         };
         failed = None;
         let state = out.stdout.lines().next().unwrap_or("");
-        match start_of(&out.stdout) {
+        match said_of(&out.stdout, of) {
             Some(Ok(ms)) => return Ok(ms),
             // Its state's own reason.
-            Some(Err(e)) if ready_of(state).is_some() => return Err(e),
+            Some(Err(e)) if of(state).is_some() => return Err(e),
             // Its process is gone: its state is final now.
             Some(Err(e)) => return Err(last_word(machine, key, e).await),
             None => {}
@@ -278,8 +425,8 @@ pub async fn wait_ready(
         }
     }
     Err(match failed {
-        Some(e) => format!("the chat didn't start in {secs} s: {e}"),
-        None => format!("the chat didn't start in {secs} s"),
+        Some(e) => format!("the chat didn't {doing} in {secs} s: {e}"),
+        None => format!("the chat didn't {doing} in {secs} s"),
     })
 }
 
@@ -345,7 +492,7 @@ pub async fn running_with(machine: Option<&str>, session: &str) -> Result<Option
 
 /// What a helper's state says of its start: taking messages (with how long
 /// its agent took, when it says), stopped, or not yet (None).
-pub fn ready_of(state: &str) -> Option<Result<Option<u64>, String>> {
+pub fn ready_of(state: &str) -> Said {
     let v: Value = serde_json::from_str(state.trim()).ok()?;
     match v.get("state").and_then(Value::as_str)? {
         "idle" | "working" | "waiting" => Some(Ok(v.get("ready_ms").and_then(Value::as_u64))),
@@ -359,13 +506,27 @@ pub fn ready_of(state: &str) -> Option<Result<Option<u64>, String>> {
     }
 }
 
-/// What STATE_OF says of a start: its state's word (ready_of), else, when
-/// the helper's process is gone without saying, that it stopped.
-pub fn start_of(out: &str) -> Option<Result<Option<u64>, String>> {
+/// What a held helper's state says (`HOLD`): ready to begin, stopped, or
+/// not yet (None). One that went on with its conversation unasked isn't
+/// held: it's as good as stopped for a move, which can't begin it.
+pub fn held_of(state: &str) -> Said {
+    let v: Value = serde_json::from_str(state.trim()).ok()?;
+    match v.get("state").and_then(Value::as_str)? {
+        "held" => Some(Ok(None)),
+        "idle" | "working" | "waiting" => {
+            Some(Err("the chat went on with it before it was told to".into()))
+        }
+        _ => ready_of(state).filter(|r| r.is_err()),
+    }
+}
+
+/// What STATE_OF says, its state read by `of` (`ready_of`, `held_of`);
+/// else, when the helper's process is gone without saying, that it stopped.
+fn said_of(out: &str, of: ReadsState) -> Said {
     let mut lines = out.lines();
     let state = lines.next().unwrap_or("");
     let gone = lines.any(|l| l.trim() == "gone");
-    match ready_of(state) {
+    match of(state) {
         Some(r) => Some(r),
         None if gone => Some(Err("the chat's helper stopped as it started".into())),
         None => None,
@@ -416,28 +577,64 @@ mod tests {
 
     #[test]
     fn a_helper_gone_without_a_word_stops_the_wait() {
-        assert_eq!(start_of(""), None, "no state yet");
+        assert_eq!(said_of("", ready_of), None, "no state yet");
         assert_eq!(
-            start_of("{\"state\": \"starting\", \"pid\": 7}\n"),
+            said_of("{\"state\": \"starting\", \"pid\": 7}\n", ready_of),
             None,
             "still going"
         );
         assert_eq!(
-            start_of("{\"state\": \"starting\", \"pid\": 7}\ngone\n"),
+            said_of("{\"state\": \"starting\", \"pid\": 7}\ngone\n", ready_of),
             Some(Err("the chat's helper stopped as it started".into()))
         );
         assert_eq!(
-            start_of("{\"state\": \"idle\", \"ready_ms\": 900, \"pid\": 7}\ngone\n"),
+            said_of(
+                "{\"state\": \"idle\", \"ready_ms\": 900, \"pid\": 7}\ngone\n",
+                ready_of
+            ),
             Some(Ok(Some(900))),
             "it was ready: that's what counts"
         );
         assert!(
-            matches!(start_of("{\"state\": \"exited\"}\ngone\n"), Some(Err(e)) if !e.contains("helper"))
+            matches!(said_of("{\"state\": \"exited\"}\ngone\n", ready_of), Some(Err(e)) if !e.contains("helper"))
         );
         assert_eq!(
-            start_of("{\"state\": \"start\ngone"),
+            said_of("{\"state\": \"start\ngone", ready_of),
             Some(Err("the chat's helper stopped as it started".into())),
             "half written, and gone"
+        );
+    }
+
+    /// A held helper (`HOLD`) can begin once it says `held`; one that
+    /// stopped, or went on with its conversation unasked, won't; the rest
+    /// is not yet. A held one isn't ready: it takes no messages till then.
+    #[test]
+    fn a_held_helpers_word_read_from_its_state() {
+        assert_eq!(held_of(""), None, "no state yet");
+        assert_eq!(held_of(r#"{"state": "starting", "held": true}"#), None);
+        assert_eq!(
+            held_of(r#"{"state": "held", "held": true, "pid": 7}"#),
+            Some(Ok(None))
+        );
+        let signed_out = "Claude Code isn't signed in there: run `claude auth login` there";
+        assert_eq!(
+            held_of(&format!(
+                r#"{{"state": "exited", "held": true, "error": "{signed_out}"}}"#
+            )),
+            Some(Err(format!("the chat stopped as it started: {signed_out}")))
+        );
+        assert!(
+            matches!(held_of(r#"{"state": "idle"}"#), Some(Err(e)) if e.contains("before it was told"))
+        );
+        assert_eq!(ready_of(r#"{"state": "held", "held": true}"#), None);
+        assert_eq!(
+            said_of("{\"state\": \"held\", \"pid\": 7}\ngone\n", held_of),
+            Some(Ok(None)),
+            "it was held: that's what counts"
+        );
+        assert_eq!(
+            said_of("{\"state\": \"starting\", \"pid\": 7}\ngone\n", held_of),
+            Some(Err("the chat's helper stopped as it started".into()))
         );
     }
 
@@ -460,15 +657,15 @@ mod tests {
             std::process::id()
         ))
         .await;
-        assert_eq!(start_of(&live), None, "{live}");
+        assert_eq!(said_of(&live, ready_of), None, "{live}");
         let mut child = local("true").spawn().unwrap();
         let dead = child.id();
         child.wait().unwrap();
         let gone = run(format!("{{\"state\": \"starting\", \"pid\": {dead}}}")).await;
         assert!(gone.trim_end().ends_with("gone"), "{gone}");
-        assert!(matches!(start_of(&gone), Some(Err(_))));
+        assert!(matches!(said_of(&gone, ready_of), Some(Err(_))));
         let none = run("{\"state\": \"starting\"}".into()).await;
-        assert_eq!(start_of(&none), None, "no pid: wait as before");
+        assert_eq!(said_of(&none, ready_of), None, "no pid: wait as before");
         std::fs::remove_file(state).unwrap();
         let nothing = hc::sh(None, STATE_OF, &["aaaa1111bbbb"], 5).await.unwrap();
         assert_eq!(
@@ -572,6 +769,124 @@ mod tests {
         assert!(
             home.join(".sheepy/agents/aaaa0003").exists(),
             "running: kept"
+        );
+    }
+
+    /// A helper that isn't in the window's list (a machine slow to list,
+    /// the window's first look) loses its folder only once it's surely
+    /// over: never while its process runs, however long it's been idle
+    /// (an idle helper doesn't write its state); with its process gone,
+    /// only after the day herdr-core may start it again from that folder
+    /// (`--keep`, OSC 7577); one that never started, after an hour.
+    #[test]
+    fn a_kept_helpers_folder_stays_while_herdr_core_may_start_it_again() {
+        let home = hc::fake::Home::new();
+        let mut alive = local("sleep").arg("30").spawn().unwrap();
+        let dead = {
+            let mut c = local("true").spawn().unwrap();
+            let pid = c.id();
+            c.wait().unwrap();
+            pid
+        };
+        let write = |k: &str, pid: u32, hours_ago: u64| {
+            let d = home.join(".sheepy/agents").join(k);
+            std::fs::create_dir_all(&d).unwrap();
+            let s = d.join("state");
+            std::fs::write(&s, format!("{{\"state\": \"idle\", \"pid\": {pid}}}")).unwrap();
+            let then =
+                std::time::SystemTime::now() - std::time::Duration::from_secs(hours_ago * 3600);
+            std::fs::File::options()
+                .write(true)
+                .open(&s)
+                .unwrap()
+                .set_modified(then)
+                .unwrap();
+        };
+        write("bbbb0001", alive.id(), 30);
+        write("bbbb0002", dead, 2);
+        write("bbbb0003", dead, 26);
+        let unstarted = home.join(".sheepy/agents/bbbb0004");
+        std::fs::create_dir_all(&unstarted).unwrap();
+        let out = local("sh").args(["-c", CLEAN, "sh"]).output().unwrap();
+        let _ = alive.kill();
+        let _ = alive.wait();
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "bbbb0003");
+        for (k, why) in [
+            ("bbbb0001", "its process runs: kept, idle 30 hours"),
+            ("bbbb0002", "herdr-core may start it again: kept"),
+            ("bbbb0004", "not started yet, made just now: kept"),
+        ] {
+            assert!(home.join(".sheepy/agents").join(k).exists(), "{why}");
+        }
+    }
+
+    /// A command's folder and file are the person's alone (SEND): a
+    /// message's text is no one else's to read on a shared machine.
+    #[test]
+    fn a_command_is_written_for_the_person_alone() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = hc::fake::Home::new();
+        let mut send = local("sh")
+            .args(["-c", SEND, "sh", "cccc0001", "000000000000001-000001"])
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        std::io::Write::write_all(&mut send.stdin.take().unwrap(), b"{\"c\":\"stop\"}").unwrap();
+        assert!(send.wait().unwrap().success());
+        let mode = |p: &str| {
+            std::fs::metadata(home.join(p))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777
+        };
+        assert_eq!(mode(".sheepy/agents/cccc0001"), 0o700);
+        assert_eq!(mode(".sheepy/agents/cccc0001/inbox"), 0o700);
+        assert_eq!(
+            mode(".sheepy/agents/cccc0001/inbox/000000000000001-000001.json"),
+            0o600
+        );
+    }
+
+    /// The helper's source comes in parts no longer than Linux takes for
+    /// one argument (128 KiB, MAX_ARG_STRLEN): one source of that size
+    /// would make every start of a chat on a Linux machine fail (E2BIG).
+    /// The boot puts them together again, whatever the size, and a
+    /// character is never cut in two.
+    #[test]
+    fn the_helpers_source_comes_in_parts_any_system_takes() {
+        let argv = helper_argv("abc12345", "claude", "claude", None, None, None, None);
+        assert!(argv.iter().all(|a| a.len() <= PART), "every argument fits");
+        const { assert!(PART < 128 * 1024) };
+        // A source three times the size of the limit, with characters of
+        // several bytes across the cuts.
+        let line = "print('é—🐑', end='')\n";
+        let big = format!(
+            "import sys\n{}print(len(SOURCE), sys.argv[1:])\n",
+            line.repeat(3 * 128 * 1024 / line.len())
+        );
+        let parts = source_parts(&big);
+        assert!(parts.len() > 4, "{}", parts.len());
+        assert!(parts[1..].iter().all(|p| p.len() <= PART));
+        let out = local(crate::tests_bring_in::python3())
+            .args(["-I", "-c", BOOT])
+            .args(&parts)
+            .args(["~/.sheepy/agents/abc12345", "claude"])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let said = String::from_utf8(out.stdout).unwrap();
+        assert!(
+            said.ends_with(&format!(
+                "{} ['~/.sheepy/agents/abc12345', 'claude']\n",
+                big.chars().count()
+            )),
+            "{}",
+            &said[said.len().saturating_sub(80)..]
         );
     }
 
@@ -707,6 +1022,93 @@ mod tests {
                 "unknown machine \"vps\"; no machines yet: hc machine add <ssh-target>".to_string()
             )
         );
+    }
+
+    /// herdr-core answering its first `fails` calls with `errors` in turn
+    /// (the last one again after), as kind `unavailable` (exit 5), then as
+    /// SEND does (exit 0).
+    fn failing_first(fails: usize, errors: &[&str]) -> Herdr {
+        let arms: Vec<String> = errors
+            .iter()
+            .enumerate()
+            .map(|(i, e)| {
+                let (message, hint) = e.split_once("; ").unwrap_or((e, ""));
+                let arm = if i + 1 == errors.len() { "*".to_string() } else { i.to_string() };
+                format!(
+                    r#"{arm}) echo '{{"error":{{"kind":"unavailable","message":"{message}","hint":"{hint}"}}}}' >&2 ;;"#
+                )
+            })
+            .collect();
+        Herdr::new(&format!(
+            r#"n=$(cat "$HERDR_STAND_IN/n" 2>/dev/null || echo 0); echo $((n + 1)) > "$HERDR_STAND_IN/n"
+cat > /dev/null
+[ "$n" -ge {fails} ] && exit 0
+case "$n" in {} esac
+exit 5"#,
+            arms.join(" ")
+        ))
+    }
+
+    /// A command herdr-core can't carry yet (its line lost mid-call, the
+    /// machine still reconnecting after an update) is held and tried again
+    /// under the same name, so the helper takes it once (decision 14).
+    #[tokio::test]
+    async fn a_command_herdr_core_cant_carry_yet_is_held_and_sent_under_one_name() {
+        let herdr = failing_first(
+            2,
+            &[
+                "lost the line to vps during the call; it may have happened there; check, then retry",
+                "still connecting to vps; try again in a moment",
+            ],
+        );
+        command(
+            Some("vps"),
+            "abc12345",
+            &json!({ "c": "send", "text": "hi" }),
+        )
+        .await
+        .unwrap();
+        let got = herdr.calls();
+        assert_eq!(got.len(), 3, "{got:?}");
+        let names: Vec<String> = got.iter().map(|c| command_file(c)).collect();
+        assert!(names.iter().all(|n| *n == names[0]), "one name: {names:?}");
+        for i in 0..3 {
+            assert_eq!(herdr.stdin(i).unwrap(), br#"{"c":"send","text":"hi"}"#);
+        }
+    }
+
+    /// Held no longer than its limit: then herdr-core's words; and a login
+    /// a person must type isn't waited for at all.
+    #[tokio::test]
+    async fn a_command_held_past_its_limit_or_needing_a_person_says_why() {
+        let herdr = failing_first(
+            1000,
+            &[
+                "vps is unreachable: cannot reach vps: Connection refused; hc machine ls shows when it comes back",
+            ],
+        );
+        let started = std::time::Instant::now();
+        let r = command(Some("vps"), "abc12345", &json!({ "c": "stop" })).await;
+        assert_eq!(
+            r,
+            Err("vps is unreachable: cannot reach vps: Connection refused; hc machine ls shows when it comes back".into())
+        );
+        assert!(
+            started.elapsed() >= SEND_HOLD - SEND_AGAIN,
+            "{:?}",
+            started.elapsed()
+        );
+        assert!(herdr.calls().len() > 2);
+        let herdr = failing_first(
+            1000,
+            &["vps needs a login typed by a person; in a terminal: hc machine login vps"],
+        );
+        let r = command(Some("vps"), "abc12345", &json!({ "c": "stop" })).await;
+        assert_eq!(
+            r,
+            Err("vps needs a login typed by a person; in a terminal: hc machine login vps".into())
+        );
+        assert_eq!(herdr.calls().len(), 1, "not held");
     }
 
     /// On this computer, a command lands whole in the helper's inbox in the
@@ -922,11 +1324,13 @@ mod tests {
 
     /// A helper still working at the first look is looked at again until
     /// it has exited: a stop that gave up, or stopped waiting, would let
-    /// a second agent start on the same conversation.
+    /// a second agent start on the same conversation. Its last state says
+    /// what it ran with.
     #[tokio::test]
     async fn stopping_a_helper_waits_while_it_still_works() {
         let state = |state: &str| {
-            Exec::exited(0, &format!("abc12345\t{}\n", helper_state(state, "")), "")
+            let said = helper_state(state, r#", "model": "claude-opus-5-5""#);
+            Exec::exited(0, &format!("abc12345\t{said}\n"), "")
                 .answer()
                 .script()
         };
@@ -940,7 +1344,15 @@ esac"#,
             state("working")
         );
         let herdr = Herdr::new(&script);
-        assert_eq!(stop(Some("vps"), "abc12345").await, Ok(()));
+        let last = stop(Some("vps"), "abc12345").await.unwrap().unwrap();
+        assert_eq!(
+            (&last["state"], &last["model"], &last["key"]),
+            (
+                &json!("exited"),
+                &json!("claude-opus-5-5"),
+                &json!("abc12345")
+            )
+        );
         let got = herdr.calls();
         let name = command_file(&got[0]);
         let send: &[&str] = &[
@@ -984,7 +1396,7 @@ esac"#,
                 .script()
         );
         let herdr = Herdr::new(&script);
-        assert_eq!(stop(Some("vps"), "abc12345").await, Ok(()));
+        assert_eq!(stop(Some("vps"), "abc12345").await, Ok(None));
         let got = herdr.calls();
         let name = command_file(&got[0]);
         assert_eq!(
@@ -1229,9 +1641,12 @@ esac"#,
             Some("Brie Otter"),
         );
         assert_eq!(&argv[..3], &["python3", "-I", "-c"]);
-        assert_eq!(argv[3], HELPER);
+        assert_eq!(argv[3], BOOT);
+        let parts: usize = argv[4].parse().unwrap();
+        assert_eq!(argv[5..5 + parts].concat(), HELPER, "the source, whole");
+        let argv = [&argv[..5], &argv[5 + parts..]].concat();
         assert_eq!(
-            &argv[4..],
+            &argv[5..],
             &[
                 "~/.sheepy/agents/abc12345",
                 "claude",
@@ -1254,7 +1669,73 @@ esac"#,
             None,
             None,
         );
-        assert_eq!(none.len(), 8);
+        assert_eq!(none.len(), 8 + source_parts(HELPER).len());
+    }
+
+    /// Started as Sheepy starts it, in a terminal of herdr-core's, the
+    /// helper keeps a copy of itself, the person's alone, and tells
+    /// herdr-core to start that copy again where it was (OSC 7577; the
+    /// tests in test/helper-chat.test.js check the rest of it).
+    #[test]
+    fn started_as_sheepy_starts_it_the_helper_keeps_a_copy_herdr_core_can_start_again() {
+        use base64::Engine;
+        use std::os::unix::fs::PermissionsExt;
+        let home = hc::fake::Home::new();
+        let argv = helper_argv(
+            "abc12345",
+            "claude",
+            "/no/such/claude",
+            Some("s-1"),
+            None,
+            None,
+            None,
+        );
+        let out = local(&argv[0])
+            .args(&argv[1..])
+            .env("HOME", &*home)
+            .env("SHEEPY_SHELL_ENV", "0")
+            .env("HC_TERMINAL_ID", "t1")
+            .env("OSC7577_TOKEN", "a-token")
+            .output()
+            .unwrap();
+        let folder = home.join(".sheepy/agents/abc12345");
+        let copy = folder.join("helper.py");
+        assert_eq!(std::fs::read_to_string(&copy).unwrap(), HELPER);
+        assert_eq!(
+            std::fs::metadata(&copy).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let text = String::from_utf8_lossy(&out.stdout);
+        let report = text
+            .split("\x1b]7577;")
+            .nth(1)
+            .and_then(|r| r.split(":mac=").next())
+            .unwrap_or_else(|| panic!("no report in {text:?}"));
+        let words: Vec<String> = report
+            .split(':')
+            .find_map(|f| f.strip_prefix("argv="))
+            .unwrap()
+            .split(',')
+            .map(|w| {
+                let bytes = base64::engine::general_purpose::STANDARD.decode(w).unwrap();
+                String::from_utf8(bytes).unwrap()
+            })
+            .collect();
+        let (copy, folder) = (copy.to_str().unwrap(), folder.to_str().unwrap());
+        assert_eq!(
+            words,
+            [
+                "python3",
+                "-I",
+                copy,
+                folder,
+                "claude",
+                ".",
+                "/no/such/claude",
+                "--resume",
+                "s-1"
+            ]
+        );
     }
 
     /// The helper starts in the session's folder, which may be a cloned

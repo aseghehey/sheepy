@@ -28,8 +28,17 @@ export function emit(name: string, payload: any) {
 /** The calls of one command, in order. */
 export const callsOf = (cmd: string) => calls.filter((c) => c.cmd === cmd).map((c) => c.args);
 
+// What every test starts with: a lone Sheepy whose loops hold the lock and
+// only watch (src-tauri/src/sessions/watch.rs `Loops`), so its window
+// decides, as it does in the app that ships.
+function defaults() {
+  handlers.sessions_acting = () => ({ held: true, here: true, acts: false, waits: false });
+}
+defaults();
+
 export function reset() {
   calls.length = 0;
   for (const k of Object.keys(handlers)) delete handlers[k];
   listeners.clear();
+  defaults();
 }

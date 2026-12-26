@@ -1,0 +1,22 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Sheepy Test",
+  "identifier": "dev.sheepy.chat.test",
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "Sheepy Test",
+        "width": 1280,
+        "height": 820,
+        "minWidth": 720,
+        "minHeight": 480,
+        "titleBarStyle": "Overlay",
+        "hiddenTitle": true,
+        "trafficLightPosition": { "x": 18, "y": 30 },
+        "resizable": true,
+        "dragDropEnabled": false
+      }
+    ]
+  }
+}
