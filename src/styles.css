@@ -439,6 +439,36 @@ textarea { overflow-y: auto; scrollbar-width: thin; }
 .cmd .slash { color: var(--dim); }
 .cmd.note { display: flex; align-items: center; height: auto; min-height: 30px; padding: 6px 10px; color: var(--dim); cursor: default; font-size: 13px; }
 .new-session-palette .banner { margin: 8px 12px 0; }
+
+/* Run as (New session): Claude Code's agents, picked from a list that opens
+   out of the palette (so its edge doesn't cut it off). Its button looks like
+   the selects beside it; the list like the palette's rows. */
+/* A sixth option: as wide again as the other five have room for. */
+.new-session-palette.with-agents { width: min(820px, 94vw); }
+.new-session-options .option { min-width: 0; display: flex; flex-direction: column; gap: 4px; font-size: 10.5px; font-weight: 600; color: var(--dim); text-transform: uppercase; letter-spacing: 0.03em; }
+.agent-trigger { display: block; width: 100%; height: 28px; font-size: 12.5px; font-weight: 400; letter-spacing: 0; text-transform: none; color: var(--fg); padding: 0 24px 0 9px; border-radius: 7px; border: 1px solid transparent; background: var(--hover); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.agent-trigger:hover, .agent-trigger[aria-expanded="true"] { border-color: var(--border); }
+.agent-trigger:focus-visible { border-color: var(--accent); }
+.agent-trigger:disabled { cursor: default; }
+.agent-picker.popover { position: fixed; right: auto; z-index: 60; display: flex; flex-direction: column; max-height: min(380px, 60vh); animation: pop-in 0.14s ease-out; transform-origin: top right; }
+.agent-search { flex: none; height: 30px; margin: 0 0 4px; padding: 0 10px; font: inherit; font-size: 13px; border-radius: 8px; border: 1px solid var(--border); background: var(--bg); color: var(--fg); outline: none; }
+.agent-search:focus, .agent-search:focus-visible { outline: none; border-color: var(--accent); }
+.agent-rows { min-height: 0; overflow-y: auto; scrollbar-width: thin; }
+.agent-row.cmd { height: 30px; gap: 8px; font-size: 13px; }
+.agent-name { flex: none; max-width: 55%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; }
+.agent-desc { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; color: var(--dim); }
+.agent-check { flex: none; display: flex; width: 14px; color: var(--accent); }
+.agent-row.chosen .agent-name { color: var(--accent); }
+.agent-note { padding: 10px 10px 8px; font-size: 13px; color: var(--muted); }
+.agent-why { margin-top: 2px; font-size: 12px; color: var(--dim); }
+.agent-again { margin-top: 8px; padding: 3px 10px; border-radius: 7px; font-size: 12.5px; background: var(--hover); color: var(--fg); }
+.agent-again:hover { background: var(--selected); }
+.agent-dot { display: inline-block; width: 6px; height: 6px; margin: 0 8px 1px 0; border-radius: 50%; background: var(--dim); animation: pulse 1.2s ease-in-out infinite; }
+.agent-foot { flex: none; display: flex; flex-wrap: wrap; gap: 2px 12px; margin-top: 4px; padding: 6px 8px 2px; border-top: 1px solid var(--border); font-size: 11px; color: var(--dim); }
+/* The agent a session runs as: a quiet word in its row and its header. */
+.row-agent { flex: 0 1 auto; min-width: 0; max-width: 45%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11px; color: var(--dim); }
+.row.on .row-agent { color: var(--muted); }
+.agent-label { flex: none; max-width: 160px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding: 0 6px; border-radius: 5px; font-size: 11px; line-height: 18px; color: var(--muted); background: var(--hover); }
 kbd { display: inline-block; min-width: 18px; padding: 0 4px; margin-right: 2px; border-radius: 4px; border: 1px solid var(--border); background: var(--bg); font: inherit; font-size: 10.5px; line-height: 16px; text-align: center; color: var(--muted); }
 .palette-foot { display: flex; flex-wrap: wrap; gap: 4px 14px; padding: 7px 14px 9px; border-top: 1px solid var(--border); font-size: 11px; color: var(--dim); }
 
@@ -1146,6 +1176,7 @@ html, body, .app { background: var(--sidebar); }
    sits and its name. */
 .sidebar { container-type: inline-size; container-name: sidebar; }
 @container sidebar (max-width: 250px) { .row-tag { display: none; } }
+@container sidebar (max-width: 220px) { .row-agent { display: none; } }
 
 /* Motion: quick and quiet. Reduced motion turns it all off (above). */
 .virtuoso { transition: opacity 0.14s ease; animation: chat-in 0.22s ease-out; }

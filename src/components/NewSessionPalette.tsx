@@ -3,8 +3,10 @@ import { randomName } from "../lib/names.js";
 import { parseView } from "../lib/view.js";
 import { useReturnFocus } from "./focus";
 import { core } from "../lib/core";
-import { splitPath, intoDir, upDir, baseName, folderItems } from "../lib/paths.js";
+import { splitPath, intoDir, upDir, baseName, folderItems, finalPath } from "../lib/paths.js";
 import { EFFORTS, MODEL_CHOICES } from "../lib/models.js";
+import { rememberAgent, recentAgents, RECENT_KEY } from "../lib/claudeAgents.js";
+import { AgentPicker } from "./AgentPicker";
 
 type Listing = { key: string; state: "dir" | "missing" | "file" | "denied" | "error"; path?: string; dirs: string[]; error?: string };
 type Item =
@@ -32,7 +34,8 @@ const lastFolder = (machine: string | null) => localStorage.getItem(folderKey(ma
  * folder's path and pick from the folders in it on the chosen host, as an
  * editor's Open Folder does. Enter on a folder goes into it; Enter on the
  * first row (or ⌘Enter) starts there, creating the folder first when it
- * isn't there. Host, group, model and effort sit under the path.
+ * isn't there. Host, group, model and effort sit under the path, and for
+ * Claude Code the agent it runs as (none, its default, each time).
  */
 export function NewSessionPalette({ hosts, initial, folders, groups, onDone, onStarted, taken = [] }: {
   hosts: string[]; initial: { machine: string | null; folder: string; group: string };
@@ -75,6 +78,9 @@ export function NewSessionPalette({ hosts, initial, folders, groups, onDone, onS
   const cxChosen = cxList.find((m) => m.slug === cxModel);
   const cxEfforts: string[] = cxChosen?.efforts ?? [...new Set(cxList.flatMap((m) => m.efforts))];
   const [effort, setEffort] = useState(() => localStorage.getItem("new.effort") ?? "");
+  // The Claude Code agent to run as (`claude --agent`): none until chosen,
+  // and none again on another host (its agents are its own).
+  const [agentName, setAgentName] = useState<string | null>(null);
   const [sel, setSel] = useState(0);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -127,12 +133,13 @@ export function NewSessionPalette({ hosts, initial, folders, groups, onDone, onS
       // Its name: a random one (a cheese and an animal), unless the person
       // chose names from the conversation (the agent makes one).
       const name = parseView(localStorage.getItem("view")).naming === "random" ? randomName(taken) : null;
-      const address = await core.newSession(machine || null, target, group || null, claude ? model || null : cxM, claude ? effort || null : cxE, create, agent, null, name);
+      const address = await core.newSession(machine || null, target, group || null, claude ? model || null : cxM, claude ? effort || null : cxE, create, agent, null, name, claude ? agentName : null);
       localStorage.setItem("new.agent", agent);
       if (!claude) { localStorage.setItem("new.codex.model", cxModel); localStorage.setItem("new.codex.effort", cxEffort); }
       localStorage.setItem(folderKey(machine), target);
       localStorage.setItem("new.model", model);
       localStorage.setItem("new.effort", effort);
+      if (claude && agentName) localStorage.setItem(RECENT_KEY, JSON.stringify(rememberAgent(recentAgents(localStorage), agentName)));
       onStarted(address, name ?? baseName(target));
       onDone();
     } catch (e) {
@@ -158,7 +165,7 @@ export function NewSessionPalette({ hosts, initial, folders, groups, onDone, onS
 
   return (
     <div className="palette-backdrop" onMouseDown={(e) => { if (e.target === e.currentTarget && !busy) onDone(); }}>
-      <div className="palette new-session-palette" role="dialog" aria-label="New Claude Code session">
+      <div className={`palette new-session-palette ${agent === "claude" ? "with-agents" : ""}`} role="dialog" aria-label="New Claude Code session">
         <div className="palette-title">New Claude Code session</div>
         <input ref={input} className="palette-input" value={path} spellCheck={false} disabled={busy}
           role="combobox" aria-expanded="true" aria-controls="folder-list" aria-activedescendant={items[sel] ? `folder-${sel}` : undefined}
@@ -186,7 +193,7 @@ export function NewSessionPalette({ hosts, initial, folders, groups, onDone, onS
             </select></span>
           </label>
           <label>Host
-            <span className="select"><select value={machine} disabled={busy} onChange={(e) => { const m = e.target.value; setMachine(m); setPath(startPath(m || null)); setGroup(""); setNaming(false); }}>
+            <span className="select"><select value={machine} disabled={busy} onChange={(e) => { const m = e.target.value; setMachine(m); setPath(startPath(m || null)); setGroup(""); setNaming(false); setAgentName(null); }}>
               <option value="">This computer</option>
               {hosts.map((m) => <option key={m} value={m}>{m}</option>)}
             </select></span>
@@ -218,6 +225,9 @@ export function NewSessionPalette({ hosts, initial, folders, groups, onDone, onS
               {EFFORTS.map((x) => <option key={x} value={x}>{x}</option>)}
             </select></span>
           </label>}
+          {agent === "claude" && <div className="option">Run as
+            <AgentPicker machine={machine || null} folder={finalPath(path)} value={agentName} onChange={setAgentName} disabled={busy} />
+          </div>}
           {agent === "codex" && <label>Model
             <span className="select"><select value={cxList.some((m) => m.slug === cxModel) ? cxModel : ""} disabled={busy} onChange={(e) => setCxModel(e.target.value)}>
               <option value="">{codexModels[machine] === undefined ? "Looking…" : codexDefault[machine] ? `Codex's default (${cxList.find((m) => m.slug === codexDefault[machine])?.name ?? codexDefault[machine]})` : "Codex's default"}</option>

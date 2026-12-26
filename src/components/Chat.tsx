@@ -345,8 +345,10 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
 
   // A session Sheepy's helper runs (lib/helper.js): its agent through its own
   // protocol. Its log and what it asks come from the helper.
-  const helper: { key: string; agent: "claude" | "codex"; session: string | null; log: string | null; model: string | null; effort: string | null } | null =
+  const helper: { key: string; agent: "claude" | "codex"; session: string | null; log: string | null; model: string | null; effort: string | null; agentName?: string | null } | null =
     !isSub && !ext ? (terminal as any)?.helper ?? null : null;
+  // The Claude Code agent it runs as (`claude --agent`), if any.
+  const runsAs = helper?.agent === "claude" ? helper.agentName ?? null : null;
   const helped = useHelperEvents(machine, helper?.key ?? null);
   const helperLog = helper ? helper.log ?? helped.log : null;
   const tell = (command: Record<string, unknown>) => core.agentCommand(machine, helper!.key, command);
@@ -856,6 +858,7 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
           <div className={`chat-title ${isSub || ext || agent !== "claude" ? "" : "editable"}`} title={isSub || ext || agent !== "claude" ? undefined : "Double-click to rename the session"}
             onDoubleClick={() => { if (!isSub && !ext && agent === "claude") { setNewName(title); setRenaming(true); } }}>{title}</div>
         )}
+        {runsAs && <span className="agent-label" title={`Runs as Claude Code's ${runsAs} agent`}>{runsAs}</span>}
         {/* Where it runs, briefly: the machine and the folder's name; the full path on hover. */}
         {(() => {
           const full = (ext ? ext.cwd : terminal?.foreground?.cwd ?? "") || "";
@@ -1026,6 +1029,7 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
             onPick={applyModel} onClose={() => setPicking(null)} />}
           {helper && statusOpen && <StatusCard onClose={() => setStatusOpen(false)} rows={[
             ["Session", title], ["Session ID", helper.session ?? helped.session], ["Model", model.model ?? helper.model], ["Effort", model.effort ?? helper.effort],
+            ["Runs as", runsAs],
             ["Permissions", transcript?.mode ?? null], ["Folder", cwdHere], ["Machine", machine ?? "This computer"],
             ["Context", contextText(transcript?.context)], ["Agent", agent === "codex" ? "Codex" : "Claude Code"],
           ]} />}
