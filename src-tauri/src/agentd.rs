@@ -223,7 +223,7 @@ pub(crate) const STATES: &str = r#"for f in "$HOME"/.sheepy/agents/*/state; do [
 
 /// The helpers' states on `machine`, each with its `key`.
 pub async fn states(machine: Option<&str>) -> Result<Vec<Value>, String> {
-    let out = hc::sh(machine, STATES, &[], 20).await?;
+    let out = hc::sh_read(machine, STATES, &[], 20).await?;
     Ok(parse_states(&out.stdout))
 }
 
@@ -400,7 +400,7 @@ async fn wait_for(
     let mut failed = None;
     while std::time::Instant::now() < until {
         tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-        let out = match hc::sh(machine, STATE_OF, &[key], 10).await {
+        let out = match hc::sh_read(machine, STATE_OF, &[key], 10).await {
             Ok(o) => o,
             Err(e) => {
                 failed = Some(e);
@@ -435,7 +435,7 @@ async fn wait_for(
 /// final now, else `seen`. The helper writes its reason just before it
 /// exits (sheepy_agent.py), so a read before its end may miss it.
 async fn last_word(machine: Option<&str>, key: &str, seen: String) -> String {
-    match hc::sh(machine, STATE_OF, &[key], 10).await {
+    match hc::sh_read(machine, STATE_OF, &[key], 10).await {
         Ok(out) => match ready_of(out.stdout.lines().next().unwrap_or("")) {
             Some(Err(why)) => why,
             _ => seen,
@@ -481,7 +481,7 @@ pub async fn running_with(machine: Option<&str>, session: &str) -> Result<Option
     {
         return Err("not a session id".into());
     }
-    let out = hc::sh(machine, RUNNING_WITH, &[session], 20).await?;
+    let out = hc::sh_read(machine, RUNNING_WITH, &[session], 20).await?;
     Ok(out
         .stdout
         .lines()
@@ -646,7 +646,7 @@ mod tests {
         let run = |text: String| {
             home.write(".sheepy/agents/aaaa1111bbbb/state", &text);
             async {
-                hc::sh(None, STATE_OF, &["aaaa1111bbbb"], 5)
+                hc::sh_read(None, STATE_OF, &["aaaa1111bbbb"], 5)
                     .await
                     .unwrap()
                     .stdout
@@ -667,7 +667,9 @@ mod tests {
         let none = run("{\"state\": \"starting\"}".into()).await;
         assert_eq!(said_of(&none, ready_of), None, "no pid: wait as before");
         std::fs::remove_file(state).unwrap();
-        let nothing = hc::sh(None, STATE_OF, &["aaaa1111bbbb"], 5).await.unwrap();
+        let nothing = hc::sh_read(None, STATE_OF, &["aaaa1111bbbb"], 5)
+            .await
+            .unwrap();
         assert_eq!(
             (nothing.code, nothing.stdout.as_str()),
             (0, ""),

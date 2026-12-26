@@ -95,7 +95,7 @@ pub async fn status() -> Value {
 
 /// Where encontra is on `on`, if it's there.
 pub async fn find_encontra(on: Option<&str>) -> Option<String> {
-    let out = hc::sh(on, ENCONTRA_FIND, &[], 20).await.ok()?;
+    let out = hc::sh_read(on, ENCONTRA_FIND, &[], 20).await.ok()?;
     let path = out.stdout.lines().next()?.trim().to_string();
     (out.code == 0 && !path.is_empty()).then_some(path)
 }

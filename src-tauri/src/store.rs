@@ -136,7 +136,7 @@ impl Store {
             "sheepy.db"
         };
         let conn = home.and_then(|home| {
-            let dir = home.join(crate::hc::dir_name());
+            let dir = home.join(crate::hc::local_dir_name());
             std::fs::create_dir_all(&dir).ok()?;
             match open(&dir.join(name)) {
                 Ok(c) => Some(c),

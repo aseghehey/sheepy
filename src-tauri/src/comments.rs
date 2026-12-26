@@ -66,7 +66,7 @@ pub fn append_here(home: &Path, name: &str, lines: &str) -> Result<PathBuf, Stri
     if !valid_name(name) {
         return Err(format!("{name} isn't a comments file's name"));
     }
-    let dir = home.join(crate::hc::in_dir(DIR).as_ref());
+    let dir = home.join(crate::hc::local_in_dir(DIR).as_ref());
     std::fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)

@@ -191,3 +191,18 @@ each notice, and, for a round that isn't clean, the check's answer and
 `sessions`'s. At the end it prints one line, "soak: 12 rounds, every check
 empty (log: …)" (exit 0) or "soak: 2 of 12 rounds not as they should be
 (log: …)" (exit 1); the log's last line says the same.
+
+## Sheepy Shadow: your real sessions, read only
+
+`sh scripts/sheepy-shadow.sh build`, then `sh scripts/sheepy-shadow.sh open`
+(macOS). It runs beside your own Sheepy, on your real herdr-core and every
+machine it knows, and shows what this checkout makes of your real sessions:
+each machine's reach, the record's check, what's archived, forks. It changes
+nothing: every program it runs goes through `hc::shadow_check`, which lets
+through only herdr-core's reading commands, `ps`, `lsof`, `id`, `ssh -G` and
+scripts marked as reading (`hc::sh_read`); it never acts, its window decides
+nothing and it tells nothing on the Mac. Its own files are in
+`~/.sheepy-shadow`, with a fresh copy of your Sheepy's records at each
+`open`. What it refused is in its log
+(`~/Library/Logs/dev.sheepy.chat.shadow/Sheepy.log`, "Sheepy Shadow
+refused"). `teardown` removes it.

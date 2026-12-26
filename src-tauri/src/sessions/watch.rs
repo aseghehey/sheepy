@@ -93,6 +93,9 @@ fn lock(k: Shared) -> MutexGuard<'static, Known> {
 /// wait for the lock (`waits`: it'll be this one's once no other has it).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 pub struct Loops {
+    /// This is Sheepy Shadow (`hc::shadow`): it only watches, and its
+    /// window decides nothing.
+    pub shadow: bool,
     pub held: bool,
     pub here: bool,
     pub acts: bool,
@@ -159,6 +162,7 @@ pub fn loops(dir: &Path) -> Loops {
     };
     if here {
         return Loops {
+            shadow: false,
             held: true,
             here,
             acts: act::acting(),
@@ -168,6 +172,7 @@ pub fn loops(dir: &Path) -> Loops {
     let path = dir.join("reconciler.lock");
     if !path.exists() {
         return Loops {
+            shadow: false,
             waits,
             ..Loops::default()
         };
@@ -175,6 +180,7 @@ pub fn loops(dir: &Path) -> Loops {
     let held = matches!(try_lock(&path), Ok(None));
     let acts = held && std::fs::read_to_string(&path).is_ok_and(|s| s.trim() == ACTS);
     Loops {
+        shadow: false,
         held,
         here: false,
         acts,
@@ -1245,6 +1251,7 @@ mod tests {
         assert_eq!(
             loops(&dir),
             Loops {
+                shadow: false,
                 held: true,
                 here: false,
                 acts: true,
@@ -1258,6 +1265,7 @@ mod tests {
         assert_eq!(
             loops(&dir),
             Loops {
+                shadow: false,
                 held: true,
                 here: false,
                 acts: false,
@@ -1275,6 +1283,7 @@ mod tests {
         assert_eq!(
             loops(&dir),
             Loops {
+                shadow: false,
                 held: true,
                 here: false,
                 acts: false,
@@ -1292,6 +1301,7 @@ mod tests {
         assert_eq!(
             loops(&dir),
             Loops {
+                shadow: false,
                 held: true,
                 here: true,
                 acts: act::acting(),

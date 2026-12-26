@@ -45,7 +45,7 @@ pub const DIR: &str = ".sheepy";
 /// Whether this is a test setup (SHEEPY_DIR names another folder): it
 /// never updates itself.
 pub fn test_setup() -> bool {
-    dir_name() != DIR
+    dir_name() != DIR || shadow()
 }
 
 /// The folder's name SHEEPY_DIR asks for (`given`): `.sheepy` followed by
@@ -83,7 +83,28 @@ pub fn own_core_from(given: Option<&str>) -> bool {
 
 /// Sheepy's own folder in this computer's home (`dir_name`).
 pub fn sheepy_dir() -> Option<PathBuf> {
-    home().map(|h| h.join(dir_name()))
+    home().map(|h| h.join(local_dir_name()))
+}
+
+/// The name of the folder, in this computer's home, Sheepy keeps its own
+/// files in (its records, comments, images): `dir_name`, except in Sheepy
+/// Shadow, which reads the person's real Sheepy folder (its helpers,
+/// `dir_name`) and keeps its own files apart, in `.sheepy-shadow`.
+pub fn local_dir_name() -> String {
+    if shadow() {
+        SHADOW_DIR.to_string()
+    } else {
+        dir_name()
+    }
+}
+
+/// Sheepy Shadow's own folder.
+pub const SHADOW_DIR: &str = ".sheepy-shadow";
+
+/// `in_dir_named` with the folder this computer's Sheepy keeps its own
+/// files in (`local_dir_name`): for a path here, never a script.
+pub fn local_in_dir(text: &str) -> std::borrow::Cow<'_, str> {
+    in_dir_named(text, &local_dir_name())
 }
 
 /// `text` (a command's argument: a script, a path, a helper's folder) with
@@ -106,6 +127,105 @@ pub fn in_dir(text: &str) -> std::borrow::Cow<'_, str> {
 /// Each of `args` `in_dir`.
 fn all_in_dir<'a>(args: &'a [&'a str]) -> Vec<std::borrow::Cow<'a, str>> {
     args.iter().map(|a| in_dir(a)).collect()
+}
+
+/// Whether this is Sheepy Shadow (built with SHEEPY_SHADOW_BUILD=1): the
+/// person's real sessions, on their real herdr-core, watched and never
+/// changed. Everything it runs goes through `shadow_check`, which lets
+/// through only what reads.
+pub fn shadow() -> bool {
+    !cfg!(test) && option_env!("SHEEPY_SHADOW_BUILD") == Some("1")
+}
+
+/// What Sheepy Shadow says when it refuses something.
+pub const SHADOW_REFUSES: &str = "Sheepy Shadow only watches: it changes nothing";
+
+/// The scripts marked as only reading (`sh_read`), as they're run
+/// (`in_dir`).
+fn reads() -> std::sync::MutexGuard<'static, std::collections::HashSet<String>> {
+    static READS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+        std::sync::OnceLock::new();
+    READS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Marks `script` as one that only reads: Sheepy Shadow may run it.
+pub fn mark_read(script: &str) {
+    reads().insert(in_dir(script).into_owned());
+}
+
+/// Whether Sheepy Shadow may run `program` with `args` (herdr-core is
+/// `core`), given the scripts marked as reading (`read`): only what reads.
+/// herdr-core's reading commands (`ls`, `get`, `read`, `events`, `server status`,
+/// `machine ls`, its version), and on a machine or here only `ps`, `lsof`,
+/// `id`, `ssh -G` (ssh's own settings) and a script marked as reading,
+/// with nothing to feed it. Anything else, and anything new, is refused.
+pub fn shadow_allows(
+    core: &std::path::Path,
+    program: &str,
+    args: &[String],
+    read: &dyn Fn(&str) -> bool,
+) -> bool {
+    if std::path::Path::new(program) == core {
+        let a: Vec<&str> = args.iter().map(String::as_str).collect();
+        return match a.as_slice() {
+            [
+                "ls" | "get" | "read" | "events" | "--version" | "version",
+                ..,
+            ] => true,
+            ["server", "status", ..] => true,
+            ["machine", "ls" | "list", ..] => true,
+            ["exec", rest @ ..] => {
+                !rest.contains(&"-i")
+                    && rest.iter().position(|w| *w == "--").is_some_and(|i| {
+                        let ran = &args[i + 2..];
+                        ran.split_first().is_some_and(|(p, r)| {
+                            !p.contains('/') && shadow_allows(core, p, r, read)
+                        })
+                    })
+            }
+            _ => false,
+        };
+    }
+    let name = std::path::Path::new(program)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("");
+    match name {
+        "ps" | "lsof" | "id" => true,
+        "ssh" => args.first().is_some_and(|a| a == "-G"),
+        "sh" => args.len() >= 2 && args[0] == "-c" && read(&args[1]),
+        _ => false,
+    }
+}
+
+/// In Sheepy Shadow, `cmd` if it only reads (`shadow_allows`), else
+/// refused; anything, elsewhere.
+pub fn shadow_check(cmd: &Command) -> std::io::Result<()> {
+    if !shadow() {
+        return Ok(());
+    }
+    let std = cmd.as_std();
+    let program = std.get_program().to_string_lossy().into_owned();
+    let args: Vec<String> = std
+        .get_args()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    let reads = reads().clone();
+    if shadow_allows(&bin(), &program, &args, &|s| reads.contains(s)) {
+        Ok(())
+    } else {
+        // Enough to tell what it was: the program, and the first 80
+        // characters of its arguments.
+        let said: String = args.join(" ").chars().take(80).collect();
+        log::info!("Sheepy Shadow refused: {program} {said}");
+        Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            SHADOW_REFUSES,
+        ))
+    }
 }
 
 /// The home folder of this computer's user ($HOME). In tests, the test's
@@ -161,6 +281,7 @@ pub struct LocalChild {
 
 /// Starts `cmd` (made with `local_command`) as a `LocalChild`.
 pub fn spawn_local(cmd: &mut Command) -> std::io::Result<LocalChild> {
+    shadow_check(cmd)?;
     let child = cmd.process_group(0).kill_on_drop(true).spawn()?;
     Ok(LocalChild {
         group: child.id().and_then(|id| libc::pid_t::try_from(id).ok()),
@@ -306,6 +427,7 @@ pub async fn installer_output(
 /// Starts the installer `name` with its output going to files of its own,
 /// kept until it ends.
 fn start_installer(name: &str, cmd: &mut Command) -> std::io::Result<InstallerRun> {
+    shadow_check(cmd)?;
     let dir = PrivateDir::new("sheepy-installer")?;
     let (out, err) = (dir.join("out"), dir.join("err"));
     let mut child = cmd
@@ -495,10 +617,12 @@ impl CoreError {
 /// Runs herdr-core with `args`; what it printed.
 pub async fn run(args: &[&str]) -> Result<Out, String> {
     let args = all_in_dir(args);
-    let out = core_command()
-        .args(args.iter().map(|a| a.as_ref()))
+    let mut cmd = core_command();
+    cmd.args(args.iter().map(|a| a.as_ref()))
         .stdin(Stdio::null())
-        .kill_on_drop(true)
+        .kill_on_drop(true);
+    shadow_check(&cmd).map_err(|e| format!("can't run herdr-core: {e}"))?;
+    let out = cmd
         .output()
         .await
         .map_err(|e| format!("can't run herdr-core: {e}"))?;
@@ -607,12 +731,14 @@ pub async fn exec_with_input(
     let mut args = vec!["exec", "-i", "--on", machine, "--timeout", t.as_str(), "--"];
     args.extend(argv);
     let args = all_in_dir(&args);
-    let mut child = core_command()
-        .args(args.iter().map(|a| a.as_ref()))
+    let mut cmd = core_command();
+    cmd.args(args.iter().map(|a| a.as_ref()))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .kill_on_drop(true)
+        .kill_on_drop(true);
+    shadow_check(&cmd).map_err(|e| format!("can't run herdr-core: {e}"))?;
+    let mut child = cmd
         .spawn()
         .map_err(|e| format!("can't run herdr-core: {e}"))?;
     let mut stdin = child.stdin.take().ok_or("no stdin")?;
@@ -656,6 +782,18 @@ pub async fn exec_with_input(
 }
 
 /// `sh -c script` with `args` as $1.., on `on`.
+/// `sh`, for a script that only reads (nothing written, started, ended or
+/// sent): marked so (`mark_read`), Sheepy Shadow may run it.
+pub async fn sh_read(
+    on: Option<&str>,
+    script: &str,
+    args: &[&str],
+    timeout: u64,
+) -> Result<Out, String> {
+    mark_read(script);
+    sh(on, script, args, timeout).await
+}
+
 pub async fn sh(
     on: Option<&str>,
     script: &str,
@@ -680,6 +818,112 @@ pub fn sh_argv(script: &str, args: &[&str]) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Sheepy Shadow runs only what reads: herdr-core's reading commands,
+    /// and here or on a machine only ps, lsof, id, ssh's own settings and
+    /// scripts marked as reading, with nothing fed to them. Everything that
+    /// starts, ends, sends, labels, writes or updates is refused, as is
+    /// anything not known.
+    #[test]
+    fn sheepy_shadow_runs_only_what_reads() {
+        let core = std::path::Path::new("/opt/herdr/herdr-core");
+        let reading = "cat \"$HOME/.sheepy/agents/$1/state\"";
+        let read = |s: &str| s == reading;
+        let allows = |program: &str, args: &[&str]| {
+            let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+            shadow_allows(core, program, &args, &read)
+        };
+        let hc = "/opt/herdr/herdr-core";
+        let on = |argv: &[&str]| {
+            let mut a = vec!["exec", "--json", "--on", "vps", "--timeout", "20", "--"];
+            a.extend(argv);
+            a.into_iter().map(String::from).collect::<Vec<_>>()
+        };
+        for args in [
+            &["ls", "--json"][..],
+            &["get", "vps/t1", "--json"],
+            &["read", "t1", "--json"],
+            &["events", "--json"],
+            &["server", "status", "--json"],
+            &["machine", "ls", "--json"],
+            &["--version"],
+        ] {
+            assert!(allows(hc, args), "{args:?}");
+        }
+        let exec = |argv: &[&str]| shadow_allows(core, hc, &on(argv), &read);
+        assert!(exec(&["sh", "-c", reading, "sh", "k1"]));
+        assert!(exec(&["ps", "-o", "pid=,args="]));
+        for args in [
+            &["run", "--json", "--", "claude"][..],
+            &["kill", "t1"],
+            &["rm", "t1"],
+            &["label", "t1", "sheepy.title=x"],
+            &["keep", "t1", "--off"],
+            &["send", "t1", "hi"],
+            &["machine", "update", "vps"],
+            &["machine", "add", "--name", "vps"],
+            &["machine", "login", "vps"],
+            &["update"],
+            &["update", "--version", "0.1.23"],
+            &["interrupt", "t1"],
+            &["server", "stop"],
+            &["server", "start"],
+            &["exec", "-i", "--on", "vps", "--", "sh", "-c", reading],
+            &["exec", "--json", "--on", "vps", "sh", "-c", reading],
+            &[],
+        ] {
+            assert!(!allows(hc, args), "{args:?}");
+        }
+        for argv in [
+            &["sh", "-c", "rm -rf \"$HOME/.sheepy/agents/$1\""][..],
+            &["sh", "-c", "kill \"$1\""],
+            &["/bin/sh", "-c", reading],
+            &["bash", "-c", reading],
+            &["python3", "-I", "-c", "print(1)"],
+            &["claude", "--resume", "c1"],
+            &["kill", "-TERM", "7"],
+            &[],
+        ] {
+            assert!(!exec(argv), "{argv:?}");
+        }
+        // Here, programs by name.
+        assert!(allows("/bin/ps", &["-o", "pid="]));
+        assert!(allows("lsof", &["-p", "7"]));
+        assert!(allows("id", &["-u"]));
+        assert!(allows("ssh", &["-G", "--", "devdesk"]));
+        assert!(allows("sh", &["-c", reading, "sh", "k1"]));
+        for (program, args) in [
+            ("ssh", &["devdesk", "true"][..]),
+            ("sh", &["-c", "touch x"]),
+            ("sh", &[reading]),
+            ("osascript", &["-e", "beep"]),
+            ("open", &["x-apple.systempreferences:"]),
+            ("curl", &["-fsSL", "https://example.com"]),
+            (
+                "script",
+                &["-q", "/dev/null", hc, "machine", "login", "vps"],
+            ),
+            ("claude", &["-p", "title"]),
+            ("codex", &["--version"]),
+            ("python3", &["-I", "x.py"]),
+            ("kill", &["7"]),
+            ("/usr/local/bin/herdr-core", &["ls"]),
+        ] {
+            assert!(!allows(program, args), "{program} {args:?}");
+        }
+    }
+
+    /// A script is marked as reading as it's run (with the Sheepy folder's
+    /// name in it), so Sheepy Shadow knows it when it comes.
+    #[test]
+    fn a_script_marked_as_reading_is_known_as_it_runs() {
+        let script =
+            "for f in \"$HOME\"/.sheepy/agents/*/state; do cat \"$f\"; done # marked in a test";
+        assert!(!reads().contains(script));
+        mark_read(script);
+        assert!(reads().contains(in_dir(script).as_ref()));
+        assert!(!reads().contains("touch x"));
+    }
 
     #[test]
     fn sheepys_folder_is_dot_sheepy_unless_another_sheepy_name_is_asked_for() {

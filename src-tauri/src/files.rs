@@ -241,7 +241,7 @@ async fn read_there(
         .map(|k| format!("{} {}", k.size, k.mtime.div_euclid(1000)))
         .unwrap_or_default();
     let max = MAX.to_string();
-    let out = hc::sh(on, READ, &[path, &known, &max], 30)
+    let out = hc::sh_read(on, READ, &[path, &known, &max], 30)
         .await
         .map_err(|e| match on {
             Some(m) => format!("Couldn't reach {m}: {e}"),
@@ -344,7 +344,7 @@ pub async fn find_written(
     if args.len() == 1 {
         return Ok(vec![]);
     }
-    let out = hc::sh(on, FIND_WRITTEN, &args, 30).await?;
+    let out = hc::sh_read(on, FIND_WRITTEN, &args, 30).await?;
     let mut found: Vec<String> = Vec::new();
     for line in out.stdout.lines() {
         if line.starts_with('/') && !found.iter().any(|f| f == line) {
@@ -612,7 +612,7 @@ pub async fn locate(
     let mut args = vec![n.as_str()];
     args.extend(&places);
     args.extend(&looked_for);
-    let out = hc::sh(on, WHERE, &args, LOCATE_SECS).await?;
+    let out = hc::sh_read(on, WHERE, &args, LOCATE_SECS).await?;
     if out.code != 0 {
         return Err(format!(
             "couldn't look for files{}: {}",
