@@ -355,12 +355,70 @@ exec /bin/sh -c "$p$c" "$@"
 /// Sheepy's look for another copy of a conversation reads on macOS
 /// (`PROCESS_LIST`, lib.rs `RESUMERS`) is the test's own (`processes`), so
 /// no test's answer depends on what else runs; nor the age of a process
-/// the test states (`ps -o etime= -p <pid>`, `Process::began`).
+/// the test states (its etime there, and `ps -o etime= -p <pid>`:
+/// `Process::began`), nor its start (`ps -o lstart= -p <pid>`). A process
+/// the test started itself and lists has its own age and start, as ps
+/// tells them.
 const PS: &str = r#"#!/bin/sh
-if [ "$*" = "-ww -A -o pid= -o ppid= -o uid= -o args=" ]; then
-  exec cat "$HOME/.harness/processes"
+for real in /bin/ps /usr/bin/ps; do [ -x "$real" ] && break; done
+# The test's own processes, " <pid> " each.
+ours() {
+  "$real" -e -o pid= -o ppid= | awk -v root="$SHEEPY_TEST_PROCESS" '
+  { up[$1] = $2; pid[NR] = $1 }
+  END {
+    for (i = 1; i <= NR; i++) {
+      q = up[pid[i]]; n = 0
+      while (q != "" && q != root && q + 0 > 1 && n < 1000) { q = up[q]; n++ }
+      if (q == root) printf " %s ", pid[i]
+    }
+  }'
+}
+if [ "$*" = "-ww -A -o pid= -o ppid= -o uid= -o etime= -o args=" ]; then
+  [ -f "$HOME/.harness/ps-takes" ] && sleep "$(cat "$HOME/.harness/ps-takes")"
+  # Each one's age, [[dd-]hh:]mm:ss, after its uid: as stated, else the
+  # system's for one of the test's own, else none (`-`).
+  AGES=$("$real" -e -o pid= -o etime=) OURS=$(ours) exec awk -v now="$(date +%s)" -v proc="$HOME/.harness/proc" '
+    BEGIN {
+      n = split(ENVIRON["AGES"], l, "\n")
+      for (i = 1; i <= n; i++) { split(l[i], w, " "); real[w[1]] = w[2] }
+    }
+    {
+      f = proc "/" $1 "/began"; t = ""
+      if ((getline t < f) > 0) {
+        s = now - t; d = int(s / 86400); s -= d * 86400
+        h = int(s / 3600); s -= h * 3600; m = int(s / 60); s -= m * 60
+        if (d) e = sprintf("%d-%02d:%02d:%02d", d, h, m, s)
+        else if (h) e = sprintf("%02d:%02d:%02d", h, m, s)
+        else e = sprintf("%02d:%02d", m, s)
+      } else if (index(ENVIRON["OURS"], " " $1 " ") && ($1 in real)) e = real[$1]
+      else e = "-"
+      close(f)
+      rest = $0; sub(/^[^ ]+ [^ ]+ [^ ]+ ?/, "", rest)
+      print $1, $2, $3, e, rest
+    }' "$HOME/.harness/processes"
+fi
+# A stated process's start (`lstart`), from when it began.
+start_of() {
+  t=$(cat "$HOME/.harness/proc/$1/began")
+  printf 'Thu Jan  1 %02d:%02d:%02d began %s\n' $((t / 3600 % 24)) $((t / 60 % 60)) $((t % 60)) "$t"
+}
+# Starts (`-o pid= -o lstart= -p <pid>[,<pid>…]`): a stated process's, one
+# of the test's own as the system tells it; else none, and it fails, as
+# ps does for a pid it can't find.
+if [ "${1-} ${2-} ${3-} ${4-} ${5-}" = "-o pid= -o lstart= -p" ]; then
+  ours=$(ours) failed=0
+  for p in $(printf '%s' "${6-}" | tr , ' '); do
+    if [ -f "$HOME/.harness/proc/$p/began" ]; then printf '%s %s' "$p" "$(start_of "$p")"; echo
+    else case $ours in *" $p "*) "$real" -o pid= -o lstart= -p "$p" || failed=1 ;; *) failed=1 ;; esac
+    fi
+  done
+  exit $failed
 fi
 began=$HOME/.harness/proc/${4-}/began
+if [ "${1-} ${2-} ${3-}" = "-o lstart= -p" ] && [ -f "$began" ]; then
+  start_of "$4"
+  exit 0
+fi
 if [ "${1-} ${2-} ${3-}" = "-o etime= -p" ] && [ -f "$began" ]; then
   [ -f "$HOME/.harness/ps-takes" ] && sleep "$(cat "$HOME/.harness/ps-takes")"
   # Its age as ps tells it, [[dd-]hh:]mm:ss.
@@ -371,16 +429,7 @@ if [ "${1-} ${2-} ${3-}" = "-o etime= -p" ] && [ -f "$began" ]; then
     else if (h) printf "%02d:%02d:%02d\n", h, m, s
     else printf "%02d:%02d\n", m, s }'
 fi
-for real in /bin/ps /usr/bin/ps; do [ -x "$real" ] && break; done
-ours=$("$real" -e -o pid= -o ppid= | awk -v root="$SHEEPY_TEST_PROCESS" '
-  { up[$1] = $2; pid[NR] = $1 }
-  END {
-    for (i = 1; i <= NR; i++) {
-      q = up[pid[i]]; n = 0
-      while (q != "" && q != root && q + 0 > 1 && n < 1000) { q = up[q]; n++ }
-      if (q == root) printf " %s ", pid[i]
-    }
-  }')
+ours=$(ours)
 prev=
 for a in "$@"; do
   if [ "$prev" = -p ]; then
@@ -437,7 +486,7 @@ exit 0
 
 /// The `ps` arguments of the listing `PS` answers from a test's own list
 /// (`processes`).
-pub const PROCESS_LIST: &str = "-ww -A -o pid= -o ppid= -o uid= -o args=";
+pub const PROCESS_LIST: &str = "-ww -A -o pid= -o ppid= -o uid= -o etime= -o args=";
 
 /// `uname` on a test machine: the computer's, but for the system's name
 /// (`-s`) when the test chose one (`runs_on`).

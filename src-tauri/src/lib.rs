@@ -1348,6 +1348,7 @@ macro_rules! runtime_options_with_value {
 /// `<pid> <uid> other` for another program's (an editor's, the desktop
 /// app's, Sheepy's chats'). That is Codex's own program, or node or bun
 /// running it, with `app-server` the first word past Codex's options.
+/// With a uid (`$1`), only the pids of that account's.
 macro_rules! process_tools {
     () => {
         concat!(
@@ -1373,7 +1374,7 @@ macro_rules! process_tools {
   printf '%s' "${1#"$prog"}" | tr ' ' '\037'
 }
 app_servers() {
-  awk -v codex_takes="$codex_takes" -v runtime_takes="$runtime_takes" '
+  awk -v codex_takes="$codex_takes" -v runtime_takes="$runtime_takes" -v only="${1-}" '
   function name(w) { sub(/.*\//, "", w); w = tolower(w); sub(/\.(js|mjs|cjs)$/, "", w); return w }
   BEGIN {
     us = sprintf("%c", 31)
@@ -1407,7 +1408,9 @@ app_servers() {
     kind = (i < n && w[i + 1] == "daemon") ? "daemon" : "other"
     for (i = 1; i <= n; i++)
       if (w[i] == "--managed-daemon" || (w[i] == "--listen" && i < n && index(w[i + 1], "unix://") == 1)) kind = "shared"
-    if (!seen[pid]++) print pid, uid, kind
+    if (seen[pid]++) next
+    if (only == "") print pid, uid, kind
+    else if (uid == only) print pid
   }'
 }
 "#
@@ -1458,7 +1461,8 @@ for real in /bin/ps /usr/bin/ps; do [ -x "$real" ] && break; done
 /// start time (/proc/<pid>/stat field 22) the look for copies saw it with:
 /// another start is another process that got the pid since (exit 3). $4,
 /// when given, is the same where there's no /proc (macOS): its start as ps
-/// tells it (`lstart`, `BORN`). The agent itself ended, what it started
+/// tells it (`lstart`, its spaces made single, as the look for copies reads
+/// it: RESUMERS' `B` lines). The agent itself ended, what it started
 /// that's left after the 10 s is ended outright (SIGKILL): the
 /// conversation runs nowhere then, and a tool that ignored SIGTERM would
 /// otherwise make it look as though it ran on.
@@ -1724,22 +1728,24 @@ async fn end_outside(
         })?;
     let held = still_runs_it(machine, &copies, pid, kind, &ENDING_IT)?;
     let quit_it = "quit it where it runs";
-    stop_agent(machine, pid, kind, held.started.as_deref(), quit_it).await?;
+    let seen = (held.started.as_deref(), held.born.as_deref());
+    stop_agent(machine, pid, kind, seen, quit_it).await?;
     log::info!("ended {} {pid} outside Sheepy", kind.program());
     Ok("ended".into())
 }
 
 /// Ends process `pid` on `machine` and everything it started (STOP), if
-/// it's still `kind`'s program. `quit_it`: what the person can do when it
-/// doesn't stop.
+/// it's still `kind`'s program, started as the look saw it, where it was
+/// looked for (`seen`: its start time, its start as ps tells it).
+/// `quit_it`: what the person can do when it doesn't stop.
 async fn stop_agent(
     machine: Option<&str>,
     pid: u64,
     kind: Agent,
-    started: Option<&str>,
+    seen: (Option<&str>, Option<&str>),
     quit_it: &str,
 ) -> Result<(), String> {
-    let args = stop_args(pid, kind, started, None);
+    let args = stop_args(pid, kind, seen.0, seen.1);
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let out = hc::sh(machine, STOP, &args, 30).await?;
     stop_said(&out, kind, quit_it)
@@ -1747,7 +1753,7 @@ async fn stop_agent(
 
 /// STOP's arguments for process `pid` of `kind`, seen started at `started`
 /// (empty: not known, as on macOS, or not looked for), and born at `born`
-/// as ps tells it (`BORN`), where it was looked for.
+/// as ps tells it (RESUMERS' `B`), where it was looked for.
 fn stop_args(pid: u64, kind: Agent, started: Option<&str>, born: Option<&str>) -> Vec<String> {
     let mut args = vec![
         pid.to_string(),
@@ -1756,18 +1762,6 @@ fn stop_args(pid: u64, kind: Agent, started: Option<&str>, born: Option<&str>) -
     ];
     args.extend(born.map(String::from));
     args
-}
-
-/// When process $1 started, as ps tells it (`lstart`, its spaces made
-/// single): what tells it from another given its pid later where there's
-/// no /proc to read (macOS). Nothing where ps can't say.
-const BORN: &str = r#"ps -o lstart= -p "$1" 2>/dev/null | tr -s ' ' | sed 's/^ //; s/ $//'"#;
-
-/// Process `pid`'s start on `machine` as ps tells it (`BORN`), if it does.
-async fn born(machine: Option<&str>, pid: u64) -> Option<String> {
-    let out = hc::sh(machine, BORN, &[&pid.to_string()], 20).await.ok()?;
-    let b = out.stdout.trim();
-    (out.ok() && !b.is_empty()).then(|| b.to_string())
 }
 
 /// What STOP's answer `out` says of process `pid`: stopped, or why not.
@@ -2154,17 +2148,29 @@ async fn can_take_over(
             agent.program()
         ));
     }
-    // No start time to tell it by (macOS): its start as ps tells it.
-    let born = match held.started {
-        Some(_) => None,
-        None => born(machine, pid).await,
-    };
+    let (started, born) = told_by(held, place)?;
     Ok(TakingOver {
-        started: held.started.clone(),
+        started,
         born,
         leftovers: found.leftovers,
         left_out: found.copies.left_out,
     })
+}
+
+/// What tells process `held` from another given its pid later, for STOP
+/// to end it and no other: its start time where the system tells (Linux),
+/// else its start as ps tells it (macOS: `Held::born`). Else why nothing
+/// ends, the copy left running: a pid alone may be another program's by
+/// the time it's ended.
+fn told_by(held: &Held, place: &str) -> Result<(Option<String>, Option<String>), String> {
+    match (&held.started, &held.born) {
+        (Some(started), _) => Ok((Some(started.clone()), None)),
+        (None, Some(born)) => Ok((None, Some(born.clone()))),
+        (None, None) => Err(format!(
+            "Sheepy can't tell when the copy on {place} started, so it can't make sure it ends \
+             that process and no other, and it was left running there."
+        )),
+    }
 }
 
 /// Whether the copy a move ends is idle (decision 7): what it's doing, as
@@ -2194,9 +2200,11 @@ fn idle_now(
 
 /// Just before a move ends the copy it takes over (decision 10): it's
 /// still process `pid` as `can_take_over` saw it (`taking`: the same
-/// start), still on `session`, and still idle. Readying the chat took
-/// seconds, and the person may have typed there meanwhile. Else why not,
-/// the copy left running.
+/// start), still on `session`, still idle, and nothing else runs the
+/// conversation. Readying the chat took seconds, and the person may have
+/// typed there meanwhile, or started it again elsewhere. One look for
+/// copies says it all (its start included: RESUMERS' `B`), with Codex's
+/// last turn beside it. Else why not, the copy left running.
 async fn still_as_it_was(
     machine: Option<&str>,
     agent: Agent,
@@ -2206,24 +2214,18 @@ async fn still_as_it_was(
 ) -> Result<(), String> {
     let place = machine.unwrap_or("this computer");
     let taken_over = [pid];
-    let (copies, turn, born_now) = tokio::join!(
-        look_for_copies(machine, session, &taken_over),
-        async {
-            match agent {
-                Agent::Codex => Some(codex_turn(machine, session).await),
-                Agent::Claude => None,
-            }
-        },
-        async {
-            match taking.born {
-                Some(_) => born(machine, pid).await,
-                None => None,
-            }
+    let (copies, turn) = tokio::join!(look_for_copies(machine, session, &taken_over), async {
+        match agent {
+            Agent::Codex => Some(codex_turn(machine, session).await),
+            Agent::Claude => None,
         }
-    );
+    });
     let copies = copies.map_err(|e| cant_tell(machine, &e, &TAKING_OVER))?;
+    if let Some(elsewhere) = copies.elsewhere() {
+        return Err(runs_already(machine, elsewhere, &TAKING_OVER));
+    }
     let held = still_runs_it(machine, &copies, pid, agent, &TAKING_OVER)?;
-    if held.started != taking.started || born_now != taking.born {
+    if told_by(held, place)? != (taking.started.clone(), taking.born.clone()) {
         return Err(format!(
             "It isn't the same process on {place} any more, so nothing was ended there: \
              try again."
@@ -2280,7 +2282,7 @@ struct TakingOver {
     left_out: Vec<u64>,
     /// Its start time, for STOP to check it's still that process.
     started: Option<String>,
-    /// Its start as ps tells it (`BORN`), where `started` isn't known
+    /// Its start as ps tells it (RESUMERS' `B`), where `started` isn't known
     /// (macOS): for the same.
     born: Option<String>,
 }
@@ -2917,28 +2919,34 @@ macro_rules! proc_root {
 /// image has none. Only the processes whose command line has the id (one
 /// `grep -F` over every cmdline, not a read per process) and those of its
 /// records are read; one that ended meanwhile, or a zombie (an empty
-/// cmdline), isn't listed. Elsewhere (macOS) one `ps` listing, filtered
-/// with `grep -F` before anything is read line by line. macOS's ps prints
-/// whole command lines when its output isn't a terminal, as here; `-ww`
+/// cmdline), isn't listed. Elsewhere (macOS) one `ps` listing, with each
+/// process's age, read by a few programs for all the processes (awk, and
+/// one stat for the records' times), never by programs for each: a look
+/// that started dozens of programs took a second or more on a Mac, where
+/// each program started is checked as it starts. macOS's ps prints whole
+/// command lines when its output isn't a terminal, as here; `-ww`
 /// (supported) makes sure of it where it is (adv_cmds ps/ps.c:453-458,
 /// 484-487).
 ///
 /// Lines: `U <uid>`, this account's; `R <pid> <record>`, each record of it;
 /// `A <pid> <uid> <argv>` for each process with the id, a record or
-/// `app-server` in its command line (Linux: argv split by \037). Linux:
-/// `S <stat>` (/proc/<pid>/stat) for each of those; macOS: none, but its
-/// arguments split again (`argv`) and `O <pid>` for each whose record it
-/// wrote itself (`own`). With `$2` (a process to leave out), also `P <pid>
-/// <ppid>` for every process, which `copies_in` follows to leave out the
-/// ones under it. For each process named (`$3`), and each Codex app-server
-/// of this account's (`app_servers`: Codex's shared background server, an
-/// editor's, the desktop app's), its Codex writer locks (`locks`): `F <pid>
-/// <path>` for this conversation's; for those named, `L <pid> <id>
-/// <parent>` for each other conversation's. Only those are read: on macOS
-/// with one lsof for them all (pr-79-round10.md, defect 3). Exit 3: its
-/// processes couldn't be read; 4: xargs, which reads them on Linux, isn't
-/// installed; 5: lsof, which reads open files on macOS, failed or didn't
-/// answer in time (pr-79-round11.md, defect 6).
+/// `app-server` in its command line (on macOS, of those two only where it
+/// may be an agent's program, `agent_of`) (Linux: argv split by \037).
+/// Linux: `S <stat>` (/proc/<pid>/stat) for each of those; macOS: none, but
+/// its arguments split again (`argv`), `O <pid>` for each whose record it
+/// wrote itself (`own`), and `B <pid> <start>` for each process named
+/// (`$3`), its start as ps tells it, which STOP checks it by. With `$2` (a
+/// process to leave out), also `P <pid> <ppid>` for every process, which
+/// `copies_in` follows to leave out the ones under it. For each process
+/// named (`$3`), and each Codex app-server of this account's (`app_servers`:
+/// Codex's shared background server, an editor's, the desktop app's), its
+/// Codex writer locks (`locks`): `F <pid> <path>` for this conversation's;
+/// for those named, `L <pid> <id> <parent>` for each other conversation's.
+/// Only those are read: on macOS with one lsof for them all
+/// (pr-79-round10.md, defect 3). Exit 3: its processes couldn't be read; 4:
+/// xargs, which reads them on Linux, isn't installed; 5: lsof, which reads
+/// open files on macOS, failed or didn't answer in time (pr-79-round11.md,
+/// defect 6).
 const RESUMERS: &str = concat!(
     "proc=",
     proc_root!(),
@@ -2947,14 +2955,35 @@ const RESUMERS: &str = concat!(
     r#"sid=$1 tree=$2 named=${3-}
 me=$(id -u) || exit 3
 printf 'U %s\n' "$me"
+# This conversation's records, read by one awk for them all, not
+# programs for each (each program started costs, most on macOS): each
+# that has the id in quotes, a line, its own lines joined by spaces.
 recs=
+set --
 for f in "$HOME"/.claude/sessions/*.json; do
-  [ -f "$f" ] && grep -qF -- "\"$sid\"" "$f" || continue
+  [ -f "$f" ] || continue
   p=${f##*/}; p=${p%.json}
   case $p in ''|*[!0-9]*) continue ;; esac
-  printf 'R %s %s\n' "$p" "$(tr '\n' ' ' 2>/dev/null < "$f")"
-  recs="$recs $p"
+  set -- "$@" "$f"
 done
+if [ $# -gt 0 ]; then
+  found=$(awk -v sid="$sid" 'BEGIN {
+    q = "\"" sid "\""
+    for (i = 1; i < ARGC; i++) {
+      f = ARGV[i]; s = ""; n = 0; has = 0
+      while ((getline l < f) > 0) { s = n++ ? s " " l : l; if (index(l, q)) has = 1 }
+      close(f)
+      p = f; sub(/.*\//, "", p); sub(/\.json$/, "", p)
+      if (has) print "R " p " " s
+    } }' "$@")
+  if [ -n "$found" ]; then
+    printf '%s\n' "$found"
+    set -f; IFS='
+'
+    for l in $found; do l=${l#R }; recs="$recs ${l%% *}"; done
+    unset IFS; set +f
+  fi
+fi
 # The record of process $1 (of whichever conversation), if it has one and
 # it wasn't listed yet: what it runs now, whatever its command line says.
 record() {
@@ -2978,7 +3007,9 @@ record() {
 # `?` when its log isn't open (not written yet: a sub-agent starting, a
 # conversation /new started).
 locks() {
-  files=$(sed 's/ (deleted)$//')
+  files=
+  while IFS= read -r t; do files="$files${t% (deleted)}
+"; done
   printf '%s\n' "$files" | while read -r t; do
     case $t in */thread-writer-locks/*.lock) ;; *) continue ;; esac
     id=${t##*/}; id=${id%.lock}
@@ -2998,7 +3029,7 @@ locks() {
 }
 # This account's Codex app-servers among the processes of the A lines on
 # stdin (`app_servers`).
-mine() { app_servers | awk -v me="$me" '$2 == me { print $1 }'; }
+mine() { app_servers "$me"; }
 case $(uname -s) in
 Linux)
   set -- "$proc"/[0-9]*/stat
@@ -3030,27 +3061,209 @@ Linux)
   for p in $named; do opened "$p" | locks "$p" others; done
   for p in $servers; do opened "$p" | locks "$p"; done ;;
 *)
-  all=$(ps -ww -A -o pid= -o ppid= -o uid= -o args=) || exit 3
-  [ -z "$tree" ] || printf '%s\n' "$all" | sed -n 's/^ *\([0-9]*\) *\([0-9]*\) .*/P \1 \2/p'
-  # Whether process $1's record was written since it started, so by that
-  # process: a pid used again leaves only an older one. Its age is ps's
-  # etime, [[dd-]hh:]mm:ss, in whole seconds, and the time is read after
-  # it: so a record from before the process started is never younger.
-  own() {
-    f="$HOME/.claude/sessions/$1.json"
-    [ -f "$f" ] || return 1
-    up=$(ps -o etime= -p "$1" 2>/dev/null | awk -F '[-:]' '{
-      s = $NF + 60 * $(NF - 1)
-      if (NF > 2) s += 3600 * $(NF - 2)
-      if (NF > 3) s += 86400 * $(NF - 3)
-      print s }')
-    now=$(date +%s)
-    # GNU stat, else BSD's (macOS).
-    at=$(stat -c %Y "$f" 2>/dev/null || stat -f %m "$f" 2>/dev/null)
-    case $up in ''|*[!0-9]*) return 1 ;; esac
-    case $at in ''|*[!0-9]*) return 1 ;; esac
-    [ "$up" -gt $((now - at)) ]
-  }
+  # One ps listing, each process's age (etime) in it, and a few programs
+  # for all the processes, never programs for each: a program started
+  # costs, most on macOS (each is checked as it starts), and a look ran
+  # dozens of them, seconds' worth.
+  # And the time after it, which each process's age is told before
+  # (`own`).
+  all=$(ps -ww -A -o pid= -o ppid= -o uid= -o etime= -o args=) || exit 3
+  now=$(date +%s)
+  # The processes to read: those with the id or `app-server` in their
+  # line that may be an agent's program (`agent_of`: all that `copies_in`
+  # reads of any other is nothing, and Sheepy's chats' helpers have both
+  # in theirs, in a hundred kilobytes of source), those with a record,
+  # and those named, each once. Its program is the shortest start of its
+  # line that is a file (`argv`), not known here: a line may be an
+  # agent's if any start of it is. No path is longer than 4096 bytes (1024
+  # on macOS), so no longer start is. A line `<pid> <uid> <how>`, `<uid>`
+  # `-` for a process not listed; how to find its program: `=` its first
+  # word; `?<start>` the start of its line to look in, where it's a path.
+  picked=$(printf '%s\n' "$all" | LC_ALL=C awk -v sid="$sid" -v named="$recs $named" -v self="$$" \
+    -v runtime_takes="$runtime_takes" '
+    function name(w) { sub(/.*\//, "", w); w = tolower(w); sub(/\.(js|mjs|cjs)$/, "", w); return w }
+    function next_word(i) { for (i++; i <= N && T[i] == ""; i++) ; return i }
+    # Each start of the line that may be its program, at most 4096 bytes:
+    # its words split from those bytes and a byte more (no longer start
+    # is one), all of them for a runtime whose entry point is looked for
+    # after it. Its name is what follows its last slash, kept as each word
+    # is added (tail), not looked for again in all of it each time.
+    function agentish(a,   k, len, tail, rt, i, p, full) {
+      N = split(substr(a, 1, 4097), T, / /); full = 0
+      for (k = 1; k <= N; k++) {
+        if (k == 1) { len = length(T[1]); tail = T[1] }
+        else {
+          len += 1 + length(T[k])
+          if (substr(a, 1, 1) != "/" || len > 4096) return 0
+          if (index(T[k], "/")) tail = T[k]; else tail = tail " " T[k]
+        }
+        rt = name(tail); i = k
+        if (rt == "node" || rt == "nodejs" || rt == "bun") {
+          if (!full++) N = split(a, T, / /)
+          for (i = next_word(k); i <= N; i = next_word(i)) {
+            if (T[i] in rtakes) { i = next_word(i); continue }
+            if (T[i] !~ /^-/ && T[i] != "run") break
+          }
+          if (i > N) continue
+          if (rt == "bun" && T[i] !~ /\// && T[i] !~ /\.(js|mjs|cjs)$/) continue
+          p = name(T[i])
+        } else p = rt
+        if (p == "claude" || p == "claude-code" || p ~ /^codex/) return 1
+      }
+      return 0
+    }
+    function args(l) {
+      sub(/^[ \t]*[^ \t]+[ \t]+[^ \t]+[ \t]+[^ \t]+[ \t]+[^ \t]+[ \t]*/, "", l)
+      sub(/[ \t]+$/, "", l)
+      return l
+    }
+    BEGIN { k = split(runtime_takes, t, " "); for (i = 1; i <= k; i++) rtakes[t[i]] = 1 }
+    { line[$1] = $0 }
+    $1 == self { next }
+    (index($0, sid) || index($0, "app-server")) && agentish(args($0)) { first[++n] = $1 }
+    END {
+      if (NR == 0) exit 3
+      k = split(named, by, " ")
+      for (i = 1; i <= n; i++) each(first[i])
+      for (i = 1; i <= k; i++) each(by[i])
+    }
+    function each(p,   l, a, c) {
+      if (p == self || done[p]++) return
+      if (!(p in line)) { print p, "-", "-"; return }
+      l = line[p]; split(l, f, " "); a = args(l)
+      if (a !~ /^\// || index(a, " ") == 0) { print p, f[3], "="; return }
+      if (length(a) <= 4096) { print p, f[3], "?" a; return }
+      for (c = 4096; c > 0 && substr(a, c, 1) != " "; c--) ;
+      print p, f[3], (c > 1 ? "?" substr(a, 1, c - 1) : "=")
+    }') || exit 3
+  # Each one's program, as `argv` finds it (a file's test is the shell's
+  # own): `<pid> <uid>`, then ` <program>` where it isn't the first word.
+  progs= listed= ours=
+  set -f; IFS='
+'
+  for l in $picked; do
+    p=${l%% *}; l=${l#* }; u=${l%% *}; how=${l#* }
+    case $how in
+    -) progs="$progs$p -
+"; continue ;;
+    \?*)
+      left=${how#?} prog=${left%% *} part=
+      while [ -n "$left" ]; do
+        case $left in
+        *' '*) part=$part${left%% *}; left=${left#* } ;;
+        *) part=$part$left; left= ;;
+        esac
+        [ -f "$part" ] && { prog=$part; break; }
+        part="$part "
+      done
+      case $prog in *' '*) u="$u $prog" ;; esac ;;
+    esac
+    progs="$progs$p $u
+"
+    listed="$listed $p "
+    case $u in "$me"|"$me "*) ours="$ours $p " ;; esac
+  done
+  unset IFS; set +f
+  # When each record was written, with one stat for them all: BSD's
+  # (macOS), else GNU's (whose -f fails on these words); and when each
+  # process with a record, or named, started, as ps tells it (`lstart`),
+  # with one ps for them all.
+  set --
+  asked=
+  for p in $listed; do
+    f="$HOME/.claude/sessions/$p.json"
+    if [ -f "$f" ]; then set -- "$@" "$f"; asked="$asked,$p"; fi
+  done
+  for p in $named; do case $listed in *" $p "*) asked="$asked,$p" ;; esac; done
+  marks= starts=
+  [ $# -eq 0 ] || marks=$(stat -f '%m %N' "$@" 2>/dev/null || stat -c '%Y %n' "$@" 2>/dev/null)
+  # One that has ended since isn't listed, the others are (ps fails).
+  [ -z "$asked" ] || starts=$(ps -o pid= -o lstart= -p "${asked#,}" 2>/dev/null)
+  # Their lines: `P` for every process, with `$2`; `A` for each listed,
+  # its arguments split again (`argv`); the record of each not listed yet
+  # (`record`); `O` for each whose record was written since it started, so
+  # by that process: a pid used again leaves only an older one. Written in
+  # a second after the one it started in, as their times tell (whole
+  # seconds), so never one from before. That second: its age (ps's etime,
+  # [[dd-]hh:]mm:ss, whole seconds) before the time after the listing,
+  # less up to the 20 s a look may take and a second more each way
+  # however ps rounds, 23 seconds to choose from; of those the one with
+  # the seconds its start (`lstart`) has, as every timezone is whole
+  # minutes off. Where that can't be told, none. (An age alone told it
+  # only a second or more after that, and then by chance.) Then `B <pid>
+  # <start>` for each named, its start, its spaces made single (STOP's
+  # $4).
+  seen=$(printf '%s\n' "$all" | PROGS="$progs" MARKS="$marks" STARTS="$starts" LC_ALL=C awk \
+    -v tree="$tree" -v recs=" $recs " -v named="$named" -v now="$now" '
+    BEGIN {
+      us = sprintf("%c", 31)
+      n = split(ENVIRON["PROGS"], l, "\n")
+      for (i = 1; i <= n; i++) {
+        if (l[i] == "") continue
+        p = l[i]; sub(/ .*/, "", p); r = substr(l[i], length(p) + 2)
+        u = r; sub(/ .*/, "", u)
+        order[++k] = p; uid[p] = u; prog[p] = substr(r, length(u) + 2)
+      }
+      n = split(ENVIRON["MARKS"], l, "\n")
+      for (i = 1; i <= n; i++)
+        if (l[i] ~ /^[0-9]+ / && match(l[i], /\/[0-9]+\.json$/))
+          at[substr(l[i], RSTART + 1, RLENGTH - 6)] = l[i] + 0
+      n = split(ENVIRON["STARTS"], l, "\n")
+      for (i = 1; i <= n; i++) {
+        m = split(l[i], word, " ")
+        if (m < 2 || word[1] !~ /^[0-9]+$/) continue
+        b = word[2]
+        for (j = 3; j <= m; j++) b = b " " word[j]
+        for (j = 2; j <= m; j++)
+          if (word[j] ~ /^[0-9]?[0-9]:[0-9][0-9]:[0-9][0-9]$/)
+            sec[word[1]] = substr(word[j], length(word[j]) - 1) + 0
+        born[word[1]] = b
+      }
+    }
+    tree != "" { print "P " $1 " " $2 }
+    ($1 in uid) && uid[$1] != "-" {
+      age[$1] = $4; a = $0
+      sub(/^[ \t]*[^ \t]+[ \t]+[^ \t]+[ \t]+[^ \t]+[ \t]+[^ \t]+[ \t]*/, "", a)
+      sub(/[ \t]+$/, "", a); args[$1] = a
+    }
+    function secs(t,   n, f, s) {
+      if (t !~ /^([0-9]+-)?([0-9]+:)?[0-9]+:[0-9]+$/) return -1
+      n = split(t, f, /[-:]/)
+      s = f[n] + 60 * f[n - 1]
+      if (n > 2) s += 3600 * f[n - 2]
+      if (n > 3) s += 86400 * f[n - 3]
+      return s
+    }
+    END {
+      if (NR == 0) exit 3
+      for (i = 1; i <= k; i++) {
+        p = order[i]
+        if (uid[p] != "-") {
+          if (!(p in args)) exit 3
+          a = args[p]; w = prog[p]
+          if (w == "") { w = a; sub(/ .*/, "", w) }
+          r = substr(a, length(w) + 1); gsub(/ /, us, r)
+          print "A " p " " uid[p] " " w us r
+        }
+        if (!index(recs, " " p " ")) {
+          f = ENVIRON["HOME"] "/.claude/sessions/" p ".json"; s = ""; m = 0
+          while ((getline x < f) > 0) s = m++ ? s " " x : x
+          close(f)
+          if (m) print "R " p " " s
+        }
+        if (uid[p] != "-" && (p in at) && (p in sec) && now ~ /^[0-9]+$/) {
+          up = secs(age[p])
+          if (up >= 0) {
+            for (t = now - up - 21; t <= now - up + 1 && (t % 60) != sec[p]; t++) ;
+            if (t <= now - up + 1 && at[p] > t) print "O " p
+          }
+        }
+      }
+      k = split(named, by, " ")
+      for (i = 1; i <= k; i++)
+        if ((by[i] in born) && !shown[by[i]]++) print "B " by[i] " " born[by[i]]
+    }') || exit 3
+  [ -z "$seen" ] || printf '%s\n' "$seen"
   # The files the processes $@ have open, as lsof names them (`p<pid>`
   # before each one's), with one lsof for them all, given 5 s (lsof can
   # hang on a mount that doesn't answer). Only those listed as this
@@ -3060,11 +3273,10 @@ Linux)
   # this account. Lsof failing or cut short is no answer, never "none"
   # (exit 5).
   opened() {
-    set -- $(for p in "$@"; do
-      printf '%s\n' "$all" | awk -v p="$p" -v me="$me" '$1 == p && $3 == me { f = 1 } END { exit !f }' && echo "$p"
-    done)
-    [ $# -gt 0 ] || return 0
-    lsof -w -n -P -p "$(echo "$@" | tr ' ' ,)" -Fn & l=$!
+    asked=
+    for p in "$@"; do case $ours in *" $p "*) asked="$asked,$p" ;; esac; done
+    [ -n "$asked" ] || return 0
+    lsof -w -n -P -p "${asked#,}" -Fn & l=$!
     (sleep 5; kill "$l") > /dev/null 2>&1 & w=$!
     wait "$l"; s=$?
     kill "$w" 2>/dev/null
@@ -3074,19 +3286,15 @@ Linux)
   }
   # Of those, process $1's.
   of() { printf '%s\n' "$open" | awk -v p="p$1" '/^p/ { on = ($0 == p); next } on && /^n/ { print substr($0, 2) }'; }
-  pids() { printf '%s\n' "$all" | grep -F -- "$1" | sed 's/^ *\([0-9]*\).*/\1/'; }
-  seen=$(for p in $(pids "$sid") $recs $named $(pids app-server); do
-    printf '%s\n' "$all" | grep "^ *$p " | while read -r _ _ u a; do
-      printf 'A %s %s %s\n' "$p" "$u" "$(argv "$a")"
-    done
-    record "$p"
-    own "$p" && printf 'O %s\n' "$p"
-  done)
-  [ -z "$seen" ] || printf '%s\n' "$seen"
-  servers=$(printf '%s\n' "$seen" | mine)
+  servers=
+  case $seen in *app-server*) servers=$(printf '%s\n' "$seen" | mine) ;; esac
   open=$(opened $named $servers) || exit 5
-  for p in $named; do of "$p" | locks "$p" others; done
-  for p in $servers; do of "$p" | locks "$p"; done ;;
+  # No Codex writer lock among them: none to tell (`locks`).
+  case $open in */thread-writer-locks/*) ;; *) open= ;; esac
+  if [ -n "$open" ]; then
+    for p in $named; do of "$p" | locks "$p" others; done
+    for p in $servers; do of "$p" | locks "$p"; done
+  fi ;;
 esac
 exit 0"#
 );
@@ -3223,6 +3431,9 @@ struct Held {
     /// Its start time (/proc/<pid>/stat field 22), where the system tells
     /// (Linux): for STOP to check it's still that process.
     started: Option<String>,
+    /// Its start as ps tells it (RESUMERS' `B` line), where there's no
+    /// /proc (macOS): for the same.
+    born: Option<String>,
     /// What it's doing, as its own record says, where it keeps one it's
     /// proven to have written (Claude Code's `status`: "busy", "waiting"
     /// or "idle"); else None.
@@ -3239,6 +3450,7 @@ fn copies_in(listing: &str, session: &str, except: &[u64]) -> Copies {
     let mut me = None;
     let mut parent = std::collections::HashMap::new();
     let mut start = std::collections::HashMap::new();
+    let mut born = std::collections::HashMap::new();
     let (mut agents, mut records) = (vec![], vec![]);
     // Codex's shared background servers and their helpers, and other
     // programs' Codex app-servers (`AppServer`).
@@ -3297,6 +3509,14 @@ fn copies_in(listing: &str, session: &str, except: &[u64]) -> Copies {
                 }
             }
             "O" => own.extend(rest.trim().parse::<u64>().ok()),
+            "B" => {
+                if let Some((pid, at)) = rest.split_once(' ')
+                    && let Ok(pid) = pid.parse::<u64>()
+                    && !at.trim().is_empty()
+                {
+                    born.insert(pid, at.trim().to_string());
+                }
+            }
             "F" => locks.extend(rest.split(' ').next().and_then(|p| p.parse::<u64>().ok())),
             "L" => {
                 let mut w = rest.split(' ');
@@ -3369,6 +3589,7 @@ fn copies_in(listing: &str, session: &str, except: &[u64]) -> Copies {
                 pid,
                 agent,
                 started: start.get(&pid).cloned(),
+                born: born.get(&pid).cloned(),
                 status: trusted(pid)
                     .and_then(|r| r["status"].as_str())
                     .map(String::from),
@@ -5322,7 +5543,7 @@ async fn from_terminal(
         machine.as_deref(),
         pid,
         kind,
-        None,
+        (None, None),
         "quit it in the terminal, then try again",
     )
     .await?;
@@ -9170,6 +9391,7 @@ echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --
                     pid: 11,
                     agent: Agent::Claude,
                     started: None,
+                    born: None,
                     status: None,
                 }],
                 busy: vec![],
@@ -9333,6 +9555,82 @@ echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --
         assert_eq!(copy_in(&out, "SID", &[71, 72]), None, "vim, and one gone");
     }
 
+    /// The macOS look lists only the processes with the id or `app-server`
+    /// that may be an agent's program (`agent_of`), whatever else has those
+    /// words: Sheepy's own chat helpers have both in their command line,
+    /// in a hundred kilobytes of source, and a shell's `-c` or an editor
+    /// may name the id. An agent at a path with spaces, or run by node, is
+    /// still listed. Before, every line with either word was, each read
+    /// again and split, the helpers' too.
+    #[test]
+    fn a_macos_look_lists_only_what_may_be_an_agent() {
+        let home = fake::Home::new();
+        let me = fake::my_uid();
+        let editor = home.join("Apps/My Editor.app/Contents/Resources/codex");
+        home.write(
+            editor.strip_prefix(home.path()).unwrap().to_str().unwrap(),
+            "",
+        );
+        let editor = editor.display().to_string();
+        let source = "import sys; # app-server SID ".repeat(2000);
+        let helper = format!("python3 -I -c {source} --session SID");
+        let lines = [
+            helper.as_str(),
+            "/bin/sh -c claude --resume SID",
+            &format!("{editor} app-server"),
+            "node /h/bin/claude --resume SID",
+            "vim notes-SID.md",
+        ];
+        let listed: Vec<fake::Process> = lines
+            .iter()
+            .enumerate()
+            .map(|(i, line)| fake::Process::new(me, 61 + i as u64, 1, line))
+            .collect();
+        fake::processes(home.path(), &listed);
+        fake::runs_on(home.path(), "Darwin");
+        let (out, code) = look("");
+        assert_eq!(
+            (out.as_str(), code),
+            (
+                format!(
+                    "U {me}\nA 63 {me} {editor}\x1f\x1fapp-server\n\
+                     A 64 {me} node\x1f\x1f/h/bin/claude\x1f--resume\x1fSID\n"
+                )
+                .as_str(),
+                Some(0)
+            )
+        );
+        assert_eq!(copy_in(&out, "SID", &[]), Some(64));
+    }
+
+    /// macOS's `B <pid> <start>` is the start of a process named, as STOP
+    /// checks it before it ends it (`told_by`); a line with no start, or of
+    /// a pid that isn't one, tells nothing, and a copy whose start nothing
+    /// tells isn't taken over. Linux's start time tells it there.
+    #[test]
+    fn a_copy_is_told_by_its_start_or_not_taken_over() {
+        let me = fake::my_uid();
+        let a = format!("U {me}\nA 7 {me} claude\x1f\x1f--resume\x1fSID\n");
+        let held = |b: &str| {
+            let mut copies = copies_in(&format!("{a}{b}"), "SID", &[7]);
+            assert_eq!(copies.held.len(), 1, "{b}");
+            copies.held.remove(0)
+        };
+        let start = "Thu Jan 1 00:00:07 1970";
+        let h = held(&format!("B 7 {start}\nB 8 Fri\n"));
+        assert_eq!(h.born.as_deref(), Some(start));
+        assert_eq!(told_by(&h, "vps"), Ok((None, Some(start.into()))));
+        let refused = "Sheepy can't tell when the copy on vps started, so it can't make sure \
+                       it ends that process and no other, and it was left running there.";
+        for b in ["", "B 7 \n", "B 7\n", "B x Thu\n", "B 8 Fri\n"] {
+            let h = held(b);
+            assert_eq!(h.born, None, "{b}");
+            assert_eq!(told_by(&h, "vps"), Err(refused.into()), "{b}");
+        }
+        let linux = held(&stat_line(7, 1, "claude", 1007));
+        assert_eq!(told_by(&linux, "vps"), Ok((Some("1007".into()), None)));
+    }
+
     /// RESUMERS itself, run with `tree` (`$2`) on a machine whose processes
     /// the test states (`fake::processes`): its lines and exit code.
     fn look(tree: &str) -> (String, Option<i32>) {
@@ -9344,6 +9642,121 @@ echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --
             String::from_utf8_lossy(&out.stdout).into(),
             out.status.code(),
         )
+    }
+
+    /// The programs RESUMERS starts itself (not those they start), by name,
+    /// run with the processes `named` (`$3`) on a machine whose programs
+    /// are counted (`count_programs`): its lines, and those names.
+    fn look_counted(home: &fake::Home, named: &str) -> (String, Vec<String>) {
+        let started = home.join("started");
+        let _ = std::fs::remove_file(&started);
+        // The shell itself by its path: not counted, nor without COUNT_TO.
+        let out = fake::command("/bin/sh")
+            .args(["-c", RESUMERS, "sh", "SID", "", named])
+            .env("COUNT_TO", &started)
+            .output()
+            .unwrap();
+        let names = std::fs::read_to_string(&started).unwrap_or_default();
+        (
+            String::from_utf8_lossy(&out.stdout).into(),
+            names.lines().map(String::from).collect(),
+        )
+    }
+
+    /// From now on, each program on `home`'s machine's PATH notes its name
+    /// in `$COUNT_TO` as it starts, when that's set, and runs as before,
+    /// without it: what it starts isn't noted.
+    fn count_programs(home: &fake::Home) {
+        let bin = home.join(".harness/bin");
+        let real = home.join(".harness/uncounted");
+        std::fs::create_dir_all(&real).unwrap();
+        for entry in std::fs::read_dir(&bin).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.file_name().unwrap().to_str().unwrap().to_string();
+            let target = match std::fs::read_link(&path) {
+                Ok(target) => target,
+                // The harness's own (ps, lsof…), moved beside.
+                Err(_) => {
+                    std::fs::rename(&path, real.join(&name)).unwrap();
+                    real.join(&name)
+                }
+            };
+            let _ = std::fs::remove_file(&path);
+            fake::write_program(
+                &path,
+                &format!(
+                    "#!/bin/sh\n[ -z \"${{COUNT_TO-}}\" ] || echo '{name}' >> \"$COUNT_TO\"\n\
+                     exec /usr/bin/env -u COUNT_TO '{}' \"$@\"\n",
+                    target.display()
+                ),
+            );
+        }
+    }
+
+    /// Each program a look starts costs tens of milliseconds on a Mac, more
+    /// when it's busy (each is checked before it runs, by endpoint security
+    /// software too), against about one on Linux: the macOS look starts a
+    /// few, the same few however many processes have the id or are named,
+    /// and none for each. Before, it started about 40 for one copy, and
+    /// eight more for each other: a look took seconds.
+    #[test]
+    fn a_macos_look_starts_a_few_programs_however_many_processes_run() {
+        let home = fake::Home::new();
+        let me = fake::my_uid();
+        let lock = "/h/.codex/thread-writer-locks/SID.lock";
+        let open = [lock];
+        let lines: Vec<String> = (0..30)
+            .map(|i| format!("claude --resume SID --name {i}"))
+            .collect();
+        let machine = |copies: usize, server: bool| {
+            let mut list: Vec<fake::Process> = lines[..copies]
+                .iter()
+                .enumerate()
+                .map(|(i, line)| fake::Process::new(me, 100 + i as u64, 1, line))
+                .collect();
+            if server {
+                let mut server = fake::Process::new(me, 90, 1, "codex app-server");
+                server.open = &open;
+                list.push(server);
+            }
+            list.push(fake::Process::new(me, 50, 1, "zsh"));
+            fake::processes(home.path(), &list);
+            for i in 0..copies {
+                let pid = 100 + i;
+                home.write(
+                    &format!(".claude/sessions/{pid}.json"),
+                    &format!(r#"{{"pid": {pid}, "sessionId": "SID"}}"#),
+                );
+            }
+        };
+        fake::runs_on(home.path(), "Darwin");
+        count_programs(&home);
+        // Claude Code's copies, the one taken over named.
+        let started = |copies: usize, server: bool, named: &str| {
+            machine(copies, server);
+            let (out, mut names) = look_counted(&home, named);
+            let last = 100 + copies - 1;
+            assert!(out.contains(&format!("\nA {last} {me} ")), "{out}");
+            assert_eq!(out.contains(&format!("\nF 90 {lock}\n")), server, "{out}");
+            // Some run side by side (lsof, and what ends it if it hangs).
+            names.sort();
+            // Where a test runs this on Linux, GNU's stat after BSD's fails.
+            if let Some(i) = names.iter().position(|n| n == "stat")
+                && names.get(i + 1).is_some_and(|n| n == "stat")
+                && cfg!(target_os = "linux")
+            {
+                names.remove(i);
+            }
+            names
+        };
+        let few = started(1, false, "100");
+        assert_eq!(started(30, false, "100"), few, "none for each process");
+        assert!(few.len() <= 11, "{few:?}");
+        // With a Codex app-server, its open files read for its locks: a
+        // few more for it, as for each process named.
+        let with_server = started(1, true, "100");
+        assert_eq!(started(30, true, "100"), with_server);
+        assert!(with_server.len() <= few.len() + 3, "{with_server:?}");
     }
 
     /// RESUMERS itself, on Linux (its /proc) and macOS (ps): it reads only
@@ -9406,15 +9819,15 @@ echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --
             7,
             "all under init"
         );
-        // macOS: from one ps listing, filtered, each split again.
+        // macOS: from one ps listing, filtered, each split again; not the
+        // shell, which can't be an agent (`agent_of`) whatever it names.
         fake::runs_on(home.path(), "Darwin");
         let (out, code) = look("");
         assert_eq!(
             out,
             format!(
                 "U {me}\nR 40 {r40}\nA 20 {me} claude\x1f\x1f--resume\x1fSID\n\
-                 A 30 {other} claude\x1f\x1f--resume\x1fSID\nA 60 {me} sh\x1f\x1f-c\x1fecho\\\x1fSID\\n\n\
-                 A 40 {me} claude\x1f\n"
+                 A 30 {other} claude\x1f\x1f--resume\x1fSID\nA 40 {me} claude\x1f\n"
             )
         );
         assert_eq!(code, Some(0));
@@ -9507,6 +9920,7 @@ echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --
             pid: 90,
             agent: Agent::Codex,
             started: Some("1090".into()),
+            born: None,
             status: None,
         };
         assert_eq!(copies_in(&out, "SID", &[90]).held, [codex_with_its_log]);
@@ -10419,6 +10833,40 @@ echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --
         fake::ps_takes(home.path(), 2);
         let (out, _) = look_named("75");
         assert!(!out.contains("\nO "), "{out}");
+    }
+
+    /// A record written the second after its process started is its own
+    /// however long the look takes between reading the process's age and
+    /// the time (a busy Mac starts each program late): the second it
+    /// started is told exactly, by the seconds of its start as ps tells it
+    /// (`lstart`). Before, its age (whole seconds) before the time read
+    /// later said it started a second or more later than it did, so the
+    /// record was older, not its own: what it said it was doing (busy) was
+    /// passed over, and a working session was moved.
+    #[test]
+    fn a_macos_record_written_the_second_after_its_process_is_its_own_however_slow_the_look() {
+        let home = fake::Home::new();
+        fake::runs_on(home.path(), "Darwin");
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let mut p = fake::Process::new(fake::my_uid(), 76, 1, "claude");
+        p.began = Some(now - 100);
+        fake::processes(home.path(), &[p]);
+        let path = home.write(".claude/sessions/76.json", r#"{"sessionId": "SID"}"#);
+        let file = std::fs::File::options().write(true).open(&path).unwrap();
+        let at = std::time::UNIX_EPOCH + std::time::Duration::from_secs(now - 99);
+        file.set_modified(at).unwrap();
+        let date = home.join(".harness/bin/date");
+        let real = std::fs::read_link(&date).unwrap();
+        std::fs::remove_file(&date).unwrap();
+        fake::write_program(
+            &date,
+            &format!("#!/bin/sh\nsleep 1.5\nexec '{}' \"$@\"\n", real.display()),
+        );
+        let (out, _) = look_named("76");
+        assert!(out.contains("\nO 76\n"), "{out}");
     }
 
     /// The words of Codex's options that take a value aren't its first
@@ -13362,16 +13810,28 @@ esac
     }
 
     /// On macOS, with no start time from /proc, STOP is given the
-    /// process's start as ps tells it (`BORN`): another start, a process
-    /// that got the pid since, is "not" it (exit 3), and ends nothing.
+    /// process's start as the look for copies saw it (RESUMERS' `B`, as ps
+    /// tells it): another start, a process that got the pid since, is
+    /// "not" it (exit 3), and ends nothing; the look's is.
     #[tokio::test]
     async fn stop_on_macos_ends_nothing_started_after_the_look() {
         let home = hc::fake::Home::new();
         hc::fake::runs_on(&home, "Darwin");
         let sleeper = hc::spawn_local(hc::local_command("sleep").arg("30")).unwrap();
         let pid = sleeper.id().unwrap().to_string();
-        let born = super::born(None, pid.parse().unwrap()).await;
-        let born = born.expect("ps tells when it started");
+        let me = hc::fake::my_uid();
+        let n: u64 = pid.parse().unwrap();
+        hc::fake::processes(&home, &[hc::fake::Process::new(me, n, 1, "sleep 30")]);
+        let look = hc::sh(None, RESUMERS, &["SID", "", &pid], 20)
+            .await
+            .unwrap();
+        assert!(look.ok(), "{look:?}");
+        let born = look
+            .stdout
+            .lines()
+            .find_map(|l| l.strip_prefix(&format!("B {pid} ")))
+            .expect("ps tells when it started")
+            .to_string();
         let other = "Mon Jan  1 00:00:00 2001".replace("  ", " ");
         let r = hc::sh(None, STOP, &[&pid, "sleep", "", &other], 20)
             .await

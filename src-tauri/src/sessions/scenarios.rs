@@ -335,9 +335,11 @@ async fn real_outside_session_moves_to_chat() {
         });
         std::fs::write(&record, r.to_string()).unwrap();
     };
-    let move_it = || async {
-        crate::take_over_timed(
-            &mut crate::timing::Clock::new(),
+    // The move, and how long each of its steps took.
+    let move_timed = || async {
+        let mut clock = crate::timing::Clock::new();
+        let r = crate::take_over_timed(
+            &mut clock,
             Some("vps".into()),
             pid,
             "claude".into(),
@@ -345,8 +347,10 @@ async fn real_outside_session_moves_to_chat() {
             cwd.clone(),
             Some("Outside".into()),
         )
-        .await
+        .await;
+        (r, clock)
     };
+    let move_it = || async { move_timed().await.0 };
     status("busy");
     assert_eq!(
         move_it().await,
@@ -367,9 +371,24 @@ async fn real_outside_session_moves_to_chat() {
     std::fs::remove_file(&broken).unwrap();
     let starts = || std::fs::read_to_string(home.join("claude-starts")).unwrap_or_default();
     let before = starts().lines().count();
-    let began = std::time::Instant::now();
-    let at = move_it().await.expect("moved to the chat");
-    eprintln!("moved to {at} in {:?}", began.elapsed());
+    let (r, clock) = move_timed().await;
+    let at = r.expect("moved to the chat");
+    eprintln!(
+        "moved to {at} in {}",
+        crate::timing::describe(clock.ms(), clock.steps())
+    );
+    // The looks before it ends the copy: a few programs each on vps, a
+    // few tenths of a second on Linux, a second or so on a Mac, where
+    // each program started is checked first (before, dozens, 2 to 2.5 s
+    // each there). Given plenty, for a Mac or CI runner busy with other
+    // work, where everything takes several times as long: how many
+    // programs a look starts is held exactly by
+    // a_macos_look_starts_a_few_programs_however_many_processes_run.
+    for (step, ms) in clock.steps() {
+        if step == "look" || step == "again" {
+            assert!(*ms < 8000, "{step} took {ms} ms");
+        }
+    }
     assert!(!alive(), "it ended there");
     let t = crate::Hands.get(&at).await.unwrap().expect("its chat");
     assert_eq!(t["state"], "live");

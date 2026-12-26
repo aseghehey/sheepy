@@ -35,7 +35,9 @@ const WAIT: Duration = Duration::from_secs(15);
 /// `uninstall-on-term` (in a terminal, SIGTERM ends it and its program is
 /// gone, as when an update moved it), `signed-out` (it isn't signed in, as
 /// its sign-in check says), `broken` (its `--version` fails: an install
-/// half gone). Without a conversation's log it can't resume it, and says so
+/// half gone), `turns-busy` (a held chat's checks mark its records busy),
+/// `copy-appears` (they list the processes staged in `~/later` on its
+/// machine). Without a conversation's log it can't resume it, and says so
 /// as the agent does. Every start is noted in `~/agent-runs` (its
 /// arguments); the checks a held chat makes before it begins
 /// (`--version`, the sign-in's) in `~/agent-checks` instead.
@@ -60,6 +62,24 @@ if args in (["--version"], ["auth", "status"], ["login", "status"]):
             record["status"] = "busy"
             with open(path, "w") as f:
                 json.dump(record, f)
+    # The person started the conversation again elsewhere meanwhile: what
+    # ~/later lists (fake::add_process into it) joins the machine's
+    # processes, once (the first check to claim it).
+    if "copy-appears" in does:
+        claimed = os.path.join(home, "later-%d" % os.getpid())
+        try:
+            os.rename(os.path.join(home, "later"), claimed)
+        except OSError:
+            claimed = None
+        if claimed:
+            staged = os.path.join(claimed, ".harness")
+            for pid in os.listdir(os.path.join(staged, "proc")):
+                os.rename(os.path.join(staged, "proc", pid), os.path.join(home, ".harness/proc", pid))
+            with open(os.path.join(staged, "processes")) as f:
+                lines = f.read()
+            with open(os.path.join(home, ".harness/processes"), "a") as f:
+                f.write(lines)
+            shutil.rmtree(claimed)
     if args == ["--version"]:
         if "broken" in does:
             sys.stderr.write("Error: Cannot find module '../lib/cli.js'\n")
@@ -747,6 +767,49 @@ async fn a_session_that_ignores_sigterm_is_left_running_and_said() {
     assert_eq!(runs(&home).len(), 1, "the agent never started here");
 }
 
+/// A move ends the copy by its pid, checked first to be the process it
+/// looked at: by its start time (Linux), or by its start as ps tells it
+/// (macOS, the look's `B`). Where ps can't tell that, the copy is left
+/// running and nothing starts: by the time it's ended, the pid may be
+/// another program's. Before, it was ended by its pid alone. Once ps tells
+/// it again, it moves.
+#[tokio::test]
+async fn a_macos_copy_whose_start_ps_cant_tell_is_left_running() {
+    let home = Home::new();
+    agents_in(&home);
+    let herdr = Herdr::with_terminals("");
+    fake::runs_on(&home, "Darwin");
+    let mut outside = Outside::start(&home, &home.join("bin/claude"), &["--resume", SID]);
+    let pid = outside.pid();
+    home.write(
+        &format!(".claude/sessions/{pid}.json"),
+        &serde_json::json!({ "pid": pid, "sessionId": SID, "kind": "interactive", "status": "idle" })
+            .to_string(),
+    );
+    let ps = home.join(".harness/bin/ps");
+    let real = home.join(".harness/ps-that-tells");
+    std::fs::rename(&ps, &real).unwrap();
+    fake::write_program(
+        &ps,
+        &format!(
+            "#!/bin/sh\ncase \" $* \" in *lstart*) exit 1 ;; esac\nexec '{}' \"$@\"\n",
+            real.display()
+        ),
+    );
+    let w = home.join("w");
+    let r = take_over_of(None, &outside, "claude", SID, &w).await;
+    assert_eq!(
+        r,
+        Err("Sheepy can't tell when the copy on this computer started, so it can't make sure it ends that process and no other, and it was left running there.".into())
+    );
+    assert!(outside.running());
+    assert_eq!(starts(&herdr), Vec::<Vec<String>>::new(), "nothing started");
+    std::fs::rename(&real, &ps).unwrap();
+    let r = take_over_of(None, &outside, "claude", SID, &w).await;
+    assert_eq!(r.as_deref(), Ok("t1"));
+    assert!(!outside.running());
+}
+
 /// Claude Code's own record says what it's doing: moved only while it's
 /// idle (decision 7). Working, or waiting for the person to answer it
 /// there, it's left running, nothing started; idle, it moves.
@@ -814,6 +877,55 @@ async fn a_session_that_starts_working_while_its_chat_readies_is_left_running() 
         Err("It's working on this computer now, so it was left running there: move it to the chat once it's idle.".into())
     );
     assert!(outside.running(), "not ended mid-turn");
+    assert!(!checks(&home).is_empty(), "its chat was readied first");
+    assert!(
+        herdr.calls().iter().any(|c| c[0] == "rm"),
+        "and called off: {:?}",
+        herdr.calls()
+    );
+}
+
+/// The person may also start the conversation again elsewhere while the
+/// chat readies (another terminal's `claude --resume`): the look just
+/// before the move ends the copy sees it too. Ending one copy then would
+/// leave the other writing the conversation beside the chat, so neither is
+/// ended, and the readied chat is called off. Before, only the copy taken
+/// over was looked at again, and the move went ahead.
+#[tokio::test]
+async fn a_copy_started_elsewhere_while_its_chat_readies_stops_the_move() {
+    let home = Home::new();
+    agents_in(&home);
+    let herdr = Herdr::with_terminals("");
+    let mut outside = Outside::start(&home, &home.join("bin/claude"), &["--resume", SID]);
+    let pid = outside.pid();
+    home.write(
+        &format!(".claude/sessions/{pid}.json"),
+        &serde_json::json!({ "pid": pid, "sessionId": SID, "kind": "interactive", "status": "idle" })
+            .to_string(),
+    );
+    // The other copy: a process of this test's, listed once the chat's
+    // checks run.
+    let mut other = fake::command("sleep")
+        .arg("600")
+        .stdin(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let line = format!("{} --resume {SID}", home.join("bin/claude").display());
+    let mut listed = fake::Process::new(fake::my_uid(), other.id().into(), 1, &line);
+    let cwd = home.join("w");
+    listed.cwd = cwd.to_str();
+    fake::add_process(&home.join("later"), &listed);
+    home.write("agent-does", "copy-appears");
+    let r = take_over_of(None, &outside, "claude", SID, &home.join("w")).await;
+    let _ = other.kill();
+    let _ = other.wait();
+    fake::remove_process(&home, other.id().into());
+    assert_eq!(
+        r,
+        Err("Another copy of it runs on this computer already, outside Sheepy, so it was left running there: quit that copy, then take it over again.".into())
+    );
+    assert!(!home.join("later").exists(), "the copy was listed");
+    assert!(outside.running(), "neither copy was ended");
     assert!(!checks(&home).is_empty(), "its chat was readied first");
     assert!(
         herdr.calls().iter().any(|c| c[0] == "rm"),
