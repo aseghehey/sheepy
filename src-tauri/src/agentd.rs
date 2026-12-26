@@ -10,8 +10,16 @@ use crate::hc;
 use serde_json::Value;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// The helper: always the one this Sheepy came with.
-pub const HELPER: &str = include_str!("sheepy_agent.py");
+/// The helper: always the one this Sheepy came with. One Python program,
+/// joined from what every agent shares and each agent's own part (it goes to
+/// the session's machine as text, where it has no files to import). The tests
+/// join the same files (test/python.js reads this list).
+pub const HELPER: &str = concat!(
+    include_str!("sheepy_agent.py"),
+    include_str!("agents/claude/run.py"),
+    include_str!("agents/codex/run.py"),
+    include_str!("agents/run.py"),
+);
 /// What `python3 -I -c` runs: the helper's source, which comes as the
 /// arguments after it (how many, then its parts: `source_parts`), with that
 /// source at hand, so the helper keeps a copy of itself (helper.py in its

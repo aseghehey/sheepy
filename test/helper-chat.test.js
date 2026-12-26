@@ -13,10 +13,9 @@ import { createHash } from "node:crypto";
 import { mkdtempSync, realpathSync, mkdirSync, writeFileSync, readFileSync, renameSync, chmodSync, existsSync, readdirSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { helperArgs } from "./python.js";
+import { HELPER, HELPER_SOURCE, helperArgs } from "./python.js";
 import { PATIENCE_ENV, PATIENT, jsonLines, until } from "./patience.js";
 
-const HELPER = new URL("../src-tauri/src/sheepy_agent.py", import.meta.url).pathname;
 
 // Time limits, so a helper that hangs fails its test, saying so, instead of
 // hanging the run: a helper run to its end, and each test, which waits for
@@ -887,7 +886,7 @@ test("herdr-core: the helper keeps a copy of itself and says how to start it aga
     { args: ["--effort", "high"], env: HERDR });
   await s.event("the MCP servers", (e) => e.t === "mcp");
   const copy = join(s.folder, "helper.py");
-  assert.equal(readFileSync(copy, "utf8"), readFileSync(HELPER, "utf8"), "its own source");
+  assert.equal(readFileSync(copy, "utf8"), HELPER_SOURCE, "its own source");
   assert.equal(statSync(copy).mode & 0o777, 0o600, "the person's alone");
   const start = ["python3", "-I", copy, s.folder, "claude", ".", s.program];
   const [first] = resumeReports(s.terminal());

@@ -13,10 +13,9 @@ import { spawnSync, execFileSync } from "node:child_process";
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, copyFileSync, chmodSync, utimesSync, realpathSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
-import { pythonArgs } from "./python.js";
+import { AGENTS, HELPER, pythonArgs } from "./python.js";
 import { PATIENCE_ENV, PATIENT } from "./patience.js";
 
-const AGENTS = new URL("../src-tauri/src/agents.py", import.meta.url).pathname;
 
 // Time limits, so an agents.py that hangs fails its test, saying so, instead of
 // hanging the run: each run of it, and each test. Long enough that only one
@@ -1135,7 +1134,7 @@ function codexDatabase(home, path, rows, { older = false, indexed = !older } = {
   return file;
 }
 
-test("codex-tasks: Codex's own list, newest first, with the running ones live", async (t) => {
+test("saved codex: Codex's own list, newest first, with the running ones live", async (t) => {
   if (!READS_CODEX_DATABASE) return t.skip("this python3's SQLite can't read Codex's database: the next test is what it does");
   if (!(await withSqlite(t))) return;
   const m = machine(t, codexUnder(5000001, 5000003, `resume ${ID.a}`));
@@ -1147,7 +1146,7 @@ test("codex-tasks: Codex's own list, newest first, with the running ones live", 
     ["t-archived", "/r/x.jsonl", 400, 400000, 400000, "cli", "/srv/x", "Archived", null, 1, "", "m", null],
     ["t-guardian", "/r/g.jsonl", 500, 500000, 500000, '{"subagent":{"other":"guardian"}}', "/srv/api", "Guardian review", null, 0, "", "m", null],
   ]);
-  const { code, out } = m.run("codex-tasks");
+  const { code, out } = m.run("saved", "codex");
   assert.equal(code, 0);
   assert.deepEqual(JSON.parse(out), { sessions: [
     { agent: "codex", session: ID.a, name: "Speed up the API tests", first: "make them fast", project: "/srv/api", last_ts: 300500, file: "/r/a.jsonl", model: "gpt-5.5", effort: "high",
@@ -1156,7 +1155,7 @@ test("codex-tasks: Codex's own list, newest first, with the running ones live", 
   ] }, "the newest database by its number; a blank name gives way to the title, an empty first message is none; not archived ones or Codex's helpers");
 });
 
-test("codex-tasks: without a database it can read, from Codex's session index and session files", (t) => {
+test("saved codex: without a database it can read, from Codex's session index and session files", (t) => {
   const m = machine(t);
   m.write(".codex/state_5.sqlite", "not a database"); // as an old SQLite finds Codex's
   const day = ".codex/sessions/2026/12/03";
@@ -1170,7 +1169,7 @@ test("codex-tasks: without a database it can read, from Codex's session index an
     { id: ID.a, thread_name: "Speed up the API tests", updated_at: "2030-01-02T00:00:00.123456789Z" },
     { id: ID.b, thread_name: "Review", updated_at: "2026-12-03T00:00:31Z" },
   ) + "not json\n");
-  const { code, out } = m.run("codex-tasks");
+  const { code, out } = m.run("saved", "codex");
   assert.equal(code, 0);
   assert.deepEqual(JSON.parse(out), { sessions: [
     { agent: "codex", session: ID.a, name: "Speed up the API tests", first: null, project: "/srv/api", last_ts: Date.UTC(2030, 0, 2), file: named, model: null, effort: null, live: null },
@@ -1178,9 +1177,9 @@ test("codex-tasks: without a database it can read, from Codex's session index an
   ] }, "the latest name and its time; an unnamed one too; not Codex's helper or a file that isn't a session's");
 });
 
-test("codex-tasks: a home without Codex has none", (t) => {
+test("saved codex: a home without Codex has none", (t) => {
   const m = machine(t);
-  assert.deepEqual(m.run("codex-tasks"), { code: 0, out: '{"sessions": []}\n' });
+  assert.deepEqual(m.run("saved", "codex"), { code: 0, out: '{"sessions": []}\n' });
 });
 
 // codex debug models: Codex's model list (keys as Codex 0.178 prints them).
@@ -1195,7 +1194,7 @@ const model = (slug, more = {}) => ({
   supported_reasoning_levels: [{ effort: "low", description: "Fast" }, { effort: "medium", description: "Balanced" }, { effort: "high", description: "Deep" }], ...more,
 });
 
-test("codex-models: the models Codex lists, with their efforts, and the one its config chooses", (t) => {
+test("offers codex: the models Codex lists, with their efforts, and the one its config chooses", (t) => {
   const m = machine(t);
   const codex = join(m.bin, "codex");
   writeFileSync(codex, CODEX(JSON.stringify({ models: [
@@ -1205,7 +1204,7 @@ test("codex-models: the models Codex lists, with their efforts, and the one its 
   ] })));
   chmodSync(codex, 0o755);
   m.write(".codex/config.toml", '# mine\nmodel_reasoning_effort = "high"\nmodel = "gpt-5.4-mini"\n\n[profiles.fast]\nmodel = "gpt-5.5"\n');
-  assert.deepEqual(JSON.parse(m.run("codex-models", codex).out), {
+  assert.deepEqual(JSON.parse(m.run("offers", "codex", codex).out), {
     models: [
       { slug: "gpt-5.5", name: "GPT-5.5", efforts: ["low", "medium", "high"], effort: "medium" },
       { slug: "gpt-5.4-mini", name: "GPT-5.4 mini", efforts: ["low"], effort: "low" },
@@ -1214,21 +1213,21 @@ test("codex-models: the models Codex lists, with their efforts, and the one its 
   }, "not hidden ones; the top-level model, not a profile's");
 });
 
-test("codex-models: a Codex that won't list them, or none, gives no models; a config without a model, no default", (t) => {
+test("offers codex: a Codex that won't list them, or none, gives no models; a config without a model, no default", (t) => {
   const m = machine(t);
   const codex = join(m.bin, "codex");
   writeFileSync(codex, "#!/bin/sh\necho 'error: unknown command debug' >&2\nexit 2\n");
   chmodSync(codex, 0o755);
   m.write(".codex/config.toml", '[profiles.fast]\nmodel = "gpt-5.5"\n');
-  assert.deepEqual(JSON.parse(m.run("codex-models", codex).out), { models: [], default: null });
+  assert.deepEqual(JSON.parse(m.run("offers", "codex", codex).out), { models: [], default: null });
   writeFileSync(codex, CODEX("not json"));
-  assert.deepEqual(JSON.parse(m.run("codex-models", codex).out), { models: [], default: null });
-  assert.deepEqual(JSON.parse(m.run("codex-models", join(m.bin, "no-codex")).out), { models: [], default: null });
-  assert.deepEqual(JSON.parse(m.run("codex-models").out), { models: [], default: null });
+  assert.deepEqual(JSON.parse(m.run("offers", "codex", codex).out), { models: [], default: null });
+  assert.deepEqual(JSON.parse(m.run("offers", "codex", join(m.bin, "no-codex")).out), { models: [], default: null });
+  assert.deepEqual(JSON.parse(m.run("offers", "codex").out), { models: [], default: null });
 });
 
 // agents.py and the helper (sheepy_agent.py) wait on the programs they run the same way.
-for (const [name, script] of [["agents.py", AGENTS], ["the helper", new URL("../src-tauri/src/sheepy_agent.py", import.meta.url).pathname]]) {
+for (const [name, script] of [["agents.py", AGENTS], ["the helper", HELPER]]) {
   test(`patience (${name}): a limit, or more only when Sheepy's tests ask for it`, () => {
     const say = (env) => execFileSync("python3", ["-I", "-c", `import importlib.util
 spec = importlib.util.spec_from_file_location("script", ${JSON.stringify(script)})

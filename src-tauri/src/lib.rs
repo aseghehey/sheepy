@@ -13023,7 +13023,7 @@ esac
     }
 
     /// agents.py, as logs.rs's PYTHON is given it.
-    const AGENTS_PY: &str = include_str!("agents.py");
+    use crate::logs::AGENTS_PY;
 
     /// The first line of logs.rs's PYTHON, which runs agents.py there.
     const RUNS_AGENTS_PY: &str = "command -v python3 >/dev/null 2>&1 || exit 127";
@@ -13038,7 +13038,7 @@ esac
                 Exec::exited(0, found, "").answer().script(),
             ),
             (
-                r#"*" codex-tasks""#,
+                r#"*" saved codex""#,
                 Exec::exited(0, tasks, "").answer().script(),
             ),
         ]);
@@ -13054,7 +13054,7 @@ esac
             exec_heads(&herdr),
             [
                 exec_head("dv", "30", RUNS_AGENTS_PY, &[AGENTS_PY, "discover"]),
-                exec_head("dv", "30", RUNS_AGENTS_PY, &[AGENTS_PY, "codex-tasks"]),
+                exec_head("dv", "30", RUNS_AGENTS_PY, &[AGENTS_PY, "saved", "codex"]),
             ]
         );
     }
@@ -13065,7 +13065,7 @@ esac
         let herdr = core_answering(&[
             (LOOKS_FOR_PROGRAM, program_found("codex")),
             (
-                r#"*" codex-models /home/me/.local/bin/codex""#,
+                r#"*" offers codex /home/me/.local/bin/codex""#,
                 Exec::exited(0, models_, "").answer().script(),
             ),
         ]);
@@ -13083,7 +13083,7 @@ esac
                     "cm",
                     "60",
                     RUNS_AGENTS_PY,
-                    &[AGENTS_PY, "codex-models", "/home/me/.local/bin/codex"]
+                    &[AGENTS_PY, "offers", "codex", "/home/me/.local/bin/codex"]
                 ),
             ],
             "the program found there"

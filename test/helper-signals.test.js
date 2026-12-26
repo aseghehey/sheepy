@@ -12,8 +12,8 @@ import { spawn } from "node:child_process";
 import { mkdirSync, writeFileSync, readFileSync, readdirSync, renameSync, statSync, chmodSync, existsSync, openSync, closeSync } from "node:fs";
 import { join } from "node:path";
 import { scratch } from "./scratch.js";
+import { HELPER, HELPER_PARTS } from "./python.js";
 
-const HELPER = new URL("../src-tauri/src/sheepy_agent.py", import.meta.url).pathname;
 
 // A script step that holds the stand-in until the test has seen the state
 // its gate names (see run's \`gates\`), so a short-lived state is always
@@ -452,9 +452,8 @@ while True:
 // happen every run, whatever the timing. `spec`:
 // - hold: { at, thread, nth, write, open, until }: the `thread` ("reader" or
 //   "main") is held the `nth` time (default 1) it gets to `at`:
-//     "asking": listing the questions waiting (inside asking(); hooks: a
-//       Claude Code question's text is made as it's listed, and a Codex
-//       request id is looked up by its hash);
+//     "asking": listing the questions waiting (inside asking(), as it asks
+//       whether any waits, before the list is written);
 //     "emit:<type>" or "emit:status:<state>": writing that event;
 //     "set:<state>": inside Helper.set, as it reads the state it changes
 //       (to <state>);
@@ -559,36 +558,23 @@ def at(point):
 
 if held.get("at", "").startswith(("line:", "return:")):
     kind, code = held["at"].split(":", 1)
-    numbers = {n for n, text in enumerate(open(sa.__file__), 1) if text.strip() == code}
+    # Where the code is, in each of the helper's files (test/python.js).
+    places = {(part, n) for part in ${JSON.stringify(HELPER_PARTS)} for n, text in enumerate(open(part), 1) if text.strip() == code}
+    files = set(${JSON.stringify(HELPER_PARTS)})
     def line(frame, event, arg):
-        if event == kind == "line" and frame.f_lineno in numbers or event == kind == "return" and frame.f_code.co_name == code:
+        if event == kind == "line" and (frame.f_code.co_filename, frame.f_lineno) in places or event == kind == "return" and frame.f_code.co_name == code:
             at(held["at"])
         return line
     def tracing(frame, event, arg):
-        return line if frame.f_code.co_filename == sa.__file__ else None
+        return line if frame.f_code.co_filename in files else None
     threading.settrace(tracing)
     sys.settrace(tracing)
 
-ask_text = sa.ask_text
-def held_text(*a):
+waiting = sa.Runner.waiting
+def held_waiting(self):
     at("asking")
-    return ask_text(*a)
-sa.ask_text = held_text
-
-class Id(int):
-    def __hash__(self):
-        at("asking")
-        return int.__hash__(self)
-
-class Json:
-    dumps, dump, load = staticmethod(json.dumps), staticmethod(json.dump), staticmethod(json.load)
-    @staticmethod
-    def loads(text, **kw):
-        m = json.loads(text, **kw)
-        if isinstance(m, dict) and type(m.get("id")) is int:
-            m["id"] = Id(m["id"])
-        return m
-sa.json = Json
+    return waiting(self)
+sa.Runner.waiting = held_waiting
 
 # A /compact's start ends with its probe (turn/steer), written right after it.
 WORK = ("turn/start", "turn/interrupt", "turn/steer")
@@ -1377,7 +1363,7 @@ test("Codex: a message sent just as a turn ends is never left queued", async () 
     [turn("main", "T2"), turn("main", "T2", "completed")],
   ], [send("first"), { ...send("second"), when: (s) => s.title === "Busy" }],
   { hold: { hold: { at: `line:${line}`, thread: "main", open: "end", until: "status:idle" } } });
-  const [queueing, counting] = await Promise.all([racing("queue.append((text, images))"), racing("h.set(queued=len(queue))")]);
+  const [queueing, counting] = await Promise.all([racing("self.queue.append((text, images))"), racing("self.h.set(queued=len(self.queue))")]);
   for (const [how, { states, events, requests, stderr, held }] of [["queueing", queueing], ["counting", counting]]) {
     assert.equal(stderr, "", how);
     assert.equal(held, "waited", `${how}: the message is queued and counted, then the turn ends`);
@@ -1434,7 +1420,7 @@ test("Codex: a Stop as Codex names the turn still stops it", async () => {
   const { states, events, requests, stderr, held } = await run("codex", [
     [gate("naming"), "reply", note("error", { error: { message: "named" }, willRetry: false }), turn("main", "T1"), "interrupt", turn("main", "T1", "interrupted")],
   ], [send(), { c: "interrupt", when: (s) => s.state === "working" }],
-  { hold: { hold: { at: "line:for st in starts:", thread: "main", open: "naming", until: "error" } } });
+  { hold: { hold: { at: "line:for st in self.starts:", thread: "main", open: "naming", until: "error" } } });
   assert.equal(stderr, "");
   assert.equal(held, "waited", "Codex naming the turn waits for the Stop");
   assert.deepEqual(requests.filter((r) => r.method === "turn/interrupt").map((r) => r.params), [{ threadId: "main", turnId: "T1" }]);
@@ -1569,7 +1555,7 @@ test("Codex: a compaction's turn the probe names before Codex says it started ho
 // message's turn before Codex answers its turn/start ("reply" after it).
 // HOLD holds the reader as it reads that the turn started, and presses Stop there.
 test("Codex: a Stop pressed between a turn's start and Codex settling it asks Codex to stop that turn once", async () => {
-  const stopAtStart = { hold: { hold: { at: "line:busy()", thread: "reader", write: { c: "interrupt" }, until: "never" } }, done: (s) => s.turns === 1 };
+  const stopAtStart = { hold: { hold: { at: "line:self.busy()", thread: "reader", write: { c: "interrupt" }, until: "never" } }, done: (s) => s.turns === 1 };
   const runs = await Promise.all([
     ["a compaction's", run("codex", [[turn("main", "C1"), "interrupt", turn("main", "C1", "interrupted")]], [send("/compact")], stopAtStart), "C1"],
     ["a message's, answered after", run("codex", [[turn("main", "T1"), "reply", "interrupt", turn("main", "T1", "interrupted")]], [send("hello")], stopAtStart), "T1"],
@@ -1598,7 +1584,7 @@ test("Codex: a /compact Codex doesn't answer holds its thread: the person is tol
     run("codex", [[gate("told"), "reply", turn("main", "C1"), turn("main", "C1", "completed")], hellosTurn], behindCompact, { gates: { told }, hold: short }),
     run("codex", [[gate("go"), turn("main", "C1"), turn("main", "C1", "completed")]], [send("/compact")],
       // The timer's thread, as it calls unanswered (the commands thread asked for the /compact, so it set the timer).
-      { hold: { ...short, hold: { at: "line:later(COMPACT_ANSWER_SECS, lambda: unanswered(rid))", thread: "reader", open: "go", until: "turns:1" } } }),
+      { hold: { ...short, hold: { at: "line:later(COMPACT_ANSWER_SECS, lambda: self.unanswered(rid))", thread: "reader", open: "go", until: "turns:1" } } }),
   ]);
   assert.equal(answered.held, "met", "the timer looked once the compaction had ended");
   assert.deepEqual(trail(answered.events).filter((t) => t.startsWith("error")), [], "no notice once Codex has answered");
@@ -2160,7 +2146,7 @@ test("Codex: a message's turn that ends before its answer, after Codex rejected 
 // sends /compact then: it waits for the thread, as a message does.
 test("Codex: a /compact sent before the thread is ready waits for it, as a message does", async () => {
   const { states, events, requests, stderr, held } = await run("codex", [[turn("main", "C1"), turn("main", "C1", "completed")]], [],
-    { hold: { hold: { at: 'line:thread[0] = t.get("id")', thread: "reader", write: send("/compact"), until: "queue" } } });
+    { hold: { hold: { at: 'line:self.thread = t.get("id")', thread: "reader", write: send("/compact"), until: "queue" } } });
   assert.equal(stderr, "");
   assert.equal(held, "met", "queued while the thread came");
   assert.deepEqual(trail(events).filter((t) => t.startsWith("error")), []);

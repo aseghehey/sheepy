@@ -103,23 +103,23 @@ pub async fn discover(on: Option<&str>) -> Result<Value, String> {
     agents_answer("discover", on, &out, "couldn't look for sessions")
 }
 
-/// Codex's own list of its tasks on `on` (src/agents.py codex_tasks), as
+/// Codex's own list of its tasks on `on` (agents/codex/find.py codex_tasks), as
 /// encontra lists sessions: { sessions: [{ session, name, project, last_ts,
 /// file, live, agent: "codex" }] }. No Codex there: none.
 pub async fn codex_tasks(on: Option<&str>) -> Result<Value, String> {
-    let out = hc::sh(on, PYTHON, &[AGENTS_PY, "codex-tasks"], 30).await?;
+    let out = hc::sh(on, PYTHON, &[AGENTS_PY, "saved", "codex"], 30).await?;
     if out.code == PYTHON_MISSING {
         return Ok(serde_json::json!({ "sessions": [] }));
     }
-    agents_answer("codex-tasks", on, &out, "couldn't read Codex's tasks")
+    agents_answer("saved codex", on, &out, "couldn't read Codex's tasks")
 }
 
 /// The models Codex offers on `on` (its program at `codex`), with their
 /// reasoning efforts: { models: [{ slug, name, efforts, effort }] }.
 pub async fn codex_models(on: Option<&str>, codex: &str) -> Result<Value, String> {
-    let out = hc::sh(on, PYTHON, &[AGENTS_PY, "codex-models", codex], 60).await?;
+    let out = hc::sh(on, PYTHON, &[AGENTS_PY, "offers", "codex", codex], 60).await?;
     agents_answer(
-        "codex-models",
+        "offers codex",
         on,
         &out,
         "couldn't ask Codex for its models",
@@ -161,14 +161,20 @@ fn agents_answer(
     Ok(answer)
 }
 
-/// src/agents.py: finding a running Codex's log and its model, and
-/// discovering sessions Sheepy didn't start. Run with python3 on the
+/// src/agents.py: finding a running agent's log and its model, and
+/// discovering sessions Sheepy didn't start; then each agent's part of it
+/// (agents/<agent>/find.py), and agents/find.py, which starts it. Run with python3 on the
 /// agent's machine (isolated, `-I`: nothing imported from the folder it's
 /// run in); without one that runs Python, exit 127 as a shell's for a
 /// program it can't find, told from agents.py failing (1). A python3 that
 /// can't run a line of Python (macOS's stand-in without the Command Line
 /// Tools, which asks for them and fails) counts as none.
-const AGENTS_PY: &str = include_str!("agents.py");
+pub(crate) const AGENTS_PY: &str = concat!(
+    include_str!("agents.py"),
+    include_str!("agents/claude/find.py"),
+    include_str!("agents/codex/find.py"),
+    include_str!("agents/find.py"),
+);
 const PYTHON_MISSING: i32 = 127;
 const PYTHON: &str = r#"command -v python3 >/dev/null 2>&1 || exit 127
 python3 -I -c pass >/dev/null 2>&1 || exit 127
@@ -726,7 +732,7 @@ con.commit()
             .unwrap();
         assert!(made.success());
         let out = command("python3")
-            .args(["-c", AGENTS_PY, "codex-tasks"])
+            .args(["-c", AGENTS_PY, "saved", "codex"])
             .output()
             .unwrap();
         assert!(
@@ -803,7 +809,7 @@ con.commit()
         )
         .unwrap();
         let out = crate::hc::fake::command("python3")
-            .args(["-c", AGENTS_PY, "codex-tasks"])
+            .args(["-c", AGENTS_PY, "saved", "codex"])
             .output()
             .unwrap();
         assert!(
@@ -854,7 +860,7 @@ con.commit()
     fn a_home_without_codex_has_no_tasks() {
         let _home = crate::hc::fake::Home::new();
         let out = crate::hc::fake::command("python3")
-            .args(["-c", AGENTS_PY, "codex-tasks"])
+            .args(["-c", AGENTS_PY, "saved", "codex"])
             .output()
             .unwrap();
         assert_eq!(
@@ -1896,8 +1902,8 @@ cat "$f"; cat "$f.err" >&2; exit "$(cat "$f.code")""#
             warnings_about("crashbox"),
             [
                 format!("agents.py discover on crashbox-1: {traceback}"),
-                format!("agents.py codex-tasks on crashbox-2: {traceback}"),
-                format!("agents.py codex-models on crashbox-3: {traceback}"),
+                format!("agents.py saved codex on crashbox-2: {traceback}"),
+                format!("agents.py offers codex on crashbox-3: {traceback}"),
             ]
         );
     }
@@ -1938,8 +1944,8 @@ cat "$f"; cat "$f.err" >&2; exit "$(cat "$f.code")""#
                 format!("agents.py discover on flakybox-1: {traceback}"),
                 format!("agents.py discover on flakybox-1: {traceback}"),
                 format!("agents.py discover on flakybox-1: {other}"),
-                format!("agents.py codex-tasks on flakybox-1: {traceback}"),
-                "agents.py codex-models on flakybox-2: couldn't ask Codex for its models"
+                format!("agents.py saved codex on flakybox-1: {traceback}"),
+                "agents.py offers codex on flakybox-2: couldn't ask Codex for its models"
                     .to_string(),
             ]
         );
@@ -1996,7 +2002,7 @@ cat "$f"; cat "$f.err" >&2; exit "$(cat "$f.code")""#
             codex_tasks(Some("vps")).await.unwrap(),
             serde_json::from_str::<Value>(tasks).unwrap()
         );
-        assert_eq!(herdr.calls(), [agents_call(&["codex-tasks"], 30)]);
+        assert_eq!(herdr.calls(), [agents_call(&["saved", "codex"], 30)]);
         drop(herdr);
         let _herdr = fake::Herdr::answering(&Exec::exited(127, "", "").answer());
         assert_eq!(
@@ -2024,7 +2030,7 @@ cat "$f"; cat "$f.err" >&2; exit "$(cat "$f.code")""#
         );
         assert_eq!(
             herdr.calls(),
-            [agents_call(&["codex-models", "/opt/bin/codex"], 60)]
+            [agents_call(&["offers", "codex", "/opt/bin/codex"], 60)]
         );
         drop(herdr);
         let _herdr =
