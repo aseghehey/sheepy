@@ -620,4 +620,125 @@ mod tests {
         );
         assert_eq!(lines[4], "action 1 close on vps parent running");
     }
+
+    /// `show`, `would`, `check` and `close` on herdr-core's stand-in, which
+    /// runs what it's asked: a session running here, one whose program
+    /// ended (archived, `would` says), a conversation closed long ago (the
+    /// record's) and an action under way. The reading commands say so and
+    /// change nothing; `close` ends the running one, as closing in Sheepy
+    /// does.
+    #[test]
+    fn the_commands_read_herdr_core_and_the_record_and_close_ends_a_session() {
+        let _home = crate::hc::fake::Home::new();
+        let _herdr = crate::hc::fake::Herdr::with_terminals("");
+        let start = |conversation: &str, program: &[&str]| -> String {
+            let label = format!("{}={conversation}", view::CONVERSATION_LABEL);
+            let mut args = vec!["run", "--bg", "--json", "--keep", "--label", &label, "--"];
+            args.extend(program);
+            let out = rt().unwrap().block_on(crate::hc::run(&args)).unwrap();
+            assert!(out.ok(), "{out:?}");
+            let v: Value = serde_json::from_str(out.stdout.trim()).unwrap();
+            v["address"].as_str().unwrap().to_string()
+        };
+        let running = start("c-running", &["sleep", "600"]);
+        let ended = start("c-ended", &["sh", "-c", "exit 0"]);
+        let gone = || {
+            let out = rt()
+                .unwrap()
+                .block_on(crate::hc::run(&["get", &ended, "--json"]));
+            out.is_ok_and(|o| o.stdout.contains("\"finished\"") || o.stdout.contains("exited"))
+        };
+        let waiting = std::time::Instant::now();
+        while !gone() {
+            assert!(
+                waiting.elapsed() < std::time::Duration::from_secs(10),
+                "it ends"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let dir = tempdir();
+        let db = dir.join("sessions.db");
+        {
+            let mut r = Record::open(&db, "t").unwrap();
+            let mut closed = archived("c-closed", true);
+            closed.machine = String::new();
+            r.archive_put(&closed, By::Person, 5).unwrap();
+            r.action_begin(
+                Some("c-running"),
+                "",
+                "close",
+                &json!({}),
+                By::Person,
+                now_ms(),
+            )
+            .unwrap();
+        }
+        let args = |w: &[&str]| {
+            let mut v = vec![
+                "--db".to_string(),
+                db.to_string_lossy().into_owned(),
+                "--old".into(),
+                dir.to_string_lossy().into_owned(),
+            ];
+            v.extend(w.iter().map(|x| x.to_string()));
+            v
+        };
+        let before = std::fs::read(&db).unwrap();
+        let shown = run(&args(&["show"])).unwrap();
+        let lines: Vec<&str> = shown.lines().collect();
+        assert_eq!(lines[0], "machine this computer: connected", "{shown}");
+        assert!(
+            lines.iter().any(|l| l.starts_with(&format!("  {running} running "))
+                && l.contains("c-running")),
+            "{shown}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.starts_with(&format!("  {ended} ended (")) && l.contains("c-ended")),
+            "{shown}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.starts_with("  - closed (closed in Sheepy) claude c-closed")),
+            "{shown}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.starts_with("action 1 close on this computer c-running")),
+            "{shown}"
+        );
+        let would: Vec<Value> = serde_json::from_str(&run(&args(&["would"])).unwrap()).unwrap();
+        assert!(
+            would
+                .iter()
+                .any(|p| p["kind"] == "archive" && p["address"] == ended.as_str()),
+            "{would:?}"
+        );
+        let found: Value = serde_json::from_str(&run(&args(&["check"])).unwrap()).unwrap();
+        assert!(found.is_array(), "{found}");
+        assert_eq!(std::fs::read(&db).unwrap(), before, "only read");
+        assert_eq!(
+            run(&args(&["close", &running])).unwrap(),
+            format!("{running} closed\n")
+        );
+        let after = run(&args(&["show"])).unwrap();
+        assert!(
+            !after
+                .lines()
+                .any(|l| l.starts_with(&format!("  {running} running "))),
+            "{after}"
+        );
+        let r = Record::reader(&db).unwrap();
+        assert!(
+            r.archived()
+                .unwrap()
+                .iter()
+                .any(|a| a.agent_session_id == "c-running" && a.closed),
+            "closed, in the record"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

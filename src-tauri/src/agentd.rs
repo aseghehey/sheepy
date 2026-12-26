@@ -26,7 +26,7 @@ const PART: usize = 64 * 1024;
 
 /// The helper's `source` as `BOOT` takes it: how many parts, then the
 /// parts, each at most `PART` bytes, cut between characters.
-fn source_parts(source: &str) -> Vec<String> {
+pub(crate) fn source_parts(source: &str) -> Vec<String> {
     let mut parts = vec![];
     let mut rest = source;
     while !rest.is_empty() {

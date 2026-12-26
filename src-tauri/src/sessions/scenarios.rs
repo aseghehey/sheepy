@@ -268,9 +268,9 @@ async fn real_close_ends_a_kept_chat_for_good() {
     // Not started again: gone, and it stays gone.
     for _ in 0..6 {
         assert_eq!(crate::Hands.get(&at).await.unwrap(), None);
-        let all = crate::hc::run(&["ls", "--json", "--all", "--on", "vps"])
-            .await
-            .unwrap();
+        // herdr-core 0.1.23's `ls` has no `--on`: every machine's.
+        let all = crate::hc::run(&["ls", "--json", "--all"]).await.unwrap();
+        assert!(all.ok() && all.stdout.contains("\"vps/"), "{all:?}");
         assert!(!all.stdout.contains(&format!("\"{at}\"")), "{all:?}");
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     }
@@ -389,6 +389,338 @@ async fn real_outside_session_moves_to_chat() {
         "{since:?}"
     );
     crate::end_and_remove(&at).await.unwrap();
+}
+
+/// Someone who uses Sheepy today upgrades to this one (scripts/real-machine.sh):
+/// on vps, a chat whose helper is older (version 7, as today's release
+/// starts them) sits idle, and a chat's agent failed; today's session file
+/// remembers both, and a conversation closed long ago. The loops run as a
+/// release runs them, watching only (SHEEPY_RECONCILE unset): they see
+/// what they'd do (tidy the idle chat's archive row, start the failed one
+/// again) and write it down, but herdr-core is only read, each
+/// terminal and helper is as it was, and today's file is unchanged; its
+/// sessions are in the record.
+#[tokio::test]
+#[ignore]
+async fn real_an_existing_users_sessions_are_left_alone() {
+    use super::record::By;
+    use super::watch;
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let var = |k: &str| {
+        std::env::var(k).unwrap_or_else(|_| panic!("{k}: run by scripts/real-machine.sh"))
+    };
+    let (hc, work) = (var("SHEEPY_REAL_HC"), var("SHEEPY_REAL_WORK"));
+    assert!(!super::act::acting(), "as a release runs: watching only");
+    let _home = fake::Home::new();
+    let calls = crate::hc::home().unwrap().join("herdr-core-calls");
+    let calls_arg = calls.display().to_string();
+    // Each call's arguments, one line each (unit separators between them).
+    let _herdr = Herdr::new(&format!(
+        "printf '%s\\037' \"$@\" >> '{calls_arg}'; echo >> '{calls_arg}'; exec '{hc}' \"$@\""
+    ));
+    let older = "77777777-1111-4222-8333-444444444444";
+    let failed = "77777777-5555-4666-8777-888888888888";
+    let closed = "77777777-9999-4aaa-8bbb-cccccccccccc";
+    // The idle chat, its helper today's release's (version 7).
+    let key = crate::agentd::new_key();
+    let mut argv =
+        crate::agentd::helper_argv(&key, "claude", "claude", Some(older), None, None, None);
+    let parts: usize = argv[4].parse().unwrap();
+    let now_version = format!("\nVERSION = {}\n", watch::helper_version());
+    assert!(crate::agentd::HELPER.contains(&now_version));
+    let source = crate::agentd::HELPER.replace(&now_version, "\nVERSION = 7\n");
+    argv.splice(4..5 + parts, crate::agentd::source_parts(&source));
+    let conversation = format!("{}={older}", view::CONVERSATION_LABEL);
+    let mut args: Vec<String> = [
+        "run",
+        "--bg",
+        "--json",
+        "--no-parent",
+        "--keep",
+        "--on",
+        "vps",
+        "--cwd",
+        &work,
+    ]
+    .map(String::from)
+    .into();
+    args.extend(crate::helper_labels(&key, crate::Agent::Claude));
+    args.extend(["--label".into(), conversation, "--".into()]);
+    args.extend(argv);
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let out = crate::hc::run(&refs).await.unwrap();
+    assert!(out.ok(), "{out:?}");
+    let idle_at = serde_json::from_str::<Value>(out.stdout.trim()).unwrap()["address"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    crate::ready(
+        &mut crate::timing::Clock::new(),
+        Some("vps"),
+        &key,
+        &idle_at,
+    )
+    .await
+    .expect("ready");
+    // The failed chat: its program ended with an error.
+    let failed_key = crate::agentd::new_key();
+    let conversation = format!("{}={failed}", view::CONVERSATION_LABEL);
+    let mut args: Vec<String> = [
+        "run",
+        "--bg",
+        "--json",
+        "--no-parent",
+        "--keep",
+        "--on",
+        "vps",
+        "--cwd",
+        &work,
+    ]
+    .map(String::from)
+    .into();
+    args.extend(crate::helper_labels(&failed_key, crate::Agent::Claude));
+    args.extend([
+        "--label".into(),
+        conversation,
+        "--".into(),
+        "sh".into(),
+        "-c".into(),
+        "exit 3".into(),
+    ]);
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let out = crate::hc::run(&refs).await.unwrap();
+    assert!(out.ok(), "{out:?}");
+    let failed_at = serde_json::from_str::<Value>(out.stdout.trim()).unwrap()["address"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    // What's running, as herdr-core and the helpers say: the idle one
+    // idle, on version 7.
+    let terminals = async || -> Vec<(String, Value, Value)> {
+        let out = crate::hc::run(&["ls", "--json", "--all"]).await.unwrap();
+        assert!(out.ok(), "{out:?}");
+        let v: Value = serde_json::from_str(out.stdout.trim()).unwrap();
+        let list = v
+            .get("terminals")
+            .unwrap_or(&v)
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        let mut l: Vec<_> = list
+            .iter()
+            .filter(|t| t["address"].as_str().is_some_and(|a| a.starts_with("vps/")))
+            .map(|t| {
+                (
+                    t["address"].as_str().unwrap_or_default().to_string(),
+                    t["pid"].clone(),
+                    t["state"].clone(),
+                )
+            })
+            .collect();
+        l.sort_by(|a, b| a.0.cmp(&b.0));
+        l
+    };
+    let helpers = async || -> Vec<(String, Value, Value, Value)> {
+        let mut l: Vec<_> = crate::agentd::states(Some("vps"))
+            .await
+            .unwrap()
+            .iter()
+            .map(|h| {
+                (
+                    h["key"].as_str().unwrap().to_string(),
+                    h["pid"].clone(),
+                    h["state"].clone(),
+                    h["version"].clone(),
+                )
+            })
+            .collect();
+        l.sort_by(|a, b| a.0.cmp(&b.0));
+        l
+    };
+    let waiting = std::time::Instant::now();
+    loop {
+        let t = terminals().await;
+        let ended = t.iter().any(|(a, _, s)| *a == failed_at && s != "live");
+        if ended {
+            break;
+        }
+        assert!(
+            waiting.elapsed() < std::time::Duration::from_secs(20),
+            "the failed chat ends: {t:?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    let terminals_before = terminals().await;
+    let helpers_before = helpers().await;
+    assert!(
+        helpers_before
+            .iter()
+            .any(|h| h.0 == key && h.2 == "idle" && h.3 == 7),
+        "{helpers_before:?}"
+    );
+    // Today's session file, as today's release keeps it.
+    let dir = crate::hc::sheepy_dir().unwrap();
+    std::fs::create_dir_all(&dir).unwrap();
+    let today = dir.join("sheepy.db");
+    {
+        let mut c = crate::store::open(&today).unwrap();
+        let record = |session: &str, address: Option<&str>, state: &str| crate::store::Change {
+            record: crate::store::Record {
+                session: session.into(),
+                machine: Some("vps".into()),
+                agent: Some("claude".into()),
+                address: address.map(String::from),
+                cwd: Some(work.clone()),
+                title: Some(format!("Session {}", &session[..8])),
+                group: None,
+                state: state.into(),
+                why: None,
+                holder: None,
+                seen: 1_790_000_000_000,
+                changed: 1_790_000_000_000,
+            },
+            from: None,
+        };
+        crate::store::apply(
+            &mut c,
+            &[
+                record(older, Some(&idle_at), "open"),
+                record(failed, Some(&failed_at), "open"),
+                record(closed, None, "closed"),
+            ],
+            1_790_000_000_000,
+        )
+        .unwrap();
+    }
+    let file = |p: &std::path::Path| std::fs::read(p).ok();
+    let today_before = file(&today).expect("today's file");
+    assert_eq!(
+        file(&dir.join("sheepy.db-wal")).unwrap_or_default(),
+        Vec::<u8>::new(),
+        "all in the file"
+    );
+    // herdr-core's stream, as Sheepy's setup follows it, and the loops.
+    std::fs::write(&calls, "").unwrap();
+    let known: watch::Shared = Box::leak(Box::default());
+    let stream = tokio::spawn(async move {
+        let mut child = crate::hc::core_command()
+            .args(["events", "--json"])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .stdin(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            if let Ok(v) = serde_json::from_str::<Value>(&line) {
+                watch::seen_in(known, &v);
+            }
+        }
+    });
+    let loops = tokio::spawn(watch::watch(dir.clone(), "test".into(), |_| {}, known));
+    // What they'd do, once vps has settled: both, each written down once.
+    let would = || -> Vec<Value> {
+        let Ok(r) = Record::reader(&dir.join("sessions.db")) else {
+            return vec![];
+        };
+        r.events(None, Some("would"), 100)
+            .unwrap()
+            .into_iter()
+            .map(|e| {
+                assert_eq!(
+                    (e.machine.as_str(), e.by.as_str()),
+                    ("vps", By::Reconciler.as_str())
+                );
+                e.detail
+            })
+            .collect()
+    };
+    // The idle chat's conversation is in the archive, as every session of
+    // today's file is (migrate.rs), while it runs: tidied first, then moved
+    // to the current helper; neither, watching.
+    let wanted = |w: &[Value]| {
+        w.iter().any(|p| {
+            p["kind"] == "tidy" && p["live"] == idle_at.as_str() && p["conversation"] == older
+        }) && w
+            .iter()
+            .any(|p| p["kind"] == "retry" && p["address"] == failed_at.as_str())
+    };
+    // herdr-core was only read: its stream, its machines and terminals,
+    // and the helpers' states on vps. What it was asked so far.
+    let only_read = || {
+        let log = std::fs::read_to_string(&calls).unwrap();
+        let states = crate::agentd::STATES;
+        let mut seen = std::collections::BTreeSet::new();
+        for line in log.lines().filter(|l| !l.is_empty()) {
+            let a: Vec<&str> = line.trim_end_matches('\u{1f}').split('\u{1f}').collect();
+            let read = match a.as_slice() {
+                ["events", "--json", ..] | ["ls", ..] | ["get", ..] | ["read", ..] => true,
+                ["machine", "ls", ..] | ["server", "status", ..] | ["--version"] => true,
+                ["exec", rest @ ..] => rest.contains(&states),
+                _ => false,
+            };
+            assert!(read, "herdr-core asked to do something: {a:?}");
+            seen.insert(a.first().copied().unwrap_or_default().to_string());
+        }
+        seen
+    };
+    let waiting = std::time::Instant::now();
+    while !wanted(&would()) {
+        only_read();
+        assert!(
+            waiting.elapsed() < std::time::Duration::from_secs(90),
+            "what the loops would do: {:?}",
+            would()
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+    // Two passes more, to see they still do nothing.
+    tokio::time::sleep(watch::EVERY * 2).await;
+    loops.abort();
+    stream.abort();
+    let _ = loops.await;
+    let seen = only_read();
+    assert!(seen.contains("exec") && seen.contains("events"), "{seen:?}");
+    assert_eq!(
+        terminals().await,
+        terminals_before,
+        "each terminal as it was"
+    );
+    let helpers_after = helpers().await;
+    assert_eq!(
+        helpers_after, helpers_before,
+        "each helper as it was, the older one still 7"
+    );
+    assert_eq!(
+        file(&today).as_deref(),
+        Some(today_before.as_slice()),
+        "today's file unchanged"
+    );
+    assert_eq!(
+        file(&dir.join("sheepy.db-wal")).unwrap_or_default(),
+        Vec::<u8>::new(),
+        "and nothing written beside it"
+    );
+    // Its sessions are in the record: the closed one archived, closed.
+    let r = Record::reader(&dir.join("sessions.db")).unwrap();
+    let archived = r.archived().unwrap();
+    assert!(
+        archived
+            .iter()
+            .any(|a| a.agent_session_id == closed && a.closed),
+        "{archived:?}"
+    );
+    let w = would();
+    for plan in ["tidy", "retry"] {
+        assert_eq!(
+            w.iter().filter(|p| p["kind"] == plan).count(),
+            1,
+            "written down once: {w:?}"
+        );
+    }
+    crate::end_and_remove(&idle_at).await.unwrap();
+    crate::end_and_remove(&failed_at).await.unwrap();
 }
 
 /// The reconciler as a real update sees it: no action anywhere, each

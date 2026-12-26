@@ -163,6 +163,11 @@ done
 SHEEPY_REAL_MACHINE_HOME="$b" SHEEPY_REAL_OUTSIDE_PID="$(cat "$b/outside.pid")" \
   SHEEPY_REAL_OUTSIDE_ID="$outside_id" SHEEPY_REAL_OUTSIDE_CWD="$b/outside" \
   cargo test --locked real_outside_session_moves_to_chat -- --ignored --test-threads=1 --nocapture
+# Someone who uses Sheepy today upgrades: the loops, watching only as a
+# release runs them, see an idle chat on an older helper and a failed one,
+# and leave both, every terminal and today's session file as they were.
+SHEEPY_REAL_WORK="$b/work" \
+  cargo test --locked real_an_existing_users_sessions_are_left_alone -- --ignored --test-threads=1 --nocapture
 # How long a start takes: the window's first look, then each machine live.
 cargo test --locked real_start_times -- --ignored --test-threads=1 --nocapture
 # The machine stops answering: its herdr-core can't be started there again.
