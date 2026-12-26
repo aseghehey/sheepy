@@ -1896,6 +1896,7 @@ async fn take_over_timed(
     if !valid_session_id(&session) {
         return Err("not a session".into());
     }
+    test_build_may_move(option_env!("SHEEPY_TEST_BUILD") == Some("1"), &cwd)?;
     let machine = machine.as_deref();
     let _moving = Moving::start(machine, &session)?;
     let taking = can_take_over(machine, kind, &session, &cwd, pid).await?;
@@ -5662,6 +5663,18 @@ fn save_snapshot(data: String) -> Result<(), String> {
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
+/// Whether a test build (Sheepy Test) may move the session in `cwd` to its
+/// chat. Sheepy Test sees every Claude Code and Codex on the machine, the
+/// person's own sessions too (they're outside its herdr-core), and moving
+/// one ends it where it runs: so it moves only a session started in a
+/// folder of its own, under `.sheepy-test`, here or on the machine.
+fn test_build_may_move(test_build: bool, cwd: &str) -> Result<(), String> {
+    if !test_build || cwd.split('/').any(|part| part == ".sheepy-test") {
+        return Ok(());
+    }
+    Err("Sheepy Test moves only a session started in a folder under ~/.sheepy-test, so your own sessions are left as they are.".into())
+}
+
 /// The settings a test build (Sheepy Test: built with SHEEPY_TEST_BUILD=1,
 /// scripts/sheepy-test.sh) runs with, however it's opened: its own folder
 /// (`~/.sheepy-test`), its own herdr-core (installed there, a bare binary:
@@ -13619,6 +13632,31 @@ esac
     /// it's opened (from the Finder, with no environment of its own, or
     /// from a terminal of the real core, with its HC_SESSION); any other
     /// build sets nothing.
+    #[test]
+    fn a_test_build_moves_only_its_own_sessions_to_a_chat() {
+        assert_eq!(test_build_may_move(false, "/srv/shop"), Ok(()));
+        assert_eq!(
+            test_build_may_move(true, "/Users/me/.sheepy-test/work"),
+            Ok(())
+        );
+        assert_eq!(
+            test_build_may_move(true, "/home/me/.sheepy-test/work/a"),
+            Ok(())
+        );
+        for theirs in [
+            "/srv/shop",
+            "/Users/me",
+            "/Users/me/.sheepy-testing",
+            "/Users/me/x.sheepy-test",
+            "",
+        ] {
+            assert!(
+                test_build_may_move(true, theirs).is_err_and(|e| !e.contains("/Users/me")),
+                "{theirs}"
+            );
+        }
+    }
+
     #[test]
     fn a_test_build_keeps_to_its_own_folder_and_core() {
         let home = std::path::Path::new("/Users/someone");
