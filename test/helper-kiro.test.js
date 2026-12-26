@@ -267,7 +267,8 @@ test("sent while it works: it waits its turn; stopped: its questions are called 
   assert.deepEqual(s.events("queue").map((e) => e.texts), [["two"], []]);
   assert.deepEqual(asks(s, "session/cancel"), [{ sessionId: SESSION }]);
   assert.deepEqual(asks(s, "session/prompt").map((p) => p.prompt[0].text), ["one", "two"]);
-  assert.deepEqual(answersTo(s), [[1, { outcome: { outcome: "cancelled" } }], [2, { action: "dismissed" }]]);
+  // By the Stop or by the turn's end, whichever is first: in either order.
+  assert.deepEqual(answersTo(s).sort(([a], [b]) => a - b), [[1, { outcome: { outcome: "cancelled" } }], [2, { action: "dismissed" }]]);
   assert.deepEqual(pick(s.state(), ["asks", "queued", "reply", "stopped"]), { asks: [], queued: 0, reply: "Second.", stopped: false });
 });
 
@@ -397,6 +398,20 @@ test("Kiro fails a turn and quits: the message handed to it then is said too, as
   await s.command({ c: "effort", effort: "low" });
   await s.exited;
   assert.equal(s.events("error").at(-1).text, "Kiro ended before these were sent: two; three");
+});
+
+test("stopped, and Kiro takes a while to: what waits is said once, not again", async (t) => {
+  const s = chat(t, "kiro", { reactions: [PROMPT_SAYS_NOTHING, { on: { method: "session/set_config_option" }, say: [{ end: "cancelled" }] }, { ...PROMPT, say: [{ end: "end_turn" }] }] });
+  await ready(s);
+  await s.command({ c: "send", text: "one" });
+  await s.command({ c: "send", text: "two" });
+  await until("the one waiting", () => s.state()?.queued === 1);
+  await s.command({ c: "interrupt" });
+  await s.request("the Stop", (r) => r.method === "session/cancel");
+  await s.command({ c: "effort", effort: "low" });
+  await turns(s, 2);
+  assert.equal(await s.stop(), 0);
+  assert.deepEqual(s.events("queue").map((e) => e.texts), [["two"], []]);
 });
 
 test("a question it asks before it opens is answered at once: it may wait for that", async (t) => {
@@ -542,7 +557,7 @@ for (const [what, whoami, whoamiExit, ends] of [
   });
 }
 
-test("the turn ends just as a Stop is sent: the Stop goes before the next message, so it doesn't end that one", (t) => {
+test("the turn ends just as a Stop is sent: its question is still answered, the next message goes after the Stop, and that one's question stays", (t) => {
   const folder = mkdtempSync(join(tmpdir(), "sheepy-kiro-stop-"));
   t.after(() => rmSync(folder, { recursive: true, force: true }));
   // The helper's own code, its agent's input kept in a list; the turn's end
@@ -552,17 +567,23 @@ names = runpy.run_path(sys.argv[1])
 runner = names["KiroRunner"](names["Helper"](sys.argv[2], "kiro"), names["Plan"]("/tmp", "kiro-cli"))
 sent = []
 def write(message):
-    if message["method"] == "session/cancel":
-        runner.heard({"id": sent[-1]["id"], "result": {"stopReason": "end_turn"}})
+    if message.get("method") == "session/cancel":
+        runner.heard({"id": sent[-1]["id"], "result": {"stopReason": "cancelled"}})
     sent.append(message)
+    if message.get("method") == "session/prompt":
+        asks = {"toolCall": {}, "options": [{"optionId": "y", "kind": "allow_once"}]}
+        runner.heard({"id": "of %s" % message["params"]["prompt"][0]["text"], "method": "session/request_permission", "params": asks})
 runner.write = write
 runner.open()
 runner.heard({"id": 1, "result": {"sessionId": "sess_1"}})
 for command in ({"c": "send", "text": "one"}, {"c": "send", "text": "two"}, {"c": "interrupt"}):
     runner.obey(command)
-print(json.dumps([[m["method"], runner.h.state["stopped"]] for m in sent]))`;
+state = runner.h.state
+print(json.dumps({"sent": [m.get("method") or [m["id"], m["result"]] for m in sent], "stopped": state["stopped"], "asks": [a["id"] for a in state["asks"]]}))`;
   const ran = spawnSync("python3", ["-c", py, HELPER, folder], { encoding: "utf8" });
   assert.equal(ran.stderr, "");
-  assert.deepEqual(JSON.parse(ran.stdout).map(([method]) => method), ["session/new", "session/prompt", "session/cancel", "session/prompt"]);
-  assert.equal(JSON.parse(ran.stdout)[0][1], false, "the one that runs now isn't stopped");
+  assert.deepEqual(JSON.parse(ran.stdout), {
+    sent: ["session/new", "session/prompt", ["of one", { outcome: { outcome: "cancelled" } }], "session/cancel", "session/prompt"],
+    stopped: false, asks: ["of two"],
+  });
 });

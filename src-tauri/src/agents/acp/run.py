@@ -51,6 +51,7 @@ class AcpRunner(RpcRunner):
         self.cancelling = False  # a Stop is being sent: no prompt goes before it has, or it would stop that one
         self.stopped = None  # the turn the person stopped: until it ends, nothing it asks is allowed
         self.queue = []     # (text, prompt) sent meanwhile
+        self.said_waiting = []  # the texts in the queue, as last said
         self.unheard = None  # the message just handed to it, until it says anything: it may be quitting
         self.over = False   # the session is ending: no more prompts
         # is_open, early, turn, cancelling, stopped, queue and over are changed by the
@@ -247,7 +248,8 @@ class AcpRunner(RpcRunner):
                 self.unheard, send = self.queue.pop(0) if self.queue else (None, None)
                 self.turn = self.new_id() if send is not None else None
             rid, waiting = self.turn, [text for text, _ in self.queue]
-            if waiting or self.h.state.get("queued"):
+            if waiting != self.said_waiting:
+                self.said_waiting = waiting
                 self.h.emit("queue", texts=waiting)
                 self.h.set(queued=len(waiting))
         if send is not None:
@@ -271,6 +273,7 @@ class AcpRunner(RpcRunner):
         self.h.set(failed={"at": now_ms(), "text": clip(why)} if why else None)
         if stop == "cancelled":
             self.h.set(stopped=True)
+            self.call_off_all()  # those the Stop didn't get to
         with self.queue_lock:
             self.turn = self.unheard = None
         with self.asks_lock:
@@ -293,13 +296,11 @@ class AcpRunner(RpcRunner):
         self.h.set(stopped=True)
         try:
             self.notify("session/cancel", {"sessionId": self.session})
+            # Before the next turn may start: those are this one's.
+            self.call_off_all()
         finally:
             with self.queue_lock:
                 self.cancelling = False
-        with self.asks_lock:
-            open_asks = [(rid, ask) for rid, ask in self.asks.items() if ask.shown]
-        for rid, ask in open_asks:
-            self.call_off(rid, ask.about)
         self.next_turn()  # when the turn ended meanwhile
 
     def stopping(self):
@@ -402,6 +403,12 @@ class AcpRunner(RpcRunner):
         super().ask(rid, tool, inp, about=about, **more)
         if self.stopping():  # since: do_interrupt may not have seen it
             self.call_off(rid, about)
+
+    def call_off_all(self):
+        with self.asks_lock:
+            open_asks = [(rid, ask) for rid, ask in self.asks.items() if ask.shown]
+        for rid, ask in open_asks:
+            self.call_off(rid, ask.about)
 
     def call_off(self, rid, about):
         """Settles an open question as cancelled, unless it was answered meanwhile."""
