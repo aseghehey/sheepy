@@ -81,14 +81,14 @@ async fn follow_core(
     quiet: std::time::Duration,
     mut each: impl FnMut(Value),
 ) -> Result<(), String> {
-    let mut cmd = hc::core_command();
-    cmd.args(["events", "--json"])
+    let mut child = hc::core_command()
+        .args(["events", "--json"])
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .stdin(std::process::Stdio::null())
-        .kill_on_drop(true);
-    hc::shadow_check(&cmd).map_err(|e| e.to_string())?;
-    let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| e.to_string())?;
     let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
     while let Ok(Ok(Some(line))) = tokio::time::timeout(quiet, lines.next_line()).await {
         if let Ok(v) = serde_json::from_str::<Value>(&line) {
@@ -128,14 +128,12 @@ fn keep_if_full<R: Runtime>(app: &AppHandle<R>, v: &Value) -> Option<Value> {
 /// The first picture a fresh `herdr-core events` sends: everything it knows
 /// now, in full.
 async fn fresh_picture() -> Result<Value, String> {
-    let mut cmd = hc::core_command();
-    cmd.args(["events", "--json"])
+    let mut child = hc::core_command()
+        .args(["events", "--json"])
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .stdin(std::process::Stdio::null())
-        .kill_on_drop(true);
-    hc::shadow_check(&cmd).map_err(|e| e.to_string())?;
-    let mut child = cmd
+        .kill_on_drop(true)
         .spawn()
         .map_err(|e| format!("can't run herdr-core: {e}"))?;
     let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
@@ -524,7 +522,7 @@ async fn machine_add(target: String, name: Option<String>) -> Result<Value, Stri
 /// lines, parsed by the window.
 #[tauri::command]
 async fn machine_stats(machine: Option<String>) -> Result<String, String> {
-    let out = hc::sh_read(machine.as_deref(), include_str!("stats.sh"), &[], 20).await?;
+    let out = hc::sh(machine.as_deref(), include_str!("stats.sh"), &[], 20).await?;
     if out.ok() {
         Ok(out.stdout)
     } else {
@@ -599,7 +597,7 @@ impl Agent {
 /// answer is marked, as a login shell can print other things first: a
 /// terminal's shell integration codes, greetings). Nothing if it isn't there.
 pub(crate) async fn find_program(machine: Option<&str>, program: &str) -> Option<String> {
-    hc::sh_read(machine, PROGRAM_LOOK, &[program], 20)
+    hc::sh(machine, PROGRAM_LOOK, &[program], 20)
         .await
         .ok()
         .and_then(|o| program_path(&o.stdout, program))
@@ -1767,9 +1765,7 @@ const BORN: &str = r#"ps -o lstart= -p "$1" 2>/dev/null | tr -s ' ' | sed 's/^ /
 
 /// Process `pid`'s start on `machine` as ps tells it (`BORN`), if it does.
 async fn born(machine: Option<&str>, pid: u64) -> Option<String> {
-    let out = hc::sh_read(machine, BORN, &[&pid.to_string()], 20)
-        .await
-        .ok()?;
+    let out = hc::sh(machine, BORN, &[&pid.to_string()], 20).await.ok()?;
     let b = out.stdout.trim();
     (out.ok() && !b.is_empty()).then(|| b.to_string())
 }
@@ -2268,7 +2264,7 @@ grep -o -E '"type":"(task_started|task_complete|turn_aborted)"' "$f" | sed -n '$
 /// last turn says (`CODEX_TURN`): "busy" while one runs (started, not
 /// complete or aborted); else None.
 async fn codex_turn(machine: Option<&str>, session: &str) -> Result<Option<&'static str>, String> {
-    let out = hc::sh_read(machine, CODEX_TURN, &[session], 20).await?;
+    let out = hc::sh(machine, CODEX_TURN, &[session], 20).await?;
     if !out.ok() {
         let said = out.stderr.trim().lines().last().unwrap_or("it failed");
         return Err(format!("its log couldn't be read: {said}"));
@@ -2818,7 +2814,6 @@ async fn list_alone(machine: Option<&str>) -> Result<hc::Out, NotKnown> {
     if !no_ls_on(&out) {
         return Err(not_known(&out));
     }
-    hc::mark_read(OWN_LIST);
     let own = hc::exec_raw(m, &hc::sh_argv(OWN_LIST, &[]), OWN_LIST_SECS)
         .await
         .map_err(NotKnown::Unanswered)?;
@@ -3126,7 +3121,7 @@ async fn look_once(
 ) -> Result<Copies, NotKnown> {
     let tree = if except.is_empty() { "" } else { "tree" };
     let named: Vec<String> = except.iter().map(u64::to_string).collect();
-    let out = hc::sh_read(machine, RESUMERS, &[session, tree, &named.join(" ")], 20)
+    let out = hc::sh(machine, RESUMERS, &[session, tree, &named.join(" ")], 20)
         .await
         .map_err(NotKnown::Unanswered)?;
     if !out.ok() {
@@ -4562,7 +4557,7 @@ async fn herdr_holder(machine: Option<String>) -> Result<Option<String>, String>
     let out = match machine.as_deref() {
         None => hc::run(&["server", "status", "--json"]).await?,
         Some(m) => {
-            hc::sh_read(
+            hc::sh(
                 Some(m),
                 r#"exec "$(command -v hc || echo "$HOME/.local/bin/hc")" server status --json"#,
                 &[],
@@ -4844,7 +4839,7 @@ async fn save_image(machine: Option<String>, ext: String, data: String) -> Resul
     match machine.as_deref() {
         None => {
             let home = hc::home().ok_or("no home folder")?;
-            let dir = home.join(hc::local_dir_name()).join("images");
+            let dir = home.join(hc::dir_name()).join("images");
             std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
             let path = dir.join(&name);
             std::fs::write(&path, &bytes).map_err(|e| e.to_string())?;
@@ -5055,13 +5050,9 @@ impl act::Hands for Hands {
 /// Sheepys on one home never both decide (decision 13).
 #[tauri::command]
 fn sessions_acting() -> sessions::watch::Loops {
-    let loops = hc::sheepy_dir()
+    hc::sheepy_dir()
         .map(|d| sessions::watch::loops(&d))
-        .unwrap_or_default();
-    sessions::watch::Loops {
-        shadow: hc::shadow(),
-        ..loops
-    }
+        .unwrap_or_default()
 }
 
 /// The reconciler as the window shows it: whether it acts, its heartbeat
@@ -5437,7 +5428,7 @@ printf '%s\t%s\n' "$s" "$d""#;
 /// A folder on `machine` ("~" and "~/…" meaning that machine's home): "dir",
 /// "file" or "missing", and its full path.
 async fn folder_state_on(machine: Option<&str>, folder: &str) -> Result<(String, String), String> {
-    let out = hc::sh_read(machine, FOLDER_STATE, &[folder], 20).await?;
+    let out = hc::sh(machine, FOLDER_STATE, &[folder], 20).await?;
     parse_folder_state(&out.stdout).ok_or_else(|| {
         let e = out.stderr.trim();
         if e.is_empty() {
@@ -5464,7 +5455,7 @@ async fn list_dirs(machine: Option<String>, folder: String) -> Result<Value, Str
     if folder.starts_with('-') {
         return Err("not a folder".into());
     }
-    let out = hc::sh_read(machine.as_deref(), LIST_DIRS, &[folder], 20).await?;
+    let out = hc::sh(machine.as_deref(), LIST_DIRS, &[folder], 20).await?;
     parse_dir_list(&out.stdout).ok_or_else(|| {
         let e = out.stderr.trim();
         if e.is_empty() {
@@ -5710,10 +5701,6 @@ fn test_build_settings(
     .into()
 }
 
-/// What Sheepy Shadow never takes from the environment it's opened in:
-/// another Sheepy folder or herdr-core, or acting.
-const SHADOW_UNSET: [&str; 3] = ["SHEEPY_DIR", "SHEEPY_HC", "SHEEPY_RECONCILE"];
-
 pub fn run() {
     let settings = test_build_settings(
         option_env!("SHEEPY_TEST_BUILD") == Some("1"),
@@ -5732,19 +5719,6 @@ pub fn run() {
     for (k, v) in settings {
         // SAFETY: as above.
         unsafe { std::env::set_var(k, v) };
-    }
-    if hc::shadow() {
-        // The person's own herdr-core and Sheepy folder, whatever the
-        // terminal it was opened in says, and never acting or updating.
-        for (k, _) in std::env::vars_os() {
-            let k = k.to_string_lossy().into_owned();
-            if k.starts_with("HC_") || SHADOW_UNSET.contains(&k.as_str()) {
-                // SAFETY: as above.
-                unsafe { std::env::remove_var(&k) };
-            }
-        }
-        // SAFETY: as above.
-        unsafe { std::env::set_var("SHEEPY_CORE_UPDATE", "ask") };
     }
     let _ = STARTED.set(std::time::SystemTime::now());
     tauri::Builder::default()

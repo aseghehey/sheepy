@@ -178,10 +178,4 @@ test("windowRole: one Sheepy decides on a home; the record is shown only by the 
   assert.deepEqual(role(true), { decides: false, fromRecord: true }, "an older answer: true");
   assert.deepEqual(role(false), { decides: true, fromRecord: false }, "an older answer: false");
   assert.equal(loopsOf("yes"), null);
-  // Sheepy Shadow only watches: its window never decides, whoever holds the lock.
-  for (const l of [{ held: true, here: true, acts: false }, { held: false, here: false, acts: false, waits: false }]) {
-    assert.deepEqual(role({ ...l, shadow: true }), { decides: false, fromRecord: false }, JSON.stringify(l));
-  }
-  assert.equal(loopsOf({ shadow: true }).shadow, true);
-  assert.equal(loopsOf({}).shadow, false);
 });

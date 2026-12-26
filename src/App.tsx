@@ -646,11 +646,6 @@ export default function App() {
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><rect x="3" y="4" width="18" height="16" rx="2.5" /><path d="M9 4v16" /></svg>
         </button>
       )}
-      {loops?.shadow && (
-        <div className="shadow-bar" role="status">
-          Sheepy Shadow: your real sessions, read-only. It changes nothing.
-        </div>
-      )}
       {newer && (
         <div className="update-bar">
           A newer version of Sheepy is installed.

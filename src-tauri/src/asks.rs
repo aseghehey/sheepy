@@ -51,7 +51,6 @@ pub async fn read(machine: Option<&str>, session: &str) -> Result<Vec<Value>, St
     if !valid_session(session) {
         return Err(format!("not a session id: {session}"));
     }
-    hc::mark_read(READ);
     let argv: Vec<String> = ["sh", "-c", READ, "sh", session].map(String::from).to_vec();
     let out = hc::exec(machine, &argv, 15).await?;
     Ok(parse(&out.stdout))

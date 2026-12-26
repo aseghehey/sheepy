@@ -55,7 +55,7 @@ for f in "$dir"/agent-*.jsonl; do
 done"#;
 
 async fn search(on: Option<&str>, args: &[&str], timeout: u64) -> Result<Option<Value>, String> {
-    let out = hc::sh_read(on, SEARCH, args, timeout).await?;
+    let out = hc::sh(on, SEARCH, args, timeout).await?;
     if out.code == 127 {
         return Ok(None);
     }
@@ -83,12 +83,12 @@ pub async fn locate(address: &str, pid: u64) -> Result<Option<String>, String> {
             .filter(|s| !s.is_empty())
             .map(String::from)
     };
-    let out = hc::sh_read(on, LOCATE, &[&pid], 30).await?;
+    let out = hc::sh(on, LOCATE, &[&pid], 30).await?;
     if let Some(log) = first_line(&out) {
         return Ok(Some(log));
     }
     // Resolve a resumed Claude session without a PID record, or a Codex session.
-    let out = hc::sh_read(on, PYTHON, &[AGENTS_PY, "locate", &pid], 30).await?;
+    let out = hc::sh(on, PYTHON, &[AGENTS_PY, "locate", &pid], 30).await?;
     Ok(first_line(&out))
 }
 
@@ -96,7 +96,7 @@ pub async fn locate(address: &str, pid: u64) -> Result<Option<String>, String> {
 /// started: { sessions: [{ agent, pid, ancestors, cwd, session, log, title,
 /// status, app }] } (agents.py discover). Nothing without python3.
 pub async fn discover(on: Option<&str>) -> Result<Value, String> {
-    let out = hc::sh_read(on, PYTHON, &[AGENTS_PY, "discover"], 30).await?;
+    let out = hc::sh(on, PYTHON, &[AGENTS_PY, "discover"], 30).await?;
     if out.code == PYTHON_MISSING {
         return Ok(serde_json::json!({ "sessions": [], "note": "python3 isn't installed there" }));
     }
@@ -107,7 +107,7 @@ pub async fn discover(on: Option<&str>) -> Result<Value, String> {
 /// encontra lists sessions: { sessions: [{ session, name, project, last_ts,
 /// file, live, agent: "codex" }] }. No Codex there: none.
 pub async fn codex_tasks(on: Option<&str>) -> Result<Value, String> {
-    let out = hc::sh_read(on, PYTHON, &[AGENTS_PY, "codex-tasks"], 30).await?;
+    let out = hc::sh(on, PYTHON, &[AGENTS_PY, "codex-tasks"], 30).await?;
     if out.code == PYTHON_MISSING {
         return Ok(serde_json::json!({ "sessions": [] }));
     }
@@ -117,7 +117,7 @@ pub async fn codex_tasks(on: Option<&str>) -> Result<Value, String> {
 /// The models Codex offers on `on` (its program at `codex`), with their
 /// reasoning efforts: { models: [{ slug, name, efforts, effort }] }.
 pub async fn codex_models(on: Option<&str>, codex: &str) -> Result<Value, String> {
-    let out = hc::sh_read(on, PYTHON, &[AGENTS_PY, "codex-models", codex], 60).await?;
+    let out = hc::sh(on, PYTHON, &[AGENTS_PY, "codex-models", codex], 60).await?;
     agents_answer(
         "codex-models",
         on,
@@ -215,7 +215,7 @@ pub async fn models(on: Option<&str>, pids: &[u64]) -> Result<Vec<ModelOf>, Stri
     }
     let args: Vec<String> = pids.iter().map(u64::to_string).collect();
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    let out = hc::sh_read(on, MODELS, &refs, 30).await?;
+    let out = hc::sh(on, MODELS, &refs, 30).await?;
     let mut found = parse_models(&out.stdout);
     // The ones that aren't Claude Code (no model found): Codex, maybe.
     let rest: Vec<String> = found
@@ -231,7 +231,7 @@ pub async fn models(on: Option<&str>, pids: &[u64]) -> Result<Vec<ModelOf>, Stri
     if !rest.is_empty() {
         let mut args: Vec<&str> = vec![AGENTS_PY, "models"];
         args.extend(rest.iter().map(String::as_str));
-        if let Ok(out) = hc::sh_read(on, PYTHON, &args, 30).await {
+        if let Ok(out) = hc::sh(on, PYTHON, &args, 30).await {
             for m in parse_models(&out.stdout) {
                 found.retain(|f| f.pid != m.pid);
                 found.push(m);
@@ -267,7 +267,7 @@ pub struct SubAgent {
 }
 
 pub async fn subagents(on: Option<&str>, file: &str) -> Result<Vec<SubAgent>, String> {
-    let out = hc::sh_read(on, SUBAGENTS, &[file], 30).await?;
+    let out = hc::sh(on, SUBAGENTS, &[file], 30).await?;
     Ok(parse_subagents(&out.stdout))
 }
 
@@ -329,7 +329,7 @@ pub async fn line_of(on: Option<&str>, file: &str, uuid: &str) -> Result<Option<
     if !line_of_ok(file, uuid) {
         return Err("not a conversation's log and record".into());
     }
-    let out = hc::sh_read(on, LINE_OF, &[file, uuid], 60).await?;
+    let out = hc::sh(on, LINE_OF, &[file, uuid], 60).await?;
     Ok(out.stdout.trim().parse().ok())
 }
 
@@ -542,7 +542,7 @@ async fn plain_tail(emit: &impl Fn(Value), id: &str, on: Option<&str>, file: &st
     let size = |out: &hc::Out| out.stdout.trim().parse::<u64>().unwrap_or(0);
     // A file that isn't there yet (a session's helper starting) is waited for.
     let out = loop {
-        match hc::sh_read(on, r#"wc -c < "$1""#, &[file], 30).await {
+        match hc::sh(on, r#"wc -c < "$1""#, &[file], 30).await {
             Ok(out) if out.ok() => break out,
             Ok(_) | Err(_) => tokio::time::sleep(pace.poll).await,
         }
@@ -552,7 +552,7 @@ async fn plain_tail(emit: &impl Fn(Value), id: &str, on: Option<&str>, file: &st
     let mut failed = false;
     loop {
         let from = (offset + 1).to_string();
-        match hc::sh_read(on, r#"tail -c "+$2" "$1""#, &[file, &from], 30).await {
+        match hc::sh(on, r#"tail -c "+$2" "$1""#, &[file, &from], 30).await {
             Ok(out) if out.ok() => {
                 let (lines, next) = split_lines(&out.stdout, offset, first && offset > 0);
                 if failed && !first && lines.is_empty() {
@@ -684,12 +684,12 @@ pub(crate) mod tests {
     async fn the_codex_helper_runs_and_finds_nothing_without_codex() {
         let _home = crate::hc::fake::Home::new();
         // No such process: no model lines, and locating finds nothing.
-        let out = hc::sh_read(None, PYTHON, &[AGENTS_PY, "models", "999999"], 30)
+        let out = hc::sh(None, PYTHON, &[AGENTS_PY, "models", "999999"], 30)
             .await
             .unwrap();
         assert_eq!(out.code, 0, "{}", out.stderr);
         assert_eq!(out.stdout, "");
-        let out = hc::sh_read(None, PYTHON, &[AGENTS_PY, "locate", "999999"], 30)
+        let out = hc::sh(None, PYTHON, &[AGENTS_PY, "locate", "999999"], 30)
             .await
             .unwrap();
         assert_eq!(out.code, 1, "{}", out.stderr);
@@ -1111,7 +1111,7 @@ con.commit()
             "{\"type\":\"session_meta\",\"payload\":\"not a record\"}\n",
         );
         let new = Codex::start(&[]);
-        let out = hc::sh_read(None, PYTHON, &[AGENTS_PY, "locate", &new.pid()], 30)
+        let out = hc::sh(None, PYTHON, &[AGENTS_PY, "locate", &new.pid()], 30)
             .await
             .unwrap();
         assert_eq!(

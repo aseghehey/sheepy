@@ -60,9 +60,7 @@ pub fn enabled(asked: Option<&str>) -> bool {
 /// Whether the reconciler acts in this process. Never in tests, which
 /// drive `act` themselves.
 pub fn acting() -> bool {
-    !cfg!(test)
-        && !crate::hc::shadow()
-        && enabled(std::env::var("SHEEPY_RECONCILE").ok().as_deref())
+    !cfg!(test) && enabled(std::env::var("SHEEPY_RECONCILE").ok().as_deref())
 }
 
 /// How long a failed action waits after its `attempts`th failure: 2, 5,

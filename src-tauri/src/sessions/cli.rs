@@ -47,7 +47,7 @@ struct Args {
 }
 
 fn parse(args: &[String], home: Option<PathBuf>) -> Result<Args, String> {
-    let dir = home.map(|h| h.join(crate::hc::local_dir_name()));
+    let dir = home.map(|h| h.join(crate::hc::dir_name()));
     let (mut db, mut old) = (dir.as_ref().map(|d| d.join("sessions.db")), dir);
     let mut words = vec![];
     let mut it = args.iter();

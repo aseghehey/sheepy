@@ -325,11 +325,6 @@ fn bring_up(window: Option<&impl Front>) {
 /// plugin). Whether macOS showed it comes later, in Sheepy's log.
 #[tauri::command]
 pub fn notify_send(note: Note) -> bool {
-    // Sheepy Shadow tells nothing on the Mac: the person's own Sheepy does.
-    // Taken as sent, so the window doesn't send it another way.
-    if crate::hc::shadow() {
-        return true;
-    }
     send(center::PLATFORM, &note)
 }
 

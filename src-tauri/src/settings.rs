@@ -45,7 +45,7 @@ const READ: &str = r#"f="$HOME/$1"; printf '%s\n' "$f"; if [ -f "$f" ]; then ech
 /// Reads the file: { path, text, exists }.
 pub async fn read(machine: Option<&str>, agent: &str) -> Result<Value, String> {
     let rel = file_of(agent)?;
-    let out = hc::sh_read(machine, READ, &[rel], 30).await?;
+    let out = hc::sh(machine, READ, &[rel], 30).await?;
     if out.code != 0 {
         return Err(out.stderr.trim().to_string());
     }
