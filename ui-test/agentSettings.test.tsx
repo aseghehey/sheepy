@@ -10,7 +10,7 @@ function serve(files: Record<string, string>) {
     return { path: agent === "codex" ? "/h/.codex/config.toml" : "/h/.claude/settings.json", text: files[key] ?? "", exists: key in files };
   };
   handlers.agent_settings_write = ({ machine, agent, text }: any) => { files[`${machine ?? ""}:${agent}`] = text; return "saved"; };
-  handlers.codex_models = () => ({ models: [{ slug: "openai.gpt-5.6-sol", name: "GPT-5.6 Sol", efforts: ["high"] }] });
+  handlers.agent_models = () => ({ models: [{ slug: "openai.gpt-5.6-sol", name: "GPT-5.6 Sol", efforts: ["high"] }] });
 }
 
 describe("agent settings", () => {

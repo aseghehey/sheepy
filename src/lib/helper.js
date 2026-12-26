@@ -3,18 +3,19 @@
 // as the sidebar shows it, and what its events say. Plain functions, tested
 // in test/helper.test.js.
 
+import { agentId } from "./agents.js";
+
 const KEY = "sheepy.helper";
 
 /** The helper this Sheepy comes with (sheepy_agent.py VERSION): older ones are restarted on it. */
-export const HELPER_VERSION = 9;
+export const HELPER_VERSION = 10;
 const AGENT = "sheepy.agent";
 
 /** A helper's terminal: { key, agent }, or null for any other. */
 export function helperOf(t) {
   const key = t?.labels?.[KEY];
   if (!key || !/^[0-9a-f]{8,48}$/.test(key)) return null;
-  const agent = t.labels[AGENT] === "codex" ? "codex" : "claude";
-  return { key, agent };
+  return { key, agent: agentId(t.labels[AGENT]) };
 }
 
 /** What helper state `s` says of `key`, as `read` makes it; undefined when it doesn't say. */

@@ -3,6 +3,9 @@ import { randomName } from "../lib/names.js";
 import { parseView } from "../lib/view.js";
 import { useReturnFocus } from "./focus";
 import { core } from "../lib/core";
+import type { AgentModel } from "../lib/core";
+import { AGENT_IDS, agentId, agentNamed, can } from "../lib/agents.js";
+import type { AgentId } from "../lib/agents.js";
 import { splitPath, intoDir, upDir, baseName, folderItems } from "../lib/paths.js";
 import { EFFORTS, MODEL_CHOICES } from "../lib/models.js";
 
@@ -27,8 +30,11 @@ function Icon({ kind }: { kind: string }) {
 const folderKey = (machine: string) => `new.folder:${machine || "local"}`;
 const lastFolder = (machine: string | null) => localStorage.getItem(folderKey(machine ?? "")) ?? "";
 
+// Where the last model and effort chosen for an agent are kept.
+const choiceKey = (agent: AgentId, what: "model" | "effort") => (can(agent, "asksForModels") ? `new.${agent}.${what}` : `new.${what}`);
+
 /**
- * A new Claude Code session, from a palette at the top of the window: type a
+ * A new session, from a palette at the top of the window: type a
  * folder's path and pick from the folders in it on the chosen host, as an
  * editor's Open Folder does. Enter on a folder goes into it; Enter on the
  * first row (or ⌘Enter) starts there, creating the folder first when it
@@ -49,32 +55,33 @@ export function NewSessionPalette({ hosts, initial, folders, groups, onDone, onS
   const [path, setPath] = useState(() => startPath(initial.machine, initial.folder));
   const [group, setGroup] = useState(initial.group);
   const [naming, setNaming] = useState(false);
-  // Which agent: Claude Code or Codex (the last one chosen). Model and effort
-  // are Claude Code's choices; Codex uses its own config.
-  const [agent, setAgent] = useState<"claude" | "codex">(() => (localStorage.getItem("new.agent") === "codex" ? "codex" : "claude"));
-  const [model, setModel] = useState(() => localStorage.getItem("new.model") ?? "");
-  // Codex's own models on the chosen host (asked once per host), and the
-  // choice of one and its effort, kept apart from Claude Code's.
-  const [codexModels, setCodexModels] = useState<Record<string, { slug: string; name: string; efforts: string[]; effort: string | null }[] | "error">>({});
-  const [codexDefault, setCodexDefault] = useState<Record<string, string | null>>({});
-  const [cxModel, setCxModel] = useState(() => localStorage.getItem("new.codex.model") ?? "");
-  const [cxEffort, setCxEffort] = useState(() => localStorage.getItem("new.codex.effort") ?? "");
+  // Which agent (the last one chosen), and the model and effort chosen for each.
+  const [agent, setAgent] = useState<AgentId>(() => agentId(localStorage.getItem("new.agent")));
+  const { short, label } = agentNamed(agent);
+  const [choices, setChoices] = useState<Partial<Record<AgentId, { model: string; effort: string }>>>({});
+  const chosen = choices[agent] ?? { model: localStorage.getItem(choiceKey(agent, "model")) ?? "", effort: localStorage.getItem(choiceKey(agent, "effort")) ?? "" };
+  const choose = (c: { model?: string; effort?: string }) => setChoices((all) => ({ ...all, [agent]: { ...chosen, ...c } }));
+  // The models its program offers on the chosen host (asked once per agent
+  // and host), where that's how they're known.
+  const asks = can(agent, "asksForModels");
+  const offerKey = `${agent}:${machine}`;
+  const [offers, setOffers] = useState<Record<string, { models: AgentModel[]; standard: string | null }>>({});
   useEffect(() => {
-    if (agent !== "codex" || machine in codexModels) return;
+    if (!asks || offerKey in offers) return;
     let alive = true;
-    core.codexModels(machine || null)
-      .then((r: any) => {
-        if (!alive) return;
-        setCodexModels((c) => ({ ...c, [machine]: Array.isArray(r?.models) ? r.models : [] }));
-        setCodexDefault((c) => ({ ...c, [machine]: typeof r?.default === "string" ? r.default : null }));
-      })
-      .catch(() => { if (alive) setCodexModels((c) => ({ ...c, [machine]: "error" })); });
+    const keep = (r: any) => { if (alive) setOffers((all) => ({ ...all, [offerKey]: { models: Array.isArray(r?.models) ? r.models : [], standard: typeof r?.default === "string" ? r.default : null } })); };
+    core.agentModels(machine || null, agent).then(keep).catch(() => keep(null));
     return () => { alive = false; };
-  }, [agent, machine]);
-  const cxList = Array.isArray(codexModels[machine]) ? (codexModels[machine] as any[]) : [];
-  const cxChosen = cxList.find((m) => m.slug === cxModel);
-  const cxEfforts: string[] = cxChosen?.efforts ?? [...new Set(cxList.flatMap((m) => m.efforts))];
-  const [effort, setEffort] = useState(() => localStorage.getItem("new.effort") ?? "");
+  }, [asks, offerKey]);
+  const offer = offers[offerKey];
+  const offered = offer?.models ?? [];
+  const models = asks ? offered.map((m) => ({ id: m.slug, label: m.name })) : MODEL_CHOICES.filter((m) => m.id !== "default");
+  const picked = offered.find((m) => m.slug === chosen.model);
+  const efforts = asks ? picked?.efforts ?? [...new Set(offered.flatMap((m) => m.efforts))] : EFFORTS;
+  // A model or effort only when it's one the agent offers there.
+  const model = models.some((m) => m.id === chosen.model) ? chosen.model : "";
+  const effort = efforts.includes(chosen.effort) ? chosen.effort : "";
+  const standard = offer?.standard ? models.find((m) => m.id === offer.standard)?.label ?? offer.standard : null;
   const [sel, setSel] = useState(0);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -120,19 +127,14 @@ export function NewSessionPalette({ hosts, initial, folders, groups, onDone, onS
     setBusy(true);
     setError(null);
     try {
-      const claude = agent === "claude";
-      // A Codex model or effort only when it's one Codex offers on this host.
-      const cxM = cxList.some((m) => m.slug === cxModel) ? cxModel : null;
-      const cxE = cxEffort && cxEfforts.includes(cxEffort) ? cxEffort : null;
       // Its name: a random one (a cheese and an animal), unless the person
       // chose names from the conversation (the agent makes one).
       const name = parseView(localStorage.getItem("view")).naming === "random" ? randomName(taken) : null;
-      const address = await core.newSession(machine || null, target, group || null, claude ? model || null : cxM, claude ? effort || null : cxE, create, agent, null, name);
+      const address = await core.newSession(machine || null, target, group || null, model || null, effort || null, create, agent, null, name);
       localStorage.setItem("new.agent", agent);
-      if (!claude) { localStorage.setItem("new.codex.model", cxModel); localStorage.setItem("new.codex.effort", cxEffort); }
+      localStorage.setItem(choiceKey(agent, "model"), chosen.model);
+      localStorage.setItem(choiceKey(agent, "effort"), chosen.effort);
       localStorage.setItem(folderKey(machine), target);
-      localStorage.setItem("new.model", model);
-      localStorage.setItem("new.effort", effort);
       onStarted(address, name ?? baseName(target));
       onDone();
     } catch (e) {
@@ -146,7 +148,7 @@ export function NewSessionPalette({ hosts, initial, folders, groups, onDone, onS
     }
   };
 
-  const choose = (it: Item | undefined) => {
+  const open = (it: Item | undefined) => {
     if (!it) return;
     if (it.kind === "start") start(it.path, it.create);
     else if (it.kind === "dir") setPath(intoDir(parent, it.name));
@@ -158,8 +160,8 @@ export function NewSessionPalette({ hosts, initial, folders, groups, onDone, onS
 
   return (
     <div className="palette-backdrop" onMouseDown={(e) => { if (e.target === e.currentTarget && !busy) onDone(); }}>
-      <div className="palette new-session-palette" role="dialog" aria-label="New Claude Code session">
-        <div className="palette-title">New Claude Code session</div>
+      <div className="palette new-session-palette" role="dialog" aria-label={`New ${label} session`}>
+        <div className="palette-title">New {label} session</div>
         <input ref={input} className="palette-input" value={path} spellCheck={false} disabled={busy}
           role="combobox" aria-expanded="true" aria-controls="folder-list" aria-activedescendant={items[sel] ? `folder-${sel}` : undefined}
           placeholder="Folder, e.g. ~/code/project" aria-label="Folder"
@@ -168,21 +170,20 @@ export function NewSessionPalette({ hosts, initial, folders, groups, onDone, onS
             if (e.nativeEvent.isComposing) return;
             if (e.key === "ArrowDown") { e.preventDefault(); setSel((s) => Math.min(items.length - 1, s + 1)); }
             else if (e.key === "ArrowUp") { e.preventDefault(); setSel((s) => Math.max(0, s - 1)); }
-            else if (e.key === "Enter" && e.metaKey) { e.preventDefault(); const first = items.find((i) => i.kind === "start"); if (first) choose(first); }
-            else if (e.key === "Enter") { e.preventDefault(); choose(highlighted); }
+            else if (e.key === "Enter" && e.metaKey) { e.preventDefault(); const first = items.find((i) => i.kind === "start"); if (first) open(first); }
+            else if (e.key === "Enter") { e.preventDefault(); open(highlighted); }
             else if (e.key === "Tab" && !e.shiftKey) {
               // Completes the highlighted folder (or the only one that matches).
               const dirs = items.filter((i) => i.kind === "dir");
               const pick = highlighted?.kind === "dir" ? highlighted : dirs.length === 1 ? dirs[0] : null;
-              if (pick) { e.preventDefault(); choose(pick); }
+              if (pick) { e.preventDefault(); open(pick); }
             } else if (e.key === "Backspace" && e.altKey && !partial && parent !== "/") { e.preventDefault(); setPath(upDir(path)); }
             else if (e.key === "Escape") { e.preventDefault(); if (!busy) onDone(); }
           }} />
         <div className="new-session-options">
           <label>Agent
-            <span className="select"><select value={agent} disabled={busy} onChange={(e) => setAgent(e.target.value === "codex" ? "codex" : "claude")}>
-              <option value="claude">Claude Code</option>
-              <option value="codex">Codex</option>
+            <span className="select"><select value={agent} disabled={busy} onChange={(e) => setAgent(agentId(e.target.value))}>
+              {AGENT_IDS.map((id) => <option key={id} value={id}>{agentNamed(id).label}</option>)}
             </select></span>
           </label>
           <label>Host
@@ -206,30 +207,18 @@ export function NewSessionPalette({ hosts, initial, folders, groups, onDone, onS
               </select></span>
             )}
           </label>
-          {agent === "claude" && <label>Model
-            <span className="select"><select value={model} disabled={busy} onChange={(e) => setModel(e.target.value)}>
-              <option value="">Claude's default</option>
-              {MODEL_CHOICES.filter((m) => m.id !== "default").map((m) => <option key={m.id} value={m.id}>{m.label}</option>)}
+          <label>Model
+            <span className="select"><select value={model} disabled={busy} onChange={(e) => choose({ model: e.target.value })}>
+              <option value="">{asks && !offer ? "Looking…" : `${short}'s default${standard ? ` (${standard})` : ""}`}</option>
+              {models.map((m) => <option key={m.id} value={m.id}>{m.label}</option>)}
             </select></span>
-          </label>}
-          {agent === "claude" && <label>Effort
-            <span className="select"><select value={effort} disabled={busy} onChange={(e) => setEffort(e.target.value)}>
-              <option value="">Claude's default</option>
-              {EFFORTS.map((x) => <option key={x} value={x}>{x}</option>)}
+          </label>
+          <label>Effort
+            <span className="select"><select value={effort} disabled={busy} onChange={(e) => choose({ effort: e.target.value })}>
+              <option value="">{picked?.effort ? `Default (${picked.effort})` : `${short}'s default`}</option>
+              {efforts.map((x) => <option key={x} value={x}>{x}</option>)}
             </select></span>
-          </label>}
-          {agent === "codex" && <label>Model
-            <span className="select"><select value={cxList.some((m) => m.slug === cxModel) ? cxModel : ""} disabled={busy} onChange={(e) => setCxModel(e.target.value)}>
-              <option value="">{codexModels[machine] === undefined ? "Looking…" : codexDefault[machine] ? `Codex's default (${cxList.find((m) => m.slug === codexDefault[machine])?.name ?? codexDefault[machine]})` : "Codex's default"}</option>
-              {cxList.map((m) => <option key={m.slug} value={m.slug}>{m.name}</option>)}
-            </select></span>
-          </label>}
-          {agent === "codex" && <label>Effort
-            <span className="select"><select value={cxEfforts.includes(cxEffort) ? cxEffort : ""} disabled={busy} onChange={(e) => setCxEffort(e.target.value)}>
-              <option value="">{cxChosen?.effort ? `Default (${cxChosen.effort})` : "Codex's default"}</option>
-              {cxEfforts.map((x) => <option key={x} value={x}>{x}</option>)}
-            </select></span>
-          </label>}
+          </label>
         </div>
         {error && <div className="banner">{error}</div>}
         <div className="palette-list" ref={list} role="listbox" id="folder-list" aria-label="Folders">
@@ -244,7 +233,7 @@ export function NewSessionPalette({ hosts, initial, folders, groups, onDone, onS
                 {it.kind === "note" ? (
                   <div id={`folder-${i}`} role="option" aria-selected={i === sel} aria-disabled="true" className={`cmd note ${on}`}>{it.label}</div>
                 ) : (
-                  <button id={`folder-${i}`} role="option" aria-selected={i === sel} tabIndex={-1} className={`cmd ${on} ${it.kind}`} disabled={busy} onMouseEnter={() => setSel(i)} onClick={() => choose(it)}>
+                  <button id={`folder-${i}`} role="option" aria-selected={i === sel} tabIndex={-1} className={`cmd ${on} ${it.kind}`} disabled={busy} onMouseEnter={() => setSel(i)} onClick={() => open(it)}>
                     <span className="cmd-icon"><Icon kind={it.kind === "start" ? (it.create ? "create" : "start") : it.kind} /></span>
                     <span className="label">
                       {it.kind === "start" ? (busy ? "Starting…" : it.label) : it.kind === "dir" ? <>{it.name}<span className="slash">/</span></> : it.path}

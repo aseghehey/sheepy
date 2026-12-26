@@ -3,42 +3,25 @@
 // (JSON), top-level lines of Codex's config.toml (comments, sections and
 // order kept). Plain functions, tested in test/agentSettings.test.js.
 
-import { MODEL_CHOICES, OUTPUT_STYLES } from "./models.js";
+import { AGENT_IDS, can } from "./agents.js";
+import * as claude from "./agents/claude/settings.js";
+import * as codex from "./agents/codex/settings.js";
 
-/** The common settings, per agent: { key, label, options: [{ value, label }], help }. "" means not set (the agent's default). */
-export const COMMON = {
-  claude: [
-    { key: "model", label: "Default model", help: "What new sessions start with",
-      options: MODEL_CHOICES.filter((m) => m.id !== "default").map((m) => ({ value: m.id, label: m.label })) },
-    { key: "permissions.defaultMode", label: "Permission mode", help: "What Claude may do without asking",
-      options: [
-        { value: "default", label: "Ask first" },
-        { value: "acceptEdits", label: "Accept edits" },
-        { value: "plan", label: "Plan only" },
-        { value: "bypassPermissions", label: "Never ask" },
-      ] },
-    { key: "outputStyle", label: "Output style", help: "How Claude writes its replies",
-      options: OUTPUT_STYLES.map((o) => ({ value: o, label: o })) },
-  ],
-  codex: [
-    { key: "model", label: "Default model", help: "What new sessions start with", options: [] },
-    { key: "model_reasoning_effort", label: "Reasoning effort", help: "How hard it thinks by default",
-      options: ["minimal", "low", "medium", "high", "xhigh", "max", "ultra"].map((x) => ({ value: x, label: x })) },
-    { key: "approval_policy", label: "Approvals", help: "When Codex asks before running something",
-      options: [
-        { value: "untrusted", label: "Ask unless trusted" },
-        { value: "on-request", label: "When it asks" },
-        { value: "on-failure", label: "When something fails" },
-        { value: "never", label: "Never ask" },
-      ] },
-    { key: "sandbox_mode", label: "Sandbox", help: "What Codex's commands may touch",
-      options: [
-        { value: "read-only", label: "Read only" },
-        { value: "workspace-write", label: "Its folder" },
-        { value: "danger-full-access", label: "Everything" },
-      ] },
-  ],
-};
+/** @typedef {{ key: string, label: string, help: string, options: { value: string, label: string }[] }} SettingField */
+
+// Each agent's settings: the common ones, and what its file is written in.
+const SETTINGS = { claude, codex };
+const FORMATS = { json: { get: getJson, set: setJson }, toml: { get: getTomlTop, set: setTomlTop } };
+
+/** The agents whose settings can be changed here. */
+export const SETTINGS_AGENTS = AGENT_IDS.filter((id) => can(id, "settingsFile"));
+
+/**
+ * An agent's common settings. A value of "" means not set (the agent's default).
+ * @param {string} agent
+ * @returns {SettingField[]}
+ */
+export const settingsOf = (agent) => SETTINGS[agent].fields;
 
 /** A JSON settings file's value at a dotted key ("permissions.defaultMode"), or "". */
 export function getJson(text, key) {
@@ -111,10 +94,10 @@ export function setTomlTop(text, key, value) {
 
 /** A setting's value in an agent's file. */
 export function getSetting(agent, text, key) {
-  return agent === "codex" ? getTomlTop(text, key) : getJson(text, key);
+  return FORMATS[SETTINGS[agent].format].get(text, key);
 }
 
 /** The agent's file with a setting changed. */
 export function setSetting(agent, text, key, value) {
-  return agent === "codex" ? setTomlTop(text, key, value) : setJson(text, key, value);
+  return FORMATS[SETTINGS[agent].format].set(text, key, value);
 }

@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { core, machineOf, type Facts } from "./lib/core";
-import { hosts, mergeFacts, withMoves, pendingMoves, agentOf, sessionTitle, isLeftShell, sessionOfLog } from "./lib/sessions.js";
+import { hosts, mergeFacts, withMoves, pendingMoves, agentOf, sessionTitle, isLeftShell } from "./lib/sessions.js";
+import { sessionOfLog } from "./lib/logs.js";
+import { agentNamed, isAgent } from "./lib/agents.js";
 import { withHelperStates, helperMachines, helperOf, outdatedHelpers } from "./lib/helper.js";
 import { openSessions, observe, missing, settle, holderStale, toReopen, markClosing, closeFailed, fromMemory, applied, recordAt } from "./lib/revive.js";
 import { Sidebar, type Target } from "./components/Sidebar";
@@ -259,7 +261,7 @@ export default function App() {
   const agentNameOf = useCallback((address: string | null) => {
     const t: any = address ? termsNow.current.find((x: any) => x.address === address) : null;
     const a = t ? agentOf(t) ?? t.agent : null;
-    return a === "codex" ? "Codex" : a === "claude" ? "Claude" : "Agent";
+    return isAgent(a) ? agentNamed(a).short : "Agent";
   }, []);
   // Where the open session runs: its machine (null: this computer) and folder.
   const shellMachine = !target ? null : target.kind === "external" ? target.machine : (target.address.includes("/") ? target.address.split("/")[0] : null);
@@ -431,7 +433,7 @@ export default function App() {
     const title = r?.title ?? forkLink.title ?? "";
     if (here) return go({ kind: "session", address: here, title: (openNow as Record<string, any>)[forkLink.parent]?.title ?? title });
     const address = await core.resume(forkLink.machine, r?.cwd ?? forkLink.cwd ?? "", forkLink.parent, title || undefined,
-      (r?.agent ?? forkLink.agent) === "codex" ? "codex" : undefined);
+      r?.agent ?? forkLink.agent ?? undefined);
     if (r?.group) await core.setGroup(address, r.group).catch(() => {});
     core.refreshNow().catch(() => {});
     go({ kind: "session", address, title });
@@ -450,7 +452,7 @@ export default function App() {
   useEffect(() => {
     if (!decides || !facts || !records) return;
     for (const k of Object.keys(since.current)) if (!reachable.includes(k || null)) delete since.current[k];
-    const liveAgents = (terms as any[]).filter((t) => t.state === "live" && (agentOf(t) === "claude" || agentOf(t) === "codex")).map((t) => t.address as string);
+    const liveAgents = (terms as any[]).filter((t) => t.state === "live" && agentOf(t)).map((t) => t.address as string);
     let waiting = false;
     for (const m of reachable) {
       const key = m ?? "";

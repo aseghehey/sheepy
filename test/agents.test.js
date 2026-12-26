@@ -13,6 +13,7 @@ import { spawnSync, execFileSync } from "node:child_process";
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, copyFileSync, chmodSync, utimesSync, realpathSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
+import { AGENT_IDS } from "../src/lib/agents.js";
 import { AGENTS, HELPER, pythonArgs } from "./python.js";
 import { PATIENCE_ENV, PATIENT } from "./patience.js";
 
@@ -1658,4 +1659,160 @@ test("discover: what a Claude runs in, by its editor's process name (VS Code's b
   }
   const apps = JSON.parse(m.run("discover").out).sessions.map((s) => [s.pid, s.app]).sort((a, b) => a[0] - b[0]);
   assert.deepEqual(apps, [[5000111, "VS Code"], [5000121, "VS Code"], [5000131, "VS Code"], [5000141, "tmux"], [5000151, "tmux"]]);
+});
+
+// ---- Kiro ----
+
+// Kiro as its own installer and a wrapper start it: the person's kiro-cli, a wrapper, the real
+// kiro-cli, its screen (bun), then its engine (node). `pid` is the first, the engine the last.
+const kiroUnder = (shell, pid, args = "", more = {}) => {
+  const line = (program) => `${program} ${args}`.trim();
+  return [
+    { pid: shell, ppid: 1, tty: "ttys003", comm: "-zsh" },
+    { pid, ppid: shell, tty: "ttys003", comm: "kiro-cli", args: line("kiro-cli"), ...more },
+    { pid: pid + 1, ppid: pid, tty: "ttys003", comm: "wrapper", args: `wrapper --client ${line("kiro-cli")}` },
+    { pid: pid + 2, ppid: pid + 1, tty: "ttys003", comm: "kiro-cli", args: line("/opt/kiro/kiro-cli") },
+    { pid: pid + 3, ppid: pid + 2, tty: "ttys003", comm: "bun", args: "/opt/kiro/runtime/bun tui.js" },
+    { pid: pid + 4, ppid: pid + 3, tty: "??", comm: "node", args: "/opt/kiro/runtime/node /opt/kiro/runtime/acp-server.js" },
+  ];
+};
+// A session as Kiro keeps it: session.json, its log once it has a message, and the lease of who runs it.
+const kiroSession = (m, id, { about = {}, log = true, lease, folder = "9f86d081884c7d65" } = {}) => {
+  const settings = { thinking: { type: "adaptive" } };
+  m.write(`.kiro/sessions/${folder}/${id}/session.json`, JSON.stringify({ id, title: `About ${id}`, workspacePaths: ["/srv/shop"], modelId: "auto", effortLevel: "high",
+    lastModifiedAt: "2026-12-17T10:00:00.000Z", _meta: { kiro: { settings } }, ...about }));
+  if (lease) m.write(`.kiro/session-leases/${id}.lease`, JSON.stringify({ sessionId: id, clientName: "kiro-cli", ...lease }));
+  return log ? m.write(`.kiro/sessions/${folder}/${id}/messages.jsonl`, "{}\n") : null;
+};
+const leaseOf = (pid) => ({ pid: pid + 4, parentPid: pid + 3 });
+const running = (m) => JSON.parse(m.run("discover").out).sessions.sort((a, b) => a.pid - b.pid);
+
+for (const system of ["Linux", "macOS"]) {
+  test(`discover (${system}): a Kiro in a terminal is one session, the kiro-cli the person started, by the lease its engine holds`, (t) => {
+    const m = machine(t, [...kiroUnder(5000100, 5000101, "chat -a"), { pid: 5000001, ppid: 1, comm: "tmux" }].map((p) => (p.pid === 5000100 ? { ...p, ppid: 5000001 } : p)));
+    if (system === "macOS") m.noProc();
+    const log = kiroSession(m, "sess_a", { lease: leaseOf(5000101) });
+    assert.deepEqual(running(m), [{ agent: "kiro", pid: 5000101, ancestors: [5000100, 5000001, 1], cwd: "/srv/shop", session: "sess_a", log, title: "About sess_a", status: null, app: "tmux" }]);
+    assert.deepEqual(m.run("locate", "5000100"), { code: 0, out: `${log}\n` });
+    assert.equal(m.run("models", "5000100").out, "5000100\tauto\thigh\t2026-12-17T10:00:00.000Z\n");
+  });
+}
+
+test("discover: a Kiro with no message yet has the session it resumes, or none, in the folder it runs in", (t) => {
+  const cwd = realpathSync(tmpdir());
+  const m = machine(t, [...kiroUnder(5000100, 5000101, "", { cwd }), ...kiroUnder(5000200, 5000201, "chat --resume-id sess_b", { cwd }), ...kiroUnder(5000300, 5000301, "chat --resume-id ../x", { cwd }), ...kiroUnder(5000400, 5000401, "chat --resume-id=sess_b", { cwd })]);
+  const log = kiroSession(m, "sess_b");
+  assert.deepEqual(running(m).map(({ pid, session, log, cwd }) => ({ pid, session, log, cwd })), [
+    { pid: 5000101, session: null, log: null, cwd },
+    { pid: 5000201, session: "sess_b", log, cwd: "/srv/shop" },
+    { pid: 5000301, session: null, log: null, cwd },
+    { pid: 5000401, session: "sess_b", log, cwd: "/srv/shop" },
+  ]);
+});
+
+test("discover: a Kiro that went on to another session is on that one, not the one its command line resumes", (t) => {
+  const m = machine(t, kiroUnder(5000100, 5000101, "chat --resume-id sess_a"));
+  kiroSession(m, "sess_a");
+  const log = kiroSession(m, "sess_b", { lease: leaseOf(5000101) });
+  assert.deepEqual(running(m).map((s) => [s.session, s.log]), [["sess_b", log]]);
+});
+
+test("discover: a lease left by a crash isn't anyone's: its engine gone, its number another program's, or a file cut short", (t) => {
+  const m = machine(t, [...kiroUnder(5000100, 5000101), { pid: 5000900, ppid: 1, comm: "vim" }]);
+  kiroSession(m, "sess_gone", { lease: { pid: 5000777, parentPid: 5000104 } });
+  kiroSession(m, "sess_reused", { lease: { pid: 5000900, parentPid: 5000104 } });
+  kiroSession(m, "sess_text", { lease: { pid: "5000105", parentPid: 5000104 } });
+  m.write(".kiro/session-leases/sess_cut.lease", '{"pid": 50001');
+  m.write(".kiro/session-leases/sess_list.lease", "[1]");
+  kiroSession(m, "sess_odd", { lease: { pid: [5000105], parentPid: 5000104 } });
+  assert.deepEqual(running(m).map((s) => [s.pid, s.session]), [[5000101, null]]);
+});
+
+test("discover: only Kiro's own screens: not a session another program runs through it, one with no terminal, another command, or a Kiro an agent started", (t) => {
+  const m = machine(t, [
+    ...kiroUnder(5000100, 5000101), // a scheduler's
+    ...kiroUnder(5000200, 5000201).map((p) => ({ ...p, tty: "?" })),
+    ...kiroUnder(5000300, 5000301, "chat --no-interactive hello"),
+    { pid: 5000400, ppid: 1, tty: "ttys004", comm: "kiro-cli", args: "kiro-cli login" },
+    { pid: 5000401, ppid: 1, tty: "ttys004", comm: "kiro-cli", args: "kiro-cli acp --agent-engine v3" },
+    // Kiro's engine ran a command that started another Kiro: that one's session isn't the first's.
+    ...kiroUnder(5000500, 5000501),
+    ...kiroUnder(5000600, 5000601).map((p) => (p.pid === 5000600 ? { ...p, ppid: 5000505 } : p)),
+  ]);
+  kiroSession(m, "sess_crew", { lease: { ...leaseOf(5000101), clientName: "scheduler" } });
+  const log = kiroSession(m, "sess_outer", { lease: leaseOf(5000501) });
+  kiroSession(m, "sess_inner", { lease: leaseOf(5000601) });
+  assert.deepEqual(running(m).map((s) => [s.pid, s.session, s.log]), [[5000501, "sess_outer", log]]);
+});
+
+test("locate: a Kiro that runs several sessions, or whose session has no log yet, has none; models: no model named, no line", (t) => {
+  const m = machine(t, [...kiroUnder(5000100, 5000101), ...kiroUnder(5000200, 5000201), ...kiroUnder(5000300, 5000301)]);
+  kiroSession(m, "sess_a", { lease: leaseOf(5000101) });
+  kiroSession(m, "sess_b", { lease: leaseOf(5000101) });
+  kiroSession(m, "sess_c", { lease: leaseOf(5000201), log: false });
+  kiroSession(m, "sess_d", { lease: leaseOf(5000301), about: { modelId: undefined } });
+  assert.deepEqual(m.run("locate", "5000100"), { code: 1, out: "" });
+  assert.deepEqual(m.run("locate", "5000200"), { code: 1, out: "" });
+  assert.equal(m.run("locate", "5000300").code, 0);
+  assert.equal(m.run("models", "5000300").out, "");
+});
+
+test("saved kiro: the sessions a person opened and their forks, newest first, with the running ones live", (t) => {
+  const m = machine(t, kiroUnder(5000100, 5000101));
+  const none = { _meta: { kiro: { settings: {} } } };
+  const first = kiroSession(m, "sess_old", { lease: leaseOf(5000101), about: { lastModifiedAt: "2026-12-16T10:00:00.000Z" } });
+  const fork = kiroSession(m, "sess_fork", { folder: "aa", about: { ...none, parentSessionId: "sess_old", title: "New Session", modelId: undefined, effortLevel: undefined, workspacePaths: [] } });
+  kiroSession(m, "sess_job", { about: none }); // another program's own
+  kiroSession(m, "sess_bare", { about: { _meta: undefined } });
+  kiroSession(m, "sess_empty", { log: false }); // nothing said yet
+  m.write(".kiro/sessions/aa/sess_cut/session.json", "{");
+  m.write(".kiro/sessions/aa/sess_cut/messages.jsonl", "{}\n");
+  assert.deepEqual(JSON.parse(m.run("saved", "kiro").out).sessions, [
+    { agent: "kiro", session: "sess_fork", name: null, first: "Untitled session", project: null, last_ts: Date.parse("2026-12-17T10:00:00Z"), file: fork, model: null, effort: null, live: null },
+    { agent: "kiro", session: "sess_old", name: "About sess_old", first: null, project: "/srv/shop", last_ts: Date.parse("2026-12-16T10:00:00Z"), file: first, model: "auto", effort: "high",
+      live: { pid: 5000101, ancestors: [5000100, 1] } },
+  ]);
+  assert.deepEqual(JSON.parse(machine(t).run("saved", "kiro").out), { sessions: [] }, "a home without Kiro");
+});
+
+test("offers kiro: the models Kiro lists and the one it starts with; one that won't list them gives none", (t) => {
+  const m = machine(t);
+  const kiro = (body) => { writeFileSync(join(m.bin, "kiro-cli"), `#!/bin/sh\n${body}\n`); chmodSync(join(m.bin, "kiro-cli"), 0o755); };
+  kiro(`[ "$*" = "chat --list-models --format json" ] && echo '${JSON.stringify({ models: [{ model_id: "auto", model_name: "auto" }, { model_id: "m-2" }, { description: "no id" }], default_model: "auto" })}'`);
+  const efforts = ["low", "medium", "high", "xhigh", "max"];
+  const offered = () => JSON.parse(m.run("offers", "kiro", join(m.bin, "kiro-cli")).out);
+  assert.deepEqual(offered(), { models: [{ slug: "auto", name: "auto", efforts, effort: null }, { slug: "m-2", name: "m-2", efforts, effort: null }], default: "auto" });
+  kiro("echo 'not signed in'; exit 1");
+  assert.deepEqual(offered(), { models: [], default: null });
+});
+
+test("discover: ps is asked once a run for each of its two lists, however many sessions there are", (t) => {
+  const m = machine(t, [...kiroUnder(5000100, 5000101), ...kiroUnder(5000200, 5000201), ...kiroUnder(5000300, 5000301)]);
+  assert.equal(running(m).length, 3);
+  const asked = readFileSync(join(m.bin, "calls.log"), "utf8").split("\n").filter((l) => l.startsWith("ps -e"));
+  assert.equal(new Set(asked).size, asked.length, asked.join("\n"));
+});
+
+test("every agent in agents.json is looked for: nothing of it here, it has no sessions and offers no models", (t) => {
+  const m = machine(t);
+  for (const id of AGENT_IDS) {
+    assert.deepEqual(m.run("saved", id), { code: 0, out: '{"sessions": []}\n' }, id);
+    assert.deepEqual(JSON.parse(m.run("offers", id, join(m.bin, "none")).out), { models: [], default: null }, id);
+  }
+  assert.deepEqual(m.run("discover"), { code: 0, out: '{"sessions": []}\n' });
+});
+
+test("discover: a Kiro started without its chat command, by the options kiro-cli itself takes, is a session; another command isn't", (t) => {
+  const cwd = realpathSync(tmpdir());
+  const lines = ["--resume-id sess_b", "--agent ops", "--agent ops chat", "--agent ops login"];
+  const m = machine(t, lines.flatMap((args, i) => kiroUnder(5000100 + 100 * i, 5000101 + 100 * i, args, { cwd })));
+  kiroSession(m, "sess_b");
+  assert.deepEqual(running(m).map((s) => [s.pid, s.session]), [[5000101, "sess_b"], [5000201, null], [5000301, null]]);
+});
+
+test("discover: a Kiro session kept in two folders is read where its log is, though the other is newer", (t) => {
+  const m = machine(t, kiroUnder(5000100, 5000101, "chat --resume-id sess_a"));
+  const log = kiroSession(m, "sess_a");
+  m.write(".kiro/sessions/ffff/sess_a/session.json", "{}");
+  assert.deepEqual(running(m).map((s) => s.log), [log]);
 });

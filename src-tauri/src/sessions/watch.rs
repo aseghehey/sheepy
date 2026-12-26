@@ -1212,6 +1212,20 @@ mod tests {
     use super::*;
     use crate::sessions::act::tests::{Fake, NOW, chat};
     use crate::sessions::record::tests::tempdir;
+    use std::time::Instant;
+
+    /// The lock at `path`, let go of here: a program another test is
+    /// starting has it too, for the moment between its fork and its exec.
+    fn once_free(path: &Path) -> File {
+        let until = Instant::now() + Duration::from_secs(15);
+        loop {
+            match try_lock(path).unwrap() {
+                Some(f) => return f,
+                None if Instant::now() > until => panic!("still locked"),
+                None => std::thread::sleep(Duration::from_millis(5)),
+            }
+        }
+    }
 
     #[test]
     fn dev_builds_run_the_loops_only_when_asked() {
@@ -1290,7 +1304,7 @@ mod tests {
             }
         );
         drop(blocker);
-        let mut f = try_lock(&path).unwrap().expect("free");
+        let mut f = once_free(&path);
         mine.got(&mut f, true);
         assert_eq!(
             std::fs::read_to_string(&path).unwrap(),
@@ -1315,6 +1329,11 @@ mod tests {
         );
         drop(mine);
         drop(f);
+        // As once_free says, but only looking: taking it would be shared too.
+        let until = Instant::now() + Duration::from_secs(15);
+        while loops(&dir) != Loops::default() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+        }
         assert_eq!(
             loops(&dir),
             Loops::default(),

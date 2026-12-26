@@ -103,6 +103,14 @@ def when(ts):
         return None
 
 
+def epoch_ms(iso):
+    """'2026-12-02T19:59:11.099Z' (any fraction) as ms since 1970, or 0."""
+    try:
+        return int(datetime.strptime(str(iso)[:19], "%Y-%m-%dT%H:%M:%S").replace(tzinfo=timezone.utc).timestamp() * 1000)
+    except Exception:
+        return 0
+
+
 def command_line(pid):
     """Process `pid`'s command line as words (ps drops quotes), or []."""
     return all_processes().get(pid, (0, []))[1]
@@ -215,6 +223,7 @@ def command_words(pid):
     return text.rstrip("\0").split("\0") if text else all_processes().get(pid, (0, []))[1]
 
 
+@once_per_run
 def processes():
     """{pid: (ppid, tty, name)} for every process."""
     out = {}

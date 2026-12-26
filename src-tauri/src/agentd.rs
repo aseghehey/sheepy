@@ -18,6 +18,8 @@ pub const HELPER: &str = concat!(
     include_str!("sheepy_agent.py"),
     include_str!("agents/claude/run.py"),
     include_str!("agents/codex/run.py"),
+    include_str!("agents/acp/run.py"),
+    include_str!("agents/kiro/run.py"),
     include_str!("agents/run.py"),
 );
 /// What `python3 -I -c` runs: the helper's source, which comes as the
@@ -482,11 +484,7 @@ pub(crate) const RUNNING_WITH: &str = r#"for f in "$HOME"/.sheepy/agents/*/state
 /// The key of a helper on `machine` still running conversation `session`,
 /// if one is.
 pub async fn running_with(machine: Option<&str>, session: &str) -> Result<Option<String>, String> {
-    if session.is_empty()
-        || !session
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-')
-    {
+    if !crate::valid_session_id(session) {
         return Err("not a session id".into());
     }
     let out = hc::sh(machine, RUNNING_WITH, &[session], 20).await?;
@@ -937,10 +935,11 @@ mod tests {
     #[test]
     fn the_helper_writes_events_whatever_their_fields() {
         let dir = crate::hc::fake::Folder::new();
-        let call = "import sys\ng={'__name__':'h'}\nexec(sys.argv[1],g)\nh=g['Helper'](sys.argv[2],'codex')\nh.emit('ask',id=7,kind='item/commandExecution/requestApproval',t2=1)\nh.set(state='idle')";
+        let call = "import sys\ng={'__name__':'h'}\nexec(''.join(sys.argv[3:]),g)\nh=g['Helper'](sys.argv[1],'codex')\nh.emit('ask',id=7,kind='item/commandExecution/requestApproval',t2=1)\nh.set(state='idle')";
         let _home = hc::fake::Home::new();
         let out = local("python3")
-            .args(["-c", call, HELPER, dir.to_str().unwrap()])
+            .args(["-c", call, dir.to_str().unwrap()])
+            .args(source_parts(HELPER))
             .output()
             .unwrap();
         assert!(

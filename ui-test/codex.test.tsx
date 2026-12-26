@@ -64,7 +64,7 @@ describe("Codex sessions", () => {
   it("start from the palette with one of Codex's own models and efforts", async () => {
     handlers.list_dirs = () => ({ state: "dir", path: "/home/me", dirs: [] });
     handlers.new_session = () => "t9";
-    handlers.codex_models = () => ({ models: [
+    handlers.agent_models = () => ({ models: [
       { slug: "openai.gpt-6-sol", name: "GPT-6 Sol", efforts: ["low", "medium", "high", "ultra"], effort: "medium" },
       { slug: "openai.gpt-5.5", name: "GPT-5.5", efforts: ["low", "medium", "high"], effort: "medium" },
     ] });
@@ -90,7 +90,7 @@ describe("Codex sessions", () => {
   it("start with Codex's defaults when its models can't be listed", async () => {
     handlers.list_dirs = () => ({ state: "dir", path: "/home/me", dirs: [] });
     handlers.new_session = () => "t9";
-    handlers.codex_models = () => { throw "codex isn't installed there"; };
+    handlers.agent_models = () => { throw "codex isn't installed there"; };
     localStorage.setItem("new.codex.model", "openai.gpt-6-sol");
     const onStarted = vi.fn();
     render(<NewSessionPalette hosts={[]} initial={{ machine: null, folder: "", group: "" }}

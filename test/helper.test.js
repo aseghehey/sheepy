@@ -113,13 +113,14 @@ test("a session on an older helper is moved to this one only when a restart woul
     t("old, unused", { version: 6, turns: 0 }), t("old, used", { version: 6 }), t("unversioned", { version: null, turns: 0 }),
   ];
   assert.deepEqual(outdatedHelpers(next, 8).map((x) => x.address), ["idle", "old, unused"]);
-  // This version (9: commands taken are remembered across a restart, its
+  // This version (10: each agent's part of the helper is its own, Kiro is one
+  // of them; 9: commands taken are remembered across a restart, its
   // folder is the person's alone): 8's and 7's sessions, as they are when
   // this Sheepy is installed, moved once each is idle with nothing running,
   // and 6's only before their first turn.
-  assert.equal(HELPER_VERSION, 9);
-  assert.deepEqual(outdatedHelpers([t("8, idle", { version: 8 }), t("8, working", { version: 8, state: "working" }), t("7, idle"), t("7, working", { state: "working" }), t("old, unused", { version: 6, turns: 0 }), t("old, used", { version: 6 }), t("this", { version: 9 })]).map((x) => x.address),
-    ["8, idle", "7, idle", "old, unused"]);
+  assert.equal(HELPER_VERSION, 10);
+  assert.deepEqual(outdatedHelpers([t("8, idle", { version: 8 }), t("8, working", { version: 8, state: "working" }), t("7, idle"), t("7, working", { state: "working" }), t("old, unused", { version: 6, turns: 0 }), t("old, used", { version: 6 }), t("9, idle", { version: 9 }), t("this", { version: 10 })]).map((x) => x.address),
+    ["8, idle", "7, idle", "old, unused", "9, idle"]);
 });
 
 test("Codex's questions are answered by each question's id; an MCP server's request accepted or declined", () => {

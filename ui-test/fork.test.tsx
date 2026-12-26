@@ -389,7 +389,7 @@ describe("a fork, shown as one", () => {
     conversation("devdesk/t2", [say("u1", "Find the slow query"), reply("a1", "It's the join on orders.")]);
     const divider = await waitFor(() => { const d = document.querySelector(".forked-from"); if (!d) throw new Error("no divider yet"); return d as HTMLElement; });
     fireEvent.click(within(divider).getByRole("button", { name: "Brie Otter" }));
-    await waitFor(() => expect(callsOf("resume")).toEqual([{ machine: "devdesk", project: "/srv/shop", session: P1, title: "Brie Otter", agent: null }]));
+    await waitFor(() => expect(callsOf("resume")).toEqual([{ machine: "devdesk", project: "/srv/shop", session: P1, title: "Brie Otter", agent: "claude" }]));
     await waitFor(() => expect(callsOf("set_group")).toEqual([{ address: "devdesk/t5", group: "Shop" }]));
     await waitFor(() => expect(JSON.parse(localStorage.getItem("target") ?? "null")).toMatchObject({ address: "devdesk/t5" }));
   });
@@ -443,7 +443,7 @@ describe("a fork, shown as one", () => {
     const shown = await shownDivider();
     expect(shown.textContent).toMatch(/Forked from Brie Otter/);
     fireEvent.click(within(shown).getByRole("button", { name: "Brie Otter" }));
-    await waitFor(() => expect(callsOf("resume")).toEqual([{ machine: "devdesk", project: "/srv/shop", session: P1, title: "Brie Otter", agent: null }]));
+    await waitFor(() => expect(callsOf("resume")).toEqual([{ machine: "devdesk", project: "/srv/shop", session: P1, title: "Brie Otter", agent: "claude" }]));
     await waitFor(() => expect(callsOf("set_group")).toEqual([{ address: "devdesk/t5", group: "Shop" }]));
   });
 

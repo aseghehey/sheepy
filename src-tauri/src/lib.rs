@@ -1,5 +1,6 @@
 //! Sheepy: a chat for Claude Code sessions kept alive by herdr-core.
 
+mod agent;
 mod agentd;
 mod asks;
 mod comments;
@@ -23,6 +24,7 @@ mod tests_bring_in;
 mod tests_faults;
 mod timing;
 
+use agent::Agent;
 use serde_json::Value;
 use sessions::act;
 use sessions::view::{
@@ -530,69 +532,6 @@ async fn machine_stats(machine: Option<String>) -> Result<String, String> {
     }
 }
 
-/// The coding agents Sheepy starts. Claude Code is told to skip permission
-/// prompts (the person asked for that); Codex runs with its own config.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Agent {
-    Claude,
-    Codex,
-}
-
-impl Agent {
-    fn parse(name: Option<&str>) -> Result<Agent, String> {
-        match name.map(str::trim).unwrap_or("claude") {
-            "" | "claude" => Ok(Agent::Claude),
-            "codex" => Ok(Agent::Codex),
-            other => Err(format!("Sheepy doesn't start {other} sessions")),
-        }
-    }
-    fn program(self) -> &'static str {
-        match self {
-            Agent::Claude => "claude",
-            Agent::Codex => "codex",
-        }
-    }
-    /// Its name, as the person knows it.
-    fn name(self) -> &'static str {
-        match self {
-            Agent::Claude => "Claude Code",
-            Agent::Codex => "Codex",
-        }
-    }
-    /// What the person types in it to quit it.
-    fn quit(self) -> &'static str {
-        match self {
-            Agent::Claude => "/exit",
-            Agent::Codex => "/quit",
-        }
-    }
-    /// The arguments that go on a conversation again.
-    fn resume_args(self, session: &str) -> Vec<String> {
-        match self {
-            Agent::Claude => vec!["--resume".into(), session.into()],
-            Agent::Codex => vec!["resume".into(), session.into()],
-        }
-    }
-    /// Which agent wrote a log, and the conversation's id: Claude Code's
-    /// logs are `<id>.jsonl`; Codex's are `rollout-<time>-<id>.jsonl` under
-    /// ~/.codex/sessions.
-    fn of_log(log: &str) -> Option<(Agent, String)> {
-        let stem = std::path::Path::new(log).file_stem()?.to_str()?;
-        let ok =
-            |id: &str| !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
-        if log.contains("/.codex/") || stem.starts_with("rollout-") {
-            // The id is the last five dash-separated parts (a UUID).
-            let parts: Vec<&str> = stem.split('-').collect();
-            if parts.len() < 6 {
-                return None;
-            }
-            let id = parts[parts.len() - 5..].join("-");
-            return ok(&id).then_some((Agent::Codex, id));
-        }
-        ok(stem).then(|| (Agent::Claude, stem.to_string()))
-    }
-}
-
 /// Where `program` is on `machine`: its PATH, else a login shell's (the
 /// answer is marked, as a login shell can print other things first: a
 /// terminal's shell integration codes, greetings). Nothing if it isn't there.
@@ -663,15 +602,7 @@ async fn agent_argv(machine: Option<&str>, agent: Agent) -> Vec<String> {
             None => program.into(),
         },
     };
-    match agent {
-        Agent::Claude => vec![
-            path,
-            "--dangerously-skip-permissions".into(),
-            "--settings".into(),
-            asks::settings(),
-        ],
-        Agent::Codex => vec![path],
-    }
+    std::iter::once(path).chain(agent.start_flags()).collect()
 }
 
 /// The hosts in ~/.ssh/config a new session can go to: every `Host` name
@@ -816,11 +747,8 @@ fn started(out: &hc::Out, machine: Option<&str>, folder: Option<&str>) -> Result
     // The program that failed to start is named in the message: cannot start "codex": ...
     let program = message.split('"').nth(1).unwrap_or("claude");
     // By its name, when it's a path (/opt/bin/codex: Codex).
-    let name = match program.rsplit('/').next().unwrap_or(program) {
-        "claude" => "Claude Code",
-        "codex" => "Codex",
-        other => other,
-    };
+    let command = program.rsplit('/').next().unwrap_or(program);
+    let name = Agent::of_program(command).map_or_else(|| command.to_string(), |a| a.name().into());
     let text = if kind == "spawn_failed" && message.contains("No such file or directory") {
         match folder {
             Some(f) => {
@@ -1069,10 +997,7 @@ async fn restart_timed(
     // would start it twice.
     let _moving = Moving::start(machine.as_deref(), &session)?;
     // A model or effort to restart with (Codex changes its effort only at start).
-    let flags = match agent {
-        Agent::Claude => launch_flags(model.as_deref(), effort.as_deref())?,
-        Agent::Codex => codex_flags(model.as_deref(), effort.as_deref())?,
-    };
+    let flags = agent.settings_flags(model.as_deref(), effort.as_deref())?;
     let got = hc::run(&["get", &address, "--json"]).await?;
     let t: Value = serde_json::from_str(got.stdout.trim()).map_err(|_| core_error(&got))?;
     // A session in Sheepy's chat starts again in its chat, through its
@@ -1148,6 +1073,9 @@ async fn restart_timed(
     args.push("--".into());
     args.extend(agent_argv(machine.as_deref(), agent).await);
     args.extend(agent.resume_args(&session));
+    if runs_with_of(&t, agent).trusts_all {
+        args.extend(agent.trust_flags());
+    }
     args.extend(flags);
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let out = hc::run(&refs).await?;
@@ -1193,7 +1121,12 @@ async fn restart_in_helper(
     // anything ends.
     before_ending(machine, session, address).await?;
     let last = agentd::stop(machine, key).await?;
-    let (model, effort) = settings_of(last.as_ref(), agent);
+    let ran = settings_of(last.as_ref(), agent);
+    let with = RunsWith {
+        model: flags.0.map(String::from).or(ran.model),
+        effort: flags.1.map(String::from).or(ran.effort),
+        ..ran
+    };
     remove_terminal(address).await.map_err(|e| not_closed(&e))?;
     clock.step("close");
     let (new, new_key) = start_helper(
@@ -1205,7 +1138,7 @@ async fn restart_in_helper(
         title.as_deref(),
         Start::Resume,
         link.as_ref(),
-        (flags.0.or(model.as_deref()), flags.1.or(effort.as_deref())),
+        &with,
     )
     .await
     .map_err(|e| after_it_ended(NotStarted::Failed(e)))?;
@@ -1278,7 +1211,7 @@ async fn fork_timed(
         name.as_deref(),
         Start::Fork(at.as_deref().unwrap_or("")),
         None,
-        (None, None),
+        &RunsWith::default(),
     )
     .await
     .map_err(|e| {
@@ -1644,12 +1577,12 @@ async fn update_install(app: AppHandle) -> Result<(), String> {
     app.restart();
 }
 
-/// Finds Claude Code's and Codex's programs on a machine ahead of time, so
+/// Finds the agents' programs on a machine ahead of time, so
 /// starting a session there doesn't wait for a login shell. Which were found.
 #[tauri::command]
 async fn prewarm(machine: Option<String>) -> Vec<String> {
     let mut found = vec![];
-    for agent in [Agent::Claude, Agent::Codex] {
+    for agent in Agent::ALL {
         let argv = agent_argv(machine.as_deref(), agent).await;
         if argv[0].contains('/') {
             found.push(agent.program().to_string());
@@ -1688,11 +1621,12 @@ async fn ensure_encontra(machine: Option<String>) -> Result<Option<String>, Stri
     setup::ensure_encontra(machine.as_deref()).await
 }
 
-/// The models Codex offers on a machine, for the new-session palette.
+/// The models an agent offers on a machine, for picking one.
 #[tauri::command]
-async fn codex_models(machine: Option<String>) -> Result<Value, String> {
-    let argv = agent_argv(machine.as_deref(), Agent::Codex).await;
-    logs::codex_models(machine.as_deref(), &argv[0]).await
+async fn agent_models(machine: Option<String>, agent: String) -> Result<Value, String> {
+    let agent = Agent::parse(Some(&agent))?;
+    let argv = agent_argv(machine.as_deref(), agent).await;
+    logs::agent_models(machine.as_deref(), agent, &argv[0]).await
 }
 
 /// Ends a session running outside Sheepy (it and everything it started),
@@ -1792,11 +1726,12 @@ async fn discover(machine: Option<String>) -> Result<Value, String> {
     logs::discover(machine.as_deref()).await
 }
 
-/// Codex's own list of its tasks on a machine, named as Codex names them:
-/// the window lists the ones not running with the sessions it can resume.
+/// The conversations an agent keeps on a machine, named as it names them,
+/// for one with a list of its own: the window lists the ones not running
+/// with the sessions it can resume.
 #[tauri::command]
-async fn codex_tasks(machine: Option<String>) -> Result<Value, String> {
-    logs::codex_tasks(machine.as_deref()).await
+async fn saved_sessions(machine: Option<String>, agent: String) -> Result<Value, String> {
+    logs::saved_sessions(machine.as_deref(), Agent::parse(Some(&agent))?).await
 }
 
 /// Moves a session that runs outside Sheepy to Sheepy's chat (decision 7),
@@ -1903,7 +1838,11 @@ async fn take_over_timed(
     // It goes ahead: before it ends anything there.
     untie(machine, &session, &taking.leftovers, &TAKING_OVER).await?;
     clock.step("look");
-    let (address, key) = ready_held(clock, machine, &cwd, kind, &session).await?;
+    let with = RunsWith {
+        trusts_all: taking.trusts_all,
+        ..RunsWith::default()
+    };
+    let (address, key) = ready_held(clock, machine, &cwd, kind, &session, &with).await?;
     if let Err(e) = still_as_it_was(machine, kind, &session, pid, &taking).await {
         call_off(&address).await;
         return Err(e);
@@ -1933,7 +1872,7 @@ async fn take_over_timed(
                 Chat::Unnamed,
                 title,
                 &taking.left_out,
-                (None, None),
+                &with,
             )
             .await
         }
@@ -1972,6 +1911,7 @@ async fn ready_held(
     cwd: &str,
     agent: Agent,
     session: &str,
+    with: &RunsWith,
 ) -> Result<(String, String), String> {
     let place = machine.unwrap_or("this computer");
     let left = |e: &str| {
@@ -1986,7 +1926,7 @@ async fn ready_held(
         None,
         Start::Held,
         None,
-        (None, None),
+        with,
     )
     .await
     .map_err(|e| left(&e))?;
@@ -2119,12 +2059,7 @@ async fn can_take_over(
             }
         },
         agent_argv(machine, agent),
-        async {
-            match agent {
-                Agent::Codex => Some(codex_turn(machine, session).await),
-                Agent::Claude => None,
-            }
-        }
+        doing(machine, agent, session)
     );
     let found = found.map_err(|e| cant_tell(machine, &e, &TAKING_OVER))?;
     // A chat that holds for it is in the sidebar too (a move before this
@@ -2162,6 +2097,7 @@ async fn can_take_over(
     Ok(TakingOver {
         started: held.started.clone(),
         born,
+        trusts_all: held.trusts_all,
         leftovers: found.leftovers,
         left_out: found.copies.left_out,
     })
@@ -2169,21 +2105,19 @@ async fn can_take_over(
 
 /// Whether the copy a move ends is idle (decision 7): what it's doing, as
 /// its own record says (Claude Code, `held`), or its log's last `turn`
-/// (Codex). Else why it was left running.
+/// (`doing`). Else why it was left running.
 fn idle_now(
-    turn: Option<Result<Option<&str>, String>>,
+    turn: Option<Result<Option<String>, String>>,
     held: &Held,
     place: &str,
 ) -> Result<(), String> {
     let doing = match turn {
-        Some(t) => t
-            .map_err(|e| {
-                format!(
-                    "Sheepy can't tell whether it's working on {place} ({e}), so it was left \
+        Some(t) => t.map_err(|e| {
+            format!(
+                "Sheepy can't tell whether it's working on {place} ({e}), so it was left \
                      running there."
-                )
-            })?
-            .map(String::from),
+            )
+        })?,
         None => held.status.clone(),
     };
     match not_idle(doing.as_deref(), place) {
@@ -2208,12 +2142,7 @@ async fn still_as_it_was(
     let taken_over = [pid];
     let (copies, turn, born_now) = tokio::join!(
         look_for_copies(machine, session, &taken_over),
-        async {
-            match agent {
-                Agent::Codex => Some(codex_turn(machine, session).await),
-                Agent::Claude => None,
-            }
-        },
+        doing(machine, agent, session),
         async {
             match taking.born {
                 Some(_) => born(machine, pid).await,
@@ -2233,7 +2162,7 @@ async fn still_as_it_was(
 }
 
 /// Why a session can't be moved to the chat now, by what it's doing
-/// (`Held::status`, `codex_turn`): it's working, or waiting for the person
+/// (`Held::status`, `doing`): it's working, or waiting for the person
 /// to answer it there (decision 7: only while it's idle). None: it's idle,
 /// or nothing says.
 fn not_idle(doing: Option<&str>, place: &str) -> Option<String> {
@@ -2250,26 +2179,24 @@ fn not_idle(doing: Option<&str>, place: &str) -> Option<String> {
     }
 }
 
-// The last turn event in the newest log of Codex conversation $1
-// (rollout-<time>-<id>.jsonl, or after an edited prompt
-// rollout-<time>-<id>_<rollout>.jsonl: codex-rs
-// rollout/src/rollout_file_name.rs): task_started, task_complete or
-// turn_aborted (protocol/src/protocol.rs EventMsg), as src/lib/parse.js
-// reads them; nothing when it has none, or no log.
-const CODEX_TURN: &str = r#"f=$(ls -t "$HOME"/.codex/sessions/*/*/*/rollout-*-"$1".jsonl "$HOME"/.codex/sessions/*/*/*/rollout-*-"$1"_*.jsonl 2>/dev/null | sed -n 1p)
-[ -n "$f" ] || exit 0
-grep -o -E '"type":"(task_started|task_complete|turn_aborted)"' "$f" | sed -n '$s/.*:"\(.*\)"/\1/p'"#;
-
-/// What Codex conversation `session` is doing on `machine`, as its log's
-/// last turn says (`CODEX_TURN`): "busy" while one runs (started, not
-/// complete or aborted); else None.
-async fn codex_turn(machine: Option<&str>, session: &str) -> Result<Option<&'static str>, String> {
-    let out = hc::sh(machine, CODEX_TURN, &[session], 20).await?;
-    if !out.ok() {
-        let said = out.stderr.trim().lines().last().unwrap_or("it failed");
-        return Err(format!("its log couldn't be read: {said}"));
-    }
-    Ok((out.stdout.trim() == "task_started").then_some("busy"))
+/// What conversation `session` of `agent` is doing on `machine`, as its
+/// log's end says (`Agent::doing`): "busy", "waiting", or None for idle.
+/// None at all for an agent whose own record says (`Held::status`).
+async fn doing(
+    machine: Option<&str>,
+    agent: Agent,
+    session: &str,
+) -> Option<Result<Option<String>, String>> {
+    let script = agent.doing()?;
+    let said = match hc::sh(machine, script, &[session], 20).await {
+        Ok(out) if out.ok() => Ok(out.stdout.trim().to_string()),
+        Ok(out) => Err(format!(
+            "its log couldn't be read: {}",
+            out.stderr.trim().lines().last().unwrap_or("it failed")
+        )),
+        Err(e) => Err(e),
+    };
+    Some(said.map(|doing| (!doing.is_empty()).then_some(doing)))
 }
 
 /// What a take-over that can go ahead (`can_take_over`) knows.
@@ -2283,6 +2210,8 @@ struct TakingOver {
     /// Its start as ps tells it (`BORN`), where `started` isn't known
     /// (macOS): for the same.
     born: Option<String>,
+    /// Whether it runs any tool without asking: its chat does too.
+    trusts_all: bool,
 }
 
 /// The look's sighting of `pid` running the conversation as `agent`
@@ -2585,10 +2514,7 @@ fn agent_in_front(front: &Value) -> bool {
     ];
     names.iter().any(|n| {
         let n = n.to_ascii_lowercase();
-        n == "claude-code"
-            || [Agent::Claude, Agent::Codex]
-                .iter()
-                .any(|a| n == a.program())
+        Agent::ALL.iter().any(|a| a.is_program(&n))
     })
 }
 
@@ -2598,8 +2524,7 @@ fn agent_in_front(front: &Value) -> bool {
 /// argv in its place (kept.rs:116-123): an agent the person started in that
 /// shell is one of its jobs.
 fn runs_as_its_program(t: &Value, agent: Agent) -> bool {
-    let name = program_name(t).to_ascii_lowercase();
-    name == agent.program() || (agent == Agent::Claude && name == "claude-code")
+    agent.is_program(&program_name(t).to_ascii_lowercase())
 }
 
 /// The processes of terminal record `t`: its own program's and the one in
@@ -2642,10 +2567,7 @@ fn program_name(t: &Value) -> &str {
 fn runs_under(t: &Value, agent: Agent) -> String {
     let name = program_name(t);
     // The terminal's own program is an agent too, but not this one.
-    if let Some(outer) = [Agent::Claude, Agent::Codex]
-        .into_iter()
-        .find(|&a| runs_as_its_program(t, a))
-    {
+    if let Some(outer) = Agent::ALL.into_iter().find(|&a| runs_as_its_program(t, a)) {
         if t["pid"].is_null() {
             return "Its terminal is still starting: try again in a moment.".into();
         }
@@ -2935,7 +2857,9 @@ macro_rules! proc_root {
 /// editor's, the desktop app's), its Codex writer locks (`locks`): `F <pid>
 /// <path>` for this conversation's; for those named, `L <pid> <id>
 /// <parent>` for each other conversation's. Only those are read: on macOS
-/// with one lsof for them all (pr-79-round10.md, defect 3). Exit 3: its
+/// with one lsof for them all (pr-79-round10.md, defect 3). `K <pid> <id>`
+/// for each Kiro process and the session it runs, `E <pid> <id>` for an engine
+/// of Kiro's another program runs (`kiro_leases`). Exit 3: its
 /// processes couldn't be read; 4: xargs, which reads them on Linux, isn't
 /// installed; 5: lsof, which reads open files on macOS, failed or didn't
 /// answer in time (pr-79-round11.md, defect 6).
@@ -2944,6 +2868,7 @@ const RESUMERS: &str = concat!(
     proc_root!(),
     "\n",
     process_tools!(),
+    agent::kiro_leases!(),
     r#"sid=$1 tree=$2 named=${3-}
 me=$(id -u) || exit 3
 printf 'U %s\n' "$me"
@@ -2999,6 +2924,8 @@ locks() {
 # This account's Codex app-servers among the processes of the A lines on
 # stdin (`app_servers`).
 mine() { app_servers | awk -v me="$me" '$2 == me { print $1 }'; }
+# The Kiro processes that run this conversation, of the K lines on stdin.
+runs_it() { awk -v sid="$sid" '$3 == sid { print $2 }'; }
 case $(uname -s) in
 Linux)
   set -- "$proc"/[0-9]*/stat
@@ -3013,10 +2940,21 @@ Linux)
     [ $? -lt 124 ] || { echo "$proc can't be read" >&2; exit 3; }
     printf '%s\n' "$stats" | sed -n 's/^\([0-9]*\) (.*) . \([0-9]*\) .*/P \1 \2/p'
   fi
+  parent_of() {
+    { read -r s < "$proc/$1/stat"; } 2>/dev/null || return 0
+    set -- ${s##*) }
+    echo "${2-}"
+  }
+  words_of() { tr '\000\n' '\037 ' 2>/dev/null < "$proc/$1/cmdline"; }
+  still_under() {
+    while read -r id pid parent; do [ "$(parent_of "$pid")" = "$parent" ] && echo "$id $pid $parent"; done
+  }
+  leases=$(kiro_leases)
+  [ -z "$leases" ] || printf '%s\n' "$leases"
   hits=$(each cmdline grep -lF -e "$sid" -e app-server)
   [ $? -lt 124 ] || { echo "$proc can't be read" >&2; exit 3; }
   hits=$(printf '%s\n' "$hits" | sed 's|/cmdline$||; s|.*/||')
-  seen=$(for p in $recs $hits $named; do
+  seen=$(for p in $recs $hits $named $(printf '%s\n' "$leases" | runs_it); do
     a=$(tr '\000\n' '\037 ' 2>/dev/null < "$proc/$p/cmdline") || continue
     s=$(cat "$proc/$p/stat" 2>/dev/null) || continue
     u=$(sed -n 's/^Uid:[[:space:]]*\([0-9]*\).*/\1/p' "$proc/$p/status" 2>/dev/null)
@@ -3075,7 +3013,15 @@ Linux)
   # Of those, process $1's.
   of() { printf '%s\n' "$open" | awk -v p="p$1" '/^p/ { on = ($0 == p); next } on && /^n/ { print substr($0, 2) }'; }
   pids() { printf '%s\n' "$all" | grep -F -- "$1" | sed 's/^ *\([0-9]*\).*/\1/'; }
-  seen=$(for p in $(pids "$sid") $recs $named $(pids app-server); do
+  parent_of() { printf '%s\n' "$all" | awk -v p="$1" '$1 == p { print $2; exit }'; }
+  # One pass for them all: a crash leaves its lease, so there may be many.
+  still_under() {
+    { printf '%s\n\n' "$all"; cat; } | awk '!NF { listed = 1; next } !listed { up[$1] = $2; next } up[$2] == $3'
+  }
+  words_of() { argv "$(printf '%s\n' "$all" | awk -v p="$1" '$1 == p { $1 = $2 = $3 = ""; sub(/^ */, ""); print; exit }')"; }
+  leases=$(kiro_leases)
+  [ -z "$leases" ] || printf '%s\n' "$leases"
+  seen=$(for p in $(pids "$sid") $recs $named $(printf '%s\n' "$leases" | runs_it) $(pids app-server); do
     printf '%s\n' "$all" | grep "^ *$p " | while read -r _ _ u a; do
       printf 'A %s %s %s\n' "$p" "$u" "$(argv "$a")"
     done
@@ -3205,6 +3151,8 @@ enum Elsewhere {
     /// Process `pid`, another program's Codex app-server with it loaded:
     /// an editor's, the desktop app's, where the person can close it.
     OtherProgram(u64),
+    /// Kiro's engine with it open, run by another program (an editor).
+    OtherKiro(u64),
     /// Codex's shared background server, which runs every Codex
     /// conversation of the terminals on it: never ended for one.
     CodexServer,
@@ -3215,7 +3163,8 @@ enum Elsewhere {
 /// or whose record names it; or this account's interactive Codex
 /// (`interactive_codex`) that has the conversation loaded, its writer lock
 /// open (Codex keeps no record, and its command line names only what it
-/// started with), and no other conversation but its sub-agents.
+/// started with), and no other conversation but its sub-agents; or this
+/// account's Kiro that holds its lease.
 #[derive(Debug, PartialEq, Eq)]
 struct Held {
     pid: u64,
@@ -3227,6 +3176,19 @@ struct Held {
     /// proven to have written (Claude Code's `status`: "busy", "waiting"
     /// or "idle"); else None.
     status: Option<String>,
+    /// Whether it runs any tool without asking (`Agent::trusts_all`).
+    trusts_all: bool,
+}
+
+/// An agent of this account's that a look saw (an `A` line).
+struct Running {
+    pid: u64,
+    agent: Agent,
+    /// Whether its command line resumes the conversation looked for.
+    resumes_it: bool,
+    /// Whether it's Codex's own screen (`interactive_codex`).
+    interactive: bool,
+    trusts_all: bool,
 }
 
 /// The copies of `session` in `RESUMERS`' `listing`: this account's
@@ -3243,6 +3205,8 @@ fn copies_in(listing: &str, session: &str, except: &[u64]) -> Copies {
     // Codex's shared background servers and their helpers, and other
     // programs' Codex app-servers (`AppServer`).
     let (mut servers, mut apps) = (vec![], vec![]);
+    // Kiro's engine, run by another program, with this conversation open.
+    let mut other_kiro = None;
     // Those whose record the look saw written since they started (macOS),
     // those with this conversation's Codex writer lock open, and the other
     // conversations each has loaded, with the one each is a sub-agent of.
@@ -3252,6 +3216,8 @@ fn copies_in(listing: &str, session: &str, except: &[u64]) -> Copies {
     );
     let mut others: std::collections::HashMap<u64, Vec<(&str, &str)>> =
         std::collections::HashMap::new();
+    // The sessions each Kiro process runs, by their leases.
+    let mut leased: std::collections::HashMap<u64, Vec<&str>> = std::collections::HashMap::new();
     for line in listing.lines() {
         let Some((kind, rest)) = line.split_once(' ') else {
             continue;
@@ -3287,8 +3253,13 @@ fn copies_in(listing: &str, session: &str, except: &[u64]) -> Copies {
                 if Some(uid) == me
                     && let Some(agent) = agent_of(&args)
                 {
-                    let interactive = interactive_codex(&args);
-                    agents.push((pid, agent, resumes(&args, session), interactive));
+                    agents.push(Running {
+                        pid,
+                        agent,
+                        resumes_it: resumes(&args, session),
+                        interactive: interactive_codex(&args),
+                        trusts_all: agent.trusts_all(&args),
+                    });
                     match codex_app_server(&args) {
                         Some(kind) if kind.shared() => servers.push(pid),
                         Some(_) => apps.push(pid),
@@ -3303,6 +3274,20 @@ fn copies_in(listing: &str, session: &str, except: &[u64]) -> Copies {
                 if let (Some(Ok(pid)), Some(id)) = (w.next().map(str::parse::<u64>), w.next()) {
                     let parent = w.next().unwrap_or("");
                     others.entry(pid).or_default().push((id, parent));
+                }
+            }
+            "K" => {
+                if let Some((pid, id)) = rest.split_once(' ')
+                    && let Ok(pid) = pid.parse::<u64>()
+                {
+                    leased.entry(pid).or_default().push(id);
+                }
+            }
+            "E" => {
+                if let Some((pid, id)) = rest.split_once(' ')
+                    && id == session
+                {
+                    other_kiro = pid.parse::<u64>().ok().map(Elsewhere::OtherKiro);
                 }
             }
             "R" => {
@@ -3342,36 +3327,53 @@ fn copies_in(listing: &str, session: &str, except: &[u64]) -> Copies {
     // was left by another (pr-79-round9.md, defect 4).
     let trusted =
         |pid: u64| record_of(pid).filter(|_| started(&pid).is_some() || own.contains(&pid));
+    // Kiro takes a session's lease with its first message there, and gives
+    // it up for another's (/chat new): with no lease yet, its command line
+    // says what it's on.
+    let holds_lease = |pid: u64, resumes_it: bool| {
+        leased
+            .get(&pid)
+            .map_or(resumes_it, |ids| ids.contains(&session))
+    };
+    // One that runs others too isn't ended for this one.
+    let holds_another = |pid: u64| leased.get(&pid).is_some_and(|ids| ids.len() > 1);
     // A Codex app-server's that has it loaded, the shared server's aside,
     // runs it too.
     let runs: Vec<u64> = agents
         .iter()
-        .filter(|&&(pid, _, resumes_it, _)| {
-            runs_it(pid, resumes_it) || (locks.contains(&pid) && !servers.contains(&pid))
+        .filter(|a| match a.agent {
+            Agent::Kiro => holds_lease(a.pid, a.resumes_it),
+            _ => {
+                runs_it(a.pid, a.resumes_it)
+                    || (locks.contains(&a.pid) && !servers.contains(&a.pid))
+            }
         })
-        .map(|&(pid, ..)| pid)
+        .map(|a| a.pid)
         .collect();
     // An interactive Codex with it loaded, and what else it has loaded.
-    let loaded = |pid: u64, interactive: bool| interactive && locks.contains(&pid);
+    let loaded = |a: &Running| a.interactive && locks.contains(&a.pid);
     let besides = |pid: u64| besides(others.get(&pid).map_or(&[][..], Vec::as_slice), session);
     let alone = |pid: u64| besides(pid) == Besides::SubAgents;
     let held = except
         .iter()
         .filter_map(|&e| {
-            let &(pid, agent, resumes_it, interactive) = agents.iter().find(|a| a.0 == e)?;
-            let runs = match agent {
-                Agent::Claude => trusted(pid).map_or(resumes_it, |r| r["sessionId"] == session),
+            let a = agents.iter().find(|a| a.pid == e)?;
+            let pid = a.pid;
+            let runs = match a.agent {
+                Agent::Claude => trusted(pid).map_or(a.resumes_it, |r| r["sessionId"] == session),
                 // What it has loaded, not its command line: /new or
                 // /resume in it leaves the conversation that names.
-                Agent::Codex => loaded(pid, interactive) && alone(pid),
+                Agent::Codex => loaded(a) && alone(pid),
+                Agent::Kiro => holds_lease(pid, a.resumes_it) && !holds_another(pid),
             };
             runs.then(|| Held {
                 pid,
-                agent,
+                agent: a.agent,
                 started: start.get(&pid).cloned(),
                 status: trusted(pid)
                     .and_then(|r| r["status"].as_str())
                     .map(String::from),
+                trusts_all: a.trusts_all,
             })
         })
         .collect();
@@ -3381,11 +3383,8 @@ fn copies_in(listing: &str, session: &str, except: &[u64]) -> Copies {
             .iter()
             .copied()
             .filter(|&e| {
-                agents.iter().any(|&(pid, agent, _, interactive)| {
-                    pid == e
-                        && agent == Agent::Codex
-                        && loaded(pid, interactive)
-                        && besides(pid) == what
+                agents.iter().any(|a| {
+                    a.pid == e && a.agent == Agent::Codex && loaded(a) && besides(a.pid) == what
                 })
             })
             .collect()
@@ -3432,7 +3431,8 @@ fn copies_in(listing: &str, session: &str, except: &[u64]) -> Copies {
             } else {
                 Elsewhere::Process(p)
             }
-        });
+        })
+        .or(other_kiro);
     Copies {
         found,
         served,
@@ -3575,15 +3575,11 @@ fn program_at(args: &[&str]) -> Option<usize> {
 
 /// Which agent command line `args` is the own program of, as discovery
 /// tells them (agents.py `discover`: Codex by a name starting `codex`):
-/// its program (`program_at`) is named `claude`, `claude-code` or
-/// `codex…` (`node …/bin/codex.js`, from npm). Never a wrapper (a shell's
+/// its program (`program_at`) is named as one (`node …/bin/codex.js`, from
+/// npm, too). Never a wrapper (a shell's
 /// `-c`, tmux, screen), whatever its arguments say.
 fn agent_of(args: &[&str]) -> Option<Agent> {
-    match command_name(args[program_at(args)?]).as_str() {
-        "claude" | "claude-code" => Some(Agent::Claude),
-        n if n.starts_with("codex") => Some(Agent::Codex),
-        _ => None,
-    }
+    Agent::of_program(&command_name(args[program_at(args)?]))
 }
 
 /// Codex's subcommands that aren't its interactive terminal, which runs
@@ -3799,6 +3795,12 @@ fn runs_already(machine: Option<&str>, elsewhere: Elsewhere, then: &Then) -> Str
             until_codex_lets_go("closed"),
             then.again
         ),
+        Elsewhere::OtherKiro(_) => format!(
+            "It's open in another program's Kiro on {}, so {}: close it there, then {}.",
+            machine.unwrap_or("this computer"),
+            then.left,
+            then.again
+        ),
         Elsewhere::CodexServer => in_codex_server(machine, then),
     }
 }
@@ -3893,18 +3895,20 @@ fn shell_word(s: &str) -> String {
 }
 
 /// Whether a program's arguments `words` go on with conversation `session`
-/// (`--resume <id>`, `--resume=<id>`, `-r <id>`; Codex's `resume <id>`),
+/// (`--resume <id>`, `--resume=<id>`, `-r <id>`; Codex's `resume <id>`;
+/// Kiro's `--resume-id <id>`, `--resume-id=<id>`),
 /// the id a whole argument, not as a fork of it. Whatever the program: a
 /// terminal's is Sheepy's chat's helper (`agentd::helper_argv`) as well
 /// as an agent, and one that says so wrongly is there to see.
 fn resumes(words: &[&str], session: &str) -> bool {
     !words.iter().any(|w| w.starts_with("--fork"))
-        && (words
-            .iter()
-            .any(|w| w.strip_prefix("--resume=") == Some(session))
-            || words
-                .windows(2)
-                .any(|w| matches!(w[0], "--resume" | "-r" | "resume") && w[1] == session))
+        && (words.iter().any(|w| {
+            ["--resume=", "--resume-id="]
+                .iter()
+                .any(|o| w.strip_prefix(o) == Some(session))
+        }) || words.windows(2).any(|w| {
+            matches!(w[0], "--resume" | "-r" | "resume" | "--resume-id") && w[1] == session
+        }))
 }
 
 /// A conversation being moved into Sheepy, by machine and id, for as long
@@ -4070,7 +4074,7 @@ async fn resume_grouped(
         Chat::Unnamed,
         title,
         &[],
-        (None, None),
+        &RunsWith::default(),
     )
     .await?)
 }
@@ -4123,8 +4127,7 @@ async fn chat_else_terminal(
     chat: Chat,
     title: Option<String>,
     ended: &[u64],
-    // The model and effort its chat starts with (None: the agent's own).
-    settings: (Option<&str>, Option<&str>),
+    with: &RunsWith,
 ) -> Result<String, NotStarted> {
     if valid_session_id(session) {
         let label = title.as_deref().filter(|_| chat == Chat::Named);
@@ -4137,7 +4140,7 @@ async fn chat_else_terminal(
             label,
             Start::Resume,
             None,
-            settings,
+            with,
         )
         .await
         {
@@ -4200,7 +4203,7 @@ async fn chat_else_terminal(
         cwd.into(),
         session.into(),
         title,
-        Some(agent.program().into()),
+        Some(agent.id().into()),
     )
     .await;
     clock.step("terminal");
@@ -4232,15 +4235,19 @@ fn carried_labels(t: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// A conversation's id as the agents make them: letters, digits, dashes.
-fn valid_session_id(s: &str) -> bool {
-    !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+/// A conversation's id as the agents make them: letters, digits, dashes, and
+/// Kiro's `sess_` before them. Never one that reads as an option.
+pub(crate) fn valid_session_id(s: &str) -> bool {
+    !s.is_empty()
+        && !s.starts_with('-')
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
 /// A point to fork a conversation from: a message's or a turn's id (a
 /// uuid), never one that reads as an option.
 fn valid_point(s: &str) -> bool {
-    s.len() <= 64 && !s.starts_with('-') && valid_session_id(s)
+    s.len() <= 64 && valid_session_id(s)
 }
 
 /// The name a resumed terminal goes by in herdr-core's window: its title,
@@ -4264,11 +4271,7 @@ async fn resume_in_terminal(
     agent: Option<String>,
 ) -> Result<String, String> {
     let agent = Agent::parse(agent.as_deref())?;
-    if session.is_empty()
-        || !session
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-')
-    {
+    if !valid_session_id(&session) {
         return Err("not a session id".into());
     }
     let title = title.filter(|t| !t.trim().is_empty());
@@ -4376,10 +4379,7 @@ async fn start_session(
     // Sessions start in Sheepy's chat unless asked otherwise, and fall back
     // to a terminal when the chat can't start there.
     let structured = structured.unwrap_or(true);
-    let flags = match agent {
-        Agent::Claude => launch_flags(model.as_deref(), effort.as_deref())?,
-        Agent::Codex => codex_flags(model.as_deref(), effort.as_deref())?,
-    };
+    let flags = agent.settings_flags(model.as_deref(), effort.as_deref())?;
     if let Some(m) = &machine {
         let known = hc::run(&["machine", "ls", "--json"]).await?;
         let listed = serde_json::from_str::<Value>(known.stdout.trim())
@@ -4470,8 +4470,8 @@ async fn start_session(
     terminal_args.push("--".into());
     terminal_args.extend(program.clone());
     terminal_args.extend(flags);
-    if let (Some(n), Agent::Claude) = (&name, agent) {
-        terminal_args.extend(["--name".into(), n.clone()]);
+    if let Some(n) = &name {
+        terminal_args.extend(agent.name_flags(n));
     }
     let mut in_chat = false;
     let mut address = None;
@@ -4485,7 +4485,7 @@ async fn start_session(
         args.push("--".into());
         args.extend(agentd::helper_argv(
             &key,
-            agent.program(),
+            agent.id(),
             &program[0],
             None,
             model.as_deref(),
@@ -4527,7 +4527,7 @@ async fn start_session(
         machine.as_deref().unwrap_or("this computer"),
         folder.as_deref().unwrap_or("~"),
     );
-    if agent == Agent::Claude && !in_chat {
+    if agent.asks_to_trust_folder() && !in_chat {
         tauri::async_runtime::spawn(trust_folder(address.clone()));
     }
     Ok(address)
@@ -4585,7 +4585,7 @@ fn helper_labels(key: &str, agent: Agent) -> Vec<String> {
         "--label".into(),
         format!("{}={key}", agentd::KEY_LABEL),
         "--label".into(),
-        format!("{}={}", agentd::AGENT_LABEL, agent.program()),
+        format!("{}={}", agentd::AGENT_LABEL, agent.id()),
     ]
 }
 
@@ -4723,6 +4723,16 @@ enum Start<'a> {
     Fork(&'a str),
 }
 
+/// What a chat's agent runs with, where not the agent's own choice.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct RunsWith {
+    model: Option<String>,
+    effort: Option<String>,
+    /// It runs any tool without asking, as it did where it ran before
+    /// (`Agent::trusts_all`).
+    trusts_all: bool,
+}
+
 /// Starts a helper on `session` in `cwd` on `machine` (in `group` when
 /// given), as `start` says: a conversation from a terminal, carried on in
 /// Sheepy's chat. `link`: the session's own fork link, when it's a fork (a
@@ -4737,8 +4747,7 @@ async fn start_helper(
     title: Option<&str>,
     start: Start<'_>,
     link: Option<&Link>,
-    // The model and effort it starts with (None: the agent's own).
-    (model, effort): (Option<&str>, Option<&str>),
+    with: &RunsWith,
 ) -> Result<(String, String), String> {
     let program = agent_argv(machine, agent).await;
     let key = agentd::new_key();
@@ -4784,11 +4793,11 @@ async fn start_helper(
     };
     args.extend(agentd::helper_argv(
         &key,
-        agent.program(),
+        agent.id(),
         &program[0],
         Some(session),
-        model,
-        effort,
+        with.model.as_deref(),
+        with.effort.as_deref(),
         // A resumed conversation keeps the name in its log; a fork has its own.
         if fork.is_some() { title } else { None },
     ));
@@ -4797,6 +4806,9 @@ async fn start_helper(
         if !at.is_empty() {
             args.extend(["--fork-at".into(), at.into()]);
         }
+    }
+    if with.trusts_all {
+        args.extend(["--trust".into(), "1".into()]);
     }
     if start == Start::Held {
         args.extend(agentd::HOLD.map(String::from));
@@ -4876,18 +4888,17 @@ async fn agent_clean(machine: Option<String>, running: Vec<String>) -> Result<Ve
     agentd::clean(machine.as_deref(), &running).await
 }
 
-/// The model and effort a helper ran its agent with, as its last `state`
-/// says, each only when it's one the agent takes at start.
-fn settings_of(state: Option<&Value>, agent: Agent) -> (Option<String>, Option<String>) {
-    let takes = |model: Option<&str>, effort: Option<&str>| match agent {
-        Agent::Claude => launch_flags(model, effort).is_ok(),
-        Agent::Codex => codex_flags(model, effort).is_ok(),
-    };
+/// What a helper ran its agent with, as its last `state` says: its model
+/// and effort each only when it's one the agent takes at start.
+fn settings_of(state: Option<&Value>, agent: Agent) -> RunsWith {
+    let takes =
+        |model: Option<&str>, effort: Option<&str>| agent.settings_flags(model, effort).is_ok();
     let said = |field: &str| state.and_then(|h| h[field].as_str()).map(String::from);
-    (
-        said("model").filter(|m| takes(Some(m), None)),
-        said("effort").filter(|e| takes(None, Some(e))),
-    )
+    RunsWith {
+        model: said("model").filter(|m| takes(Some(m), None)),
+        effort: said("effort").filter(|e| takes(None, Some(e))),
+        trusts_all: state.is_some_and(|h| h["trust"] == true),
+    }
 }
 
 /// Restarts a session's helper on this Sheepy's (an update brought a newer
@@ -4919,7 +4930,7 @@ async fn agent_restart(
     )
     .await?;
     let last = agentd::stop(machine.as_deref(), &key).await?;
-    let (model, effort) = settings_of(last.as_ref(), kind);
+    let with = settings_of(last.as_ref(), kind);
     remove_if_same(&address, t["created_ms"].as_i64())
         .await
         .map_err(|e| not_closed(&e))?;
@@ -4933,7 +4944,7 @@ async fn agent_restart(
         Chat::Named,
         title,
         &ended,
-        (model.as_deref(), effort.as_deref()),
+        &with,
     )
     .await
     .map_err(after_it_ended)?;
@@ -5277,6 +5288,22 @@ async fn agent_from_terminal(
     r
 }
 
+/// What the agent in front in terminal `t` was started with that isn't kept
+/// with its conversation, for it to have where it goes on. In a terminal's
+/// first moments there's none in front (`holds`): then its own program says.
+fn runs_with_of(t: &Value, agent: Agent) -> RunsWith {
+    let words = t["foreground"]["argv"].as_array().or(t["argv"].as_array());
+    let words: Vec<&str> = words
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    RunsWith {
+        trusts_all: agent.trusts_all(&words),
+        ..RunsWith::default()
+    }
+}
+
 async fn from_terminal(
     address: String,
     pid: u64,
@@ -5339,7 +5366,7 @@ async fn from_terminal(
         Chat::Named,
         title,
         &ended,
-        (None, None),
+        &runs_with_of(&t, kind),
     )
     .await
     .map_err(after_it_ended)?;
@@ -5486,64 +5513,6 @@ fn parse_dir_list(text: &str) -> Option<Value> {
     })?;
     let dirs: Vec<&str> = lines.filter(|l| !l.is_empty()).collect();
     Some(serde_json::json!({ "state": state, "path": path, "dirs": dirs }))
-}
-
-/// Codex's own flags for a new session's model (`-m`) and reasoning effort
-/// (a config override), when chosen. Only values Codex could take.
-fn codex_flags(model: Option<&str>, effort: Option<&str>) -> Result<Vec<String>, String> {
-    let mut out = vec![];
-    if let Some(m) = model
-        .map(str::trim)
-        .filter(|m| !m.is_empty() && *m != "default")
-    {
-        let ok = m.len() <= 80
-            && !m.starts_with('-')
-            && m.chars()
-                .all(|c| c.is_ascii_alphanumeric() || "._:/-".contains(c));
-        if !ok {
-            return Err(format!("not a model name: {m}"));
-        }
-        out.extend(["-m".to_string(), m.to_string()]);
-    }
-    if let Some(e) = effort
-        .map(str::trim)
-        .filter(|e| !e.is_empty() && *e != "default")
-    {
-        if !["minimal", "low", "medium", "high", "xhigh", "max", "ultra"].contains(&e) {
-            return Err(format!("not a Codex reasoning effort: {e}"));
-        }
-        out.extend(["-c".to_string(), format!("model_reasoning_effort={e}")]);
-    }
-    Ok(out)
-}
-
-/// Claude Code's own flags for a new session's model and effort, when chosen
-/// (else its defaults). Only names Claude Code could take.
-fn launch_flags(model: Option<&str>, effort: Option<&str>) -> Result<Vec<String>, String> {
-    let mut out = vec![];
-    if let Some(m) = model
-        .map(str::trim)
-        .filter(|m| !m.is_empty() && *m != "default")
-    {
-        let ok = m.len() <= 80
-            && !m.starts_with('-')
-            && m.chars()
-                .all(|c| c.is_ascii_alphanumeric() || "._:/[]-".contains(c));
-        if !ok {
-            return Err(format!("not a model name: {m}"));
-        }
-        out.extend(["--model".to_string(), m.to_string()]);
-    }
-    if let Some(e) = effort
-        .map(str::trim)
-        .filter(|e| !e.is_empty() && *e != "default")
-    {
-        if !["low", "medium", "high", "xhigh", "max"].contains(&e) {
-            return Err(format!("not an effort level: {e}"));
-        }
-        out.extend(["--effort".to_string(), e.to_string()]);
-    }
-    Ok(out)
 }
 
 /// Claude Code asks whether to trust a folder the first time it starts in
@@ -5772,7 +5741,7 @@ pub fn run() {
             machine_add,
             machine_login,
             discover,
-            codex_tasks,
+            saved_sessions,
             agent_command,
             save_image,
             agent_states,
@@ -5801,7 +5770,7 @@ pub fn run() {
             pty::shell_open,
             take_over,
             end_outside,
-            codex_models,
+            agent_models,
             setup_status,
             setup_install,
             ensure_encontra,
@@ -7029,6 +6998,7 @@ echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --
                 "resume",
                 format!("F {pid} /h/.codex/thread-writer-locks/{session}.lock\n"),
             ),
+            Agent::Kiro => ("kiro-cli", "--resume-id", format!("K {pid} {session}\n")),
         };
         let listing = format!(
             "U 7\n{}A {pid} 7 {program}\x1f{resume}\x1f{session}\n{log}",
@@ -7143,15 +7113,12 @@ echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --
         at_once(&checks)
     }
 
-    /// CODEX_TURN's own words: it reads a Codex conversation's last turn.
+    /// Codex's `doing` script's own words: it reads its last turn.
     const READS_A_TURN: &str = r#"*"rollout-"*"#;
 
-    /// CODEX_TURN's answer for a conversation whose last turn is over.
+    /// Its answer for a conversation whose last turn is over.
     fn no_turn_runs() -> (&'static str, String) {
-        (
-            READS_A_TURN,
-            Exec::exited(0, "task_complete\n", "").answer().script(),
-        )
+        (READS_A_TURN, Exec::exited(0, "", "").answer().script())
     }
 
     /// The read of Codex conversation `session`'s last turn on `machine`.
@@ -7166,7 +7133,7 @@ echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --
             "--",
             "sh",
             "-c",
-            CODEX_TURN,
+            Agent::Codex.doing().unwrap(),
             "sh",
             session,
         ])
@@ -8257,10 +8224,10 @@ echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --
                 "/w".into(),
                 CLAUDE_SESSION.into(),
                 None,
-                Some("kiro".into())
+                Some("aider".into())
             )
             .await,
-            Err("Sheepy doesn't start kiro sessions".to_string())
+            Err("Sheepy doesn't start aider sessions".to_string())
         );
         assert_eq!(herdr.calls(), Vec::<Vec<String>>::new());
     }
@@ -8381,8 +8348,14 @@ echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --
             Err("not a process".to_string())
         );
         assert_eq!(
-            end_outside(Some("eo".into()), 200, "kiro".into(), CLAUDE_SESSION.into()).await,
-            Err("Sheepy doesn't start kiro sessions".to_string())
+            end_outside(
+                Some("eo".into()),
+                200,
+                "aider".into(),
+                CLAUDE_SESSION.into()
+            )
+            .await,
+            Err("Sheepy doesn't start aider sessions".to_string())
         );
         assert_eq!(
             end_outside(Some("eo".into()), 200, "claude".into(), "a b".into()).await,
@@ -9009,7 +8982,9 @@ echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --
         copies_in(listing, session, except)
             .found
             .map(|found| match found {
-                Elsewhere::Process(pid) | Elsewhere::OtherProgram(pid) => pid,
+                Elsewhere::Process(pid)
+                | Elsewhere::OtherProgram(pid)
+                | Elsewhere::OtherKiro(pid) => pid,
                 Elsewhere::CodexServer => unreachable!("the server is no copy"),
             })
     }
@@ -9171,6 +9146,7 @@ echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --
                     agent: Agent::Claude,
                     started: None,
                     status: None,
+                    trusts_all: false,
                 }],
                 busy: vec![],
                 unsent: vec![],
@@ -9508,6 +9484,7 @@ echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --
             agent: Agent::Codex,
             started: Some("1090".into()),
             status: None,
+            trusts_all: false,
         };
         assert_eq!(copies_in(&out, "SID", &[90]).held, [codex_with_its_log]);
         assert_eq!(copies_in(&out, "SID", &[20]).held, [], "it runs Y");
@@ -11302,22 +11279,24 @@ echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --
     async fn prewarming_finds_each_agents_program_and_keeps_it() {
         let herdr = core_answering(&[
             (r#"*SHEEPY-PATH*" sh claude""#, program_found("claude")),
+            (r#"*SHEEPY-PATH*" sh kiro-cli""#, program_found("kiro-cli")),
             // Codex isn't there: the lookup prints the mark alone.
             (
                 r#"*SHEEPY-PATH*" sh codex""#,
                 Exec::exited(0, "SHEEPY-PATH:\n", "").answer().script(),
             ),
         ]);
-        assert_eq!(prewarm(Some("pw".into())).await, ["claude"]);
-        assert_eq!(prewarm(Some("pw".into())).await, ["claude"]);
+        assert_eq!(prewarm(Some("pw".into())).await, ["claude", "kiro-cli"]);
+        assert_eq!(prewarm(Some("pw".into())).await, ["claude", "kiro-cli"]);
         assert_eq!(
             herdr.calls(),
             vec![
                 look_for("pw", "claude"),
                 look_for("pw", "codex"),
+                look_for("pw", "kiro-cli"),
                 look_for("pw", "codex")
             ],
-            "claude's path is kept; codex is looked for again"
+            "the paths found are kept; codex is looked for again"
         );
         assert_eq!(
             agent_argv(Some("pw"), Agent::Codex).await,
@@ -11330,13 +11309,17 @@ echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --
     /// session there looks only at its folder, and the calls come in one
     /// order.
     async fn warmed(machine: &str) {
-        assert_eq!(prewarm(Some(machine.into())).await, ["claude", "codex"]);
+        assert_eq!(
+            prewarm(Some(machine.into())).await,
+            ["claude", "codex", "kiro-cli"]
+        );
     }
 
     fn programs_found() -> Vec<(&'static str, String)> {
         vec![
             (r#"*SHEEPY-PATH*" sh claude""#, program_found("claude")),
             (r#"*SHEEPY-PATH*" sh codex""#, program_found("codex")),
+            (r#"*SHEEPY-PATH*" sh kiro-cli""#, program_found("kiro-cli")),
         ]
     }
 
@@ -11369,7 +11352,7 @@ echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --
     }
 
     /// How many calls prewarm's lookups are: Claude Code's and Codex's.
-    const WARMING: usize = 2;
+    const WARMING: usize = Agent::ALL.len();
 
     #[tokio::test]
     async fn a_new_session_starts_in_sheepys_chat_in_its_folder_group_and_name() {
@@ -11880,8 +11863,8 @@ echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --
             }
         };
         assert_eq!(
-            start(Some("kiro"), None, None).await,
-            Err("Sheepy doesn't start kiro sessions".to_string())
+            start(Some("aider"), None, None).await,
+            Err("Sheepy doesn't start aider sessions".to_string())
         );
         assert_eq!(
             start(None, Some("opus; rm"), None).await,
@@ -12570,12 +12553,12 @@ echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --
                 None,
                 None,
                 None,
-                Some("kiro".into()),
+                Some("aider".into()),
                 None,
                 None
             )
             .await,
-            Err("Sheepy doesn't start kiro sessions".to_string())
+            Err("Sheepy doesn't start aider sessions".to_string())
         );
         assert_eq!(
             timings_kept(&app),
@@ -12680,8 +12663,8 @@ echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --
         );
         assert_eq!(take(1, "codex").await, Err("not a process".to_string()));
         assert_eq!(
-            take(5150, "kiro").await,
-            Err("Sheepy doesn't start kiro sessions".to_string())
+            take(5150, "aider").await,
+            Err("Sheepy doesn't start aider sessions".to_string())
         );
         let mut got = herdr.calls();
         looked_again(&mut got, 8, "tw", CLAUDE_SESSION, 5150);
@@ -12747,8 +12730,8 @@ echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --
         );
         assert_eq!(std::fs::read_to_string(path).unwrap(), text, "kept");
         assert_eq!(
-            agent_settings_read(None, "kiro".into()).await,
-            Err("Sheepy doesn't edit kiro's settings".to_string())
+            agent_settings_read(None, "aider".into()).await,
+            Err("Sheepy doesn't start aider sessions".to_string())
         );
     }
 
@@ -12863,8 +12846,7 @@ echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --
             json!({
                 "herdr_core": { "installed": true, "version": "hc 0.1.21" },
                 "encontra": { "installed": false, "path": null },
-                "claude": claude.to_str().unwrap(),
-                "codex": null,
+                "agents": { "claude": claude.to_str().unwrap(), "codex": null, "kiro": null },
                 "arch": std::env::consts::ARCH,
             })
         );
@@ -13047,7 +13029,7 @@ esac
             Ok(serde_json::from_str::<Value>(found).unwrap())
         );
         assert_eq!(
-            codex_tasks(Some("dv".into())).await,
+            saved_sessions(Some("dv".into()), "codex".into()).await,
             Ok(serde_json::from_str::<Value>(tasks).unwrap())
         );
         assert_eq!(
@@ -13070,7 +13052,7 @@ esac
             ),
         ]);
         assert_eq!(
-            codex_models(Some("cm".into())).await,
+            agent_models(Some("cm".into()), "codex".into()).await,
             Ok(serde_json::from_str::<Value>(models_).unwrap())
         );
         let mut look = look_for("cm", "codex");
@@ -13838,42 +13820,21 @@ esac
     }
 
     #[test]
-    fn agents_and_their_logs() {
-        assert_eq!(Agent::parse(None).unwrap(), Agent::Claude);
-        assert_eq!(Agent::parse(Some("codex")).unwrap(), Agent::Codex);
-        assert!(Agent::parse(Some("kiro")).is_err());
-        assert_eq!(
-            Agent::of_log(
-                "/home/me/.claude/projects/-w-shop/0412402d-2239-43de-b2a4-2e360538da88.jsonl"
-            ),
-            Some((Agent::Claude, "0412402d-2239-43de-b2a4-2e360538da88".into()))
-        );
-        assert_eq!(
-            Agent::of_log(
-                "/home/me/.codex/sessions/2026/12/01/rollout-2026-12-01T15-45-27-01a23391-ddb5-7183-a25d-c6052d8c7d86.jsonl"
-            ),
-            Some((Agent::Codex, "01a23391-ddb5-7183-a25d-c6052d8c7d86".into()))
-        );
-        assert_eq!(
-            Agent::of_log("/home/me/.codex/sessions/rollout-x.jsonl"),
-            None
-        );
-        assert_eq!(Agent::of_log("/tmp/a b.jsonl"), None);
-        assert_eq!(Agent::Claude.resume_args("abc"), vec!["--resume", "abc"]);
-        assert_eq!(Agent::Codex.resume_args("abc"), vec!["resume", "abc"]);
-    }
-
-    #[test]
     fn codex_flags_for_model_and_effort() {
-        assert_eq!(codex_flags(None, None).unwrap(), Vec::<String>::new());
         assert_eq!(
-            codex_flags(Some("gpt-5.6-sol"), Some("high")).unwrap(),
+            Agent::Codex.settings_flags(None, None).unwrap(),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            Agent::Codex
+                .settings_flags(Some("gpt-5.6-sol"), Some("high"))
+                .unwrap(),
             vec!["-m", "gpt-5.6-sol", "-c", "model_reasoning_effort=high"]
         );
-        assert!(codex_flags(Some("-x"), None).is_err());
-        assert!(codex_flags(None, Some("extreme")).is_err());
+        assert!(Agent::Codex.settings_flags(Some("-x"), None).is_err());
+        assert!(Agent::Codex.settings_flags(None, Some("extreme")).is_err());
         assert_eq!(
-            codex_flags(None, Some("ultra")).unwrap(),
+            Agent::Codex.settings_flags(None, Some("ultra")).unwrap(),
             vec!["-c", "model_reasoning_effort=ultra"]
         );
     }
@@ -13948,7 +13909,7 @@ esac
     #[tokio::test]
     async fn codex_models_asks_only_a_codex_in_the_fake_home() {
         let home = hc::fake::Home::new();
-        let none = codex_models(None).await.unwrap();
+        let none = agent_models(None, "codex".into()).await.unwrap();
         assert_eq!(none["models"], serde_json::json!([]));
         let codex = home.join("bin/codex");
         std::fs::create_dir_all(codex.parent().unwrap()).unwrap();
@@ -13958,7 +13919,7 @@ esac
 echo '{"models": [{"slug": "fake-1", "display_name": "Fake", "visibility": "list"}]}'
 "#,
         );
-        let found = codex_models(None).await.unwrap();
+        let found = agent_models(None, "codex".into()).await.unwrap();
         assert_eq!(found["models"][0]["slug"], "fake-1");
     }
 
@@ -14043,7 +14004,7 @@ echo '{"models": [{"slug": "fake-1", "display_name": "Fake", "visibility": "list
         )
         .unwrap();
         assert_eq!(find_program(Some("vps"), "codex").await, None);
-        let models = codex_models(Some("vps".into())).await;
+        let models = agent_models(Some("vps".into()), "codex".into()).await;
         assert!(!ran.exists(), "it ran: {models:?}");
     }
 
@@ -14228,18 +14189,33 @@ echo '{"models": [{"slug": "fake-1", "display_name": "Fake", "visibility": "list
 
     #[test]
     fn launch_flags_for_model_and_effort() {
-        assert_eq!(launch_flags(None, None).unwrap(), Vec::<String>::new());
         assert_eq!(
-            launch_flags(Some("default"), Some("")).unwrap(),
+            Agent::Claude.settings_flags(None, None).unwrap(),
             Vec::<String>::new()
         );
         assert_eq!(
-            launch_flags(Some("opus[1m]"), Some("xhigh")).unwrap(),
+            Agent::Claude
+                .settings_flags(Some("default"), Some(""))
+                .unwrap(),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            Agent::Claude
+                .settings_flags(Some("opus[1m]"), Some("xhigh"))
+                .unwrap(),
             vec!["--model", "opus[1m]", "--effort", "xhigh"]
         );
-        assert!(launch_flags(Some("--dangerous"), None).is_err());
-        assert!(launch_flags(Some("opus; rm"), None).is_err());
-        assert!(launch_flags(None, Some("extreme")).is_err());
+        assert!(
+            Agent::Claude
+                .settings_flags(Some("--dangerous"), None)
+                .is_err()
+        );
+        assert!(
+            Agent::Claude
+                .settings_flags(Some("opus; rm"), None)
+                .is_err()
+        );
+        assert!(Agent::Claude.settings_flags(None, Some("extreme")).is_err());
     }
 
     #[test]

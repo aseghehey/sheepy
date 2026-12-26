@@ -55,7 +55,7 @@ function serve() {
   handlers.search = ({ machine, args }: any) => (args[0] === "sessions" && !machine
     ? { sessions: [{ session: ID, project: "/srv/api", last_ts: Date.now() - 60_000, live: false }, { session: OTHER, last_ts: Date.now() - 120_000, live: false }] }
     : { sessions: [] });
-  handlers.codex_tasks = () => ({ sessions: [] });
+  handlers.saved_sessions = ({ agent }: any) => agent !== "codex" ? { sessions: [] } : ({ sessions: [] });
 }
 const side = () => within(document.querySelector("aside.sidebar") as HTMLElement);
 

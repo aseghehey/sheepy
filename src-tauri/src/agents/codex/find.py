@@ -458,14 +458,6 @@ def codex_tasks(limit=200):
     return out[:limit]
 
 
-def epoch_ms(iso):
-    """'2026-12-02T19:59:11.099Z' (any fraction) as ms since 1970, or 0."""
-    try:
-        return int(datetime.strptime(str(iso)[:19], "%Y-%m-%dT%H:%M:%S").replace(tzinfo=timezone.utc).timestamp() * 1000)
-    except Exception:
-        return 0
-
-
 def codex_tasks_from_files(limit=200):
     """Codex's tasks without its database: its session index for names (the
     latest name of each wins), its session files for the rest. Archived ones

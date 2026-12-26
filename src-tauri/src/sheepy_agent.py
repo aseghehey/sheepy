@@ -27,8 +27,8 @@
 # before, and `claude --resume <id>` / `codex resume <id>` open it in a
 # terminal once this has stopped.
 #
-#   python3 sheepy_agent.py <dir> claude|codex <cwd> <program> [--resume <id> [--fork 1 [--fork-at <point>]]]
-#                           [--model <m>] [--effort <e>] [--name <n>] [--hold 1]
+#   python3 sheepy_agent.py <dir> <agent> <cwd> <program> [--resume <id> [--fork 1 [--fork-at <point>]]]
+#                           [--model <m>] [--effort <e>] [--name <n>] [--trust 1] [--hold 1]
 #
 # Sheepy starts it in a terminal kept by herdr-core (`--keep`), as
 # `python3 -I -c <helper_boot.py> <n> <this source, in n parts> <dir> …`:
@@ -60,7 +60,7 @@ POLL = 0.15
 TAKEN = 1000
 # This helper's version, in its state: Sheepy restarts an idle session's
 # helper on its own when it's older (src/lib/helper.js HELPER_VERSION).
-VERSION = 9
+VERSION = 10
 # When this helper started: how long its agent took to take messages is
 # kept in its state (ready_ms), for Sheepy's timings.
 STARTED = time.time()
@@ -132,7 +132,7 @@ def resume_argv(script, folder, agent, program, start, state):
         if state.get(field):
             opts["--" + field] = state[field]
     argv = ["python3", "-I", script, folder, agent, ".", program]
-    for flag in ("--resume", "--fork", "--fork-at", "--model", "--effort", "--name", "--hold"):
+    for flag in ("--resume", "--fork", "--fork-at", "--model", "--effort", "--name", "--trust", "--hold"):
         if opts.get(flag):
             argv += [flag, opts[flag]]
     return argv
@@ -211,7 +211,7 @@ class Helper:
         self.state = {"agent": agent, "state": "starting", "session": None, "log": None, "model": None,
                       "effort": None, "title": None, "turns": 0, "pid": os.getpid(), "updated": 0, "version": VERSION,
                       "state_at": None, "asks": [], "background": [], "queued": 0, "input_at": None, "stopped": False,
-                      "reply": None, "failed": None, "named": False, "held": False}
+                      "reply": None, "failed": None, "named": False, "held": False, "trust": False}
         # Started again in its own folder (herdr-core lost it): its turns go on
         # counting from the last one's, so a turn after this one is unread.
         try:
@@ -444,8 +444,8 @@ def later(secs, fn):
 
 
 # An MCP server's state, the same words for every agent.
-MCP_STATES = {"connected": "connected", "pending": "starting", "starting": "starting", "notStarted": "starting",
-              "failed": "failed", "cancelled": "failed", "needs-auth": "needs-auth",
+MCP_STATES = {"connected": "connected", "pending": "starting", "starting": "starting", "connecting": "starting",
+              "notStarted": "starting", "failed": "failed", "cancelled": "failed", "needs-auth": "needs-auth",
               "authenticationRequired": "needs-auth", "disabled": "disabled"}
 
 
@@ -558,9 +558,10 @@ def stop(p):
 
 # What starts a session: its folder, its agent's program, the conversation to
 # go on with, if any (`fork`: as a new one, from `fork_at` when given), and
-# the model, effort and name asked for.
-Plan = collections.namedtuple("Plan", "cwd program resume model effort name fork fork_at")
-Plan.__new__.__defaults__ = (None, None, None, None, False, None)
+# the model, effort and name asked for. `trust`: the person had told it to run
+# any tool without asking, where that's not kept with the conversation.
+Plan = collections.namedtuple("Plan", "cwd program resume model effort name fork fork_at trust")
+Plan.__new__.__defaults__ = (None, None, None, None, False, None, False)
 
 # A question the agent asked the person: `about`, what its runner needs to
 # answer it, and `shown`, how the state lists it (None: the agent goes on
@@ -662,7 +663,7 @@ class Runner:
         # The agent and what runs beside it end with the helper, however it ends.
         try:
             h.set(state="starting", session=None if plan.fork else plan.resume, fork=plan.resume if plan.fork else None,
-                  fork_at=plan.fork_at if plan.fork else None, model=plan.model, effort=plan.effort)
+                  fork_at=plan.fork_at if plan.fork else None, model=plan.model, effort=plan.effort, trust=plan.trust)
             # An agent already gone takes nothing (to_agent): the loop below
             # sees it ended, and its last words are why.
             self.connect()
@@ -696,7 +697,10 @@ class Runner:
                 message = json.loads(line)
             except ValueError:
                 continue
-            self.heard(message)
+            try:
+                self.heard(message)
+            except Exception as e:  # one it can't take isn't the end of reading: the agent would wait on us
+                self.h.emit("notice", text="couldn't take what it said: %r" % e)
         self.h.emit("exit", code=self.process.wait())
 
     def read_errors(self):
@@ -743,11 +747,13 @@ class Runner:
         self.h.set(asks=listed, **dict(self.after_ask(), **fields))
 
     def withdraw(self, rid):
-        """A question settled without the person's answer."""
+        """A question settled without the person's answer: whether it was still open."""
         with self.asks_lock:
-            if self.asks.pop(rid, None) is not None:
-                self.h.emit("asked", id=rid, cancelled=True)
-                self.asking()
+            if self.asks.pop(rid, None) is None:
+                return False
+            self.h.emit("asked", id=rid, cancelled=True)
+            self.asking()
+            return True
 
     def do_answer(self, cmd):
         rid = cmd.get("id")
@@ -909,7 +915,7 @@ def shell_env(cwd, timeout=10):
 def login_shell():
     """The person's login shell from the account database, for a start whose
     environment has no $SHELL (a launchd job's: it sets only what its plist
-    lists, so ~/.toolbox/bin and the rest of the shell's PATH were never read)."""
+    lists, so ~/.local/bin and the rest of the shell's PATH were never read)."""
     try:
         return pwd.getpwuid(os.getuid()).pw_shell
     except (KeyError, OSError):
@@ -1176,11 +1182,11 @@ def hold(h, runner, program, cwd):
 
 def main(argv):
     if len(argv) < 4 or argv[1] not in RUNNERS:
-        sys.stderr.write("usage: sheepy_agent.py <dir> " + "|".join(RUNNERS) + " <cwd> <program> [--resume id [--fork 1 [--fork-at p]]] [--model m] [--effort e] [--name n] [--hold 1]\n")
+        sys.stderr.write("usage: sheepy_agent.py <dir> " + "|".join(RUNNERS) + " <cwd> <program> [--resume id [--fork 1 [--fork-at p]]] [--model m] [--effort e] [--name n] [--trust 1] [--hold 1]\n")
         return 2
     folder, agent, cwd, program = argv[0], argv[1], argv[2], argv[3]
     opts = {"--resume": None, "--fork": None, "--fork-at": None, "--model": None, "--effort": None, "--name": None,
-            "--hold": None}
+            "--trust": None, "--hold": None}
     rest = argv[4:]
     for i in range(0, len(rest) - 1, 2):
         if rest[i] in opts:
@@ -1198,7 +1204,7 @@ def main(argv):
     runner = RUNNERS[agent]
     fork = bool(opts["--resume"] and opts["--fork"] == "1")
     plan = Plan(os.path.expanduser(cwd), program, resume=opts["--resume"], model=opts["--model"], effort=opts["--effort"],
-                name=opts["--name"], fork=fork, fork_at=opts["--fork-at"] if fork else None)
+                name=opts["--name"], fork=fork, fork_at=opts["--fork-at"] if fork else None, trust=opts["--trust"] == "1")
     try:
         if opts["--hold"] == "1":
             code = hold(h, runner, program, plan.cwd)

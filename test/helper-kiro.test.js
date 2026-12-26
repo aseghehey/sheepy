@@ -1,0 +1,539 @@
+// The helper (src-tauri/src/sheepy_agent.py) in a chat with Kiro: the Agent
+// Client Protocol it speaks (agents/acp/run.py) and what Kiro adds to it
+// (agents/kiro/run.py), against a stand-in shaped as kiro-cli 3.14's own
+// answers. As in helper-chat.test.js, nothing here depends on timing.
+import { test as nodeTest } from "node:test";
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { chatWith, pick } from "./chat.js";
+import { HELPER } from "./python.js";
+import { PATIENT, until } from "./patience.js";
+import { readEvents } from "../src/lib/helper.js";
+
+const test = (name, fn) => nodeTest(name, { timeout: 5 * PATIENT }, fn);
+
+const SESSION = "sess_0412402d-2239-43de-b2a4-2e360538da88";
+const FORK = "sess_7777402d-2239-43de-b2a4-2e360538da88";
+
+// `kiro-cli acp`: JSON-RPC, one message a line. It keeps every line it's
+// sent, and answers each request from `answers` (method -> { result } or
+// { error }), else as Kiro would: a session with its options, an option
+// changed. A prompt is answered when its turn ends, which `reactions` say
+// (`{ end: reason }`, or `{ end: null, error }`): the first of them a line
+// matches ({ on: { dotted path: value }, say: [...] }) says its messages.
+// With `holdOpening` it opens a session once <program>.go is there (or quits,
+// for <program>.quit); only model `effortOf` has an effort; `first`, what it says before a new one. `whoami` answers with `account`.
+const KIRO = `#!/usr/bin/env python3
+import json, os, sys, time
+base = sys.argv[0]
+plan = json.load(open(base + ".plan"))
+if sys.argv[1:] == ["--version"]:
+    print("kiro-cli 3.14.0")
+    sys.exit(0)
+if sys.argv[1:] == ["whoami", "--format", "json"]:
+    print(plan["whoami"])
+    sys.exit(plan["whoamiExit"])
+json.dump(sys.argv[1:], open(base + ".args", "w"))
+answers, reactions = plan.get("answers", {}), plan.get("reactions", [])
+seen = open(base + ".requests", "a")
+chosen = {"model": "auto", "effort": "medium"}
+prompt = [None]
+def out(o): print(json.dumps(dict({"jsonrpc": "2.0"}, **o)), flush=True)
+def options():
+    return [{"id": "model", "category": "model", "currentValue": chosen["model"]},
+            *([{"id": "effort", "category": "thought_level", "currentValue": chosen["effort"]}] if plan.get("effortOf") in (None, chosen["model"]) else []),
+            {"id": "mode", "category": "mode", "currentValue": "vibe"}]
+def at(m, path):
+    for key in path.split("."):
+        m = m.get(key) if isinstance(m, dict) else None
+    return m
+def default(method, params):
+    while plan.get("holdOpening") and method == "session/load" and not os.path.exists(base + ".go"):
+        if os.path.exists(base + ".quit"): sys.exit(3)
+        time.sleep(0.02)
+    for o in plan.pop("first", []) if method == "session/new" else []:
+        out(o)
+    if method == "session/load":
+        out({"method": "session/update", "params": {"sessionId": params["sessionId"], "update": {"sessionUpdate": "config_option_update", "configOptions": options()}}})
+        return {"result": {"_meta": {"title": plan.get("title", "As it was kept")}}}
+    if method == "session/fork":
+        return {"result": {"sessionId": "${FORK}"}} # and no more: it's to be loaded
+    if method == "session/new":
+        return {"result": {"sessionId": "${SESSION}", "configOptions": options()}}
+    if method == "session/set_config_option":
+        chosen[params["configId"]] = params["value"]
+    return {"result": {"configOptions": options()}}
+for line in sys.stdin:
+    seen.write(line); seen.flush()
+    m = json.loads(line)
+    if m.get("method") == "session/prompt":
+        prompt[0] = m["id"]
+    elif "id" in m and "method" in m:
+        out(dict(answers.get(m["method"]) or default(m["method"], m["params"]), id=m["id"]))
+    if reactions and all(at(m, k) == v for k, v in reactions[0]["on"].items()):
+        for o in reactions.pop(0)["say"]:
+            if "end" in o:
+                out(dict({"error": o["error"]} if "error" in o else {"result": {"stopReason": o["end"]}}, id=prompt[0]))
+            else:
+                out(o)
+`;
+const chat = chatWith({ kiro: KIRO });
+
+const PROMPT = { on: { method: "session/prompt" } };
+const PROMPT_SAYS_NOTHING = { ...PROMPT, say: [] };
+const update = (u) => ({ method: "session/update", params: { sessionId: SESSION, update: u } });
+const says = (text) => update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text } });
+const calls = (toolCallId, more) => update({ sessionUpdate: "tool_call", toolCallId, ...more });
+const CHOICES = [{ optionId: "y", name: "Yes", kind: "allow_once" }, { optionId: "a", name: "Always allow ls", kind: "allow_always" }, { optionId: "n", name: "No", kind: "reject_once" }];
+const permission = (id, toolCallId, options = CHOICES) => ({ id, method: "session/request_permission", params: { sessionId: SESSION, toolCall: { toolCallId }, options } });
+const ready = (s) => s.event("the session", (e) => e.t === "ready");
+const turns = (s, n) => until(`turn ${n}'s end`, () => s.state()?.turns === n);
+const answersTo = (s) => s.requests().filter((r) => !r.method).map((r) => [r.id, r.result]);
+const asks = (s, method) => s.requests().filter((r) => r.method === method).map((r) => r.params);
+/** Kiro's log of `session` in the chat's home, as it writes it with the first message. */
+const writeLog = (s, session = SESSION) => {
+  const log = join(s.home, ".kiro/sessions/9f86d081884c7d65", session, "messages.jsonl");
+  mkdirSync(dirname(log), { recursive: true });
+  writeFileSync(log, "{}\n");
+  return log;
+};
+
+test("a new session: its folder, name, model and effort; its log once it's there; a message with a picture, and its answer", async (t) => {
+  const s = chat(t, "kiro", { reactions: [{ ...PROMPT, say: [says("Look"), says("ing.\n"), calls("c1", { kind: "read", title: "Reading" }), says("It's a "), says("cat."), { end: "end_turn" }] }] },
+    { args: ["--name", "Pictures", "--model", "m-2", "--effort", "low"] });
+  await ready(s);
+  assert.equal(s.state().log, null, "Kiro writes it with the first message");
+  const log = writeLog(s);
+  await s.event("its log", (e) => e.t === "session" && e.log === log);
+  await s.command({ c: "send", text: "What's this?", images: [{ ext: "jpg", data: "aGk=" }] });
+  await turns(s, 1);
+  assert.equal(await s.stop(), 0);
+  const [start] = asks(s, "initialize");
+  assert.equal(start.protocolVersion, 1);
+  assert.deepEqual(asks(s, "session/new"), [{ cwd: s.root, mcpServers: [], _meta: { kiro: { settings: { thinking: { enabled: true } } } } }]);
+  assert.deepEqual(asks(s, "session/set_config_option"), [{ sessionId: SESSION, configId: "model", value: "m-2" }, { sessionId: SESSION, configId: "effort", value: "low" }]);
+  assert.deepEqual(asks(s, "_kiro/session/rename"), [{ sessionId: SESSION, title: "Pictures" }]);
+  assert.deepEqual(asks(s, "session/prompt"), [{ sessionId: SESSION, prompt: [{ type: "text", text: "What's this?" }, { type: "image", mimeType: "image/jpeg", data: "aGk=" }] }]);
+  assert.deepEqual(pick(s.state(), ["state", "session", "log", "model", "effort", "title", "named", "turns", "reply", "failed", "error"]),
+    { state: "exited", session: SESSION, log, model: "m-2", effort: "low", title: "Pictures", named: true, turns: 1, reply: "It's a cat.", failed: null, error: undefined });
+});
+
+const PROMPT_TITLED = { ...PROMPT, say: [update({ sessionUpdate: "session_info_update", title: "Kiro's title" }), { end: "end_turn" }] };
+
+test("a saved session: loaded, its history not taken for a reply, its settings its own; and one that isn't there", async (t) => {
+  const s = chat(t, "kiro", { reactions: [{ on: { method: "session/load" }, say: [says("Old words"), ] }, PROMPT_TITLED] }, { args: ["--resume", SESSION, "--name", "Mine"] });
+  const log = writeLog(s);
+  await ready(s);
+  assert.equal(s.state().title, "As it was kept");
+  assert.equal(s.state().reply, null);
+  await s.command({ c: "send", text: "go" });
+  await turns(s, 1);
+  assert.equal(s.state().title, "Kiro's title");
+  assert.equal(await s.stop(), 0);
+  assert.deepEqual(asks(s, "session/load"), [{ cwd: s.root, mcpServers: [], sessionId: SESSION }]);
+  assert.deepEqual([asks(s, "session/new"), asks(s, "_kiro/session/rename"), asks(s, "session/set_config_option")], [[], [], []]);
+  assert.deepEqual(pick(s.state(), ["session", "log", "model", "effort", "turns", "reply"]), { session: SESSION, log, model: "auto", effort: "medium", turns: 1, reply: null });
+
+  const none = chat(t, "kiro", { answers: { "session/load": { error: { code: -32603, message: "Session not found" } } } }, { args: ["--resume", SESSION] });
+  await none.exited;
+  assert.deepEqual(pick(none.state(), ["state", "error"]), { state: "exited", error: "Session not found" });
+});
+
+for (const [from, args, meta] of [["the whole of it", [], undefined], ["a point in it", ["--fork-at", "m6-turn-end"], { kiro: { messageId: "m6-turn-end" } }]]) {
+  test(`a fork of a session, from ${from}: a session of its own, with its own name`, async (t) => {
+    const home = mkdtempSync(join(tmpdir(), "sheepy-kiro-home-"));
+    t.after(() => rmSync(home, { recursive: true, force: true }));
+    const parent = join(home, ".kiro/sessions/9f86d081884c7d65", SESSION);
+    mkdirSync(parent, { recursive: true });
+    writeFileSync(join(parent, "session.json"), JSON.stringify({ modelId: "m-7", effortLevel: "max" }));
+    const s = chat(t, "kiro", {}, { home, args: ["--resume", SESSION, "--fork", "1", "--name", "Try again", ...args] });
+    await ready(s);
+    await until("its parent's settings", () => s.state().effort === "max");
+    assert.equal(await s.stop(), 0);
+    assert.deepEqual(asks(s, "session/fork"), [{ cwd: s.root, mcpServers: [], sessionId: SESSION, ...(meta && { _meta: meta }) }]);
+    assert.deepEqual(asks(s, "session/load"), [{ cwd: s.root, mcpServers: [], sessionId: FORK }]);
+    assert.deepEqual(asks(s, "_kiro/session/rename"), [{ sessionId: FORK, title: "Try again" }]);
+    assert.deepEqual(pick(s.state(), ["session", "title", "named", "model", "effort"]), { session: FORK, title: "Try again", named: true, model: "m-7", effort: "max" });
+  });
+}
+
+test("a fork whose session's settings can't be read, given its own model: on that, and Kiro's effort; one Kiro won't fork ends, saying why", async (t) => {
+  const s = chat(t, "kiro", { title: "New Session" }, { args: ["--resume", SESSION, "--fork", "1", "--model", "m-2"] });
+  await ready(s);
+  await until("its model", () => s.state().model === "m-2");
+  assert.equal(await s.stop(), 0);
+  assert.deepEqual(pick(s.state(), ["title", "effort", "named"]), { title: null, effort: "medium", named: false }, "a title that's no name isn't one");
+
+  const none = chat(t, "kiro", { answers: { "session/fork": { error: { message: "No such message" } } } }, { args: ["--resume", SESSION, "--fork", "1", "--fork-at", "gone"] });
+  await none.exited;
+  assert.deepEqual(pick(none.state(), ["state", "error"]), { state: "exited", error: "No such message" });
+});
+
+test("a tool call it asks about: allowed, always allowed or not, by the choice of that kind; with none of the kind, called off", async (t) => {
+  const s = chat(t, "kiro", { reactions: [
+    { ...PROMPT, say: [calls("c1", { kind: "execute", title: "Running", rawInput: { command: "ls" } }), permission(1, "c1")] },
+    { on: { id: 1 }, say: [update({ sessionUpdate: "tool_call_update", toolCallId: "c2", kind: "edit", rawInput: { path: "/srv/a.js" } }), permission(2, "c2")] },
+    { on: { id: 2 }, say: [permission(3, "c3", [CHOICES[0]])] },
+    { on: { id: 3 }, say: [permission(4, "c1", [])] },
+    { on: { id: 4 }, say: [{ end: "end_turn" }] },
+  ] });
+  await ready(s);
+  await s.command({ c: "send", text: "go" });
+  const ask = (id) => s.event(`ask ${id}`, (e) => e.t === "ask" && e.id === id);
+  await ask(1);
+  await until("the state's question", () => s.state()?.asks.length === 1);
+  assert.equal(s.state().state, "waiting");
+  await s.command({ c: "answer", id: 1, behavior: "allow" });
+  await ask(2);
+  await s.command({ c: "answer", id: 2, behavior: "allow", updatedPermissions: [{ option: "a" }] });
+  await ask(3);
+  await s.command({ c: "answer", id: 3, behavior: "deny" });
+  await ask(4);
+  await s.command({ c: "answer", id: 4, behavior: "allow" });
+  await turns(s, 1);
+  assert.equal(await s.stop(), 0);
+  const always = [{ option: "a", name: "Always allow ls" }];
+  assert.deepEqual(s.events("ask").map(({ id, tool, input, suggestions }) => ({ id, tool, input, suggestions })), [
+    { id: 1, tool: "Bash", input: { command: "ls" }, suggestions: always },
+    { id: 2, tool: "Edit", input: { file_path: "/srv/a.js" }, suggestions: always },
+    { id: 3, tool: "a tool", input: {}, suggestions: [] },
+    { id: 4, tool: "Bash", input: { command: "ls" }, suggestions: [] },
+  ]);
+  const picked = (optionId) => ({ outcome: { outcome: "selected", optionId } });
+  const off = { outcome: { outcome: "cancelled" } };
+  assert.deepEqual(answersTo(s), [[1, picked("y")], [2, picked("a")], [3, off], [4, off]]);
+});
+
+test("told to run anything without asking (--trust): it's never asked, each time allowed once, and started again it still is", async (t) => {
+  const s = chat(t, "kiro", { reactions: [{ ...PROMPT, say: [permission(1, "c1")] }, { on: { id: 1 }, say: [{ end: "end_turn" }] }] },
+    { args: ["--trust", "1"], env: { HC_TERMINAL_ID: "t1", OSC7577_TOKEN: "secret" } });
+  await ready(s);
+  await s.command({ c: "send", text: "go" });
+  await turns(s, 1);
+  assert.equal(await s.stop(), 0);
+  assert.deepEqual(s.events("ask"), []);
+  assert.deepEqual(answersTo(s), [[1, { outcome: { outcome: "selected", optionId: "y" } }]]);
+  assert.equal(s.state().trust, true);
+  // The command herdr-core starts it with if it's lost (OSC 7577), its words in base64.
+  const words = [...s.terminal().matchAll(/:argv=([^:]*)/g)].at(-1)[1].split(",").map((w) => Buffer.from(w, "base64").toString());
+  assert.deepEqual(words.slice(-2), ["--trust", "1"]);
+});
+
+test("Kiro's own question: its options are choices, answered with the one picked, or dismissed", async (t) => {
+  const question = (id, more) => ({ id, method: "_kiro/userInput", params: { sessionId: SESSION, ...more } });
+  const s = chat(t, "kiro", { reactions: [
+    { ...PROMPT, say: [question(1, { question: "Tea or coffee?", options: [{ title: "Tea", description: "Green" }, { title: "Coffee" }, {}] })] },
+    { on: { id: 1 }, say: [question(2, {})] },
+    { on: { id: 2 }, say: [{ end: "end_turn" }] },
+  ] });
+  await ready(s);
+  await s.command({ c: "send", text: "go" });
+  await s.event("ask 1", (e) => e.t === "ask" && e.id === 1);
+  await s.command({ c: "answer", id: 1, behavior: "allow", updatedInput: { answers: { "Tea or coffee?": "Tea" } } });
+  await s.event("ask 2", (e) => e.t === "ask" && e.id === 2);
+  await s.command({ c: "answer", id: 2, behavior: "deny" });
+  await turns(s, 1);
+  assert.equal(await s.stop(), 0);
+  assert.equal(asks(s, "initialize")[0].clientCapabilities._meta.kiro.userInput, true, "it asks this way only of a client that says it can");
+  assert.deepEqual(s.events("ask").map(({ tool, input }) => [tool, input]), [
+    ["AskUserQuestion", { questions: [{ question: "Tea or coffee?", options: [{ label: "Tea", description: "Green" }, { label: "Coffee", description: "" }] }] }],
+    ["AskUserQuestion", { questions: [{ question: "Kiro is asking", options: [] }] }],
+  ]);
+  assert.deepEqual(answersTo(s), [[1, { action: "answered", answer: "Tea" }], [2, { action: "dismissed" }]]);
+});
+
+test("sent while it works: it waits its turn; stopped: its questions are called off and the next one goes", async (t) => {
+  const s = chat(t, "kiro", { reactions: [
+    { ...PROMPT, say: [permission(1, "c1"), { id: 2, method: "_kiro/userInput", params: { question: "Which?" } }] },
+    { on: { method: "session/cancel" }, say: [{ end: "cancelled" }] },
+    { on: { method: "session/prompt" }, say: [says("Second."), { end: "end_turn" }] },
+  ] });
+  await ready(s);
+  await s.command({ c: "interrupt" }); // nothing runs: nothing to stop
+  await s.command({ c: "send", text: "one" });
+  await until("both questions", () => s.state()?.asks.length === 2);
+  await s.command({ c: "send", text: "two" });
+  await until("the one waiting", () => s.state()?.queued === 1);
+  await s.command({ c: "interrupt" });
+  await turns(s, 2);
+  assert.equal(await s.stop(), 0);
+  assert.deepEqual(s.events("queue").map((e) => e.texts), [["two"], []]);
+  assert.deepEqual(asks(s, "session/cancel"), [{ sessionId: SESSION }]);
+  assert.deepEqual(asks(s, "session/prompt").map((p) => p.prompt[0].text), ["one", "two"]);
+  assert.deepEqual(answersTo(s), [[1, { outcome: { outcome: "cancelled" } }], [2, { action: "dismissed" }]]);
+  assert.deepEqual(pick(s.state(), ["asks", "queued", "reply", "stopped"]), { asks: [], queued: 0, reply: "Second.", stopped: false });
+});
+
+test("an effort asked for with a model that has one, where the first model has none: set once it's on that model; gone with it", async (t) => {
+  const s = chat(t, "kiro", { effortOf: "m-2" }, { args: ["--model", "m-2", "--effort", "low"] });
+  await ready(s);
+  assert.deepEqual(pick(s.state(), ["model", "effort"]), { model: "m-2", effort: "low" });
+  await s.command({ c: "model", model: "auto" });
+  await until("its model", () => s.state()?.model === "auto");
+  await until("no effort", () => s.state()?.effort === null);
+  assert.equal(await s.stop(), 0);
+  assert.deepEqual(asks(s, "session/set_config_option").map((p) => p.value), ["m-2", "low", "auto"]);
+  assert.deepEqual(s.events("error"), []);
+});
+
+test("a turn cut short by a limit says so; a failure says what Kiro adds to it", async (t) => {
+  const s = chat(t, "kiro", { reactions: [
+    { ...PROMPT, say: [{ end: "max_tokens" }] },
+    { ...PROMPT, say: [{ end: "max_turn_requests" }] },
+    { ...PROMPT, say: [{ end: null, error: { message: "Internal error", data: { details: "The service is busy" } } }] },
+    { ...PROMPT, say: [{ end: null, error: { message: "Internal error", data: "No credits" } }] },
+    { ...PROMPT, say: [{ end: null, error: "odd" }] },
+  ] });
+  await ready(s);
+  for (let n = 1; n <= 5; n++) {
+    await s.command({ c: "send", text: "go" });
+    await turns(s, n);
+  }
+  assert.equal(await s.stop(), 0);
+  assert.deepEqual(s.events("error").map((e) => e.text), ["Kiro stopped: its answer reached the longest it can be", "Kiro stopped: it reached the most steps one turn may take",
+    "Internal error: The service is busy", "Internal error: No credits", "odd"]);
+});
+
+test("told to run anything, but given no choice that allows it: the person is asked", async (t) => {
+  const s = chat(t, "kiro", { reactions: [{ ...PROMPT, say: [permission(1, "c1", [CHOICES[2]])] }, { on: { id: 1 }, say: [{ end: "end_turn" }] }] }, { args: ["--trust", "1"] });
+  await ready(s);
+  await s.command({ c: "send", text: "go" });
+  await s.event("ask", (e) => e.t === "ask");
+  await s.command({ c: "answer", id: 1, behavior: "deny" });
+  await turns(s, 1);
+  assert.equal(await s.stop(), 0);
+});
+
+test("asked while it opens: it's waiting once it's open, not idle; a command that can't be done then says so, and the next is done", async (t) => {
+  const s = chat(t, "kiro", { holdOpening: true, reactions: [{ ...PROMPT, say: [says("Fine."), { end: "end_turn" }] }] }, { args: ["--resume", SESSION] });
+  await s.request("the session asked for", (r) => r.method === "session/load");
+  await s.command({ c: "send", text: "one", images: ["not a picture"] });
+  await s.command({ c: "send", text: "two" });
+  writeFileSync(s.program + ".go", "");
+  await turns(s, 1);
+  assert.equal(await s.stop(), 0);
+  assert.equal(s.state().reply, "Fine.");
+  assert.match(s.events("error")[0].text, /^couldn't do that: /);
+
+  const asking = chat(t, "kiro", { first: [permission(1, "c1")] });
+  await ready(asking);
+  assert.equal(asking.state().state, "waiting");
+  assert.equal(await asking.stop(), 0);
+});
+
+for (const trust of [false, true]) {
+  test(`asked after Stop${trust ? ", though told to run anything" : ""}: it isn't allowed, nor put to the person; nor is Kiro's own question`, async (t) => {
+    const s = chat(t, "kiro", { reactions: [
+      PROMPT_SAYS_NOTHING,
+      { on: { method: "session/cancel" }, say: [permission(1, "c1"), { id: 2, method: "_kiro/userInput", params: { question: "Which?" } }] },
+      { on: { id: 2 }, say: [{ end: "cancelled" }] },
+    ] }, { args: trust ? ["--trust", "1"] : [] });
+    await ready(s);
+    await s.command({ c: "send", text: "go" });
+    await until("the turn", () => s.state()?.state === "working");
+    await s.command({ c: "interrupt" });
+    await turns(s, 1);
+    assert.equal(await s.stop(), 0);
+    assert.deepEqual(answersTo(s), [[1, { outcome: { outcome: "cancelled" } }], [2, { action: "dismissed" }]]);
+    assert.deepEqual(s.events("ask"), []);
+    assert.deepEqual(pick(s.state(), ["asks", "stopped"]), { asks: [], stopped: true });
+  });
+}
+
+test("done while it opens: each is done once it's open, in order, after the model asked for; a Stop ends the message before it", async (t) => {
+  const s = chat(t, "kiro", { holdOpening: true, reactions: [
+    PROMPT_SAYS_NOTHING,
+    { on: { method: "session/cancel" }, say: [{ end: "cancelled" }] },
+    { ...PROMPT, say: [says("Second."), { end: "end_turn" }] },
+  ] }, { args: ["--resume", SESSION, "--model", "m-2"] });
+  await s.request("the session asked for", (r) => r.method === "session/load");
+  await s.command({ c: "effort", effort: "high" });
+  await s.command({ c: "rename", name: "Mine" });
+  await s.command({ c: "send", text: "one" });
+  await s.command({ c: "interrupt" });
+  await s.command({ c: "send", text: "two" });
+  assert.deepEqual(s.requests().map((r) => r.method), ["initialize", "session/load"]);
+  writeFileSync(s.program + ".go", "");
+  await turns(s, 2);
+  assert.equal(await s.stop(), 0);
+  assert.deepEqual(s.requests().slice(2).map((r) => [r.method, r.params.sessionId, r.params.value ?? r.params.title ?? r.params.prompt?.[0].text]), [
+    ["session/set_config_option", SESSION, "m-2"], ["session/set_config_option", SESSION, "high"], ["_kiro/session/rename", SESSION, "Mine"],
+    ["session/prompt", SESSION, "one"], ["session/cancel", SESSION, undefined], ["session/prompt", SESSION, "two"],
+  ]);
+  assert.deepEqual(pick(s.state(), ["title", "named", "reply", "stopped"]), { title: "Mine", named: true, reply: "Second.", stopped: false });
+});
+
+test("what waited when it ended is said, so it isn't lost: sent as it opened, or while it worked", async (t) => {
+  const opening = chat(t, "kiro", { holdOpening: true }, { args: ["--resume", SESSION] });
+  await opening.request("the session asked for", (r) => r.method === "session/load");
+  await opening.command({ c: "send", text: "one" });
+  writeFileSync(opening.program + ".quit", "");
+  await opening.exited;
+  assert.deepEqual(opening.events("error").at(-1).text, "Kiro ended before this was sent: one");
+
+  const working = chat(t, "kiro", { reactions: [PROMPT_SAYS_NOTHING] });
+  await ready(working);
+  for (const text of ["one", "two", "three"]) await working.command({ c: "send", text });
+  await until("two waiting", () => working.state()?.queued === 2);
+  assert.equal(await working.stop(), 0);
+  assert.deepEqual(working.events("error").map((e) => e.text), ["Kiro ended before these were sent: two; three"]);
+});
+
+test("a turn that fails with a message waiting: why is said after the next one starts, so it's still shown", async (t) => {
+  const s = chat(t, "kiro", { reactions: [
+    PROMPT_SAYS_NOTHING,
+    { on: { method: "session/set_config_option" }, say: [{ end: null, error: { message: "Out of credits" } }] },
+    { ...PROMPT, say: [says("Fine."), { end: "end_turn" }] },
+  ] });
+  await ready(s);
+  await s.command({ c: "send", text: "one" });
+  await s.command({ c: "send", text: "two" });
+  await until("the one waiting", () => s.state()?.queued === 1);
+  await s.command({ c: "effort", effort: "low" });
+  await turns(s, 2);
+  assert.equal(await s.stop(), 0);
+  assert.equal(readEvents(null, s.events()).error, "Out of credits");
+});
+
+test("a message it can't read is passed over, and what comes after is still read", async (t) => {
+  const s = chat(t, "kiro", { reactions: [{ ...PROMPT, say: [update({ sessionUpdate: "agent_message_chunk", content: "not an object" }), says("Fine."), { end: "end_turn" }] }] });
+  await ready(s);
+  await s.command({ c: "send", text: "go" });
+  await turns(s, 1);
+  assert.equal(await s.stop(), 0);
+  assert.equal(s.state().reply, "Fine.");
+  assert.match(s.events("notice")[0].text, /^couldn't take what it said: /);
+});
+
+test("only the once-choice answers for once: with none, allowing or denying for good isn't picked for the person", async (t) => {
+  const forGood = [{ optionId: "a", name: "Always", kind: "allow_always" }, { optionId: "x", name: "Never", kind: "reject_always" }];
+  const s = chat(t, "kiro", { reactions: [
+    { ...PROMPT, say: [permission(1, "c1", forGood)] },
+    { on: { id: 1 }, say: [permission(2, "c1", forGood)] },
+    { on: { id: 2 }, say: [{ end: "end_turn" }] },
+  ] });
+  await ready(s);
+  await s.command({ c: "send", text: "go" });
+  for (const [id, behavior] of [[1, "allow"], [2, "deny"]]) {
+    await s.event(`ask ${id}`, (e) => e.t === "ask" && e.id === id);
+    await s.command({ c: "answer", id, behavior });
+  }
+  await turns(s, 1);
+  assert.equal(await s.stop(), 0);
+  const off = { outcome: { outcome: "cancelled" } };
+  assert.deepEqual(answersTo(s), [[1, off], [2, off]]);
+});
+
+test("commands it says before it answers with the new session are its own", async (t) => {
+  const s = chat(t, "kiro", { first: [update({ sessionUpdate: "available_commands_update", availableCommands: [{ name: "compact" }] })] });
+  await ready(s);
+  assert.equal(await s.stop(), 0);
+  assert.deepEqual(s.events("commands").map((e) => e.commands.map((c) => c.name)), [["compact"]]);
+});
+
+test("a turn that fails or is refused says why, and the session goes on; a question it left open goes with it", async (t) => {
+  const s = chat(t, "kiro", { reactions: [
+    { ...PROMPT, say: [permission(1, "c1"), { end: null, error: { code: -32000, message: "This session is open elsewhere" } }] },
+    { ...PROMPT, say: [{ end: "refusal" }] },
+    { ...PROMPT, say: [says("Fine."), { end: "end_turn" }] },
+  ] });
+  await ready(s);
+  await s.command({ c: "send", text: "one" });
+  await turns(s, 1);
+  assert.equal(s.state().failed.text, "This session is open elsewhere");
+  assert.deepEqual(s.state().asks, []);
+  await s.command({ c: "send", text: "two" });
+  await turns(s, 2);
+  assert.equal(s.state().failed.text, "Kiro wouldn't answer that");
+  await s.command({ c: "send", text: "three" });
+  await turns(s, 3);
+  assert.equal(s.state().failed, null);
+  assert.equal(await s.stop(), 0);
+  assert.deepEqual(s.events("error").map((e) => e.text), ["This session is open elsewhere", "Kiro wouldn't answer that"]);
+});
+
+test("changed in the chat: its model, effort and name; its commands and MCP servers, said when they change", async (t) => {
+  const commands = update({ sessionUpdate: "available_commands_update", availableCommands: [{ name: "/compact", description: "Compact it", input: { hint: "[note]" } }, { name: "usage" }, {}] });
+  const mcp = (status, tools) => ({ method: "_kiro/mcp/status", params: { servers: [{ name: "github", status, tools }, {}] } });
+  const s = chat(t, "kiro", { reactions: [{ ...PROMPT, say: [commands, commands, mcp("connecting"), mcp("connecting"), mcp("connected", [{}, {}]), update({ sessionUpdate: "plan" }),
+    update({ sessionUpdate: "config_option_update", configOptions: [{ id: "model", category: "model", currentValue: "m-9" }] }),
+    { method: "session/update", params: { sessionId: "sess_another", update: { sessionUpdate: "agent_message_chunk", content: { text: "Not its" } } } }, { end: "end_turn" }] }] });
+  await ready(s);
+  await s.command({ c: "effort", effort: "high" });
+  await until("its effort", () => s.state()?.effort === "high");
+  await s.command({ c: "rename", name: "  " });
+  await s.command({ c: "rename", name: " Checkout " });
+  await s.command({ c: "send", text: "go" });
+  await turns(s, 1);
+  assert.equal(s.state().model, "m-9", "as Kiro says it");
+  await s.command({ c: "model", model: "m-2" });
+  await until("its model", () => s.state()?.model === "m-2");
+  await s.command({ c: "mcp" });
+  assert.equal(await s.stop(), 0);
+  assert.deepEqual(asks(s, "_kiro/session/rename"), [{ sessionId: SESSION, title: "Checkout" }]);
+  assert.deepEqual(pick(s.state(), ["title", "named", "reply"]), { title: "Checkout", named: true, reply: null });
+  assert.deepEqual(s.events("commands").map((e) => e.commands), [[{ name: "compact", help: "Compact it", args: "[note]" }, { name: "usage", help: "", args: null }]]);
+  const server = (status, tools) => [{ name: "github", status, scope: null, tools, error: null }];
+  assert.deepEqual(s.events("mcp").map((e) => e.servers), [server("starting", 0), server("connected", 2), server("connected", 2)]);
+});
+
+test("a setting this Kiro hasn't says so; one it won't take says why", async (t) => {
+  const s = chat(t, "kiro", { answers: { "session/new": { result: { sessionId: SESSION, configOptions: [{ id: "model", currentValue: "auto" }] } }, "session/set_config_option": { error: { message: "No such model" } } } });
+  await ready(s);
+  await s.command({ c: "effort", effort: "high" });
+  await s.command({ c: "model", model: "m-0" });
+  await s.event("why not", (e) => e.t === "error" && e.text === "No such model");
+  assert.equal(await s.stop(), 0);
+  assert.deepEqual(s.events("error").map((e) => e.text), ["Kiro doesn't let its effort be changed here", "No such model"]);
+  assert.equal(s.state().model, "auto");
+});
+
+for (const [what, whoami, whoamiExit, ends] of [
+  ["signed in", '{"account":"me"}', 0, null],
+  ["not signed in", '{"account":null}', 1, /signed in.*kiro-cli login/],
+  ["one that can't say", "oops", 1, null],
+  ["one that says something else", "[]", 1, null],
+]) {
+  test(`held until the session it moves from has ended: ${what}`, async (t) => {
+    const s = chat(t, "kiro", { whoami, whoamiExit }, { args: ["--resume", SESSION, "--hold", "1"] });
+    if (ends) {
+      await s.exited;
+      assert.match(s.state().error, ends);
+      return;
+    }
+    await until("it's held", () => s.state()?.held === true);
+    assert.deepEqual(s.requests(), [], "nothing of the session is touched");
+    await s.command({ c: "begin" });
+    await ready(s);
+    assert.equal(await s.stop(), 0);
+    assert.equal(s.state().session, SESSION);
+  });
+}
+
+test("the turn ends just as a Stop is sent: the Stop goes before the next message, so it doesn't end that one", (t) => {
+  const folder = mkdtempSync(join(tmpdir(), "sheepy-kiro-stop-"));
+  t.after(() => rmSync(folder, { recursive: true, force: true }));
+  // The helper's own code, its agent's input kept in a list; the turn's end
+  // comes at the worst moment, as the Stop is about to be written.
+  const py = `import json, runpy, sys
+names = runpy.run_path(sys.argv[1])
+runner = names["KiroRunner"](names["Helper"](sys.argv[2], "kiro"), names["Plan"]("/tmp", "kiro-cli"))
+sent = []
+def write(message):
+    if message["method"] == "session/cancel":
+        runner.heard({"id": sent[-1]["id"], "result": {"stopReason": "end_turn"}})
+    sent.append(message)
+runner.write = write
+runner.open()
+runner.heard({"id": 1, "result": {"sessionId": "sess_1"}})
+for command in ({"c": "send", "text": "one"}, {"c": "send", "text": "two"}, {"c": "interrupt"}):
+    runner.obey(command)
+print(json.dumps([[m["method"], runner.h.state["stopped"]] for m in sent]))`;
+  const ran = spawnSync("python3", ["-c", py, HELPER, folder], { encoding: "utf8" });
+  assert.equal(ran.stderr, "");
+  assert.deepEqual(JSON.parse(ran.stdout).map(([method]) => method), ["session/new", "session/prompt", "session/cancel", "session/prompt"]);
+  assert.equal(JSON.parse(ran.stdout)[0][1], false, "the one that runs now isn't stopped");
+});
