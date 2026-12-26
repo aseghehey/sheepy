@@ -51,6 +51,8 @@ def at(m, path):
         m = m.get(key) if isinstance(m, dict) else None
     return m
 def default(method, params):
+    if method == "session/load" and "asksFirst" in plan:
+        out(plan["asksFirst"])
     while plan.get("holdOpening") and method == "session/load" and not os.path.exists(base + ".go"):
         if os.path.exists(base + ".quit"): sys.exit(3)
         time.sleep(0.02)
@@ -75,7 +77,9 @@ for line in sys.stdin:
         out(dict(answers.get(m["method"]) or default(m["method"], m["params"]), id=m["id"]))
     if reactions and all(at(m, k) == v for k, v in reactions[0]["on"].items()):
         for o in reactions.pop(0)["say"]:
-            if "end" in o:
+            if "quit" in o:
+                sys.exit(3)
+            elif "end" in o:
                 out(dict({"error": o["error"]} if "error" in o else {"result": {"stopReason": o["end"]}}, id=prompt[0]))
             else:
                 out(o)
@@ -374,12 +378,37 @@ test("what waited when it ended is said, so it isn't lost: sent as it opened, or
   await opening.exited;
   assert.deepEqual(opening.events("error").at(-1).text, "Kiro ended before this was sent: one");
 
-  const working = chat(t, "kiro", { reactions: [PROMPT_SAYS_NOTHING] });
+  const working = chat(t, "kiro", { reactions: [{ ...PROMPT, say: [update({ sessionUpdate: "session_info_update", title: "Begun" })] }] });
   await ready(working);
   for (const text of ["one", "two", "three"]) await working.command({ c: "send", text });
-  await until("two waiting", () => working.state()?.queued === 2);
+  await until("two waiting, the first begun", () => working.state()?.queued === 2 && working.state().title === "Begun");
   assert.equal(await working.stop(), 0);
   assert.deepEqual(working.events("error").map((e) => e.text), ["Kiro ended before these were sent: two; three"]);
+});
+
+test("Kiro fails a turn and quits: the message handed to it then is said too, as it never got to it", async (t) => {
+  const s = chat(t, "kiro", { reactions: [
+    PROMPT_SAYS_NOTHING,
+    { on: { method: "session/set_config_option" }, say: [{ end: null, error: { message: "Out of memory" } }, { quit: true }] },
+  ] });
+  await ready(s);
+  for (const text of ["one", "two", "three"]) await s.command({ c: "send", text });
+  await until("two waiting", () => s.state()?.queued === 2);
+  await s.command({ c: "effort", effort: "low" });
+  await s.exited;
+  assert.equal(s.events("error").at(-1).text, "Kiro ended before these were sent: two; three");
+});
+
+test("a question it asks before it opens is answered at once: it may wait for that", async (t) => {
+  const s = chat(t, "kiro", { holdOpening: true, asksFirst: permission(1, "c1") }, { args: ["--resume", SESSION] });
+  await s.event("ask", (e) => e.t === "ask");
+  await s.command({ c: "answer", id: 1, behavior: "allow" });
+  await s.event("its answer", (e) => e.t === "asked");
+  writeFileSync(s.program + ".go", "");
+  await ready(s);
+  assert.equal(await s.stop(), 0);
+  const order = s.events("asked", "ready").map((e) => e.t);
+  assert.deepEqual(order, ["asked", "ready"]);
 });
 
 test("a turn that fails with a message waiting: why is said after the next one starts, so it's still shown", async (t) => {

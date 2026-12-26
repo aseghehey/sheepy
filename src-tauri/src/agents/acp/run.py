@@ -51,6 +51,7 @@ class AcpRunner(RpcRunner):
         self.cancelling = False  # a Stop is being sent: no prompt goes before it has, or it would stop that one
         self.stopped = None  # the turn the person stopped: until it ends, nothing it asks is allowed
         self.queue = []     # (text, prompt) sent meanwhile
+        self.unheard = None  # the message just handed to it, until it says anything: it may be quitting
         self.over = False   # the session is ending: no more prompts
         # is_open, early, turn, cancelling, stopped, queue and over are changed by the
         # reader and by the person's messages, on two threads: under this. Never held while
@@ -111,7 +112,8 @@ class AcpRunner(RpcRunner):
     def closing(self):
         with self.queue_lock:
             self.over = True
-            unsent = [text for text, _ in self.queue] + [c.get("text") for c in self.early if c.get("c") == "send"]
+            unsent = [self.unheard] if self.unheard is not None else []
+            unsent += [text for text, _ in self.queue] + [c.get("text") for c in self.early if c.get("c") == "send"]
         unsent = [text or "a picture" for text in unsent]
         if unsent:
             self.h.emit("error", text="%s ended before %s sent: %s" % (
@@ -119,7 +121,7 @@ class AcpRunner(RpcRunner):
 
     def obey(self, cmd):
         with self.queue_lock:
-            if not self.is_open:
+            if not self.is_open and cmd.get("c") != "answer":  # it may be waiting for that to open
                 self.early.append(cmd)
                 return
         super().obey(cmd)
@@ -242,7 +244,7 @@ class AcpRunner(RpcRunner):
             if self.turn is not None or self.over or self.cancelling:
                 send = None
             else:
-                send = self.queue.pop(0)[1] if self.queue else None
+                self.unheard, send = self.queue.pop(0) if self.queue else (None, None)
                 self.turn = self.new_id() if send is not None else None
             rid, waiting = self.turn, [text for text, _ in self.queue]
             if waiting or self.h.state.get("queued"):
@@ -270,7 +272,7 @@ class AcpRunner(RpcRunner):
         if stop == "cancelled":
             self.h.set(stopped=True)
         with self.queue_lock:
-            self.turn = None
+            self.turn = self.unheard = None
         with self.asks_lock:
             # Its questions went with it.
             for rid in [rid for rid, ask in self.asks.items() if ask.shown]:
@@ -336,6 +338,7 @@ class AcpRunner(RpcRunner):
         # Before it says its session's id, there's only that one.
         ours = (None, self.session, self.opening)
         if method == "session/update" and (params.get("sessionId") in ours or not any(ours)):
+            self.unheard = None
             update = params.get("update") or {}
             do = getattr(self, "on_%s" % update.get("sessionUpdate"), None)
             if do:
