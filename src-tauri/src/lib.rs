@@ -1226,6 +1226,193 @@ async fn restart_in_helper(
     Ok(new)
 }
 
+/// Switches a session in Sheepy's chat (terminal `address`, its helper
+/// `key`) to Claude Code's agent `agent_name` (None: none, Claude Code on
+/// its own): its new address.
+///
+/// A switch is a handoff, not a restart. `claude --resume <id> --agent
+/// <new>` (and `--fork-session`) keeps the system prompt the conversation
+/// began with, the old agent's, while taking the new agent's tools: a
+/// session that is neither agent. So the conversation isn't resumed as the
+/// new agent. A fresh one starts as it instead, on the same machine and
+/// folder, in the same group and by the same name, on the model and effort
+/// this one has; its first message is this conversation so far (src/
+/// agents.py `handoff`: what was said, in order, each tool call on a line,
+/// its newest part when it's long), marked so the chat shows this one's
+/// messages above it. Then this one ends, cleanly, and is archived as
+/// switched (kept, and resumable later as the agent it ran as).
+///
+/// Only while it's idle: not while it works, waits on a question, runs
+/// something in the background or has messages queued (`switch_refused`).
+/// Until the new one has its first message, nothing of this one changes;
+/// a new one that can't start is removed.
+#[tauri::command]
+async fn switch_agent(
+    address: String,
+    key: String,
+    agent_name: Option<String>,
+) -> Result<String, String> {
+    switch_to(&address, &key, agent_name).await
+}
+
+async fn switch_to(address: &str, key: &str, agent_name: Option<String>) -> Result<String, String> {
+    let to = agent_name
+        .map(|a| a.trim().to_string())
+        .filter(|a| !a.is_empty());
+    if let Some(a) = &to
+        && !agentd::valid_agent_name(a)
+    {
+        return Err(format!(
+            "not an agent's name: {}",
+            a.chars().take(80).collect::<String>()
+        ));
+    }
+    let machine = hc::machine_of(address);
+    let t = helpers_terminal(address, key).await?;
+    if t["labels"][agentd::AGENT_LABEL].as_str() != Some(Agent::Claude.program()) {
+        return Err("only Claude Code has agents".into());
+    }
+    let states = agentd::states(machine).await?;
+    let h = states
+        .iter()
+        .find(|s| s["key"].as_str() == Some(key))
+        .ok_or("Sheepy couldn't read what its chat is doing, so nothing was changed: try again.")?;
+    if let Some(why) = switch_refused(h) {
+        return Err(why.into());
+    }
+    let was = h["agent_name"]
+        .as_str()
+        .filter(|a| agentd::valid_agent_name(a))
+        .map(String::from);
+    if was == to {
+        return Err(match &to {
+            Some(a) => format!("It runs as {a} already."),
+            None => "It runs as Claude Code on its own already.".into(),
+        });
+    }
+    let session = h["session"].as_str().filter(|s| valid_session_id(s));
+    // Nothing else moves or switches it meanwhile.
+    let _moving = match session {
+        Some(s) => Some(Moving::start(machine, s)?),
+        None => None,
+    };
+    let text = match (session, h["log"].as_str()) {
+        (Some(s), Some(log)) => {
+            if !log.ends_with(&format!("/{s}.jsonl")) {
+                return Err(
+                    "Sheepy couldn't tell where its conversation is, so nothing was changed."
+                        .into(),
+                );
+            }
+            let said = logs::handoff(
+                machine,
+                log,
+                s,
+                (was.as_deref().unwrap_or(""), to.as_deref().unwrap_or("")),
+            )
+            .await
+            .map_err(|e| {
+                format!(
+                    "Sheepy couldn't read the conversation to pass on, so nothing was changed: {e}"
+                )
+            })?;
+            (said["messages"].as_u64().unwrap_or(0) > 0)
+                .then(|| said["text"].as_str().map(String::from))
+                .flatten()
+        }
+        // Nothing said yet: nothing to pass on.
+        _ => None,
+    };
+    let (model, effort, _) = settings_of(Some(h), Agent::Claude);
+    let cwd = t
+        .pointer("/foreground/cwd")
+        .or(t.get("cwd"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let label = |k: &str| t["labels"][k].as_str();
+    let group = label(GROUP_LABEL).map(String::from);
+    let title = label(TITLE_LABEL)
+        .map(String::from)
+        .or_else(|| t["title"].as_str().map(String::from));
+    let (new, new_key) = start_helper(
+        machine,
+        &cwd,
+        group.as_deref(),
+        Agent::Claude,
+        "",
+        title.as_deref(),
+        Start::Fresh,
+        None,
+        (model.as_deref(), effort.as_deref(), to.as_deref()),
+    )
+    .await?;
+    let started = async {
+        ready(&mut timing::Clock::new(), machine, &new_key, &new).await?;
+        if let Some(text) = &text {
+            agentd::command(
+                machine,
+                &new_key,
+                &serde_json::json!({ "c": "send", "text": text }),
+            )
+            .await
+            .map_err(|e| format!("couldn't pass the conversation on: {e}"))?;
+        }
+        Ok::<(), String>(())
+    };
+    if let Err(e) = started.await {
+        log::warn!("{new}: {e}");
+        if let Err(x) = remove_terminal(&new).await {
+            log::warn!("{new} may still run: {x}");
+        }
+        return Err(format!("{e} This session goes on as it was."));
+    }
+    // This one ends now: its agent first, as it would itself, then its
+    // terminal, archived as switched.
+    if let Err(e) = agentd::stop(machine, key).await {
+        log::info!("{address}: its helper didn't stop ({e}); closing it");
+    }
+    let why = match &to {
+        Some(a) => format!("switched to the {a} agent"),
+        None => "switched to Claude Code on its own".into(),
+    };
+    if let Err(e) = person::close_here_as(address, &why).await {
+        log::warn!("{address} switched to {new}, but didn't close: {e}");
+    }
+    log::info!(
+        "switched {address} ({}) to {new} ({})",
+        was.as_deref().unwrap_or("no agent"),
+        to.as_deref().unwrap_or("no agent")
+    );
+    Ok(new)
+}
+
+/// Why a session can't switch agents now, as its helper's state `h` says:
+/// None while it's idle, with nothing asked, queued or running in the
+/// background (what it does would be cut off, and isn't in what's passed
+/// on).
+fn switch_refused(h: &Value) -> Option<&'static str> {
+    let any = |field: &str| h[field].as_array().is_some_and(|a| !a.is_empty());
+    match h["state"].as_str() {
+        Some("working") => Some(SWITCH_WORKING),
+        Some("waiting") => Some(SWITCH_WAITING),
+        Some("starting") => Some("It's still starting: switch once it's ready."),
+        Some("idle") if any("asks") => Some(SWITCH_WAITING),
+        Some("idle") if h["queued"].as_u64().unwrap_or(0) > 0 => {
+            Some("Messages to it are still waiting: switch once it has answered them.")
+        }
+        Some("idle") if any("background") => {
+            Some("Something it started still runs in the background: switch once that's finished.")
+        }
+        Some("idle") => None,
+        _ => Some("It isn't running, so there's nothing to switch."),
+    }
+}
+
+const SWITCH_WORKING: &str = "It's working, so it can't switch now: switching passes on what's been said, and what it's doing would be cut off. Switch once it's finished.";
+const SWITCH_WAITING: &str =
+    "It's waiting on your answer, so it can't switch now. Answer it, then switch.";
+
 /// Forks a session: a new one in Sheepy's chat with its conversation so far
 /// (Claude Code's --fork-session, Codex's thread/fork), in the same folder,
 /// machine and group, named `title`. The original goes on as it was.
@@ -4798,6 +4985,10 @@ enum Start<'a> {
     Held,
     /// A fork of it: of the whole conversation (""), or through a point in it.
     Fork(&'a str),
+    /// A conversation of its own from the start, its id the agent's to
+    /// give (labelled once known): a switch to another agent (`switch_to`),
+    /// which isn't a resume of the one it leaves.
+    Fresh,
 }
 
 /// Starts a helper on `session` in `cwd` on `machine` (in `group` when
@@ -4855,22 +5046,25 @@ async fn start_helper(
             args.extend(["--label".into(), format!("{CONVERSATION_LABEL}={session}")]);
             args.extend(link.map(Link::labels).unwrap_or_default());
         }
+        Start::Fresh => {}
     }
     args.push("--".into());
     let fork = match start {
         Start::Fork(at) => Some(at),
-        Start::Resume | Start::Held => None,
+        Start::Resume | Start::Held | Start::Fresh => None,
     };
+    let fresh = start == Start::Fresh;
     args.extend(agentd::helper_argv(
         &key,
         agent.program(),
         &program[0],
-        Some(session),
+        (!fresh).then_some(session),
         model,
         effort,
         agent_name,
-        // A resumed conversation keeps the name in its log; a fork has its own.
-        if fork.is_some() { title } else { None },
+        // A resumed conversation keeps the name in its log; a fork, or a
+        // fresh one, has its own.
+        if fork.is_some() || fresh { title } else { None },
     ));
     if let Some(at) = fork {
         args.extend(["--fork".into(), "1".into()]);
@@ -5887,6 +6081,7 @@ pub fn run() {
             end_outside,
             codex_models,
             claude_agents,
+            switch_agent,
             setup_status,
             setup_install,
             ensure_encontra,
@@ -7665,6 +7860,262 @@ echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --
             tail[..want.len()],
             want[..],
             "the model asked for, its effort and agent"
+        );
+    }
+
+    /// agents.py's handoff, as the stand-in answers it (its text is
+    /// agents.py's own, tested in test/handoff.test.js).
+    const READS_THE_HANDOFF: &str = r#"*" handoff /"*"#;
+    const HANDED_OFF: &str = "<sheepy-handoff from=\"0412402d-2239-43de-b2a4-2e360538da88\" was=\"reviewer\" to=\"oncall\" end=\"900\">\nYou: fix the build\n</sheepy-handoff>";
+
+    /// The stand-in for a switch of sw/t1 (helper abc12345, idle as
+    /// `reviewer` on CLAUDE_SESSION, `more` in its state too): at the first
+    /// look at the helpers, as `first` says; after, exited.
+    fn switching(first: &str, more: &str) -> Vec<(&'static str, String)> {
+        let state = |state: &str| {
+            let line = format!(
+                r#"abc12345	{{"agent": "claude", "state": "{state}", "session": "{CLAUDE_SESSION}", "log": "{CLAUDE_LOG}", "model": "claude-opus-5-5", "effort": "high", "agent_name": "reviewer", "pid": 4242, "version": 7{more}}}"#
+            );
+            Exec::exited(0, &format!("{line}\n"), "").answer().script()
+        };
+        let said = json!({ "text": HANDED_OFF, "messages": 1, "left_out": 0, "end": 900 });
+        let mut cases = vec![
+            (
+                READS_THE_HANDOFF,
+                Exec::exited(0, &said.to_string(), "").answer().script(),
+            ),
+            (r#""exec -i "*"#, Exec::exited(0, "", "").raw().script()),
+            (
+                READS_STATES,
+                format!(
+                    r#"if [ -e "$HERDR_STAND_IN/looked" ]; then {}; else touch "$HERDR_STAND_IN/looked"; {}; fi"#,
+                    state("exited"),
+                    state(first)
+                ),
+            ),
+            (LOOKS_FOR_PROGRAM, program_found("claude")),
+            (r#""run "*"#, started_as("sw/t5")),
+            (READS_A_HELPERS_STATE, helper_said("idle", "")),
+        ];
+        cases.extend(closes(
+            "sw/t1",
+            "/srv/shop",
+            labels(&[
+                (agentd::KEY_LABEL, "abc12345"),
+                (agentd::AGENT_LABEL, "claude"),
+                (GROUP_LABEL, "Shop"),
+                (TITLE_LABEL, "Brie"),
+                (CONVERSATION_LABEL, CLAUDE_SESSION),
+            ]),
+        ));
+        cases
+    }
+
+    /// A switch to another agent is a fresh conversation as that agent
+    /// (never `--resume` with `--agent`: that keeps the old agent's system
+    /// prompt), in the same folder, group and name, on the model and
+    /// effort it had, whose first message is the conversation so far. Only
+    /// then does the old one end: stopped, then closed (archived as
+    /// switched, person.rs), its log left where it is.
+    #[tokio::test]
+    async fn a_switch_to_another_agent_starts_a_fresh_session_as_it_handed_the_conversation() {
+        let herdr = core_answering(&switching("idle", ""));
+        let new = switch_to("sw/t1", "abc12345", Some(" oncall ".into())).await;
+        assert_eq!(new, Ok("sw/t5".to_string()));
+        let got = herdr.calls();
+        let runs: Vec<&Vec<String>> = got.iter().filter(|c| c[0] == "run").collect();
+        assert_eq!(runs.len(), 1, "one start: {got:?}");
+        let key = helper_key(&got);
+        assert_ne!(key, "abc12345");
+        let mut run = argv(&[
+            "run",
+            "--bg",
+            "--json",
+            "--no-parent",
+            "--keep",
+            "--cwd",
+            "/srv/shop",
+            "--on",
+            "sw",
+            "--label",
+            "sheepy.group=Shop",
+            "--label",
+            "sheepy.title=Brie",
+            "--label",
+            &format!("sheepy.helper={key}"),
+            "--label",
+            "sheepy.agent=claude",
+            "--",
+        ]);
+        run.extend(agentd::helper_argv(
+            &key,
+            "claude",
+            &claude_path(),
+            None,
+            Some("claude-opus-5-5"),
+            Some("high"),
+            Some("oncall"),
+            Some("Brie"),
+        ));
+        assert_eq!(
+            runs[0], &run,
+            "not labelled with, nor resuming, the old conversation"
+        );
+        assert!(
+            !runs[0]
+                .iter()
+                .any(|a| a == "--resume" || a.contains(CLAUDE_SESSION))
+        );
+        // The handoff read from its log, as the agent it ran as.
+        let read = got
+            .iter()
+            .find(|c| c.iter().any(|a| a == "handoff"))
+            .expect("the conversation was read");
+        assert_eq!(
+            read[read.len() - 5..],
+            ["handoff", CLAUDE_LOG, CLAUDE_SESSION, "reviewer", "oncall"]
+        );
+        // Its first message to the new one, then the old one's stop.
+        let inbox: Vec<usize> = (0..got.len())
+            .filter(|&i| got[i][..2] == ["exec", "-i"])
+            .collect();
+        assert_eq!(inbox.len(), 2, "{got:?}");
+        assert!(
+            got[inbox[0]].iter().any(|a| a.contains(&key)),
+            "to the new helper"
+        );
+        let sent: Value = serde_json::from_slice(&herdr.stdin(inbox[0]).unwrap()).unwrap();
+        assert_eq!(sent, json!({ "c": "send", "text": HANDED_OFF }));
+        assert!(
+            got[inbox[1]].iter().any(|a| a.contains("abc12345")),
+            "then the old one"
+        );
+        assert_eq!(herdr.stdin(inbox[1]).unwrap(), br#"{"c":"stop"}"#);
+        let start = got.iter().position(|c| c[0] == "run").unwrap();
+        let kill = got
+            .iter()
+            .position(|c| c[..2] == ["kill", "sw/t1"])
+            .expect("closed");
+        assert!(start < inbox[0] && inbox[0] < inbox[1] && inbox[1] < kill);
+        assert!(got.iter().any(|c| c[..2] == ["rm", "sw/t1"]));
+        assert!(
+            !got.iter()
+                .any(|c| c.iter().any(|a| a.contains("rm -") || a.contains("unlink"))),
+            "nothing deleted"
+        );
+    }
+
+    /// No agent asked for: Claude Code on its own (no --agent at all).
+    #[tokio::test]
+    async fn a_switch_to_no_agent_starts_claude_code_on_its_own() {
+        let herdr = core_answering(&switching("idle", ""));
+        assert_eq!(
+            switch_to("sw/t1", "abc12345", Some("".into())).await,
+            Ok("sw/t5".into())
+        );
+        let got = herdr.calls();
+        let run = got.iter().find(|c| c[0] == "run").unwrap();
+        assert!(
+            !run.iter().any(|a| a == "--agent" || a == "--resume"),
+            "{run:?}"
+        );
+    }
+
+    /// While it works, waits on a question, runs something in the
+    /// background or has messages queued, nothing is switched: nothing
+    /// starts, nothing is read or stopped, and it says why.
+    #[tokio::test]
+    async fn a_session_thats_busy_isnt_switched() {
+        for (state, more, why) in [
+            ("working", "", SWITCH_WORKING),
+            ("waiting", "", SWITCH_WAITING),
+            ("idle", r#", "asks": [{"id": 1}]"#, SWITCH_WAITING),
+            (
+                "idle",
+                r#", "queued": 2"#,
+                "Messages to it are still waiting: switch once it has answered them.",
+            ),
+            (
+                "idle",
+                r#", "background": [{"id": "b1"}]"#,
+                "Something it started still runs in the background: switch once that's finished.",
+            ),
+            (
+                "starting",
+                "",
+                "It's still starting: switch once it's ready.",
+            ),
+        ] {
+            let herdr = core_answering(&switching(state, more));
+            assert_eq!(
+                switch_to("sw/t1", "abc12345", Some("oncall".into())).await,
+                Err(why.to_string()),
+                "{state} {more}"
+            );
+            let got = herdr.calls();
+            assert!(
+                got.iter().all(|c| c[0] != "run"
+                    && c[0] != "kill"
+                    && c[..2] != ["exec", "-i"]
+                    && !c.iter().any(|a| a == "handoff")),
+                "{state} {more}: {got:?}"
+            );
+        }
+    }
+
+    /// The same agent, a name that isn't one, or a session that isn't
+    /// Claude Code's: refused before anything starts.
+    #[tokio::test]
+    async fn a_switch_to_the_same_agent_or_a_bad_name_does_nothing() {
+        let herdr = core_answering(&switching("idle", ""));
+        assert_eq!(
+            switch_to("sw/t1", "abc12345", Some("reviewer".into())).await,
+            Err("It runs as reviewer already.".into())
+        );
+        assert_eq!(
+            switch_to("sw/t1", "abc12345", Some("../x".into())).await,
+            Err("not an agent's name: ../x".into())
+        );
+        assert!(
+            herdr
+                .calls()
+                .iter()
+                .all(|c| c[0] != "run" && c[0] != "kill")
+        );
+    }
+
+    /// A new session that doesn't take messages is removed, and the one
+    /// it would replace goes on: nothing of it stopped or closed.
+    #[tokio::test]
+    async fn a_switch_whose_new_session_doesnt_start_leaves_the_old_one_running() {
+        let mut cases = switching("idle", "");
+        cases.retain(|(p, _)| *p != READS_A_HELPERS_STATE);
+        cases.insert(
+            0,
+            (
+                READS_A_HELPERS_STATE,
+                helper_said("exited", r#", "error": "Claude Code didn't start""#),
+            ),
+        );
+        let herdr = core_answering(&cases);
+        let r = switch_to("sw/t1", "abc12345", Some("oncall".into())).await;
+        assert!(
+            r.as_ref()
+                .is_err_and(|e| e.ends_with("This session goes on as it was.")),
+            "{r:?}"
+        );
+        let got = herdr.calls();
+        assert!(
+            got.iter().any(|c| c[..2] == ["kill", "sw/t5"]),
+            "the new one removed: {got:?}"
+        );
+        assert!(
+            !got.iter().any(|c| c[..2] == ["kill", "sw/t1"]),
+            "the old one left running"
+        );
+        assert!(
+            !got.iter().any(|c| c[..2] == ["exec", "-i"]),
+            "nothing sent, nothing stopped"
         );
     }
 

@@ -143,6 +143,30 @@ pub async fn claude_agents(on: Option<&str>, folder: &str) -> Result<Value, Stri
     )
 }
 
+/// The first message of a session that takes over Claude Code conversation
+/// `session` (its log at `log` on `on`, run as agent `was`, empty: none) as
+/// agent `to` (empty: none): what was said in it so far, each tool call on
+/// a line, its newest part when it's long (src/agents.py handoff): { text,
+/// messages, left_out, end }. Read-only.
+pub async fn handoff(
+    on: Option<&str>,
+    log: &str,
+    session: &str,
+    (was, to): (&str, &str),
+) -> Result<Value, String> {
+    let out = hc::sh(
+        on,
+        PYTHON,
+        &[AGENTS_PY, "handoff", log, session, was, to],
+        30,
+    )
+    .await?;
+    if out.code == PYTHON_MISSING {
+        return Err("python3 isn't installed there, so Sheepy can't read the conversation".into());
+    }
+    agents_answer("handoff", on, &out, "couldn't read the conversation")
+}
+
 /// What was last logged of each agents.py call that failed ("agents.py
 /// discover on vps"), until it answers again. Sessions are looked for every
 /// few seconds, and the log is kept to 2 MB.

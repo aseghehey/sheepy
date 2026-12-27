@@ -60,8 +60,8 @@ function rank(a, q) {
 }
 
 /**
- * The picker's rows for `query`: "Default" (no agent) first while nothing is
- * typed (or what's typed is part of "default"), then the agents chosen lately
+ * The picker's rows for `query`: None (no agent: Claude Code on its own)
+ * first while nothing is typed (or what's typed could be it), then the agents chosen lately
  * that are still there (as "Recent"), then the rest by source — yours, this
  * project's, each plugin's — each section best match first, then by name.
  * Each row: { kind: "default" } or { kind: "agent", agent, heading }.
@@ -69,7 +69,7 @@ function rank(a, q) {
 export function agentRows(agents, query = "", recent = []) {
   const q = String(query ?? "").trim().toLowerCase();
   const rows = [];
-  if (!q || "default".startsWith(q) || "no agent".includes(q)) rows.push({ kind: "default" });
+  if (!q || "none".startsWith(q) || "default".startsWith(q) || "no agent".includes(q) || "on its own".includes(q)) rows.push({ kind: "default" });
   const byName = new Map((agents ?? []).map((a) => [a.name, a]));
   const lately = [];
   for (const n of recent ?? []) {

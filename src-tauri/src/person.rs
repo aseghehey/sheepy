@@ -148,6 +148,20 @@ pub async fn close<H: Hands>(
     address: &str,
     now: &(dyn Fn() -> i64 + Sync),
 ) -> Result<(), String> {
+    close_as(record, hands, address, CLOSED, now).await
+}
+
+/// Why a session closed in Sheepy is archived, unless it says another why.
+pub const CLOSED: &str = "closed in Sheepy";
+
+/// `close`, archived as `why` (a switch to another agent says which).
+pub async fn close_as<H: Hands>(
+    record: &mut Record,
+    hands: &H,
+    address: &str,
+    why: &str,
+    now: &(dyn Fn() -> i64 + Sync),
+) -> Result<(), String> {
     let Some(t) = hands
         .get(address)
         .await
@@ -220,11 +234,7 @@ pub async fn close<H: Hands>(
     let _ = record.action_step(id, "ended");
     if let Some(c) = &c {
         record
-            .archive_put(
-                &c.archived(true, "closed in Sheepy", now()),
-                By::Person,
-                now(),
-            )
+            .archive_put(&c.archived(true, why, now()), By::Person, now())
             .map_err(|e| e.to_string())?;
     }
     let _ = record.action_step(id, "archived");
@@ -245,8 +255,13 @@ pub async fn close<H: Hands>(
 
 /// Closes terminal `address` with herdr-core, writing the record.
 pub async fn close_here(address: &str) -> Result<(), String> {
+    close_here_as(address, CLOSED).await
+}
+
+/// `close_here`, archived as `why`.
+pub async fn close_here_as(address: &str, why: &str) -> Result<(), String> {
     match record() {
-        Some(mut r) => close(&mut r, &crate::Hands, address, &now_ms).await,
+        Some(mut r) => close_as(&mut r, &crate::Hands, address, why, &now_ms).await,
         None => crate::end_and_remove(address)
             .await
             .map_err(|e| format!("Couldn't close it: {e}")),
@@ -364,6 +379,31 @@ mod tests {
             .map(|e| e.by)
             .collect();
         assert!(by.iter().all(|b| b == "person"), "{by:?}");
+    }
+
+    /// A session that switched to another agent (lib.rs `switch_to`) is
+    /// archived as closed, saying what it switched to: kept, not deleted,
+    /// so it can be opened (and resumed, as the agent it ran as) later.
+    #[tokio::test]
+    async fn a_switch_archives_the_conversation_it_leaves_saying_what_it_switched_to() {
+        let mut r = record();
+        let hands = Fake::default();
+        hands.add(chat("vps/t1", Some("c1"), None));
+        close_as(
+            &mut r,
+            &hands,
+            "vps/t1",
+            "switched to the oncall agent",
+            &|| NOW,
+        )
+        .await
+        .unwrap();
+        assert_eq!(hands.calls(), ["get vps/t1", "end vps/t1", "remove vps/t1"]);
+        let a = r.archived().unwrap();
+        assert_eq!(a.len(), 1);
+        assert!(a[0].closed);
+        assert_eq!(a[0].why, "switched to the oncall agent");
+        assert_eq!(a[0].agent_session_id, "c1");
     }
 
     /// While herdr-core is updated on a machine (the rollout's journal

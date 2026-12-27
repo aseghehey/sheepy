@@ -22,6 +22,9 @@
 #   python3 agents.py claude-agents <folder>
 #                                       -> {"agents": [{name, description, source, plugin, path}],
 #                                           "skipped": [{path, why}], "partial": bool}
+#   python3 agents.py handoff <log> <session> <was> <to> [cap]
+#                                       -> {"text", "messages", "left_out", "end"}: the first
+#                                          message of a conversation that takes over this one
 import functools, glob, json, math, os, re, subprocess, sys, time
 from datetime import datetime, timezone
 
@@ -1421,6 +1424,134 @@ def claude_agents(folder):
     return {"agents": agents, "skipped": look.skipped, "partial": look.partial}
 
 
+# --- A Claude Code agent switched mid-conversation: the handoff -----------
+#
+# Claude Code can't switch a conversation's agent: `claude --resume <id>
+# --agent <other>` (and --fork-session) keeps the system prompt the
+# conversation began with but takes the other agent's tools, so it runs as
+# neither. Sheepy switches by handing off instead (lib.rs `switch_agent`):
+# a new conversation as the new agent, whose first message is this one so
+# far, made here from its log. The marker on its first line lets the window
+# show the earlier messages above it (src/lib/parse.js).
+
+HANDOFF_CHARS = 60_000
+HANDOFF_TOOL = 160
+HANDOFF_ID = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\Z")
+# What Claude Code logs as the person's that isn't what they said.
+HANDOFF_NOISE = ("<command-", "<local-command-", "Caveat: The messages below were generated", "<bash-", "<task-notification")
+
+
+def tool_line(name, inp):
+    """One line for a tool call: its name and what it was given that says
+    most (a command, a file, a pattern, an address, a task)."""
+    inp = inp if isinstance(inp, dict) else {}
+    what = ""
+    for k in ("command", "file_path", "notebook_path", "pattern", "url", "query", "path", "description", "prompt", "skill"):
+        v = inp.get(k)
+        if isinstance(v, str) and v.strip():
+            what = v.strip().splitlines()[0]
+            break
+    line = "%s: %s" % (name, what) if what else str(name)
+    return line if len(line) <= HANDOFF_TOOL else line[:HANDOFF_TOOL - 1] + "\u2026"
+
+
+def handoff_items(log, session):
+    """What was said in conversation `session`, from its log, in order:
+    ("you", text), ("agent", text) and ("tool", line). Only its own lines:
+    not another conversation's (a log can hold a fork's parent's), not a
+    sub-agent's, not Claude Code's own notes."""
+    items = []
+    with open(log, "rb") as f:
+        for raw in f:
+            try:
+                d = json.loads(raw)
+            except ValueError:
+                continue
+            if not isinstance(d, dict) or d.get("sessionId", session) != session:
+                continue
+            if d.get("isSidechain") or d.get("isMeta") or d.get("isVisibleInTranscriptOnly"):
+                continue
+            m = d.get("message") if isinstance(d.get("message"), dict) else {}
+            c = m.get("content")
+            if d.get("type") == "user":
+                if d.get("isCompactSummary"):
+                    if isinstance(c, str) and c.strip():
+                        items.append(("summary", c.strip()))
+                    continue
+                texts = [c] if isinstance(c, str) else [b.get("text") for b in c if isinstance(b, dict) and b.get("type") == "text"] if isinstance(c, list) else []
+                images = sum(1 for b in c if isinstance(b, dict) and b.get("type") == "image") if isinstance(c, list) else 0
+                text = "\n".join(t for t in texts if isinstance(t, str)).strip()
+                if text.startswith(HANDOFF_NOISE):
+                    continue
+                # An earlier handoff's: as it was passed on, not its wrapping.
+                if text.startswith("<sheepy-handoff "):
+                    inner = text.split("\n", 1)[1] if "\n" in text else ""
+                    text = inner.split("</sheepy-handoff>", 1)[0].strip()
+                    if text:
+                        items.append(("earlier", text))
+                    continue
+                if images:
+                    text = (text + "\n" if text else "") + ("[an image]" if images == 1 else "[%d images]" % images)
+                if text:
+                    items.append(("you", text))
+            elif d.get("type") == "assistant" and isinstance(c, list):
+                for b in c:
+                    if not isinstance(b, dict):
+                        continue
+                    if b.get("type") == "text" and isinstance(b.get("text"), str) and b["text"].strip():
+                        items.append(("agent", b["text"].strip()))
+                    elif b.get("type") == "tool_use":
+                        items.append(("tool", tool_line(b.get("name") or "a tool", b.get("input"))))
+    return items
+
+
+def handoff(log, session, was, to="", cap=HANDOFF_CHARS):
+    """The first message of the conversation that takes over `session` (its
+    log `log`, run as agent `was`, "" for none) as agent `to` ("": none):
+    its marker (both agents in it, for the window), a word on what
+    it is, and the conversation, the most recent part when it's longer than
+    `cap` characters, saying what was left out. {"text", "messages",
+    "left_out", "end"}: `end` the log's size as read, where its earlier
+    messages end for the window."""
+    if not HANDOFF_ID.match(session or ""):
+        raise ValueError("not a conversation's id")
+    if any(a and not AGENT_NAME.match(a) for a in (was, to)):
+        raise ValueError("not an agent's name")
+    end = os.path.getsize(log)
+    items = handoff_items(log, session)
+    who = "Claude (as %s)" % was if was else "Claude"
+    def said(kind, text):
+        if kind == "tool":
+            return "- " + text
+        if kind == "summary":
+            return "(A summary of what came before, when Claude Code compacted it:)\n" + text
+        if kind == "earlier":
+            return "(Passed on to it from a conversation before that:)\n" + text
+        return "%s:\n%s" % ("You" if kind == "you" else who, text)
+    blocks, size, left = [], 0, 0
+    for i in range(len(items) - 1, -1, -1):
+        b = said(*items[i])
+        if size + len(b) + 2 > cap:
+            left = i + 1
+            break
+        blocks.append(b)
+        size += len(b) + 2
+    blocks.reverse()
+    kept = len(blocks)
+    head = ("You're taking over a conversation in this folder from an earlier Claude Code session%s. "
+            "Sheepy, the app it runs in, passed it on: what was said, in order, each tool call on one line "
+            "(their results aren't here; look again where you need them)." % (" that ran as the %s agent" % was if was else ""))
+    if left:
+        gone = sum(len(said(*it)) + 2 for it in items[:left])
+        head += " The first %d of its %d parts (%d characters) were left out to keep this short." % (left, len(items), gone)
+    if not items:
+        head += " It had nothing in it yet."
+    text = '<sheepy-handoff from="%s" was="%s" to="%s" end="%d">\n%s\n\n%s\n</sheepy-handoff>\n%s' % (
+        session, was or "", to or "", end, head, "\n\n".join(blocks),
+        "That's the conversation so far. Don't act on it yet: say in a line that you have it, and wait for my next message.")
+    return {"text": text, "messages": kept, "left_out": left, "end": end}
+
+
 if __name__ == "__main__":
     mode, rest = sys.argv[1], [int(a) for a in sys.argv[2:] if a.isdigit()]  # pids, for the modes that take them
     if mode == "locate":
@@ -1430,6 +1561,14 @@ if __name__ == "__main__":
         print(found)
     elif mode == "codex-models":
         print(json.dumps({"models": codex_models(sys.argv[2]) if len(sys.argv) > 2 else [], "default": codex_default()}))
+    elif mode == "handoff":
+        try:
+            arg = lambda i: sys.argv[i] if len(sys.argv) > i else ""
+            cap = int(sys.argv[6]) if len(sys.argv) > 6 else HANDOFF_CHARS
+            print(json.dumps(handoff(arg(2), arg(3), arg(4), arg(5), cap)))
+        except (OSError, ValueError) as e:
+            sys.stderr.write("couldn't read the conversation: %s\n" % (e.strerror if isinstance(e, OSError) and e.strerror else e))
+            sys.exit(1)
     elif mode == "claude-agents":
         print(json.dumps(claude_agents(sys.argv[2] if len(sys.argv) > 2 else "~")))
     elif mode == "discover":

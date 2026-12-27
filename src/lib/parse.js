@@ -3,6 +3,7 @@
 // Images come out as { data (base64) | path, ext } for the view to cache.
 
 import { addPlaces, placesOf } from "./workplaces.js";
+import { handoffOf, switchedText } from "./handoff.js";
 
 const MAX_RESULT = 6000;
 
@@ -67,6 +68,9 @@ export class Transcript {
     this.kind = kind;
     this.sidechain = sidechain;
     this.entries = [];
+    // The handoff it began with (lib/handoff.js), once read: a session
+    // switched to another agent.
+    this.handoff = null;
     this.tools = new Map();
     this.next = 0;
     this.title = null;
@@ -157,6 +161,13 @@ export class Transcript {
     text = (text ?? "").replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, "")
       // A long paste is wrapped in <pasted_content id="…">: shown as what was pasted.
       .replace(/<\/?pasted_content\b[^>]*>/g, "").trim();
+    // The conversation it took over, passed on as its first message: a
+    // divider, the old conversation's own messages above it.
+    const handed = handoffOf(text);
+    if (handed) {
+      this.handoff = handed;
+      return this.push({ kind: "note", handoff: handed, text: switchedText(handed) });
+    }
     // Slash commands and their output, as Claude Code records them.
     const cmd = /<command-name>([^<]*)<\/command-name>/.exec(text);
     if (cmd) {

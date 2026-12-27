@@ -6,7 +6,7 @@ import { core } from "../lib/core";
 import { splitPath, intoDir, upDir, baseName, folderItems, finalPath } from "../lib/paths.js";
 import { EFFORTS, MODEL_CHOICES } from "../lib/models.js";
 import { rememberAgent, recentAgents, RECENT_KEY } from "../lib/claudeAgents.js";
-import { AgentPicker } from "./AgentPicker";
+import { AgentChoice } from "./AgentPicker";
 
 type Listing = { key: string; state: "dir" | "missing" | "file" | "denied" | "error"; path?: string; dirs: string[]; error?: string };
 type Item =
@@ -81,6 +81,8 @@ export function NewSessionPalette({ hosts, initial, folders, groups, onDone, onS
   // The Claude Code agent to run as (`claude --agent`): none until chosen,
   // and none again on another host (its agents are its own).
   const [agentName, setAgentName] = useState<string | null>(null);
+  // Bumped by ⌘J: opens the agents' list.
+  const [agentOpen, setAgentOpen] = useState(0);
   const [sel, setSel] = useState(0);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -165,7 +167,11 @@ export function NewSessionPalette({ hosts, initial, folders, groups, onDone, onS
 
   return (
     <div className="palette-backdrop" onMouseDown={(e) => { if (e.target === e.currentTarget && !busy) onDone(); }}>
-      <div className={`palette new-session-palette ${agent === "claude" ? "with-agents" : ""}`} role="dialog" aria-label="New Claude Code session">
+      <div className="palette new-session-palette" role="dialog" aria-label="New Claude Code session"
+        onKeyDown={(e) => {
+          // ⌘J: the Claude agent it runs as.
+          if (e.metaKey && !e.shiftKey && !e.altKey && !e.ctrlKey && e.key.toLowerCase() === "j" && agent === "claude" && !busy) { e.preventDefault(); setAgentOpen((n) => n + 1); }
+        }}>
         <div className="palette-title">New Claude Code session</div>
         <input ref={input} className="palette-input" value={path} spellCheck={false} disabled={busy}
           role="combobox" aria-expanded="true" aria-controls="folder-list" aria-activedescendant={items[sel] ? `folder-${sel}` : undefined}
@@ -185,7 +191,7 @@ export function NewSessionPalette({ hosts, initial, folders, groups, onDone, onS
             } else if (e.key === "Backspace" && e.altKey && !partial && parent !== "/") { e.preventDefault(); setPath(upDir(path)); }
             else if (e.key === "Escape") { e.preventDefault(); if (!busy) onDone(); }
           }} />
-        <div className="new-session-options">
+        <div className={`new-session-options ${agent === "claude" ? "above-agent" : ""}`}>
           <label>Agent
             <span className="select"><select value={agent} disabled={busy} onChange={(e) => setAgent(e.target.value === "codex" ? "codex" : "claude")}>
               <option value="claude">Claude Code</option>
@@ -225,9 +231,6 @@ export function NewSessionPalette({ hosts, initial, folders, groups, onDone, onS
               {EFFORTS.map((x) => <option key={x} value={x}>{x}</option>)}
             </select></span>
           </label>}
-          {agent === "claude" && <div className="option">Run as
-            <AgentPicker machine={machine || null} folder={finalPath(path)} value={agentName} onChange={setAgentName} disabled={busy} />
-          </div>}
           {agent === "codex" && <label>Model
             <span className="select"><select value={cxList.some((m) => m.slug === cxModel) ? cxModel : ""} disabled={busy} onChange={(e) => setCxModel(e.target.value)}>
               <option value="">{codexModels[machine] === undefined ? "Looking…" : codexDefault[machine] ? `Codex's default (${cxList.find((m) => m.slug === codexDefault[machine])?.name ?? codexDefault[machine]})` : "Codex's default"}</option>
@@ -241,6 +244,11 @@ export function NewSessionPalette({ hosts, initial, folders, groups, onDone, onS
             </select></span>
           </label>}
         </div>
+        {agent === "claude" && (
+          <div className="new-session-agent">
+            <AgentChoice machine={machine || null} folder={finalPath(path)} value={agentName} onChange={setAgentName} disabled={busy} openKey={agentOpen} />
+          </div>
+        )}
         {error && <div className="banner">{error}</div>}
         <div className="palette-list" ref={list} role="listbox" id="folder-list" aria-label="Folders">
           {items.map((it, i) => {
@@ -274,6 +282,7 @@ export function NewSessionPalette({ hosts, initial, folders, groups, onDone, onS
           <span><kbd>Tab</kbd> complete</span>
           <span><kbd>⌘</kbd><kbd>↵</kbd> start here</span>
           <span><kbd>⌥</kbd><kbd>⌫</kbd> up a folder</span>
+          {agent === "claude" && <span><kbd>⌘</kbd><kbd>J</kbd> agent</span>}
           <span><kbd>esc</kbd> close</span>
         </div>
       </div>

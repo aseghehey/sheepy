@@ -13,7 +13,7 @@ import { useShortcutHint } from "./Shortcuts";
 import { feature } from "../lib/features.js";
 import { Machines, useHealth, Health } from "./Machines";
 import { Confirm, type ConfirmRequest } from "./Confirm";
-import { PlusIcon, CloseIcon, SearchIcon, SidebarIcon, SlidersIcon, MailIcon, MailOpenIcon, ChevronIcon, AgentIcon } from "./icons";
+import { PlusIcon, CloseIcon, SearchIcon, SidebarIcon, SlidersIcon, MailIcon, MailOpenIcon, ChevronIcon } from "./icons";
 
 export type Target =
   | { kind: "session"; address: string; title: string; jump?: { offset: number; words: string }; resumed?: boolean }
@@ -296,12 +296,6 @@ export function Sidebar({ hosts, target, logs, forked, forkParents, onSelect, on
                 {/* One sign per row: a dot only while it works or needs you; unread is bold. */}
                 {s.status === "working" || s.status === "blocked" || s.status === "error" ? <StatusDot status={s.status} /> : <span className="dot-space" aria-hidden="true" />}
                 <span className="label">{isClosing ? `Closing ${s.title}…` : s.title}</span>
-                {/* The Claude Code agent it runs as, quietly. */}
-                {s.terminal?.helper?.agentName && s.terminal.helper.agent === "claude" && !isClosing && (
-                  <span className="row-agent" title={`Runs as Claude Code's ${s.terminal.helper.agentName} agent`}>
-                    <AgentIcon size={10} /><span className="agent-pill-name">{s.terminal.helper.agentName}</span>
-                  </span>
-                )}
                 {forked?.has(s.address) && !isClosing && <span className="row-tag" title="A fork of another conversation">Forked</span>}
                 {s.shell && !isClosing && <span className="row-tag" title="A shell Sheepy left here when it moved the conversation on: close it once what runs in it is done">Shell</span>}
                 <span className="slot">{isNew && <span className="unread-dot" aria-label="Unread" />}</span>

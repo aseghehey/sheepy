@@ -138,6 +138,9 @@ export const core = {
   // A new session with this one's conversation so far (src-tauri/src/lib.rs: fork_session).
   // `at`: from a point in the conversation (Transcript.forkPoint), else all of it.
   forkSession: (address: string, log: string, title: string, at: string | null = null) => invoke<string>("fork_session", { address, log, title, at }),
+  // A fresh session as another Claude Code agent (null: none), given this one's
+  // conversation so far; this one is archived (src-tauri/src/lib.rs: switch_to). The new address.
+  switchAgent: (address: string, key: string, agentName: string | null) => invoke<string>("switch_agent", { address, key, agentName }),
   // Which sessions are forks of which (src-tauri/src/store.rs).
   storeForks: () => invoke<any[]>("store_forks"),
   storeTimings: () => invoke<{ kind: string; machine: string | null; count: number; failed: number; p50: number; p90: number; max: number; last: number; steps: [string, number][] }[]>("store_timings"),

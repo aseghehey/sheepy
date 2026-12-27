@@ -1144,6 +1144,185 @@ async fn real_helper_lost_with_its_holder_comes_back_on_its_conversation() {
     crate::hc::run(&["rm", &at]).await.unwrap();
 }
 
+/// A switch to another agent, against a real herdr-core and machine
+/// (scripts/real-machine.sh: `vps`'s Claude Code the stand-in, which notes
+/// each start and each message): a chat running as `reviewer` on a
+/// conversation with a log is switched to `writer`. A fresh Claude Code
+/// starts as writer (no --resume: that would keep reviewer's system
+/// prompt), its first message the conversation so far; the old chat is
+/// gone, its log kept. With vps's holder lost, herdr-core starts the new
+/// one again on its own conversation, as writer.
+#[tokio::test]
+#[ignore]
+async fn real_switch_to_another_agent_hands_the_conversation_to_a_fresh_one() {
+    let var = |k: &str| {
+        std::env::var(k).unwrap_or_else(|_| panic!("{k}: run by scripts/real-machine.sh"))
+    };
+    let (hc, machine_hc, home, work) = (
+        var("SHEEPY_REAL_HC"),
+        var("SHEEPY_REAL_MACHINE_HC"),
+        var("SHEEPY_REAL_MACHINE_HOME"),
+        var("SHEEPY_REAL_WORK"),
+    );
+    let home = std::path::Path::new(&home);
+    let id = "55555555-6666-4777-8888-999999999999";
+    // The stand-in's own conversation id, when it isn't resuming one.
+    let fresh = "44444444-5555-4666-8777-888888888888";
+    let projects = home.join(".claude/projects/-switch");
+    std::fs::create_dir_all(&projects).unwrap();
+    let log = projects.join(format!("{id}.jsonl"));
+    let line = |v: Value| v.to_string();
+    std::fs::write(
+        &log,
+        [
+            line(serde_json::json!({"type": "user", "sessionId": id, "message": {"role": "user", "content": "Fix the build"}})),
+            line(serde_json::json!({"type": "assistant", "sessionId": id, "message": {"role": "assistant", "content": [
+                {"type": "text", "text": "The retry was missing."},
+                {"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "npm test"}}]}})),
+        ]
+        .join("\n")
+            + "\n",
+    )
+    .unwrap();
+    let _home = fake::Home::new();
+    let _herdr = Herdr::new(&format!("exec '{hc}' \"$@\""));
+    let (at, key) = crate::start_helper(
+        Some("vps"),
+        &work,
+        Some("Tests"),
+        crate::Agent::Claude,
+        id,
+        Some("Handed"),
+        crate::Start::Resume,
+        None,
+        (None, None, Some("reviewer")),
+    )
+    .await
+    .expect("started");
+    crate::ready(&mut crate::timing::Clock::new(), Some("vps"), &key, &at)
+        .await
+        .expect("ready");
+    let until = |what: &'static str| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        move || assert!(std::time::Instant::now() < deadline, "{what} within 60 s")
+    };
+    let waiting = until("its log known");
+    loop {
+        let states = crate::agentd::states(Some("vps")).await.unwrap_or_default();
+        let h = states.iter().find(|h| h["key"] == key.as_str());
+        if h.is_some_and(|h| h["state"] == "idle" && h["log"] == log.to_str().unwrap()) {
+            break;
+        }
+        waiting();
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+    let starts = || -> Vec<Vec<String>> {
+        std::fs::read_to_string(home.join("claude-starts"))
+            .unwrap_or_default()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
+    };
+    let flag = |s: &[String], f: &str| s.iter().position(|a| a == f).map(|i| s[i + 1].clone());
+    let before = starts().len();
+    let new = crate::switch_to(&at, &key, Some("writer".into()))
+        .await
+        .expect("switched");
+    assert_ne!(new, at);
+    // The old chat is gone; its conversation's log is where it was.
+    let got = crate::hc::run(&["get", &at, "--json"]).await.unwrap();
+    assert!(crate::is_not_found(&got), "{}", got.stdout);
+    assert!(log.exists(), "its log kept");
+    // A fresh Claude Code, as writer.
+    let now = starts();
+    assert_eq!(now.len(), before + 1, "{now:?}");
+    let started = &now[before];
+    assert_eq!(
+        flag(started, "--agent").as_deref(),
+        Some("writer"),
+        "{started:?}"
+    );
+    assert_eq!(flag(started, "--resume"), None, "{started:?}");
+    // Its first message: the conversation so far.
+    let waiting = until("the handoff");
+    let handed = loop {
+        let said = std::fs::read_to_string(home.join("claude-messages")).unwrap_or_default();
+        let texts: Vec<String> = said
+            .lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .filter(|m| m["session"] == fresh)
+            .map(|m| match &m["message"]["content"] {
+                Value::String(t) => t.clone(),
+                Value::Array(b) => b.iter().filter_map(|b| b["text"].as_str()).collect(),
+                _ => String::new(),
+            })
+            .collect();
+        if let Some(t) = texts.first() {
+            break t.clone();
+        }
+        waiting();
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    };
+    assert!(
+        handed.starts_with(&format!(
+            "<sheepy-handoff from=\"{id}\" was=\"reviewer\" to=\"writer\" end=\"{}\">",
+            std::fs::metadata(&log).unwrap().len()
+        )),
+        "{handed}"
+    );
+    assert!(handed.contains("You:\nFix the build\n\nClaude (as reviewer):\nThe retry was missing.\n\n- Bash: npm test"), "{handed}");
+    // Its holder lost: herdr-core starts it again on its own conversation, as writer.
+    let waiting = until("its first message taken");
+    loop {
+        let states = crate::agentd::states(Some("vps")).await.unwrap_or_default();
+        let h = states
+            .iter()
+            .find(|h| h["state"] == "idle" && h["session"] == fresh);
+        if h.is_some() {
+            break;
+        }
+        waiting();
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+    // herdr-core has the helper's report of how to start it again.
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    let status = fake::command(&machine_hc)
+        .args(["server", "status", "--json"])
+        .output()
+        .unwrap();
+    let status: Value = serde_json::from_slice(&status.stdout).unwrap();
+    let holder = status["holder"]["pid"].as_i64().expect("vps's holder");
+    let killed = fake::command("sh")
+        .args(["-c", r#"kill -9 "$1""#, "sh", &holder.to_string()])
+        .status()
+        .unwrap();
+    assert!(killed.success());
+    let back = until("started again");
+    let again = loop {
+        let all = starts();
+        if let Some(s) = all[before + 1..]
+            .iter()
+            .find(|s| flag(s, "--agent").as_deref() == Some("writer"))
+        {
+            break s.clone();
+        }
+        back();
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    };
+    assert_eq!(
+        flag(&again, "--resume").as_deref(),
+        Some(fresh),
+        "{again:?}"
+    );
+    // Nothing of reviewer's conversation started again.
+    assert!(
+        !starts()[before..].iter().any(|s| s.iter().any(|a| a == id)),
+        "{:?}",
+        starts()
+    );
+    let _ = crate::person::close_here(&new).await;
+}
+
 /// How long Sheepy takes to start, against a real herdr-core and machine
 /// (scripts/real-machine.sh), with a record of 500 sessions that ended:
 /// the window's first look (decision 9: under 0.5 s; every session there

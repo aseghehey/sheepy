@@ -1,9 +1,9 @@
-// Run as: the Claude Code agent a new session runs as (`claude --agent`),
-// picked in New session; and the agent a session runs as, in its row and header.
+// The Claude agent a new session runs as (`claude --agent`), picked in
+// New session; and the agent a session runs as, in its row and header.
 import { beforeEach, describe, expect, it, vi } from "vitest";
 // @ts-expect-error type error without @types/node package (as in vite.config.ts)
 import { readFileSync } from "node:fs";
-import { render, screen, fireEvent, waitFor, within } from "@testing-library/react";
+import { render, screen, fireEvent, waitFor, within, cleanup } from "@testing-library/react";
 import { NewSessionPalette } from "../src/components/NewSessionPalette";
 import { forgetAgents } from "../src/components/AgentPicker";
 import App from "../src/App";
@@ -38,8 +38,10 @@ function open() {
   return { input: screen.getByLabelText("Folder") as HTMLInputElement, onDone, onStarted };
 }
 
-const trigger = () => screen.getByRole("button", { name: "Run as" });
-const picker = () => screen.getByRole("dialog", { name: "Run as an agent" });
+const trigger = () => screen.getByRole("button", { name: /^Claude agent: / });
+// The one chosen, as the row says it ("none" for none).
+const chosenName = () => trigger().getAttribute("aria-label")!.replace(/^Claude agent: /, "");
+const picker = () => screen.getByRole("dialog", { name: "Claude agents" });
 const search = () => screen.getByLabelText("Find an agent") as HTMLInputElement;
 const key = (el: Element, k: string) => fireEvent.keyDown(el, { key: k });
 // The list as it reads: headings and each row's name (✓ for the chosen one).
@@ -49,16 +51,76 @@ const highlighted = () => picker().querySelector(".agent-row.on .agent-name")?.t
 
 beforeEach(() => { forgetAgents(); localStorage.clear(); });
 
-describe("the Run as picker", () => {
-  it("is there for Claude Code only, and starts on Default", async () => {
+describe("the Claude agent picker", () => {
+  it("is a row of its own for Claude Code only, starting on none, saying how many agents there are", async () => {
+    let answer!: (v: any) => void;
+    serve(() => new Promise((r) => { answer = r; }));
+    open();
+    const value = () => trigger().querySelector(".agent-choice-value")!.textContent;
+    expect(chosenName()).toBe("none");
+    expect(trigger().querySelector(".agent-choice-label")!.textContent).toBe("Claude agent");
+    expect(trigger().querySelector("svg")).toBeTruthy();
+    expect(value()).toBe("Looking on devdesk…");
+    // Asked once the folder's settled, for the host and folder.
+    await waitFor(() => expect(callsOf("claude_agents")).toEqual([{ machine: "devdesk", folder: "/srv/shop" }]));
+    answer(AGENTS);
+    await waitFor(() => expect(value()).toBe("None · choose one of 4 agents on devdesk"));
+    // Under the other choices, not among them; and ⌘J in the palette's foot.
+    expect(trigger().closest(".new-session-options")).toBeNull();
+    expect(trigger().closest(".new-session-agent")).toBeTruthy();
+    // The palette at its usual width: nothing widens it for the agent.
+    expect(document.querySelector(".new-session-palette")!.className).toBe("palette new-session-palette");
+    expect(screen.queryByText("Run as")).toBeNull();
+    expect(document.querySelector(".palette-foot")!.textContent).toContain("⌘J agent");
+    fireEvent.change(screen.getByLabelText("Agent"), { target: { value: "codex" } });
+    expect(screen.queryByRole("button", { name: /^Claude agent: / })).toBeNull();
+    expect(document.querySelector(".palette-foot")!.textContent).not.toContain("⌘J");
+    fireEvent.change(screen.getByLabelText("Agent"), { target: { value: "claude" } });
+    expect(chosenName()).toBe("none");
+  });
+
+  it("says when there's one agent, none, or they can't be read, and is still there to open", async () => {
+    let answer: any = { agents: [AGENTS.agents[0]], skipped: [], partial: false };
+    serve(() => { if (answer instanceof Error) throw answer.message; return answer; });
+    open();
+    const value = () => trigger().querySelector(".agent-choice-value")!.textContent;
+    await waitFor(() => expect(value()).toBe("None · choose the one agent on devdesk"));
+    cleanup(); forgetAgents();
+    answer = { agents: [], skipped: [], partial: false };
+    open();
+    await waitFor(() => expect(value()).toBe("No agents on devdesk"));
+    fireEvent.click(trigger());
+    expect(await within(picker()).findByText("No agents on devdesk for this folder")).toBeTruthy();
+    cleanup(); forgetAgents();
+    answer = new Error("devdesk is unreachable");
+    open();
+    await waitFor(() => expect(value()).toBe("None · couldn't read the agents on devdesk"));
+    fireEvent.click(trigger());
+    expect(await within(picker()).findByRole("button", { name: "Try again" })).toBeTruthy();
+  });
+
+  it("names the agent chosen, with what it's for", async () => {
     serve();
     open();
-    expect(trigger().textContent).toBe("Default");
-    fireEvent.change(screen.getByLabelText("Agent"), { target: { value: "codex" } });
-    expect(screen.queryByRole("button", { name: "Run as" })).toBeNull();
-    fireEvent.change(screen.getByLabelText("Agent"), { target: { value: "claude" } });
-    expect(trigger().textContent).toBe("Default");
-    expect(callsOf("claude_agents"), "nothing asked until it opens").toEqual([]);
+    fireEvent.click(trigger());
+    await waitFor(() => expect(rows()).toContain("oncall"));
+    fireEvent.click(within(picker()).getByText("oncall"));
+    expect(chosenName()).toBe("oncall");
+    expect(trigger().querySelector(".agent-choice-value")!.textContent).toBe("oncall · Pages through alerts and says what broke");
+    expect(trigger().classList.contains("chosen")).toBe(true);
+  });
+
+  it("opens with ⌘J anywhere in New session", async () => {
+    serve();
+    const { input } = open();
+    await waitFor(() => expect(document.activeElement).toBe(input));
+    fireEvent.keyDown(input, { key: "j", metaKey: true });
+    await waitFor(() => expect(rows()).toContain("writer"));
+    expect(document.activeElement).toBe(search());
+    key(search(), "Escape");
+    expect(document.activeElement).toBe(trigger());
+    // Tab reaches it too: it's a button like the selects.
+    expect(trigger().tabIndex).not.toBe(-1);
   });
 
   it("says it's looking on the host, then lists yours, this project's and each plugin's", async () => {
@@ -67,21 +129,21 @@ describe("the Run as picker", () => {
     const { input } = open();
     await waitFor(() => expect(document.activeElement).toBe(input));
     fireEvent.click(trigger());
-    expect(await screen.findByText("Looking on devdesk…")).toBeTruthy();
-    expect(rows()).toEqual(["Default ✓"]);
+    expect(await within(picker()).findByText("Looking on devdesk…")).toBeTruthy();
+    expect(rows()).toEqual(["None ✓"]);
     expect(picker().querySelector('[role="listbox"]')!.getAttribute("aria-busy")).toBe("true");
-    expect(callsOf("claude_agents")).toEqual([{ machine: "devdesk", folder: "/srv/shop" }]);
+    await waitFor(() => expect(callsOf("claude_agents")).toEqual([{ machine: "devdesk", folder: "/srv/shop" }]));
     answer(AGENTS);
     await waitFor(() => expect(rows()).toEqual([
-      "Default ✓",
+      "None ✓",
       "# Yours", "reviewer", "writer",
       "# This project", "oncall",
       "# Plugin demo", "demo:lint",
     ]));
-    expect(screen.queryByText("Looking on devdesk…")).toBeNull();
+    expect(within(picker()).queryByText("Looking on devdesk…")).toBeNull();
     // Each row: its name and the first line of what it's for.
     expect(within(picker()).getByText("Pages through alerts and says what broke")).toBeTruthy();
-    expect(within(picker()).getByText("Claude Code as it is, no agent")).toBeTruthy();
+    expect(within(picker()).getByText("— Claude Code on its own")).toBeTruthy();
     expect(document.activeElement).toBe(search());
   });
 
@@ -107,35 +169,35 @@ describe("the Run as picker", () => {
     trigger().focus();
     key(trigger(), "ArrowDown");
     await waitFor(() => expect(rows()).toContain("writer"));
-    expect(highlighted()).toBe("Default");
+    expect(highlighted()).toBe("None");
     key(search(), "ArrowUp");
-    expect(highlighted(), "not above the first").toBe("Default");
+    expect(highlighted(), "not above the first").toBe("None");
     key(search(), "ArrowDown");
     key(search(), "ArrowDown");
     expect(highlighted()).toBe("writer");
     for (let i = 0; i < 9; i++) key(search(), "ArrowDown");
     expect(highlighted(), "not past the last").toBe("demo:lint");
     key(search(), "Enter");
-    expect(screen.queryByRole("dialog", { name: "Run as an agent" })).toBeNull();
-    expect(trigger().textContent).toBe("demo:lint");
+    expect(screen.queryByRole("dialog", { name: "Claude agents" })).toBeNull();
+    expect(chosenName()).toBe("demo:lint");
     expect(document.activeElement).toBe(trigger());
     // Opened again: on the one chosen, marked; Esc closes it without a change
     // and leaves New session open.
     fireEvent.click(trigger());
     await waitFor(() => expect(highlighted()).toBe("demo:lint"));
     expect(rows()).toContain("demo:lint ✓");
-    expect(rows()).toContain("Default");
+    expect(rows()).toContain("None");
     key(search(), "ArrowUp");
     key(search(), "Escape");
-    expect(screen.queryByRole("dialog", { name: "Run as an agent" })).toBeNull();
-    expect(trigger().textContent).toBe("demo:lint");
+    expect(screen.queryByRole("dialog", { name: "Claude agents" })).toBeNull();
+    expect(chosenName()).toBe("demo:lint");
     expect(document.activeElement).toBe(trigger());
     expect(onDone).not.toHaveBeenCalled();
     // And back to none: Default.
     fireEvent.click(trigger());
     await waitFor(() => expect(highlighted()).toBe("demo:lint"));
-    fireEvent.click(within(picker()).getByText("Default"));
-    expect(trigger().textContent).toBe("Default");
+    fireEvent.click(within(picker()).getByText("None"));
+    expect(chosenName()).toBe("none");
   });
 
   it("closes on a click elsewhere, and Tab leaves it", async () => {
@@ -143,15 +205,15 @@ describe("the Run as picker", () => {
     open();
     fireEvent.click(trigger());
     await waitFor(() => expect(rows()).toContain("writer"));
-    fireEvent.mouseDown(screen.getByLabelText("Folder"));
-    expect(screen.queryByRole("dialog", { name: "Run as an agent" })).toBeNull();
+    fireEvent.pointerDown(screen.getByLabelText("Folder"));
+    expect(screen.queryByRole("dialog", { name: "Claude agents" })).toBeNull();
     fireEvent.click(trigger());
-    await screen.findByRole("dialog", { name: "Run as an agent" });
-    fireEvent.mouseDown(within(picker()).getByText("writer"));
-    expect(screen.getByRole("dialog", { name: "Run as an agent" })).toBeTruthy();
+    await screen.findByRole("dialog", { name: "Claude agents" });
+    fireEvent.pointerDown(within(picker()).getByText("writer"));
+    expect(screen.getByRole("dialog", { name: "Claude agents" })).toBeTruthy();
     key(search(), "Tab");
-    expect(screen.queryByRole("dialog", { name: "Run as an agent" })).toBeNull();
-    expect(trigger().textContent).toBe("Default");
+    expect(screen.queryByRole("dialog", { name: "Claude agents" })).toBeNull();
+    expect(chosenName()).toBe("none");
   });
 
   it("starts the session as the agent picked, and lists it first next time", async () => {
@@ -174,7 +236,7 @@ describe("the Run as picker", () => {
     open();
     fireEvent.click(trigger());
     await waitFor(() => expect(rows()).toEqual([
-      "Default ✓",
+      "None ✓",
       "# Recent", "demo:lint", "writer",
       "# Yours", "reviewer",
       "# This project", "oncall",
@@ -213,7 +275,7 @@ describe("the Run as picker", () => {
     await waitFor(() => expect(rows()).toContain("writer"));
     fireEvent.click(within(picker()).getByText("writer"));
     fireEvent.change(screen.getByLabelText("Host"), { target: { value: "" } });
-    expect(trigger().textContent).toBe("Default");
+    expect(chosenName()).toBe("none");
     fireEvent.click(trigger());
     await waitFor(() => expect(callsOf("claude_agents").length).toBe(2));
     expect(callsOf("claude_agents")[1].machine).toBeNull();
@@ -241,7 +303,7 @@ describe("the Run as picker", () => {
       fireEvent.click(trigger());
       expect(rows()).toContain("writer");
       expect(within(picker()).getByText("Checking devdesk again…")).toBeTruthy();
-      await waitFor(() => expect(rows()).toEqual(["Default ✓", "# Yours", "reviewer"]));
+      await waitFor(() => expect(rows()).toEqual(["None ✓", "# Yours", "reviewer"]));
       expect(callsOf("claude_agents").length).toBe(2);
       key(search(), "Escape");
       // Another folder is another question.
@@ -260,7 +322,7 @@ describe("the Run as picker", () => {
     fireEvent.click(trigger());
     expect(await screen.findByText("No agents on devdesk for this folder")).toBeTruthy();
     expect(within(picker()).getByText(/~\/\.claude\/agents, the project's \.claude\/agents and enabled plugins' agents/)).toBeTruthy();
-    expect(rows()).toEqual(["Default ✓"]);
+    expect(rows()).toEqual(["None ✓"]);
   });
 
   it("says why it couldn't read them, and tries again when asked", async () => {
@@ -270,7 +332,7 @@ describe("the Run as picker", () => {
     fireEvent.click(trigger());
     expect(await screen.findByText("Couldn't read the agents on devdesk")).toBeTruthy();
     expect(within(picker()).getByText("python3 isn't installed there, so Sheepy can't read its agents")).toBeTruthy();
-    expect(rows(), "Default can still be picked").toEqual(["Default ✓"]);
+    expect(rows(), "Default can still be picked").toEqual(["None ✓"]);
     fail = false;
     fireEvent.click(within(picker()).getByRole("button", { name: "Try again" }));
     await waitFor(() => expect(rows()).toContain("oncall"));
@@ -317,23 +379,22 @@ describe("the Run as picker", () => {
     key(input, "Enter");
     expect(await screen.findByText(/Claude Code has no agent ‘oncall’ on devdesk/)).toBeTruthy();
     expect(onDone).not.toHaveBeenCalled();
-    expect(trigger().textContent).toBe("oncall");
+    expect(chosenName()).toBe("oncall");
     expect(localStorage.getItem("new.agents.recent")).toBeNull();
   });
 
-  it("opens under its button, its right edge just inside the palette's, over the rows beside it", async () => {
+  it("opens under its row, as wide, so the folders under it don't show beside it", async () => {
     serve();
     open();
     const rect = (left: number, top: number, width: number, height: number) =>
       () => ({ left, top, width, height, right: left + width, bottom: top + height, x: left, y: top, toJSON() {} }) as DOMRect;
-    (document.querySelector(".new-session-palette") as HTMLElement).getBoundingClientRect = rect(230, 70, 820, 360);
-    trigger().getBoundingClientRect = rect(920, 150, 118, 28);
+    (document.querySelector(".new-session-palette") as HTMLElement).getBoundingClientRect = rect(300, 70, 680, 360);
+    trigger().getBoundingClientRect = rect(312, 190, 656, 32);
     const wide = vi.spyOn(window, "innerWidth", "get").mockReturnValue(1280);
     fireEvent.click(trigger());
-    await waitFor(() => expect(picker().style.width).toBe("360px"));
+    await waitFor(() => expect(picker().style.width).toBe("656px"));
     wide.mockRestore();
-    // The palette's right edge (1050) less 4: past the folder rows' (less 6).
-    expect([picker().style.left, picker().style.top]).toEqual([`${1046 - 360}px`, "184px"]);
+    expect([picker().style.left, picker().style.top]).toEqual(["312px", "228px"]);
     // Its own edge and shadow, so it stands off the palette in dark too.
     const css = readFileSync("src/styles.css", "utf8");
     expect(css).toMatch(/^\.agent-picker\.popover \{ position: fixed; right: auto; z-index: 60; border: 1px solid color-mix\(in srgb, var\(--fg\) 14%, transparent\); box-shadow: var\(--shadow\);/m);
@@ -401,17 +462,17 @@ describe("the agent a session runs as", () => {
     return box;
   }
 
-  it("is a tinted pill with its icon in the chat's header, which opens /status", async () => {
+  it("is a tinted pill with its icon in the chat's header, which opens the list to switch from", async () => {
     serveApp("oncall");
+    handlers.claude_agents = () => AGENTS;
     await openChat();
     const pill = await one(".chat-head .agent-pill");
     expect(pill.textContent).toBe("oncall");
-    expect(pill.title).toBe("Runs as Claude Code's oncall agent");
+    expect(pill.title).toBe("Runs as Claude Code's oncall agent: switch to another");
     expect(pill.querySelector("svg")).toBeTruthy();
     fireEvent.click(pill);
-    const card = await screen.findByRole("dialog", { name: "Session status" });
-    expect(within(card).getByText("Runs as")).toBeTruthy();
-    expect(within(card).getByText("oncall")).toBeTruthy();
+    const list = await screen.findByRole("dialog", { name: "Switch to…" });
+    await waitFor(() => expect(within(list).getByText("oncall").closest("button")!.className).toContain("chosen"));
     // Where it runs stays as it was beside it.
     expect((document.querySelector(".chat-head .chat-sub") as HTMLElement).textContent).toBe("devdesk · shop");
   });
@@ -435,20 +496,20 @@ describe("the agent a session runs as", () => {
     expect(within(card).getByText("Runs as")).toBeTruthy();
   });
 
-  it("is the same pill, with its icon, in its sidebar row", async () => {
+  it("isn't in its sidebar row: the row is as for any session", async () => {
     serveApp("demo:reviewer");
     await openChat();
-    const row = await one("aside.sidebar .row .row-agent");
-    expect(row.querySelector(".agent-pill-name")!.textContent).toBe("demo:reviewer");
-    expect(row.title).toBe("Runs as Claude Code's demo:reviewer agent");
-    expect(row.querySelector("svg")).toBeTruthy();
+    await one(".chat-head .agent-pill");
+    const row = side().getByText("Fix checkout").closest(".row") as HTMLElement;
+    expect(row.querySelector(".row-agent, .agent-pill, svg[aria-hidden] + .agent-pill-name")).toBeNull();
+    expect(row.textContent).not.toContain("demo:reviewer");
   });
 
   it("isn't anywhere for a session on Claude Code's default, which looks as before", async () => {
     serveApp(null);
     const box = await openChat();
     expect((box as HTMLTextAreaElement).placeholder).toBe("Message Claude");
-    for (const sel of [".agent-pill", ".composer-as", ".composer.as-agent", ".row-agent", ".runs-as-note"]) expect(document.querySelector(sel), sel).toBeNull();
+    for (const sel of [".agent-pill", ".composer-as", ".composer.as-agent", ".runs-as-note"]) expect(document.querySelector(sel), sel).toBeNull();
     fireEvent.change(box, { target: { value: "/status" } });
     fireEvent.keyDown(box, { key: "Escape" });
     fireEvent.keyDown(box, { key: "Enter" });
@@ -460,15 +521,13 @@ describe("the agent a session runs as", () => {
     serveApp("oncall", "codex");
     const box = await openChat("codex");
     expect((box as HTMLTextAreaElement).placeholder).toBe("Message Codex");
-    for (const sel of [".agent-pill", ".composer-as", ".row-agent", ".runs-as-note"]) expect(document.querySelector(sel), sel).toBeNull();
+    for (const sel of [".agent-pill", ".composer-as", ".runs-as-note"]) expect(document.querySelector(sel), sel).toBeNull();
   });
 
-  it("keeps its icon in a narrow sidebar, and reads in light and dark from the theme's colours", () => {
+  it("reads in light and dark from the theme's colours, and has no sidebar rule", () => {
     const css = readFileSync("src/styles.css", "utf8");
-    const narrow = css.split("\n").filter((l: string) => l.includes(".row-agent") && l.startsWith("@container"));
-    expect(narrow).toEqual(["@container sidebar (max-width: 250px) { .row-agent { padding: 0 3px; } .row-agent .agent-pill-name { display: none; } }"]);
-    expect(css, "never hidden").not.toMatch(/\.row-agent\s*\{[^}]*display: none/);
-    const pills = css.split("\n").filter((l: string) => /^(\.agent-pill|\.composer-as|\.composer\.as-agent|\.row-agent|\.runs-as-note|:root \{ --agent-)/.test(l));
+    expect(css).not.toMatch(/row-agent/);
+    const pills = css.split("\n").filter((l: string) => /^(\.agent-pill|\.composer-as|\.composer\.as-agent|\.runs-as-note|:root \{ --agent-)/.test(l));
     expect(pills.length).toBeGreaterThan(8);
     for (const rule of pills) expect(rule).not.toMatch(/#[0-9a-f]{3,8}\b|rgba?\(|hsl/i);
   });

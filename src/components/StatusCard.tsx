@@ -1,17 +1,24 @@
+import { useRef } from "react";
+import { useLayer } from "./layers";
+
 // /status in Sheepy's chat (Claude Code has none there): what Sheepy knows
-// about the session, as a short list.
+// about the session, as a short list. Escape closes it wherever the focus
+// is, as does a press outside it (layers.ts); the focus goes into it, and
+// back to what had it once it closes.
 export function StatusCard({ rows, onClose }: { rows: [string, string | null | undefined][]; onClose: () => void }) {
   const shown = rows.filter(([, v]) => v != null && String(v).trim() !== "");
+  const box = useRef<HTMLDivElement>(null);
+  const close = useRef<HTMLButtonElement>(null);
+  useLayer(box, () => onClose(), { focus: close });
   return (
-    <div className="question status-card" role="dialog" aria-label="Session status"
-      onKeyDown={(e) => { if (e.key === "Escape") { e.preventDefault(); onClose(); } }}>
+    <div ref={box} className="question status-card" role="dialog" aria-label="Session status">
       <div className="question-head"><span>Status</span></div>
       <dl className="status-rows">
         {shown.map(([k, v]) => (
           <div key={k} className="status-row"><dt>{k}</dt><dd>{v}</dd></div>
         ))}
       </dl>
-      <div className="question-keys"><button onClick={onClose}>Close</button></div>
+      <div className="question-keys"><button ref={close} onClick={onClose}>Close</button></div>
     </div>
   );
 }

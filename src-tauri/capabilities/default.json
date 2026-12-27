@@ -82,6 +82,7 @@
     "allow-fork-session",
     "allow-codex-models",
     "allow-claude-agents",
+    "allow-switch-agent",
     "allow-setup-status",
     "allow-setup-install",
     "allow-ensure-encontra",

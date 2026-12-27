@@ -235,6 +235,15 @@ test("herdr-core: the command it's started again with carries the agent it runs 
   assert.deepEqual(argv({}, { session: "s-1", agent_name: "Quoted Name" }), [...base, "--resume", "s-1"], "not a name for a command line");
 });
 
+test("a session switched to another agent (a fresh one: --agent, no --resume) is started again as that agent on its own conversation", () => {
+  const argv = (start, state) => withHelper("resume_argv", "/h/helper.py", "/h", "claude", "claude", start, state);
+  const base = ["python3", "-I", "/h/helper.py", "/h", "claude", ".", "claude"];
+  // Before its first message is taken it has no conversation yet: started as the agent, fresh.
+  assert.deepEqual(argv({ "--agent": "oncall", "--name": "Brie" }, { session: null, agent_name: "oncall" }), [...base, "--agent", "oncall", "--name", "Brie"]);
+  // After: its own conversation (the one the handoff began), as the agent it began as; the handoff isn't sent again.
+  assert.deepEqual(argv({ "--agent": "oncall", "--name": "Brie" }, { session: "n-1", agent_name: "oncall" }), [...base, "--resume", "n-1", "--agent", "oncall", "--name", "Brie"]);
+});
+
 test("an agent is read from a log forgivingly: none for a log that isn't there or says none", () => {
   const root = scratch("sheepy-agent-log-");
   const log = claudeLog(root, SESSION, ["{\"type\":\"agent-setting\",", agentSetting("  "), said("x")]);

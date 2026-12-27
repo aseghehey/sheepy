@@ -4,7 +4,7 @@ import { readFileSync } from "node:fs";
 import { PALETTES, contrast } from "../src/lib/themes.js";
 
 // The pill that says which Claude Code agent a session runs as (header,
-// message box, sidebar row): its colours as styles.css mixes them from the
+// message box): its colours as styles.css mixes them from the
 // theme's, worked out here for every theme, Sheepy's light and dark too.
 const css = readFileSync(new URL("../src/styles.css", import.meta.url), "utf8");
 const root = /^:root \{ --agent-fg: color-mix\(in srgb, var\(--accent\) (\d+)%, var\(--fg\)\); --agent-bg: color-mix\(in srgb, var\(--accent\) (\d+)%, transparent\);/m.exec(css);
@@ -29,13 +29,13 @@ test("the agent's pill is mixed from the theme's accent and text colours", () =>
 
 test("the agent's name reads on its pill in every theme, wherever the pill is, and its icon shows", () => {
   const [iconShare, bgShare, boxShare] = [Number(root[1]), Number(root[2]), Number(onBox[1])];
-  assert.match(css, /^\.agent-pill, \.composer-as, \.row-agent \{[^}]*color: var\(--fg\);/m, "the name in the text colour");
-  assert.match(css, /^\.agent-pill svg, \.composer-as svg, \.row-agent svg \{[^}]*color: var\(--agent-fg\);/m, "the icon in the accent");
+  assert.match(css, /^\.agent-pill, \.composer-as \{[^}]*color: var\(--fg\);/m, "the name in the text colour");
+  assert.match(css, /^\.agent-pill svg, \.composer-as svg \{[^}]*color: var\(--agent-fg\);/m, "the icon in the accent");
   for (const p of [...SHEEPY, ...PALETTES]) {
     const c = p.c;
     const icon = mix(c.accent, iconShare, c.fg);
-    // Over the chat (header), the sidebar (its row), and the message box.
-    for (const [where, under] of [["header", mix(c.accent, bgShare, c.bg)], ["sidebar", mix(c.accent, bgShare, c.sidebar)], ["message box", mix(c.accent, boxShare, c.card)]]) {
+    // Over the chat (header), and on the message box.
+    for (const [where, under] of [["header", mix(c.accent, bgShare, c.bg)], ["message box", mix(c.accent, boxShare, c.card)]]) {
       const text = contrast(c.fg, under);
       assert.ok(text >= 4.5, `${p.id}, ${where}: the name ${text.toFixed(2)} (${c.fg} on ${under})`);
       // WCAG's 3:1 for a graphic.
