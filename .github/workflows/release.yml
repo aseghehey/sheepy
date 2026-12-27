@@ -78,17 +78,16 @@ jobs:
             echo "::error::Releases are built from main only, not ${GITHUB_REF}."
             exit 1
           fi
-          latest=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName -q .tagName 2>/dev/null || echo "")
+          # The latest release's tag; nothing when there's none yet. A
+          # failure to ask stops it: guessing "none" would carry a herdr-core
+          # without knowing what people run.
+          latest=$(gh release list --repo "$GITHUB_REPOSITORY" --exclude-drafts --limit 1 --json tagName -q '.[0].tagName // ""') || {
+            echo "::error::GitHub's releases can't be read."; exit 1; }
           base=$(jq -r .version src-tauri/tauri.conf.json)
           # herdr-core's latest published release, and what the latest Sheepy
-          # carried (its herdr-core.json): the release to carry, and the
-          # ones its update is checked from.
-          curl -fsSL --retry 3 https://releases.herdr.dev/core/latest.json -o herdr-latest.json || rm -f herdr-latest.json
-          rm -f herdr-previous.json
-          if [ -n "$latest" ]; then
-            gh release download "$latest" --repo "$GITHUB_REPOSITORY" -p herdr-core.json -O herdr-previous.json 2>/dev/null || rm -f herdr-previous.json
-          fi
-          node scripts/herdr-core-pick.mjs src-tauri/herdr-core.json herdr-latest.json herdr-previous.json > herdr-pick.txt
+          # carried: the release to carry, and the ones its update is checked
+          # from (scripts/herdr-core-inputs.sh; either unknown stops it).
+          sh scripts/herdr-core-inputs.sh "$latest" > herdr-pick.txt
           herdr_changed=$(sed -n 's/^herdr_core_changed=//p' herdr-pick.txt)
           if [ -n "$latest" ] && git rev-parse -q --verify "refs/tags/$latest" >/dev/null && \
              [ "$(git rev-parse "$latest^{commit}")" = "$(git rev-parse HEAD)" ] && [ "$herdr_changed" != true ]; then

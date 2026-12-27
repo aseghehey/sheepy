@@ -63,20 +63,26 @@ test("only the schedule and Run workflow start a release: a pushed tag doesn't",
 // `carried`: the herdr-core.json the latest release published (null: none;
 // by default, the pinned release).
 const PINNED = { version: "0.1.23", generation: 1, previous: "0.1.22", oldest: "0.1.22" };
-function versionStep(ref, { latest = "", latestAtHead = false, base = "0.3.0", tagged = true, herdrLatest = { version: "0.1.23", generation: 1 }, carried = { version: "0.1.23" } } = {}) {
+function versionStep(ref, { latest = "", latestAtHead = false, base = "0.3.0", tagged = true, herdrLatest = { version: "0.1.23", generation: 1 }, carried = { version: "0.1.23" }, tagFile = null, fails = [] } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "sheepy-release-"));
   try {
     const bin = join(dir, "bin");
     mkdirSync(bin);
-    // `gh release view --json tagName -q .tagName`: the latest release's tag, or a failure when there's none;
-    // `gh release download <tag> … -p herdr-core.json -O <file>`: what that release carried, or a failure.
-    // It records each question, so a test can tell a changed question from "no release yet".
-    const asked = '"$*" = "release view --repo o/r --json tagName -q .tagName"';
-    const download = `"$*" = "release download ${latest} --repo o/r -p herdr-core.json -O herdr-previous.json"`;
+    // gh, for what the workflow asks: the latest release's tag (nothing when
+    // there's none), that release's assets, and its herdr-core.json. `fails`
+    // names the questions that fail ("list", "view", "download"). It
+    // records each question, so a test can tell a changed question from
+    // "no release yet".
+    const list = `release list --repo o/r --exclude-drafts --limit 1 --json tagName -q .[0].tagName // ""`;
+    const view = `release view ${latest} --repo o/r --json assets -q .assets[].name`;
+    const download = `release download ${latest} --repo o/r -p herdr-core.json -O herdr-previous.json`;
+    const fail = (q) => (fails.includes(q) ? "exit 1" : ":");
     writeFileSync(join(dir, "carried.json"), JSON.stringify(carried));
-    writeFileSync(join(bin, "gh"), `#!/bin/sh\necho "$*" >> "${join(dir, "gh-calls")}"\n`
-      + `if [ ${download} ]; then ${carried ? `cp "${join(dir, "carried.json")}" herdr-previous.json; exit 0` : "exit 1"}; fi\n`
-      + `[ ${asked} ] || exit 2\n${latest ? `echo ${latest}` : "exit 1"}\n`, { mode: 0o755 });
+    writeFileSync(join(bin, "gh"), `#!/bin/sh\necho "$*" >> "${join(dir, "gh-calls")}"\ncase "$*" in\n`
+      + `  '${list}') ${fail("list")}; ${latest ? `echo ${latest}` : "true"} ;;\n`
+      + `  '${view}') ${fail("view")}; echo Sheepy-aarch64.zip; ${carried ? "echo herdr-core.json" : "true"} ;;\n`
+      + `  '${download}') ${fail("download")}; ${carried ? `cp "${join(dir, "carried.json")}" herdr-previous.json` : "exit 1"} ;;\n`
+      + `  *) exit 2 ;;\nesac\n`, { mode: 0o755 });
     // curl, for herdr-core's latest.json only: nothing goes out from a test.
     writeFileSync(join(dir, "latest.json"), JSON.stringify(herdrLatest));
     writeFileSync(join(bin, "curl"), `#!/bin/sh\necho "$*" >> "${join(dir, "curl-calls")}"\n`
@@ -85,15 +91,23 @@ function versionStep(ref, { latest = "", latestAtHead = false, base = "0.3.0", t
     mkdirSync(join(dir, "src-tauri"));
     mkdirSync(join(dir, "scripts"));
     writeFileSync(join(dir, "src-tauri", "tauri.conf.json"), JSON.stringify({ version: base }));
-    writeFileSync(join(dir, "src-tauri", "herdr-core.json"), JSON.stringify(PINNED));
-    writeFileSync(join(dir, "scripts", "herdr-core-pick.mjs"), readFileSync(new URL("../scripts/herdr-core-pick.mjs", import.meta.url)));
+    for (const s of ["herdr-core-pick.mjs", "herdr-core-inputs.sh"]) {
+      writeFileSync(join(dir, "scripts", s), readFileSync(new URL(`../scripts/${s}`, import.meta.url)));
+    }
     // No system or user git config, so the machine's settings can't change the result.
     const gitEnv = { PATH: process.env.PATH, HOME: dir, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" };
     const git = (...args) => execFileSync("git", args, { cwd: dir, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], env: gitEnv });
     const commit = (m) => git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", m);
     git("init", "-q");
+    // What the release's tag was built with, when it's said (a release from
+    // before herdr-core.json was published).
+    if (tagFile) {
+      writeFileSync(join(dir, "src-tauri", "herdr-core.json"), JSON.stringify(tagFile));
+      git("add", "src-tauri/herdr-core.json");
+    }
     commit("first");
     if (latest && tagged && !latestAtHead) git("tag", latest);
+    writeFileSync(join(dir, "src-tauri", "herdr-core.json"), JSON.stringify(PINNED));
     commit("second");
     if (latest && tagged && latestAtHead) git("tag", latest);
     const output = join(dir, "out");
@@ -134,8 +148,8 @@ test("on main: the next version, or nothing when main hasn't changed since the l
     const r = versionStep("refs/heads/main", given);
     assert.equal(r.status, 0, `${why}: ${r.log}`);
     assert.equal(r.outputs, outputs(want), why);
-    const download = given.latest ? `release download ${given.latest} --repo o/r -p herdr-core.json -O herdr-previous.json\n` : "";
-    assert.equal(r.calls, `release view --repo o/r --json tagName -q .tagName\n${download}`, `${why}: asks for the latest release, once, then what it carried`);
+    const carried = given.latest ? `release view ${given.latest} --repo o/r --json assets -q .assets[].name\nrelease download ${given.latest} --repo o/r -p herdr-core.json -O herdr-previous.json\n` : "";
+    assert.equal(r.calls, `release list --repo o/r --exclude-drafts --limit 1 --json tagName -q .[0].tagName // ""\n${carried}`, `${why}: asks for the latest release, once, then what it carried`);
   }
 });
 
@@ -146,15 +160,40 @@ test("on main: a newer herdr-core of Sheepy's generation is carried, and is reas
     [{ ...at, herdrLatest: { version: "0.1.24", generation: 1 } },
       { tag: "v0.2.9", release: true, previous: "v0.2.8", herdr: "0.1.24", from: "0.1.23 0.1.22" }, "herdr-core's newer release alone: released, checked from what the last carried"],
     [{ ...at, herdrLatest: { version: "0.2.0", generation: 2 } }, { tag: "v0.2.8", release: false, previous: "v0.2.8" }, "another generation: not carried"],
-    [{ ...at, herdrLatest: null }, { tag: "v0.2.8", release: false, previous: "v0.2.8" }, "herdr-core's latest can't be had: the pinned one"],
-    [{ ...at, carried: null }, { tag: "v0.2.9", release: true, previous: "v0.2.8" }, "the latest release published no herdr-core.json: what it carried is unknown, so released"],
+    [{ ...at, carried: null, tagFile: { version: "0.1.23", generation: 1 } }, { tag: "v0.2.8", release: false, previous: "v0.2.8" },
+      "a release from before herdr-core.json was published: what its tag was built with"],
+    [{ ...at, carried: null, tagFile: { version: "0.1.22", generation: 1 } }, { tag: "v0.2.9", release: true, previous: "v0.2.8" },
+      "it was built with an older one: released, checked from it"],
     [{ latest: "v0.2.8", base: "0.2.0", herdrLatest: { version: "0.1.25", generation: 1 }, carried: { version: "0.1.24" } },
-      { tag: "v0.2.9", release: true, previous: "v0.2.8", herdr: "0.1.25", from: "0.1.24 0.1.22" }, "main moved on too"],
+      { tag: "v0.2.9", release: true, previous: "v0.2.8", herdr: "0.1.25", from: "0.1.24 0.1.23 0.1.22" }, "main moved on too"],
+    [{ ...at, carried: { version: "0.1.25" } }, { tag: "v0.2.8", release: false, previous: "v0.2.8", herdr: "0.1.25", from: "0.1.23 0.1.22" },
+      "the last release carried a newer one than the pinned and the latest: never back"],
   ];
   for (const [given, want, why] of cases) {
     const r = versionStep("refs/heads/main", given);
     assert.equal(r.status, 0, `${why}: ${r.log}`);
     assert.equal(r.outputs, outputs(want), why);
+  }
+});
+
+test("on main: what's carried can't be known, so nothing is released: no guess, said why", () => {
+  const at = { latest: "v0.2.8", base: "0.2.0" };
+  const cases = [
+    [{ ...at, herdrLatest: null }, /herdr-core's latest release unknown::releases\.herdr\.dev\/core\/latest\.json can't be had/],
+    [{ ...at, herdrLatest: { version: "0.1.24" } }, /latest release isn't known/],
+    [{ ...at, herdrLatest: { version: "0.1.24", generation: "1\n::warning::x" } }, /latest release isn't known/],
+    [{ ...at, fails: ["list"] }, /GitHub's releases can't be read/],
+    [{ ...at, fails: ["view"] }, /What v0\.2\.8 carried is unknown::its release can't be read/],
+    [{ ...at, fails: ["download"] }, /What v0\.2\.8 carried is unknown::its herdr-core\.json can't be downloaded/],
+    [{ ...at, carried: null }, /it published no herdr-core\.json, and its tag has no src-tauri\/herdr-core\.json/],
+    [{ ...at, carried: { version: "junk" } }, /previous Sheepy release carried isn't known/],
+    [{ latest: "next", base: "0.2.0" }, /No previous release::not a release tag/],
+  ];
+  for (const [given, said] of cases) {
+    const r = versionStep("refs/heads/main", given);
+    assert.notEqual(r.status, 0, `${said}: ${r.log}`);
+    assert.match(r.log, said);
+    assert.equal(r.outputs, "", `${said}: no tag, no herdr-core handed on`);
   }
 });
 
@@ -198,10 +237,17 @@ test("every day, the checks against herdr-core's latest release, as the next rel
     herdr_core: "${{ needs.pick.outputs.herdr_core }}",
     herdr_core_from: "${{ needs.pick.outputs.herdr_core_from }}",
   });
-  const pick = latest.jobs.pick.steps.find((s) => s.id === "pick").run;
-  assert.match(pick, /https:\/\/releases\.herdr\.dev\/core\/latest\.json/);
-  assert.match(pick, /node scripts\/herdr-core-pick\.mjs src-tauri\/herdr-core\.json herdr-latest\.json/);
-  assert.match(pick, /exit 1/, "no latest release known: it fails, said");
+  const step = latest.jobs.pick.steps.find((s) => s.id === "pick");
+  // As the release picks: from what the latest Sheepy release carried, the
+  // same script, the same hard failures.
+  const pick = release.jobs.version.steps.find((s) => s.id === "v").run;
+  for (const line of [/latest=\$\(gh release list --repo "\$GITHUB_REPOSITORY" --exclude-drafts --limit 1 [^\n]*\n[^\n]*exit 1; \}/, /sh scripts\/herdr-core-inputs\.sh "\$latest" > herdr-pick\.txt/]) {
+    assert.match(step.run, line);
+    assert.match(pick, line);
+  }
+  assert.ok(!/echo "::warning::/.test(step.run), "no message of herdr-core's put in a workflow command by hand");
+  assert.equal(step.env.GH_TOKEN, "${{ github.token }}");
+  assert.equal(latest.jobs.pick.steps[0].with["fetch-depth"], 0, "the tags, for a release from before herdr-core.json was published");
   assert.equal(latest.permissions.contents, "read");
 });
 
