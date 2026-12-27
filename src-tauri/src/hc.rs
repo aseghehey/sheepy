@@ -500,6 +500,41 @@ impl CoreError {
 /// restarted is asked again (`reread`).
 pub async fn run(args: &[&str]) -> Result<Out, String> {
     let (_under_way, _) = hold::gate().enter(&hold::target(args)).await;
+    asked(args).await
+}
+
+/// `run` for a write to one terminal (`send`, `keys`, `interrupt`: its
+/// address `args[1]`) that Sheepy knew to have started at `created_ms`
+/// when it was made: one that waited for an update goes only if that
+/// terminal is still there. An update keeps every terminal, but one may
+/// end meanwhile and its address be another's: that one gets nothing,
+/// and the person is told.
+pub async fn run_to(args: &[&str], created_ms: Option<i64>) -> Result<Out, String> {
+    let (_under_way, waited) = hold::gate().enter(&hold::target(args)).await;
+    if !waited.is_zero()
+        && let (Some(c), Some(address)) = (created_ms, args.get(1))
+    {
+        let got = asked(&["get", address, "--json"]).await?;
+        let started = serde_json::from_str::<serde_json::Value>(got.stdout.trim())
+            .ok()
+            .and_then(|t| t["created_ms"].as_i64());
+        let gone = || {
+            format!("{address} ended while herdr-core was being updated: nothing was sent to it")
+        };
+        match CoreError::parse(&got.stderr) {
+            _ if got.ok() && started == Some(c) => {}
+            _ if got.ok() => return Err(gone()),
+            Some(e) if e.kind == "not_found" => return Err(gone()),
+            Some(e) => return Err(e.words()),
+            None => return Err(format!("herdr-core exited with {}", got.code)),
+        }
+    }
+    asked(args).await
+}
+
+/// Runs herdr-core with `args`, past the gate: a read herdr-core cut off
+/// as it restarted is asked again (`reread`).
+async fn asked(args: &[&str]) -> Result<Out, String> {
     let until = tokio::time::Instant::now() + REREAD_LIMIT;
     loop {
         let out = run_unheld(args).await?;
@@ -958,6 +993,61 @@ mod tests {
         }
         let got = std::fs::read_to_string(herdr.dir().join("got")).unwrap();
         assert_eq!(got, "m0\nm1\nm2\nm3\nm4\nm5\n");
+    }
+
+    /// A send, keys or interrupt that waited for an update goes only to
+    /// the terminal Sheepy meant when it was made: one that ended
+    /// meanwhile, its address now another's, gets nothing.
+    #[tokio::test]
+    async fn a_held_write_goes_only_to_the_terminal_it_meant() {
+        // vps/t1 started at 200 now; Sheepy knew it at 100.
+        let herdr = fake::Herdr::new(
+            r#"case "$1" in get) echo '{"address":"vps/t1","state":"live","created_ms":200}' ;; *) echo '{}' ;; esac"#,
+        );
+        for args in [
+            &["send", "vps/t1", "hello"][..],
+            &["keys", "vps/t1", "enter"],
+            &["interrupt", "vps/t1"],
+        ] {
+            let closed = hold::gate()
+                .close("vps", std::time::Duration::from_secs(1), hold::LONG)
+                .await
+                .unwrap();
+            let held = tokio::spawn(async move { run_to(args, Some(100)).await });
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            drop(closed);
+            let e = held.await.unwrap().unwrap_err();
+            assert!(
+                e.contains("ended while herdr-core was being updated"),
+                "{e}"
+            );
+            assert!(
+                herdr.calls().iter().all(|c| c[0] == "get"),
+                "{args:?}: {:?}",
+                herdr.calls()
+            );
+        }
+        // The same one still there: it goes. Not held: as asked.
+        let closed = hold::gate()
+            .close("vps", std::time::Duration::from_secs(1), hold::LONG)
+            .await
+            .unwrap();
+        let held = tokio::spawn(async { run_to(&["send", "vps/t1", "hi"], Some(200)).await });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        drop(closed);
+        assert!(held.await.unwrap().unwrap().ok());
+        assert!(
+            run_to(&["send", "vps/t1", "hi"], Some(100))
+                .await
+                .unwrap()
+                .ok()
+        );
+        let sent: Vec<_> = herdr
+            .calls()
+            .into_iter()
+            .filter(|c| c[0] == "send")
+            .collect();
+        assert_eq!(sent.len(), 2);
     }
 
     #[tokio::test]

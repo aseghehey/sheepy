@@ -186,9 +186,22 @@ pub async fn close<H: Hands>(
         Err(e) => return Err(e.to_string()),
     };
     // herdr-core being updated there: the close waits until it's done
-    // (decision 28), then goes on as asked.
-    after_update(&mut *record, &machine, now).await;
-    if t["state"] == "live"
+    // (decision 28), then goes on as asked, with the terminal it meant
+    // only (`still_there`): one that ended meanwhile, its address now
+    // another's, is left alone.
+    let t = match after_update(&mut *record, &machine, now).await {
+        false => Some(t),
+        true => match still_there(hands, address, created_ms).await {
+            Ok(t) => t,
+            Err(e) => {
+                let _ =
+                    record.action_finished(id, "failed", &json!({"error": e}), By::Person, now());
+                return Err(format!("Couldn't close it: {e}"));
+            }
+        },
+    };
+    if let Some(t) = &t
+        && t["state"] == "live"
         && let Err(e) = hands.end(address).await
     {
         // The kill may have been done, its reply lost: what herdr-core has
@@ -227,7 +240,11 @@ pub async fn close<H: Hands>(
             .map_err(|e| e.to_string())?;
     }
     let _ = record.action_step(id, "archived");
-    match hands.remove(address).await {
+    let removed = match t {
+        Some(_) => hands.remove(address).await,
+        None => Ok(()),
+    };
+    match removed {
         Ok(()) => {
             let _ = record.action_finished(id, "acted", &json!({}), By::Person, now());
         }
@@ -273,8 +290,37 @@ pub async fn at(address: &str, kind: &'static str) -> Result<Option<(Record, Doi
         t["created_ms"].as_i64(),
         now_ms(),
     );
-    after_update(&mut r, &c.machine, &now_ms).await;
+    let created_ms = t["created_ms"].as_i64();
+    if after_update(&mut r, &c.machine, &now_ms).await {
+        // The terminal it meant, still: one that ended meanwhile, its
+        // address now another's, isn't acted on.
+        let why = match still_there(&crate::Hands, address, created_ms).await {
+            Ok(Some(_)) => None,
+            Ok(None) => Some(format!(
+                "{address} ended while herdr-core was being updated"
+            )),
+            Err(e) => Some(e),
+        };
+        if let Some(why) = why {
+            let failed: Result<(), String> = Err(why.clone());
+            end(&mut r, d, &failed, false, now_ms());
+            return Err(why);
+        }
+    }
     Ok(d.map(|d| (r, d)))
+}
+
+/// The terminal at `address` now if it's the one that started at
+/// `created_ms` (act.rs `same`); None if it's gone or another's there.
+async fn still_there<H: Hands>(
+    hands: &H,
+    address: &str,
+    created_ms: Option<i64>,
+) -> Result<Option<Value>, String> {
+    Ok(hands
+        .get(address)
+        .await?
+        .filter(|now| act::same(now, created_ms)))
 }
 
 /// Begins the person's `kind` on conversation `c`. While herdr-core is
@@ -313,8 +359,13 @@ const UPDATE_LOOK: std::time::Duration =
 /// through the journal; this one's calls are held too (hc/hold.rs). A
 /// step left by a Sheepy that stopped mid-update holds nothing: that
 /// Sheepy's calls aren't held any more either (core_update.rs
-/// `updating_now`).
-pub async fn after_update(record: &mut Record, machine: &str, now: &(dyn Fn() -> i64 + Sync)) {
+/// `updating_now`). Whether it waited: what it read before may be out of
+/// date.
+pub async fn after_update(
+    record: &mut Record,
+    machine: &str,
+    now: &(dyn Fn() -> i64 + Sync),
+) -> bool {
     let mut told = false;
     while let Some(on) = updating(record, machine, now()) {
         if !told {
@@ -327,6 +378,7 @@ pub async fn after_update(record: &mut Record, machine: &str, now: &(dyn Fn() ->
         }
         tokio::time::sleep(UPDATE_LOOK).await;
     }
+    told
 }
 
 /// `end` for what `at` or `conversation` began.
@@ -431,7 +483,11 @@ mod tests {
             cleared.elapsed() < started.elapsed(),
             "closed after the update"
         );
-        assert_eq!(hands.calls(), ["get vps/t1", "end vps/t1", "remove vps/t1"]);
+        // Read again after the wait: still the terminal it meant.
+        assert_eq!(
+            hands.calls(),
+            ["get vps/t1", "get vps/t1", "end vps/t1", "remove vps/t1"]
+        );
         assert!(
             r.archived()
                 .unwrap()
@@ -455,6 +511,112 @@ mod tests {
         .await
         .expect("a stale step holds nothing")
         .unwrap();
+    }
+
+    /// A close that waited for an update goes on only with the terminal
+    /// it meant: one that ended meanwhile, its address now another's, is
+    /// left alone (the session it meant is closed, archived as asked).
+    #[tokio::test]
+    async fn a_close_that_waited_leaves_another_terminal_at_its_address_alone() {
+        let _home = crate::hc::fake::Home::new();
+        let path = crate::hc::sheepy_dir().unwrap().join("sessions.db");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut r = Record::open(&path, "test").unwrap();
+        let mut rollout = Record::open(&path, "test").unwrap();
+        let update = rollout
+            .action_begin(None, "", act::CORE_UPDATE, &json!({}), By::Reconciler, NOW)
+            .unwrap()
+            .unwrap();
+        rollout
+            .action_step(update, &crate::core_update::updating_step("vps", NOW))
+            .unwrap();
+        let hands = Fake::default();
+        hands.add(chat("vps/t1", Some("c1"), None));
+        let mut other = chat("vps/t1", Some("c7"), None);
+        other["created_ms"] = json!(200);
+        let waiting = close(&mut r, &hands, "vps/t1", &|| NOW + 1);
+        let meanwhile = async {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            // It ended, and another took its address; then the update ends.
+            hands.add(other.clone());
+            rollout.action_step(update, "").unwrap();
+        };
+        let (closed, ()) = tokio::join!(waiting, meanwhile);
+        closed.unwrap();
+        assert_eq!(hands.terminal("vps/t1"), Some(other), "left alone");
+        assert!(
+            !hands
+                .calls()
+                .iter()
+                .any(|c| c.starts_with("end ") || c.starts_with("remove ")),
+            "{:?}",
+            hands.calls()
+        );
+        assert!(
+            r.archived()
+                .unwrap()
+                .iter()
+                .any(|a| a.agent_session_id == "c1" && a.closed)
+        );
+        assert!(r.actions().unwrap().iter().all(|a| a.kind != act::CLOSE));
+    }
+
+    /// The person's action on a terminal that waited for an update goes on
+    /// only with the terminal it meant: one that ended meanwhile, its
+    /// address now another's, isn't acted on, and the action ends.
+    #[tokio::test]
+    async fn an_action_that_waited_needs_the_terminal_it_meant() {
+        let _home = crate::hc::fake::Home::new();
+        let path = crate::hc::sheepy_dir().unwrap().join("sessions.db");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut rollout = Record::open(&path, "test").unwrap();
+        let update = rollout
+            .action_begin(None, "", act::CORE_UPDATE, &json!({}), By::Reconciler, NOW)
+            .unwrap()
+            .unwrap();
+        rollout
+            .action_step(update, &crate::core_update::updating_step("vps", now_ms()))
+            .unwrap();
+        let t = chat("vps/t1", Some("c1"), None).to_string();
+        let herdr = crate::hc::fake::Herdr::new(&format!(
+            r#"s="$HERDR_STAND_IN"; c=$(cat "$s/created" 2>/dev/null || echo 100)
+case "$1" in get) printf '%s\n' '{t}' | sed "s/\"created_ms\":100/\"created_ms\":$c/" ;; esac"#
+        ));
+        let created = herdr.dir().join("created");
+        let doing = at("vps/t1", act::MOVE_HELPER);
+        let meanwhile = async {
+            // Once it's in the journal (waiting for the update).
+            while rollout
+                .actions()
+                .unwrap()
+                .iter()
+                .all(|a| a.kind != act::MOVE_HELPER)
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            std::fs::write(&created, "200").unwrap();
+            rollout.action_step(update, "").unwrap();
+        };
+        let (doing, ()) = tokio::join!(doing, meanwhile);
+        let e = doing.err().expect("acted on another terminal");
+        assert!(
+            e.contains("ended while herdr-core was being updated"),
+            "{e}"
+        );
+        let r = Record::open(&path, "test").unwrap();
+        assert!(
+            r.actions()
+                .unwrap()
+                .iter()
+                .all(|a| a.kind != act::MOVE_HELPER),
+            "{:?}",
+            r.actions()
+        );
+        // Not waiting: as before.
+        let d = at("vps/t1", act::MOVE_HELPER).await.unwrap();
+        assert!(d.is_some());
+        ended(d, &Ok::<(), String>(()), false);
     }
 
     #[tokio::test]

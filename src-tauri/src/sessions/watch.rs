@@ -295,6 +295,17 @@ pub fn now_in(known: Shared) -> Known {
     lock(known).clone()
 }
 
+/// When the terminal at `address` started, as Sheepy's picture has it
+/// now (None: not known): which one a person's write means (hc.rs
+/// `run_to`).
+pub fn started(address: &str) -> Option<i64> {
+    started_in(global(), address)
+}
+
+fn started_in(known: Shared, address: &str) -> Option<i64> {
+    lock(known).picture.terminals.get(address)?["created_ms"].as_i64()
+}
+
 fn pokes() -> &'static Mutex<HashMap<String, &'static Notify>> {
     static POKES: OnceLock<Mutex<HashMap<String, &'static Notify>>> = OnceLock::new();
     POKES.get_or_init(Default::default)
@@ -2355,6 +2366,20 @@ esac"#,
         if let Some(t) = updates.running.take() {
             let _ = t.await;
         }
+    }
+
+    /// Which terminal a person's write means: the one at its address in
+    /// the picture, by its start.
+    #[test]
+    fn the_terminal_a_write_means_is_the_one_pictured_there() {
+        let known = own();
+        lock(known).picture.apply(&json!({"seq": 1, "terminals": [
+            {"address": "vps/t1", "state": "live", "created_ms": 100},
+            {"address": "t2", "state": "live"},
+        ]}));
+        assert_eq!(started_in(known, "vps/t1"), Some(100));
+        assert_eq!(started_in(known, "t2"), None, "its start unsaid");
+        assert_eq!(started_in(known, "vps/t9"), None, "not pictured");
     }
 
     /// A release brings herdr-core up to date watching only (decision 28);

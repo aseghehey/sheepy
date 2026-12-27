@@ -276,7 +276,11 @@ journal for multi-step actions, history, and backups.
     read cut off by a restart is asked again (every 250 ms, for 15 s at
     most); a send, keys or an interrupt is never given twice (they wait
     at the gate, so none is under way). What a person does waits
-    instead of being refused. A machine being updated is
+    instead of being refused, then goes on only with the terminal it
+    meant (its address and start, read again after the wait; a send,
+    keys or interrupt that waited checks the start Sheepy's picture had
+    when it was made): one that ended meanwhile, its address now
+    another's, is left alone and the person told. A machine being updated is
     `Reach::Updating`: the window shows "updating…", and neither decider
     takes anything missing there as lost (the window's holds off,
     `updatingNow`). A holder is `{id, live}`: no current holder for a

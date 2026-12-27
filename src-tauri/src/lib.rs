@@ -325,7 +325,9 @@ async fn send_as(
     if force == Some(true) {
         args.push("--force");
     }
-    let mut out = hc::run(&args).await?;
+    // Held by an update, it goes only to the terminal meant now.
+    let meant = sessions::watch::started(&address);
+    let mut out = hc::run_to(&args, meant).await?;
     if !out.ok()
         && past_auth
         && force != Some(true)
@@ -333,7 +335,7 @@ async fn send_as(
     {
         log::info!("{address} is blocked by a sign-in error: sending anyway");
         args.push("--force");
-        out = hc::run(&args).await?;
+        out = hc::run_to(&args, meant).await?;
     }
     if out.ok() {
         LAST_SEND_FAILURES
@@ -396,7 +398,7 @@ fn restart(app: AppHandle) {
 async fn keys(address: String, keys: Vec<String>) -> Result<(), String> {
     let mut args = vec!["keys", address.as_str()];
     args.extend(keys.iter().map(String::as_str));
-    let out = hc::run(&args).await?;
+    let out = hc::run_to(&args, sessions::watch::started(&address)).await?;
     if out.ok() {
         Ok(())
     } else {
@@ -406,7 +408,7 @@ async fn keys(address: String, keys: Vec<String>) -> Result<(), String> {
 
 #[tauri::command]
 async fn interrupt(address: String) -> Result<String, String> {
-    let out = hc::run(&["interrupt", &address]).await?;
+    let out = hc::run_to(&["interrupt", &address], sessions::watch::started(&address)).await?;
     if out.ok() {
         Ok(out.stdout.trim().to_string())
     } else {
