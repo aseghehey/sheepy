@@ -866,10 +866,10 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
         : status === "working"
           ? "It's working, so it can't switch now: what it's doing would be cut off."
           : "It still has work under way, so it can't switch now.";
-      setConfirmSwitch({ title: `Switch to ${name} once it's finished?`, body: `${why} ${switchBody(to)}`, action: "Switch when it's finished", run: () => setSwitchLater({ to }) });
+      setConfirmSwitch({ title: `Switch to ${name} once it's finished?`, body: `${why} ${switchBody(to)}`, action: "Switch when it's finished", safe: true, run: () => setSwitchLater({ to }) });
       return;
     }
-    setConfirmSwitch({ title: `Switch to ${name}?`, body: switchBody(to), action: "Switch", run: () => doSwitch(to) });
+    setConfirmSwitch({ title: `Switch to ${name}?`, body: switchBody(to), action: "Switch", safe: true, run: () => doSwitch(to) });
   };
   // Asked to switch once it's finished: now it has.
   useEffect(() => {

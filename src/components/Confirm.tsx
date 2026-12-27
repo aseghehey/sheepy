@@ -6,6 +6,9 @@ export interface ConfirmRequest {
   body: string;
   action: string;
   run: () => Promise<void> | void;
+  // An action that loses nothing (a switch keeps the conversation): the
+  // app's primary button, not the red one for what can't be undone.
+  safe?: boolean;
 }
 
 // Asking before something that can't be undone. The focus starts on Cancel,
@@ -27,7 +30,7 @@ function Asking({ request, onClose }: { request: ConfirmRequest; onClose: () => 
         <div className="confirm-body">{request.body}</div>
         <div className="form-actions">
           <button ref={cancel} onClick={onClose}>Cancel</button>
-          <button className="danger" onClick={async () => { onClose(); await request.run(); }}>{request.action}</button>
+          <button className={request.safe ? "primary" : "danger"} onClick={async () => { onClose(); await request.run(); }}>{request.action}</button>
         </div>
       </div>
     </div>

@@ -111,6 +111,8 @@ describe("switching a session to another agent", () => {
     expect(within(ask).getByText("Switch to oncall?")).toBeTruthy();
     expect(within(ask).getByText("oncall starts a fresh conversation that's given this one so far; this one is kept (Archived).")).toBeTruthy();
     expect(callsOf("switch_agent")).toEqual([]);
+    // Nothing is lost: the app's primary button, not the destructive one.
+    expect(within(ask).getByText("Switch").className).toBe("primary");
     fireEvent.click(within(ask).getByText("Switch"));
     await waitFor(() => expect(callsOf("switch_agent")).toEqual([{ address: "devdesk/t7", key: KEY, agentName: "oncall" }]));
     // The new session, in the same place: its log begins with the handoff.
@@ -151,7 +153,9 @@ describe("switching a session to another agent", () => {
     fireEvent.click(await one(".chat-head .agent-pill"));
     await waitFor(() => expect(within(switchList()).getByText("oncall")).toBeTruthy());
     fireEvent.click(agentRow("oncall"));
-    fireEvent.click(within(await screen.findByRole("alertdialog")).getByText("Switch when it's finished"));
+    const later = within(await screen.findByRole("alertdialog")).getByText("Switch when it's finished");
+    expect(later.className).toBe("primary");
+    fireEvent.click(later);
     expect(await screen.findByText(/Switches to oncall once it's finished\./)).toBeTruthy();
     await new Promise((r) => setTimeout(r, 300));
     expect(callsOf("switch_agent")).toEqual([]);
@@ -294,6 +298,8 @@ describe("what opens from the header closes with Escape and a press outside, the
     );
     const { rerender } = render(ui(true));
     expect(openLayers()).toBe(2);
+    // A confirm that doesn't say it's safe keeps the destructive style.
+    expect(screen.getByText("Switch").className).toBe("danger");
     fireEvent.keyDown(document.body, { key: "Escape" });
     expect(closed).toEqual(["confirm"]);
     rerender(ui(false));
