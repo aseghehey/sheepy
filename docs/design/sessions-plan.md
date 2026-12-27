@@ -311,13 +311,18 @@ journal for multi-step actions, history, and backups.
 29. **A herdr-core Sheepy doesn't work with blocks the release.** The
     release carries one herdr-core: the pinned one
     (`src-tauri/herdr-core.json`), or a newer one of the same generation
-    `scripts/herdr-core-pick.mjs` picks. Its checks
+    `scripts/herdr-core-pick.mjs` picks, and never one older than the
+    previous Sheepy release carried (that one, then). What it's picked
+    from is known first or the run stops (`scripts/herdr-core-inputs.sh`):
+    herdr-core's latest release, and the previous Sheepy release's
+    `herdr-core.json` (its asset, else its tag's file); one that can't be
+    read is an error, never a fallback. Its checks
     (`scripts/herdr-core-gate.sh`, in CI's real-machine job, on every
     run, a release's too) run Sheepy's real tests against exactly that
-    one: `scripts/real-machine.sh`, then `scripts/real-update.sh` from the
-    previous supported release (what the last release carried, the
-    pinned one or its `previous`) and from the oldest (`oldest`) when
-    that differs. Any failure stops the release, naming herdr-core's
+    one: `scripts/real-machine.sh`, then `scripts/real-update.sh` from
+    each older release a person may update from: what the previous
+    Sheepy release carried (always, when it's older), the newest older
+    of the pinned one and its `previous`, and the oldest (`oldest`). Any failure stops the release, naming herdr-core's
     release, the script and the failing tests; nothing is skipped and
     nothing falls back. Every command, flag, field, label, OSC report and
     error of herdr-core's Sheepy relies on is listed with the real tests
@@ -326,7 +331,8 @@ journal for multi-step actions, history, and backups.
     `test/herdr-core-interface.test.js`, and one listed that the real
     tests didn't give the real one fails the gate. A scheduled run
     (`.github/workflows/herdr-core-latest.yml`, daily) checks herdr-core's
-    latest of the generation the same way. The gate is shown to catch
+    latest of the generation the same way, from the same releases (the
+    real upgrade path from the previous Sheepy release). The gate is shown to catch
     breaks: with `SHEEPY_REAL_BREAK` the real tests talk to herdr-core
     through `scripts/herdr-core-break.py`, which renames `created_ms`
     (caught by `real_machine_observed`), refuses `run --keep`
