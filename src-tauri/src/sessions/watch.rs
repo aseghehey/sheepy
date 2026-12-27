@@ -1101,8 +1101,16 @@ pub(crate) async fn watch(
         if let Err(e) = record.beat(std::process::id(), since, now) {
             log::warn!("the session record's heartbeat: {e}");
         }
-        if let Err(e) = record.backup(&path, now) {
-            log::warn!("the session record's backup: {e}");
+        // Once a day: a copy, then what's a month old let go of (it's in
+        // the event log, `events/` beside the record).
+        match record.backup(&path, now) {
+            Ok(Some(_)) => match record.trim(now) {
+                Ok(n) if n > 0 => log::info!("the session record let go of {n} events a month old"),
+                Ok(_) => {}
+                Err(e) => log::warn!("the session record's trim: {e}"),
+            },
+            Ok(None) => {}
+            Err(e) => log::warn!("the session record's backup: {e}"),
         }
         let listed = crate::hc::run(&["machine", "ls", "--json"]).await;
         let (machines, here) = match listed {
