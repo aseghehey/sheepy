@@ -351,8 +351,11 @@ export function Sidebar({ hosts, target, logs, forked, forkParents, onSelect, on
           const st = stateOf(h.machine);
           // Sheepy's own knowledge of its sessions, once herdr-core reaches
           // it: not known yet, its last look failed (decision 8), or
-          // herdr-core is being updated there (decision 28).
-          const known = st === "connected" ? reach[h.machine ?? ""] : undefined;
+          // herdr-core is being updated there (decision 28). An update is
+          // said whatever the line's state: a machine's line reconnects as
+          // its herdr-core restarts, and that's the update, not an outage.
+          const updating = reach[h.machine ?? ""]?.now === "updating";
+          const known = st === "connected" || updating ? reach[h.machine ?? ""] : undefined;
           // What Sheepy's check last found wrong there (decision 22), whatever
           // its state now: a violation is never hidden.
           const checkLines = violationLines(violations[h.machine ?? ""]);
@@ -363,7 +366,7 @@ export function Sidebar({ hosts, target, logs, forked, forkParents, onSelect, on
                 onMouseLeave={() => setHoverHost((x) => (x?.id === h.id ? null : x))}>
                 <button className="host-toggle" onClick={() => toggle(h.id)}>
                   <span className={`chev ${open ? "open" : ""}`}><ChevronIcon /></span>
-                  {st !== "connected" && <span className={`dot ${st === "connecting" ? "dot-working" : "dot-blocked"}`} title={st} />}
+                  {st !== "connected" && !updating && <span className={`dot ${st === "connecting" ? "dot-working" : "dot-blocked"}`} title={st} />}
                   <span className="label">{h.name}</span>
                   {known?.now === "checking" && <span className="host-checking">checking…</span>}
                   {known?.now === "updating" && <span className="host-checking" title="herdr-core is being updated: its sessions run on">updating…</span>}
@@ -382,7 +385,7 @@ export function Sidebar({ hosts, target, logs, forked, forkParents, onSelect, on
               {known?.now === "down" && known.why && (
                 <div className="host-note" role="status">{known.why}{known.retry_at ? `: Sheepy looks again at ${timeOf(known.retry_at)}.` : ""}</div>
               )}
-              {h.machine && st !== "connected" && st !== "connecting" && (
+              {h.machine && st !== "connected" && st !== "connecting" && !(updating && st !== "needs_login") && (
                 <div className="host-note">
                   {st === "needs_login" ? <>Needs a login: refresh your credentials, then <Reconnect machine={h.machine} onConnected={() => core.refreshNow().catch(() => {})} /></> : <>Out of reach ({st})</>}
                 </div>
