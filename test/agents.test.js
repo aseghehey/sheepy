@@ -1728,6 +1728,19 @@ test("discover: a lease left by a crash isn't anyone's: its engine gone, its num
   assert.deepEqual(running(m).map((s) => [s.pid, s.session]), [[5000101, null]]);
 });
 
+test("discover: a crashed Kiro's lease whose number is now a process of another Kiro isn't that one's", (t) => {
+  const m = machine(t, kiroUnder(5000100, 5000101));
+  const log = kiroSession(m, "sess_a", { lease: leaseOf(5000101) });
+  kiroSession(m, "sess_crashed", { lease: { pid: 5000105, parentPid: 5000777 } });
+  assert.deepEqual(running(m).map((s) => [s.pid, s.session, s.log]), [[5000101, "sess_a", log]]);
+});
+
+test("discover: a Kiro started through a Node program that isn't its engine still has its session", (t) => {
+  const m = machine(t, kiroUnder(5000100, 5000101).map((p) => (p.pid === 5000102 ? { ...p, comm: "node", args: "node /srv/bin/wrapper.js" } : p)));
+  const log = kiroSession(m, "sess_a", { lease: leaseOf(5000101) });
+  assert.deepEqual(running(m).map((s) => [s.pid, s.session, s.log]), [[5000101, "sess_a", log]]);
+});
+
 test("discover: only Kiro's own screens: not a session another program runs through it, one with no terminal, another command, or a Kiro an agent started", (t) => {
   const m = machine(t, [
     ...kiroUnder(5000100, 5000101), // a scheduler's
@@ -1755,6 +1768,8 @@ test("locate: a Kiro that runs several sessions, or whose session has no log yet
   assert.deepEqual(m.run("locate", "5000200"), { code: 1, out: "" });
   assert.equal(m.run("locate", "5000300").code, 0);
   assert.equal(m.run("models", "5000300").out, "");
+  kiroSession(m, "sess_d", { lease: leaseOf(5000301), about: { effortLevel: undefined } });
+  assert.equal(m.run("models", "5000300").out, "5000300\tauto\t\t2026-12-17T10:00:00.000Z\n", "a model with no effort");
 });
 
 test("saved kiro: the sessions a person opened and their forks, newest first, with the running ones live", (t) => {
@@ -1778,10 +1793,10 @@ test("saved kiro: the sessions a person opened and their forks, newest first, wi
 test("offers kiro: the models Kiro lists and the one it starts with; one that won't list them gives none", (t) => {
   const m = machine(t);
   const kiro = (body) => { writeFileSync(join(m.bin, "kiro-cli"), `#!/bin/sh\n${body}\n`); chmodSync(join(m.bin, "kiro-cli"), 0o755); };
-  kiro(`[ "$*" = "chat --list-models --format json" ] && echo '${JSON.stringify({ models: [{ model_id: "auto", model_name: "auto" }, { model_id: "m-2" }, { description: "no id" }], default_model: "auto" })}'`);
+  kiro(`[ "$*" = "chat --list-models --format json" ] && echo '${JSON.stringify({ models: [{ model_id: "auto", model_name: "Auto" }, { model_id: "m-2" }, { description: "no id" }], default_model: "auto" })}'`);
   const efforts = ["low", "medium", "high", "xhigh", "max"];
   const offered = () => JSON.parse(m.run("offers", "kiro", join(m.bin, "kiro-cli")).out);
-  assert.deepEqual(offered(), { models: [{ slug: "auto", name: "auto", efforts, effort: null }, { slug: "m-2", name: "m-2", efforts, effort: null }], default: "auto" });
+  assert.deepEqual(offered(), { models: [{ slug: "auto", name: "Auto", efforts, effort: null }, { slug: "m-2", name: "m-2", efforts, effort: null }], default: "auto" });
   kiro("echo 'not signed in'; exit 1");
   assert.deepEqual(offered(), { models: [], default: null });
 });

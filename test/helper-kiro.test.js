@@ -139,6 +139,7 @@ test("a saved session: loaded, its history not taken for a reply, its settings i
   assert.equal(await s.stop(), 0);
   assert.deepEqual(asks(s, "session/load"), [{ cwd: s.root, mcpServers: [], sessionId: SESSION }]);
   assert.deepEqual([asks(s, "session/new"), asks(s, "_kiro/session/rename"), asks(s, "session/set_config_option")], [[], [], []]);
+  assert.deepEqual(s.events("session"), [{ t: "session", session: SESSION, log }]);
   assert.deepEqual(pick(s.state(), ["session", "log", "model", "effort", "turns", "reply"]), { session: SESSION, log, model: "auto", effort: "medium", turns: 1, reply: null });
 
   const none = chat(t, "kiro", { answers: { "session/load": { error: { code: -32603, message: "Session not found" } } } }, { args: ["--resume", SESSION] });
@@ -535,11 +536,11 @@ test("a setting this Kiro hasn't says so; one it won't take says why", async (t)
   assert.equal(s.state().model, "auto");
 });
 
-for (const [what, whoami, whoamiExit, ends] of [
-  ["signed in", '{"account":"me"}', 0, null],
-  ["not signed in", '{"account":null}', 1, /signed in.*kiro-cli login/],
-  ["one that can't say", "oops", 1, null],
-  ["one that says something else", "[]", 1, null],
+for (const [what, whoami, whoamiExit, signin, ends] of [
+  ["signed in", '{"account":"me"}', 0, "yes", null],
+  ["not signed in", '{"account":null}', 1, "no", /signed in.*kiro-cli login/],
+  ["one that can't say", "oops", 1, "unknown", null],
+  ["one that says something else", "[]", 1, "unknown", null],
 ]) {
   test(`held until the session it moves from has ended: ${what}`, async (t) => {
     const s = chat(t, "kiro", { whoami, whoamiExit }, { args: ["--resume", SESSION, "--hold", "1"] });
@@ -549,6 +550,7 @@ for (const [what, whoami, whoamiExit, ends] of [
       return;
     }
     await until("it's held", () => s.state()?.held === true);
+    assert.equal(s.state().signin, signin);
     assert.deepEqual(s.requests(), [], "nothing of the session is touched");
     await s.command({ c: "begin" });
     await ready(s);
@@ -557,33 +559,212 @@ for (const [what, whoami, whoamiExit, ends] of [
   });
 }
 
-test("the turn ends just as a Stop is sent: its question is still answered, the next message goes after the Stop, and that one's question stays", (t) => {
-  const folder = mkdtempSync(join(tmpdir(), "sheepy-kiro-stop-"));
+test("a Kiro that ends a stopped turn only once its questions are answered: the Stop answers them", async (t) => {
+  const s = chat(t, "kiro", { reactions: [
+    { ...PROMPT, say: [permission(1, "c1")] },
+    { on: { method: "session/cancel" }, say: [] },
+    { on: { id: 1 }, say: [{ end: "cancelled" }] },
+  ] });
+  await ready(s);
+  await s.command({ c: "send", text: "go" });
+  await s.event("ask", (e) => e.t === "ask");
+  await s.command({ c: "interrupt" });
+  await turns(s, 1);
+  assert.equal(await s.stop(), 0);
+  assert.deepEqual(answersTo(s), [[1, { outcome: { outcome: "cancelled" } }]]);
+});
+
+test("a question answered: it's working again until its turn ends", async (t) => {
+  const s = chat(t, "kiro", { reactions: [{ ...PROMPT, say: [permission(1, "c1")] }, { on: { method: "session/set_config_option" }, say: [{ end: "end_turn" }] }] });
+  await ready(s);
+  await s.command({ c: "send", text: "go" });
+  await until("it's waiting", () => s.state()?.state === "waiting");
+  await s.command({ c: "answer", id: 1, behavior: "allow" });
+  await s.event("its answer", (e) => e.t === "asked");
+  await until("it's no longer waiting", () => s.state()?.state !== "waiting");
+  assert.equal(s.state().state, "working");
+  await s.command({ c: "effort", effort: "low" });
+  await turns(s, 1);
+  assert.equal(await s.stop(), 0);
+});
+
+test("a model it won't start on: it says why, and the session goes on with its own", async (t) => {
+  const s = chat(t, "kiro", { answers: { "session/set_config_option": { error: { message: "No such model" } } }, reactions: [{ ...PROMPT, say: [says("Fine."), { end: "end_turn" }] }] }, { args: ["--model", "m-0"] });
+  await ready(s);
+  await s.command({ c: "send", text: "go" });
+  await turns(s, 1);
+  assert.equal(await s.stop(), 0);
+  assert.deepEqual(s.events("error").map((e) => e.text), ["No such model"]);
+  assert.deepEqual(pick(s.state(), ["model", "reply"]), { model: "auto", reply: "Fine." });
+});
+
+test("an effort asked for where the model has none: it says it can't be changed", async (t) => {
+  const s = chat(t, "kiro", { effortOf: "m-2" }, { args: ["--effort", "low"] });
+  await ready(s);
+  assert.equal(await s.stop(), 0);
+  assert.deepEqual(s.events("error").map((e) => e.text), ["Kiro doesn't let its effort be changed here"]);
+});
+
+test("a fork of a session whose effort its model no longer has: nothing to say of it", async (t) => {
+  const home = mkdtempSync(join(tmpdir(), "sheepy-kiro-home-"));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const parent = join(home, ".kiro/sessions/9f86d081884c7d65", SESSION);
+  mkdirSync(parent, { recursive: true });
+  writeFileSync(join(parent, "session.json"), JSON.stringify({ modelId: "m-7", effortLevel: "max" }));
+  const s = chat(t, "kiro", { effortOf: "m-2" }, { home, args: ["--resume", SESSION, "--fork", "1"] });
+  await ready(s);
+  assert.equal(await s.stop(), 0);
+  assert.deepEqual(asks(s, "session/set_config_option").map((p) => p.value), ["m-7"]);
+  assert.deepEqual(s.events("error"), []);
+});
+
+test("its log is found however long after it opened it's written", async (t) => {
+  const s = chat(t, "kiro", {});
+  await ready(s);
+  // Longer than it goes between two looks (LOG_LOOK_SECS): the first found nothing.
+  await new Promise((resolve) => setTimeout(resolve, 1200));
+  const log = writeLog(s);
+  await s.event("its log", (e) => e.t === "session" && e.log === log);
+  assert.equal(await s.stop(), 0);
+  assert.equal(s.state().log, log);
+});
+
+test("the first message names a session with no title; pictures are sent as what they are", async (t) => {
+  const s = chat(t, "kiro", { reactions: [{ ...PROMPT, say: [{ end: "end_turn" }] }] });
+  await ready(s);
+  await s.command({ c: "send", text: "Fix the cart", images: [{ ext: "webp", data: "YQ==" }, { data: "Yg==" }] });
+  await turns(s, 1);
+  assert.equal(await s.stop(), 0);
+  assert.deepEqual(pick(s.state(), ["title", "named"]), { title: "Fix the cart", named: false });
+  assert.deepEqual(asks(s, "session/prompt")[0].prompt.slice(1), [{ type: "image", mimeType: "image/webp", data: "YQ==" }, { type: "image", mimeType: "image/png", data: "Yg==" }]);
+});
+
+test("a question about a tool call it hasn't told of says what it is itself; what it leaves empty is as it told", async (t) => {
+  const about = (id, toolCall) => ({ id, method: "session/request_permission", params: { sessionId: SESSION, toolCall, options: CHOICES } });
+  const s = chat(t, "kiro", { reactions: [
+    { ...PROMPT, say: [about(1, { toolCallId: "new", kind: "execute", rawInput: { command: "make" } }),
+      calls("c1", { kind: "edit", rawInput: { path: "/srv/a.js" } }), calls("c1", { kind: null, rawInput: null }), about(2, { toolCallId: "c1", kind: null, rawInput: null }), about(3, { toolCallId: "other", title: "Deploy" }), { end: "end_turn" }] },
+  ] });
+  await ready(s);
+  await s.command({ c: "send", text: "go" });
+  await turns(s, 1);
+  assert.equal(await s.stop(), 0);
+  assert.deepEqual(s.events("ask").map(({ tool, input }) => [tool, input]), [["Bash", { command: "make" }], ["Edit", { file_path: "/srv/a.js" }], ["Deploy", {}]]);
+  assert.deepEqual(s.events("asked").map(({ id, cancelled }) => [id, cancelled]), [[1, true], [2, true], [3, true]], "left open by the turn: off the screen with it");
+});
+
+test("Kiro's own question answered with nothing picked is dismissed", async (t) => {
+  const s = chat(t, "kiro", { reactions: [{ ...PROMPT, say: [{ id: 1, method: "_kiro/userInput", params: { question: "Which?" } }] }, { on: { id: 1 }, say: [{ end: "end_turn" }] }] });
+  await ready(s);
+  await s.command({ c: "send", text: "go" });
+  await s.event("ask", (e) => e.t === "ask");
+  await s.command({ c: "answer", id: 1, behavior: "allow", updatedInput: { answers: {} } });
+  await turns(s, 1);
+  assert.equal(await s.stop(), 0);
+  assert.deepEqual(answersTo(s), [[1, { action: "dismissed" }]]);
+});
+
+test("an MCP server that failed says why; one whose state isn't known says what Kiro does, or that", async (t) => {
+  const s = chat(t, "kiro", { reactions: [{ ...PROMPT, say: [{ method: "_kiro/mcp/status", params: { servers: [{ name: "db", status: "failed", error: "refused" }, { name: "docs", status: "paused" }, { name: "web" }] } }, { end: "end_turn" }] }] });
+  await ready(s);
+  await s.command({ c: "send", text: "go" });
+  await turns(s, 1);
+  assert.equal(await s.stop(), 0);
+  assert.deepEqual(s.events("mcp")[0].servers.map(({ name, status, error }) => [name, status, error]), [["db", "failed", "refused"], ["docs", "paused", null], ["web", "unknown", null]]);
+});
+
+test("an error that says nothing still says what was refused; one that says more in its data's message, that too", async (t) => {
+  const none = chat(t, "kiro", { answers: { "session/load": { error: { code: -32603 } } } }, { args: ["--resume", SESSION] });
+  await none.exited;
+  assert.equal(none.state().error, "Kiro refused session");
+  const more = chat(t, "kiro", { answers: { "session/load": { error: { message: "Internal error", data: { message: "The disk is full" } } } } }, { args: ["--resume", SESSION] });
+  await more.exited;
+  assert.equal(more.state().error, "Internal error: The disk is full");
+});
+
+test("Kiro quits as it opens: the messages sent are said, a picture too, the other things done aren't", async (t) => {
+  const s = chat(t, "kiro", { holdOpening: true }, { args: ["--resume", SESSION] });
+  await s.request("the session asked for", (r) => r.method === "session/load");
+  await s.command({ c: "effort", effort: "low" });
+  await s.command({ c: "send", text: "one" });
+  await s.command({ c: "send", text: "", images: [{ ext: "png", data: "YQ==" }] });
+  writeFileSync(s.program + ".quit", "");
+  await s.exited;
+  assert.equal(s.events("error").at(-1).text, "Kiro ended before these were sent: one; a picture");
+});
+
+/**
+ * The helper's own code run on one thread, so that what happens at once in
+ * life comes at the worst moment here, each time: `script`, Python, has the
+ * open session's `runner`, `send(text)`, `stop()`, `ends(reason)` (the turn
+ * runs no more), `asks(id)` (a permission) and `sent`, what Kiro was sent,
+ * which its `write` adds to. What was sent after session/new, a request by
+ * its method and an answer as [id, result], with the state at the end.
+ */
+function inOrder(t, script) {
+  const folder = mkdtempSync(join(tmpdir(), "sheepy-kiro-order-"));
   t.after(() => rmSync(folder, { recursive: true, force: true }));
-  // The helper's own code, its agent's input kept in a list; the turn's end
-  // comes at the worst moment, as the Stop is about to be written.
   const py = `import json, runpy, sys
 names = runpy.run_path(sys.argv[1])
 runner = names["KiroRunner"](names["Helper"](sys.argv[2], "kiro"), names["Plan"]("/tmp", "kiro-cli"))
 sent = []
-def write(message):
-    if message.get("method") == "session/cancel":
-        runner.heard({"id": sent[-1]["id"], "result": {"stopReason": "cancelled"}})
-    sent.append(message)
-    if message.get("method") == "session/prompt":
-        asks = {"toolCall": {}, "options": [{"optionId": "y", "kind": "allow_once"}]}
-        runner.heard({"id": "of %s" % message["params"]["prompt"][0]["text"], "method": "session/request_permission", "params": asks})
-runner.write = write
+runner.write = sent.append
 runner.open()
 runner.heard({"id": 1, "result": {"sessionId": "sess_1"}})
-for command in ({"c": "send", "text": "one"}, {"c": "send", "text": "two"}, {"c": "interrupt"}):
-    runner.obey(command)
+def send(text): runner.obey({"c": "send", "text": text})
+def stop(): runner.obey({"c": "interrupt"})
+def ends(reason): runner.heard({"id": [m["id"] for m in sent if m.get("method") == "session/prompt"][-1], "result": {"stopReason": reason}})
+def asks(id): runner.heard({"id": id, "method": "session/request_permission", "params": {"toolCall": {}, "options": [{"optionId": "y", "kind": "allow_once"}]}})
+${script}
 state = runner.h.state
-print(json.dumps({"sent": [m.get("method") or [m["id"], m["result"]] for m in sent], "stopped": state["stopped"], "asks": [a["id"] for a in state["asks"]]}))`;
+print(json.dumps({"sent": [m.get("method") or [m["id"], m["result"]] for m in sent[1:]], "stopped": state["stopped"], "asks": [a["id"] for a in state["asks"]]}))`;
   const ran = spawnSync("python3", ["-c", py, HELPER, folder], { encoding: "utf8" });
   assert.equal(ran.stderr, "");
-  assert.deepEqual(JSON.parse(ran.stdout), {
-    sent: ["session/new", "session/prompt", ["of one", { outcome: { outcome: "cancelled" } }], "session/cancel", "session/prompt"],
-    stopped: false, asks: ["of two"],
+  return JSON.parse(ran.stdout);
+}
+const CALLED_OFF = { outcome: { outcome: "cancelled" } };
+
+test("the turn ends just as a Stop is sent: its question is still answered, the next message goes after the Stop, and that one's question stays", (t) => {
+  assert.deepEqual(inOrder(t, `
+def write(message):
+    if message.get("method") == "session/cancel":
+        ends("cancelled")
+    sent.append(message)
+    if message.get("method") == "session/prompt":
+        asks("of %s" % message["params"]["prompt"][0]["text"])
+runner.write = write
+send("one"); send("two"); stop()`), {
+    sent: ["session/prompt", ["of one", CALLED_OFF], "session/cancel", "session/prompt"], stopped: false, asks: ["of two"],
   });
+});
+
+test("a Stop just as its message is being sent: Kiro is told again once it has the message, as it had nothing to stop yet", (t) => {
+  assert.deepEqual(inOrder(t, `
+def write(message):
+    if message.get("method") == "session/prompt":
+        stop()
+    sent.append(message)
+runner.write = write
+send("one")`).sent, ["session/cancel", "session/prompt", "session/cancel"]);
+});
+
+test("a Stop just as a question is about to be asked: it's called off, not left on the screen", (t) => {
+  const { sent, asks, stopped } = inOrder(t, `
+send("one")
+was_stopping, first = runner.stopping, [True]
+def stopping():
+    was = was_stopping()
+    if first.pop() if first else False:
+        stop()
+    return was
+runner.stopping = stopping
+asks("q")`);
+  assert.deepEqual({ sent, asks, stopped }, { sent: ["session/prompt", "session/cancel", ["q", CALLED_OFF]], asks: [], stopped: true });
+});
+
+test("the session is ending as a turn does: the message waiting isn't sent, as it's said not to have been", (t) => {
+  assert.deepEqual(inOrder(t, `
+send("one"); send("two")
+runner.closing()
+ends("end_turn")`).sent, ["session/prompt"]);
 });

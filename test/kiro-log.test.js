@@ -51,6 +51,12 @@ test("its tools go by the names the other agents' have, with what they act on", 
   assert.deepEqual(toolOf(undefined, undefined), { name: "tool", input: {} });
 });
 
+test("each of Kiro's tools has its card's name", () => {
+  const names = { execute_bash: "Bash", read_file: "Read", read_files: "Read", fs_write: "Write", write_file: "Write", fs_append: "Edit", str_replace: "Edit", delete_file: "Delete",
+    grep_search: "Grep", file_search: "Glob", list_directory: "LS", web_fetch: "WebFetch", web_search: "WebSearch", load_resource: "Load", invoke_sub_agent: "Agent" };
+  for (const [tool, name] of Object.entries(names)) assert.equal(toolOf(tool, {}).name, name, tool);
+});
+
 test("a call logged again as it goes on is one call, with its latest result", () => {
   const t = read(user("go"), call("a", "execute_bash", { command: "rm -r build" }, { status: "pending" }),
     line("pending_interaction", { interactionType: "tool_approval", toolCallId: "a", question: "Run it?" }), line("interaction_resolved", { toolCallId: "a", outcome: "selected" }),
@@ -77,7 +83,7 @@ test("the pictures in a message are shown with it", () => {
 test("how full its context is, as the share Kiro gives", () => {
   assert.equal(read(user("hi")).context, undefined);
   const t = read(line("session_metadata", { key: "contextUsage", value: { usagePercentage: 41.7 } }),
-    line("session_metadata", { key: "contextUsage", value: {} }), line("session_metadata", { key: "creditSplit", value: { main: 1 } }));
+    line("session_metadata", { key: "contextUsage", value: {} }), line("session_metadata", { key: "creditSplit", value: { main: 1, usagePercentage: 9 } }));
   assert.deepEqual(t.context, { percent: 41.7 });
 });
 

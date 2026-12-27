@@ -373,6 +373,13 @@ mod tests {
         ] {
             assert_eq!(of(log), None, "{log}");
         }
+        for log in [
+            format!("/home/me/.kiro/sessions/0123456789abcdef/sess_{id}/session.json"),
+            format!("/home/me/.kiro/sessions/0123456789abcdef/{id}/messages.jsonl"),
+        ] {
+            let kiros = Agent::Kiro.behaviour().conversation_of(&log);
+            assert_eq!(kiros, None, "{log}");
+        }
     }
 
     /// `kiro-cli --model x` is refused: only its `chat` takes them.
@@ -399,6 +406,7 @@ mod tests {
             ("kiro-cli chat -ra", true),
             ("kiro-cli chat -r", false),
             ("kiro-cli chat chat -a", false),
+            ("kiro-cli acp -a", false),
             ("kiro-cli", false),
             ("kiro-cli chat", false),
             ("kiro-cli chat why does ls -a fail", false),
