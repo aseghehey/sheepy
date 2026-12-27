@@ -3,6 +3,7 @@ import { core } from "../lib/core";
 import { PlusIcon } from "./icons";
 import { parseStats, level, duration, gb, alertsFor } from "../lib/stats.js";
 import { toMac } from "./Notifications";
+import { plainError } from "../lib/errors.js";
 
 const EVERY = 60000;
 
@@ -25,7 +26,7 @@ export function useHealth(names: (string | null)[]) {
           localStorage.setItem("alerted", JSON.stringify(seen.current));
           for (const a of alerts) await toMac({ kind: "health", to: "mac", address: null, title: a.title, body: a.body, sound: false, id: `health:${key}:${a.title}` });
         } catch (e) {
-          if (alive) setStats((s) => ({ ...s, [key]: { error: String(e), at: Date.now() } }));
+          if (alive) setStats((s) => ({ ...s, [key]: { error: plainError(e), at: Date.now() } }));
         }
     }));
     check();
@@ -75,7 +76,7 @@ export function Machines() {
       setTarget("");
       setAdding(false);
     } catch (e) {
-      setError(String(e));
+      setError(plainError(e));
     } finally {
       setBusy(false);
     }

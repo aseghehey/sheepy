@@ -109,3 +109,10 @@ jobs:
           toolchain: 1.100.1
       - name: Check against a real herdr-core and machine
         run: sh scripts/real-machine.sh
+      # An update from the release before, here and on a machine, a move to
+      # the chat and a reopen finished on the updated cores, and a machine
+      # added from scratch (decisions 14 and 24): each core a copy of a
+      # pinned release in a home of its own; the new machine is reached
+      # through herdr-core's own stand-in for ssh, so no ssh is used.
+      - name: Check a real herdr-core update, and a machine added from scratch
+        run: sh scripts/real-update.sh

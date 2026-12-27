@@ -65,6 +65,25 @@ describe("sessions lost to a restart", () => {
     expect(kept.s2.state).toBe("open");
   });
 
+  it("aren't by this window while another Sheepy holds the lock, acting or only watching; are once this one holds it", async () => {
+    base([], "H1");
+    const kept = store([rec("s1")]);
+    let loops: any = { held: true, here: false, acts: true, waits: false };
+    handlers.sessions_acting = () => loops;
+    render(<App />);
+    await pastGrace();
+    expect(callsOf("resume")).toEqual([]);
+    // That one only watches: its own window decides, not this one.
+    loops = { held: true, here: false, acts: false, waits: true };
+    await pastGrace();
+    expect(callsOf("resume")).toEqual([]);
+    expect(kept.s1.state).toBe("open");
+    // It quit; this one's loops took the lock, watching: this window decides now.
+    loops = { held: true, here: true, acts: false, waits: false };
+    await pastGrace();
+    await waitFor(() => expect(callsOf("resume").length).toBe(1));
+  });
+
   it("aren't when they quit under the same herdr-core (Sheepy closed meanwhile)", async () => {
     base([], "H0");
     const kept = store([rec("s1")]);

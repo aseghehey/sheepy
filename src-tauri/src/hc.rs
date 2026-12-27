@@ -8,13 +8,17 @@ use std::path::PathBuf;
 use std::process::Stdio;
 use tokio::process::Command;
 
-/// Where herdr-core is: on PATH, else where its installer puts it. In tests,
+/// Where herdr-core is: SHEEPY_HC when given (the test setup's own
+/// herdr-core), else on PATH, else where its installer puts it. In tests,
 /// the stand-in the test made (`fake::Herdr`), never the real one.
 pub fn bin() -> PathBuf {
     #[cfg(test)]
     return fake::bin();
     #[cfg(not(test))]
     {
+        if let Some(chosen) = std::env::var_os("SHEEPY_HC").filter(|v| !v.is_empty()) {
+            return PathBuf::from(chosen);
+        }
         if let Some(home) = home() {
             let local = home.join(".local/bin/herdr-core");
             if local.exists() {
@@ -23,6 +27,85 @@ pub fn bin() -> PathBuf {
         }
         PathBuf::from("herdr-core")
     }
+}
+
+/// The name of the folder Sheepy keeps its own files in, in a home (here
+/// and on every machine): `.sheepy`, or SHEEPY_DIR when it names another
+/// one beginning so (the test setup's `.sheepy-test`). In tests, `.sheepy`.
+pub fn dir_name() -> String {
+    #[cfg(test)]
+    return DIR.to_string();
+    #[cfg(not(test))]
+    dir_name_from(std::env::var("SHEEPY_DIR").ok().as_deref())
+}
+
+/// Sheepy's own folder's usual name.
+pub const DIR: &str = ".sheepy";
+
+/// Whether this is a test setup (SHEEPY_DIR names another folder): it
+/// never updates itself.
+pub fn test_setup() -> bool {
+    dir_name() != DIR
+}
+
+/// The folder's name SHEEPY_DIR asks for (`given`): `.sheepy` followed by
+/// letters, digits, `-` or `_`, else `.sheepy`. Never a path.
+pub fn dir_name_from(given: Option<&str>) -> String {
+    match given {
+        Some(d)
+            if d.starts_with(DIR)
+                && d.len() <= 40
+                && d[DIR.len()..]
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') =>
+        {
+            d.to_string()
+        }
+        _ => DIR.to_string(),
+    }
+}
+
+/// Whether this Sheepy has a herdr-core of its own (HC_SESSION names one:
+/// the test setup's), so it offers only that core's sessions, never ones
+/// running elsewhere on the machine. Whether a conversation runs anywhere
+/// is still looked for on the whole machine before one is resumed.
+pub fn own_core_only() -> bool {
+    #[cfg(test)]
+    return false;
+    #[cfg(not(test))]
+    own_core_from(std::env::var("HC_SESSION").ok().as_deref())
+}
+
+/// `own_core_only` for HC_SESSION `given`.
+pub fn own_core_from(given: Option<&str>) -> bool {
+    given.is_some_and(|s| !s.trim().is_empty() && s.trim() != "default")
+}
+
+/// Sheepy's own folder in this computer's home (`dir_name`).
+pub fn sheepy_dir() -> Option<PathBuf> {
+    home().map(|h| h.join(dir_name()))
+}
+
+/// `text` (a command's argument: a script, a path, a helper's folder) with
+/// Sheepy's folder `.sheepy/` as `name/`: the same text when that's its
+/// name. So every script and path sent to a machine, or run here, uses the
+/// folder this Sheepy keeps.
+pub fn in_dir_named<'a>(text: &'a str, name: &str) -> std::borrow::Cow<'a, str> {
+    let from = concat!(".sheepy", "/");
+    if name == DIR || !text.contains(from) {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    std::borrow::Cow::Owned(text.replace(from, &format!("{name}/")))
+}
+
+/// `in_dir_named` with this Sheepy's folder.
+pub fn in_dir(text: &str) -> std::borrow::Cow<'_, str> {
+    in_dir_named(text, &dir_name())
+}
+
+/// Each of `args` `in_dir`.
+fn all_in_dir<'a>(args: &'a [&'a str]) -> Vec<std::borrow::Cow<'a, str>> {
+    args.iter().map(|a| in_dir(a)).collect()
 }
 
 /// The home folder of this computer's user ($HOME). In tests, the test's
@@ -411,8 +494,9 @@ impl CoreError {
 
 /// Runs herdr-core with `args`; what it printed.
 pub async fn run(args: &[&str]) -> Result<Out, String> {
+    let args = all_in_dir(args);
     let out = core_command()
-        .args(args)
+        .args(args.iter().map(|a| a.as_ref()))
         .stdin(Stdio::null())
         .kill_on_drop(true)
         .output()
@@ -441,7 +525,8 @@ pub async fn exec(on: Option<&str>, argv: &[String], timeout: u64) -> Result<Out
     match on {
         None => {
             let (prog, rest) = argv.split_first().ok_or("nothing to run")?;
-            let child = output_local(local_command(prog).args(rest).stdin(Stdio::null()));
+            let rest: Vec<String> = rest.iter().map(|a| in_dir(a).into_owned()).collect();
+            let child = output_local(local_command(prog).args(&rest).stdin(Stdio::null()));
             let out =
                 tokio::time::timeout(patience(std::time::Duration::from_secs(timeout)), child)
                     .await
@@ -521,8 +606,9 @@ pub async fn exec_with_input(
     let t = timeout.to_string();
     let mut args = vec!["exec", "-i", "--on", machine, "--timeout", t.as_str(), "--"];
     args.extend(argv);
+    let args = all_in_dir(&args);
     let mut child = core_command()
-        .args(&args)
+        .args(args.iter().map(|a| a.as_ref()))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -594,6 +680,57 @@ pub fn sh_argv(script: &str, args: &[&str]) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sheepys_folder_is_dot_sheepy_unless_another_sheepy_name_is_asked_for() {
+        assert_eq!(dir_name_from(None), ".sheepy");
+        assert_eq!(dir_name_from(Some(".sheepy-test")), ".sheepy-test");
+        assert_eq!(dir_name_from(Some(".sheepy_2")), ".sheepy_2");
+        for bad in [
+            "",
+            "sheepy",
+            ".sheepy/x",
+            "../.sheepy",
+            ".sheepy-a b",
+            ".sheepy-$x",
+            ".other",
+        ] {
+            assert_eq!(dir_name_from(Some(bad)), ".sheepy", "{bad}");
+        }
+        assert_eq!(
+            dir_name_from(Some(&format!(".sheepy-{}", "x".repeat(40)))),
+            ".sheepy"
+        );
+        assert_eq!(dir_name(), ".sheepy", "tests keep the usual name");
+    }
+
+    #[test]
+    fn only_a_named_herdr_core_session_is_sheepys_own() {
+        assert!(!own_core_from(None));
+        assert!(!own_core_from(Some("")));
+        assert!(!own_core_from(Some("default")));
+        assert!(own_core_from(Some("sheepy-test")));
+    }
+
+    #[test]
+    fn scripts_and_paths_use_sheepys_folder() {
+        let script =
+            r#"d="$HOME/.sheepy/agents/$1"; ls "$HOME"/.sheepy/agents/*/state ~/.sheepy/images"#;
+        assert_eq!(in_dir_named(script, ".sheepy"), script);
+        assert!(matches!(
+            in_dir_named(script, ".sheepy"),
+            std::borrow::Cow::Borrowed(_)
+        ));
+        assert_eq!(
+            in_dir_named(script, ".sheepy-test"),
+            r#"d="$HOME/.sheepy-test/agents/$1"; ls "$HOME"/.sheepy-test/agents/*/state ~/.sheepy-test/images"#
+        );
+        // A settings backup's name isn't the folder.
+        assert_eq!(
+            in_dir_named("x.sheepy-backup", ".sheepy-test"),
+            "x.sheepy-backup"
+        );
+    }
     use fake::answer::{Answer, Exec, Kind};
 
     #[tokio::test]

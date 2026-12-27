@@ -68,5 +68,8 @@ test("a message's saved images: shown as pictures, their paths taken out of its 
   assert.deepEqual(savedImages("look /Users/me/.sheepy/images/pasted-17.png"), { text: "look", paths: ["/Users/me/.sheepy/images/pasted-17.png"] });
   assert.deepEqual(savedImages("~/.sheepy/images/pasted-1.jpeg ~/.sheepy/images/pasted-2.png"), { text: "", paths: ["~/.sheepy/images/pasted-1.jpeg", "~/.sheepy/images/pasted-2.png"] });
   assert.deepEqual(savedImages("see ~/notes/pasted-1.png and /tmp/.sheepy/images/x.png"), { text: "see ~/notes/pasted-1.png and /tmp/.sheepy/images/x.png", paths: [] });
+  // The test setup's own folder (SHEEPY_DIR=.sheepy-test) too, and no other name.
+  assert.deepEqual(savedImages("~/.sheepy-test/images/pasted-3.png"), { text: "", paths: ["~/.sheepy-test/images/pasted-3.png"] });
+  assert.deepEqual(savedImages("~/.sheepyx/images/pasted-3.png"), { text: "~/.sheepyx/images/pasted-3.png", paths: [] });
   assert.deepEqual(savedImages("hi"), { text: "hi", paths: [] });
 });

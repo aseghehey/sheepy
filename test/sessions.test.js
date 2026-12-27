@@ -31,6 +31,13 @@ test("a session's name is its title, never a path or the program", () => {
   assert.equal(sessionTitle(term("t", { title: null, foreground: null, cwd: "/a/b" })), "b");
 });
 
+test("a session with no title or folder is named by its agent, never its address", () => {
+  const bare = { foreground: { name: "claude", pid: 10 }, cwd: "/" };
+  assert.equal(sessionTitle(term("vps/t7", { title: null, ...bare })), "Claude Code");
+  assert.equal(sessionTitle(term("t8", { title: null, agent: "codex", status: null, foreground: { name: "codex", pid: 11 }, cwd: "" })), "Codex");
+  assert.equal(sessionTitle({ address: "t9", state: "exited", title: "", cwd: "" }), "Session", "not running: no agent to name it by");
+});
+
 test("a session Sheepy named (a random name) shows it until its agent titles it", () => {
   const named = { "sheepy.title": "Brie Otter" };
   assert.equal(sessionTitle(term("t", { title: "codex", labels: named })), "codex", "a title of its own wins");
@@ -48,7 +55,8 @@ test("where: space and tab", () => {
 test("sub-agent rows from their metadata", () => {
   assert.deepEqual(subagentRow({ id: "a9d536708fe67e8ab", file: "/x.jsonl", mtime: 5, meta: { description: "Inventory the reviews", agentType: "general-purpose", finished: true, toolUseId: "toolu_1" } }),
     { id: "a9d536708fe67e8ab", file: "/x.jsonl", title: "Inventory the reviews", type: "general-purpose", finished: true, toolUseId: "toolu_1", mtime: 5 });
-  assert.equal(subagentRow({ id: "abcdef1234", file: "/y", meta: {} }).title, "Agent abcdef1");
+  assert.equal(subagentRow({ id: "abcdef1234", file: "/y", meta: {} }).title, "A sub-agent", "no description: never its id");
+  assert.equal(subagentRow({ id: "abcdef1234", file: "/y", meta: { description: "  ", agentType: "Explore" } }).title, "Explore agent", "its type");
 });
 
 import { mergeFacts } from "../src/lib/sessions.js";
@@ -211,7 +219,7 @@ test("a conversation's id from its log's name", () => {
 
 
 test("a title without the folder some end with", () => {
-  assert.equal(sessionTitle(term("t", { title: "Respond to greeting | aseghey", foreground: { name: "claude", cwd: "/home/aseghey" } })), "Respond to greeting");
+  assert.equal(sessionTitle(term("t", { title: "Respond to greeting | sam", foreground: { name: "claude", cwd: "/home/sam" } })), "Respond to greeting");
   assert.equal(sessionTitle(term("t", { title: "A | B", foreground: { name: "claude", cwd: "/home/me" } })), "A | B");
 });
 

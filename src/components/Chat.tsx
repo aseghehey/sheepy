@@ -34,6 +34,7 @@ import { AskCard } from "./AskCard";
 import { StatusCard, contextText } from "./StatusCard";
 import { TerminalView } from "./TerminalView";
 import { useDraftMirror } from "./draftMirror";
+import { notYet } from "../lib/elsewhere.js";
 
 type Entry = any;
 
@@ -159,7 +160,7 @@ function useTranscript(id: string, machine: string | null, file: string | null, 
       setVersion((v) => v + 1);
       if (fromRef.current === 0) findJoin();
     } catch (e) {
-      setState((s) => ({ ...s, earlier: false, error: j ? `Couldn't read the earlier conversation it was forked from: ${plainError(e)}` : String(e) }));
+      setState((s) => ({ ...s, earlier: false, error: j ? `Couldn't read the earlier conversation it was forked from: ${plainError(e)}` : plainError(e) }));
     }
   };
   return { transcript: t.current, version, loadEarlier, ...state };
@@ -215,6 +216,9 @@ function PlainText({ text, words }: { text: string; words?: string[] }) {
  * written, Markdown included; a check once copied), and fork the
  * conversation from it when it can be.
  */
+/** Why a session can't be forked yet (decision 6). */
+const FORK_FIRST = "Send a message first: there's no conversation to fork yet.";
+
 function MessageActions({ text, side, onFork }: { text: string; side: "mine" | "theirs"; onFork?: () => void }) {
   const [copied, setCopied] = useState(false);
   return (
@@ -308,14 +312,16 @@ const LIST_PARTS = {
   Footer: ({ context }: { context?: ListParts }) => <>{context?.footer}</>,
 };
 
-export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForward, view, setView, shell = false, model, onModelChanged, outside = [], ended = null, forkOf = null, onOpenParent, names = [] }: {
+export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForward, view, setView, shell = false, model, onModelChanged, outside: looked = [], ended = null, forkOf = null, onOpenParent, names = [] }: {
   target: Target; terminal: Terminal | null;
   // The names sessions have now: a fork's random name is one that isn't taken.
   names?: string[];
   // The session this one was forked from (lib/forks.js), and a way to open it.
   forkOf?: { parent: string; at: string | null; title: string | null } | null;
   onOpenParent?: () => Promise<void>;
-  outside?: any[];
+  // The sessions running outside Sheepy on its machine, as the latest look
+  // found them; null until that machine has been looked at.
+  outside?: any[] | null;
   ended?: { session: string; machine: string | null; agent: "claude" | "codex"; cwd: string | null; title: string | null; group: string | null; state?: string; why?: string | null } | null;
   model: Shown; onModelChanged: (c: { model?: string; effort?: string }) => void;
   onLog: (address: string, file: string) => void; onOpenSubagent: (t: Target) => void;
@@ -327,6 +333,12 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
 }) {
   // A session running outside Sheepy ("elsewhere"): read-only, from its log.
   const ext = target.kind === "external" ? target : null;
+  // What the machine's latest look says of it (busy or idle); not in that
+  // look, it no longer runs as it did (it ended, or started again as
+  // another process): what it said when it was opened is no longer so.
+  // Until the machine is looked at, what it said then.
+  const outside = looked ?? [];
+  const extNow = ext ? outside.find((x) => x.pid === ext.pid && (x.session ?? "") === ext.session) ?? (looked ? { ...ext, status: "gone" } : ext) : null;
   const machine = ext ? ext.machine : machineOf(target.address);
   const isSub = target.kind === "subagent";
   const pid = terminal?.foreground?.pid ?? null;
@@ -364,7 +376,7 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
         if (f) { setFile(f); onLog(target.address, f); }
         else { setFile(null); setWaitingForLog(true); timer = setTimeout(look, 2000); }
       })
-      .catch((e) => { if (alive) { setLocateError(String(e)); timer = setTimeout(look, 5000); } });
+      .catch((e) => { if (alive) { setLocateError(plainError(e)); timer = setTimeout(look, 5000); } });
     setWaitingForLog(false);
     look();
     return () => { alive = false; clearTimeout(timer); };
@@ -558,11 +570,19 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
   // Forking: a new session with this conversation, so far or up to a
   // message (transcript.forkPoint); this one goes on as it was. From a
   // message of the person's, that message waits in the fork's message box.
+  // Not before the session's first message (decision 6): until then there's
+  // no conversation to fork. Claude Code writes no log before it; Codex's
+  // log can be there already, with nothing in it once it's read.
   const [forking, setForking] = useState(false);
-  const canFork = !isSub && !ext && Boolean(file) && Boolean(terminal) && (agent === "claude" || agent === "codex");
+  const forkable = !isSub && !ext && Boolean(terminal) && (agent === "claude" || agent === "codex");
+  const begun = Boolean(file) && (loading || entries.length > 0);
+  const canFork = forkable && begun;
+  // Why Fork is dimmed: no first message yet, or its log couldn't be read
+  // (then there may be one: it's not known).
+  const forkNot = !file || entries.length > 0 || loading || !error ? FORK_FIRST : `Its conversation couldn't be read, so it can't be forked: ${error}`;
   const doFork = async (from: { at: string | null; draft: string | null } | null = null) => {
     if (!canFork || !file || forking) {
-      if (!canFork) setRenameError(isSub ? "Fork the session itself, not one of its sub-agents." : "Only a running session in Sheepy can be forked.");
+      if (!canFork) setRenameError(isSub ? "Fork the session itself, not one of its sub-agents." : forkable ? forkNot : "Only a running session in Sheepy can be forked.");
       return;
     }
     setForking(true);
@@ -859,8 +879,10 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
           </div>
         )}
         {moving && !helper && !ended && <span className="chat-sub" role="status">{moving}</span>}
-        {canFork && (
-          <button className="head-btn" title="Fork: a new session with this conversation so far; this one goes on as it is. To fork from earlier, use Fork on a message." aria-label="Fork this session" disabled={forking} onClick={() => doFork()}>
+        {forkable && (
+          <button className="head-btn" aria-label="Fork this session" disabled={forking} aria-disabled={!canFork}
+            title={canFork ? "Fork: a new session with this conversation so far; this one goes on as it is. To fork from earlier, use Fork on a message." : forkNot}
+            onClick={() => doFork()}>
             <ForkIcon />
           </button>
         )}
@@ -1043,13 +1065,13 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
                 setContinuing(true);
                 setTakeError(null);
                 try { await core.endOutside(machine, ext.pid, ext.agent, ext.session); core.refreshNow().catch(() => {}); }
-                catch (e) { setTakeError(String(e)); } finally { setContinuing(false); }
+                catch (e) { setTakeError(plainError(e)); } finally { setContinuing(false); }
               },
             })}>{continuing ? "Ending…" : "End this copy"}</button>
-          ) : <button className="primary" disabled={continuing} onClick={() => setConfirmTake({
-            title: `Continue “${title}” in Sheepy?`,
-            body: `Sheepy ends it in ${ext.app ?? "the app it runs in"} (anything unsent there is lost), then resumes the same conversation here, in ${ext.cwd || "its folder"}.`,
-            action: "Continue here",
+          ) : <button className="primary" disabled={continuing || Boolean(notYet(extNow))} title={notYet(extNow) ?? undefined} onClick={() => setConfirmTake({
+            title: `Move “${title}” to the chat?`,
+            body: `Sheepy readies its chat here first, while it runs in ${ext.app ?? "the app it runs in"}. Then it ends it there (anything unsent there is lost) and resumes the same conversation in the chat, in ${ext.cwd || "its folder"}. If anything fails before it ends, it goes on running there.`,
+            action: "Move to chat",
             run: async () => {
               setContinuing(true);
               setTakeError(null);
@@ -1057,9 +1079,10 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
                 const address = await core.takeOver(machine, ext.pid, ext.agent, ext.session, ext.cwd, title);
                 core.refreshNow().catch(() => {});
                 onOpenSubagent({ kind: "session", address, title, resumed: true });
-              } catch (e) { setTakeError(String(e)); } finally { setContinuing(false); }
+              } catch (e) { setTakeError(plainError(e)); } finally { setContinuing(false); }
             },
-          })}>{continuing ? "Continuing…" : "Continue in Sheepy"}</button>}
+          })}>{continuing ? "Moving…" : "Move to chat"}</button>}
+          {!ext.duplicate && !continuing && notYet(extNow) && <span className="hint">{notYet(extNow)}</span>}
           {takeError && <span className="banner">{takeError}</span>}
           <Confirm request={confirmTake} onClose={() => setConfirmTake(null)} />
         </div>

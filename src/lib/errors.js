@@ -2,8 +2,30 @@
 // ({"error":{"message":…,"hint":…}}): its message and hint, not the JSON.
 // Plain functions, tested in test/errors.test.js.
 
-/** An error's words: herdr-core's message (and hint), or the text as it is. */
+/**
+ * Text with no ids in it (decision 1): a terminal's address (`t3`,
+ * `vps/t3`), a process id, a conversation's UUID. An error from Sheepy's
+ * side or herdr-core's can name them; the person reads what it's about
+ * instead.
+ */
+export function withoutIds(text) {
+  const addr = String.raw`(?:[A-Za-z0-9._-]+\/)?t\d+`;
+  const out = String(text ?? "")
+    .replace(new RegExp(String.raw`\s*\((?:in|at|on) \`?${addr}\`?\)`, "g"), "")
+    .replace(new RegExp(String.raw`\`${addr}\`|(?<![\w/.-])${addr}(?![\w/.-]*[\w/-])`, "g"), "its terminal")
+    .replace(/\b(P|p)rocess `?\d+`?/g, (_, p) => `${p === "P" ? "I" : "i"}ts process`)
+    .replace(/\bpid `?\d+`?/gi, "its process")
+    .replace(/\b(?:conversation|session) [0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi, "the conversation")
+    .replace(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi, "its conversation");
+  return out.startsWith("its ") && !String(text ?? "").startsWith("its ") ? `I${out.slice(1)}` : out;
+}
+
+/** An error's words, without ids: herdr-core's message (and hint), or the text as it is. */
 export function plainError(e) {
+  return withoutIds(wordsOf(e));
+}
+
+function wordsOf(e) {
   const text = String(e ?? "").trim();
   const at = text.indexOf("{");
   if (at >= 0) {

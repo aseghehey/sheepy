@@ -1,12 +1,19 @@
 // Forks: sessions started from another's conversation, so far or up to a
-// message in it. Sheepy keeps which session is a fork of which
-// (src-tauri/src/store.rs: forks); a fork's helper says so while it runs
+// message in it. Which session is a fork of which is the record's
+// (src-tauri/src/sessions/record.rs: forks), read in sessions_state while
+// Sheepy acts. Until release 3 (decision 26) the window also keeps it in
+// today's store (src-tauri/src/store.rs: forks), and reads it there while
+// Sheepy only watches. A fork's helper says so while it runs
 // (`helper.fork`: the parent; `helper.forkAt`: the point), its own id
 // coming once it has one (Claude Code: with its first message). Tested in
 // test/forks.test.js.
 import { sessionOfLog } from "./sessions.js";
 
 const machineOf = (address) => (address?.includes("/") ? address.split("/")[0] : null);
+/** Whether `x` is an id: a string with something in it. */
+const isId = (x) => typeof x === "string" && x !== "";
+/** The sessions in a sessions_state answer: none when it has no list, and only objects. */
+const sessionsOfState = (state) => (Array.isArray(state?.sessions) ? state.sessions : []).filter((s) => s && typeof s === "object");
 
 /** A terminal's session id: its helper's, else its log's. */
 export function sessionOf(t, logs = {}) {
@@ -32,6 +39,50 @@ export function newLinks(terms, forks = {}, records = {}) {
       cwd: t.foreground?.cwd ?? t.cwd ?? null,
       title: records[h.fork]?.title ?? null,
     });
+  }
+  return out;
+}
+
+/**
+ * What the record has of each session in `state` (sessions_state), by its
+ * conversation id, in the shape of today's records (store.rs sessions):
+ * { session, machine, agent, cwd, title, group }. While Sheepy acts, a
+ * fork's parent is named and resumed from it. `machine` is null for this
+ * computer (the record's ""). A missing or malformed state has none.
+ * @returns {Record<string, { session: string, machine: string | null, agent: string | null, cwd: string | null, title: string | null, group: string | null }>}
+ */
+export function recordsIn(state) {
+  /** @type {Record<string, any>} */
+  const out = {};
+  for (const s of sessionsOfState(state)) {
+    if (!isId(s.agent_session_id)) continue;
+    out[s.agent_session_id] = { session: s.agent_session_id, machine: s.machine || null, agent: s.agent || null,
+      cwd: s.cwd || null, title: s.title || null, group: s.grp || null };
+  }
+  return out;
+}
+
+/**
+ * The record's fork links in `state` (sessions_state, as view.rs
+ * `sessions` gives them: the record's link, else the fork's label, else its
+ * helper's), by the fork's conversation id, in the shape newLinks keeps:
+ * { session, machine, parent, at, agent, cwd, title }. One for each session
+ * there with an id of its own and another session as its parent
+ * (`forked_from`); `title` is the parent's name as the record has it.
+ * `machine` is null for this computer. A missing or malformed state has
+ * none.
+ * @returns {Record<string, { session: string, machine: string | null, parent: string, at: string | null, agent: string | null, cwd: string | null, title: string | null }>}
+ */
+export function linksOf(state) {
+  const known = recordsIn(state);
+  /** @type {Record<string, any>} */
+  const out = {};
+  for (const s of sessionsOfState(state)) {
+    const session = s.agent_session_id;
+    const parent = s.forked_from;
+    if (!isId(session) || !isId(parent) || parent === session) continue;
+    out[session] = { session, machine: s.machine || null, parent, at: s.forked_at || null, agent: s.agent || null,
+      cwd: s.cwd || null, title: known[parent]?.title ?? null };
   }
   return out;
 }

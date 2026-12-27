@@ -2,6 +2,7 @@ import { useState } from "react";
 import { describeAsk } from "../lib/asks.js";
 import { answerFor } from "../lib/helper.js";
 import { Markdown } from "./Markdown";
+import { plainError } from "../lib/errors.js";
 
 type Ask = { id: string | number; tool: string; kind: string | null; input: any; suggestions: any[]; reason: string | null };
 type Answer = ReturnType<typeof answerFor>;
@@ -18,7 +19,7 @@ export function AskCard({ ask, agentName, onAnswer }: { ask: Ask; agentName: str
   const answer = async (choice: "allow" | "always" | "deny", answers: Record<string, string> | null = null) => {
     setBusy(true);
     setError(null);
-    try { await onAnswer(answerFor(ask, choice, answers)); } catch (e) { setError(String(e)); setBusy(false); }
+    try { await onAnswer(answerFor(ask, choice, answers)); } catch (e) { setError(plainError(e)); setBusy(false); }
   };
   const head = <div className="question-head"><span>{agentName} is asking</span></div>;
 

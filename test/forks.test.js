@@ -4,7 +4,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { Transcript } from "../src/lib/parse.js";
-import { newLinks, forkOf, forkedAddresses, forkParents, nestForks, parentAddress, sessionOf } from "../src/lib/forks.js";
+import { newLinks, forkOf, forkedAddresses, forkParents, nestForks, parentAddress, sessionOf, linksOf, recordsIn } from "../src/lib/forks.js";
 
 const feed = (kind, records) => {
   const t = new Transcript(kind);
@@ -164,6 +164,58 @@ test("each open fork's parent, where it's open on the fork's machine", () => {
   assert.deepEqual([...forkParents(null)], []);
   const self = forkParents([term("t7", { fork: "p7", session: null })], {}, {}, { p7: { address: "t7", machine: null } });
   assert.equal(self.size, 0, "never its own parent");
+});
+
+// A session as sessions_state gives it (src-tauri/src/sessions/view.rs
+// Session): this computer's machine is "", and an archived one has no address.
+const recorded = (id, extra = {}) => ({ machine: "", agent: "claude", agent_session_id: id, address: null, cwd: "/srv/shop", title: null, grp: null,
+  forked_from: null, forked_at: null, now: "running", ...extra });
+
+test("the record's fork links: each fork with an id of its own, by it, its parent named as the record has it", () => {
+  const state = { acting: true, machines: [], sessions: [
+    recorded("p1", { address: "t1", title: "Brie Otter", grp: "Shop" }),
+    recorded("f1", { address: "t2", title: "Gouda Heron", forked_from: "p1", forked_at: "a3" }),
+    recorded("p2", { machine: "vps", agent: "codex", cwd: "/srv/api", title: "Fix the cart", now: "archived", closed: true, why: "closed in Sheepy", at: 1 }),
+    recorded("f2", { machine: "vps", agent: "codex", address: "vps/t4", cwd: "/srv/api", forked_from: "p2" }),
+    recorded("f3", { machine: "vps", address: "vps/t5", forked_from: "gone" }),
+    recorded("s4", { address: "t6" }),
+    recorded("s5", { address: "t7", forked_from: "" }),
+    recorded(null, { address: "t8", forked_from: "p1", forked_at: "a3" }),
+    recorded("s6", { address: "t9", forked_from: "s6" }),
+  ] };
+  assert.deepEqual(linksOf(state), {
+    f1: { session: "f1", machine: null, parent: "p1", at: "a3", agent: "claude", cwd: "/srv/shop", title: "Brie Otter" },
+    f2: { session: "f2", machine: "vps", parent: "p2", at: null, agent: "codex", cwd: "/srv/api", title: "Fix the cart" },
+    f3: { session: "f3", machine: "vps", parent: "gone", at: null, agent: "claude", cwd: "/srv/shop", title: null },
+  }, "none with no parent, an empty one or itself, nor a fork with no id of its own yet (its helper says it)");
+  // As the window takes them: what a fork was forked from, and its sidebar row.
+  assert.deepEqual(forkOf("f1", null, linksOf(state), recordsIn(state)),
+    { parent: "p1", at: "a3", title: "Brie Otter", machine: null, cwd: "/srv/shop", agent: "claude" });
+  const terms = [term("t1", { session: "p1" }), term("t2", { session: "f1" })];
+  assert.deepEqual([...forkedAddresses(terms, {}, linksOf(state))], ["t2"]);
+  assert.deepEqual([...forkParents(terms, {}, linksOf(state), { p1: { address: "t1", machine: null } })], [["t2", "t1"]]);
+});
+
+test("what the record has of each session, by its id, as today's records have it", () => {
+  const state = { sessions: [
+    recorded("p1", { address: "t1", title: "Brie Otter", grp: "Shop" }),
+    recorded("p2", { machine: "vps", agent: "codex", cwd: "/srv/api", now: "archived", closed: false, why: "its agent quit", at: 1 }),
+    recorded(null, { address: "t8", title: "New session" }),
+  ] };
+  assert.deepEqual(recordsIn(state), {
+    p1: { session: "p1", machine: null, agent: "claude", cwd: "/srv/shop", title: "Brie Otter", group: "Shop" },
+    p2: { session: "p2", machine: "vps", agent: "codex", cwd: "/srv/api", title: null, group: null },
+  }, "not a session with no id of its own yet");
+});
+
+test("a missing or malformed record has no links and no sessions", () => {
+  const malformed = [undefined, null, 7, "sessions", {}, { sessions: null }, { sessions: "f1" }, { sessions: { f1: recorded("f1", { forked_from: "p1" }) } },
+    { sessions: [null, 7, "f1", [], { title: "Brie Otter" }, { agent_session_id: 5, forked_from: "p1" }, { agent_session_id: "", forked_from: "p1" }] }];
+  for (const state of malformed) {
+    assert.deepEqual(linksOf(state), {}, JSON.stringify(state));
+    assert.deepEqual(recordsIn(state), {}, JSON.stringify(state));
+  }
+  assert.deepEqual(linksOf({ sessions: [recorded("f1", { forked_from: { session: "p1" } }), recorded("f2", { forked_from: 7 })] }), {}, "a parent that isn't an id");
 });
 
 test("a group's forks right after their parents, a level deeper each", () => {

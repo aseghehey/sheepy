@@ -15,11 +15,11 @@ export function mergeResults(answers, sort = "best") {
   return all.sort((a, b) => key(b) - key(a));
 }
 
-/** A session's name: the one the person gave it, else Claude Code's title, else how it began. */
+/** A session's name: the one the person gave it, else Claude Code's title, else how it began, else its folder's: never its id. */
 export function sessionLabel(s) {
   const pick = [s?.name, s?.title, s?.first].find((x) => typeof x === "string" && x.trim());
   const label = (pick ?? "").replace(/\s+/g, " ").trim();
-  return label.length > 90 ? `${label.slice(0, 89)}…` : label || (s?.session ?? "").slice(0, 8) || "Session";
+  return label.length > 90 ? `${label.slice(0, 89)}…` : label || String(s?.project ?? "").split("/").filter(Boolean).pop() || "Session";
 }
 
 /** A snippet with its highlighted ranges ([start, end) UTF-16 offsets) as parts. */
