@@ -1,6 +1,8 @@
 // The release workflow's shape: only main is released, the app built on a
 // Mac image, and built again on another when that build doesn't succeed (a
-// Mac runner that never came), published the same way both times.
+// Mac runner that never came), published the same way both times; the
+// herdr-core release it carries picked, checked, stamped, published and
+// named in its notes.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
@@ -23,6 +25,8 @@ function load(name) {
 
 const release = load("release.yml");
 const app = load("app.yml");
+const ci = load("ci.yml");
+const latest = load("herdr-core-latest.yml");
 
 test("the app is built on macos-15, then again on macos-26 when that doesn't succeed", () => {
   const { app: first, "app-again": again } = release.jobs;
@@ -38,8 +42,9 @@ test("the app is built on macos-15, then again on macos-26 when that doesn't suc
   assert.match(again.if, /needs\.checks\.result == 'success'/);
   assert.match(again.if, /needs\.version\.outputs\.release == 'true'/);
   for (const job of [first, again]) {
-    assert.deepEqual(Object.keys(job.with).sort(), ["previous", "runner", "tag", "version"]);
+    assert.deepEqual(Object.keys(job.with).sort(), ["herdr_core", "previous", "runner", "tag", "version"]);
     assert.equal(job.with.tag, "${{ needs.version.outputs.tag }}");
+    assert.equal(job.with.herdr_core, "${{ needs.version.outputs.herdr_core }}", "the herdr-core the checks ran against");
   }
 });
 
@@ -54,17 +59,34 @@ test("only the schedule and Run workflow start a release: a pushed tag doesn't",
 // none), put on the first commit, or on HEAD when `latestAtHead`, or on
 // neither when not `tagged`; `base` is
 // tauri.conf.json's version. Returns its exit code, its log and its outputs.
-function versionStep(ref, { latest = "", latestAtHead = false, base = "0.3.0", tagged = true } = {}) {
+// `herdrLatest`: herdr-core's latest.json (null: it can't be had);
+// `carried`: the herdr-core.json the latest release published (null: none;
+// by default, the pinned release).
+const PINNED = { version: "0.1.23", generation: 1, previous: "0.1.22", oldest: "0.1.22" };
+function versionStep(ref, { latest = "", latestAtHead = false, base = "0.3.0", tagged = true, herdrLatest = { version: "0.1.23", generation: 1 }, carried = { version: "0.1.23" } } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "sheepy-release-"));
   try {
     const bin = join(dir, "bin");
     mkdirSync(bin);
-    // `gh release view --json tagName -q .tagName`: the latest release's tag, or a failure when there's none.
+    // `gh release view --json tagName -q .tagName`: the latest release's tag, or a failure when there's none;
+    // `gh release download <tag> … -p herdr-core.json -O <file>`: what that release carried, or a failure.
     // It records each question, so a test can tell a changed question from "no release yet".
     const asked = '"$*" = "release view --repo o/r --json tagName -q .tagName"';
-    writeFileSync(join(bin, "gh"), `#!/bin/sh\necho "$*" >> "${join(dir, "gh-calls")}"\n[ ${asked} ] || exit 2\n${latest ? `echo ${latest}` : "exit 1"}\n`, { mode: 0o755 });
+    const download = `"$*" = "release download ${latest} --repo o/r -p herdr-core.json -O herdr-previous.json"`;
+    writeFileSync(join(dir, "carried.json"), JSON.stringify(carried));
+    writeFileSync(join(bin, "gh"), `#!/bin/sh\necho "$*" >> "${join(dir, "gh-calls")}"\n`
+      + `if [ ${download} ]; then ${carried ? `cp "${join(dir, "carried.json")}" herdr-previous.json; exit 0` : "exit 1"}; fi\n`
+      + `[ ${asked} ] || exit 2\n${latest ? `echo ${latest}` : "exit 1"}\n`, { mode: 0o755 });
+    // curl, for herdr-core's latest.json only: nothing goes out from a test.
+    writeFileSync(join(dir, "latest.json"), JSON.stringify(herdrLatest));
+    writeFileSync(join(bin, "curl"), `#!/bin/sh\necho "$*" >> "${join(dir, "curl-calls")}"\n`
+      + `[ "$*" = "-fsSL --retry 3 https://releases.herdr.dev/core/latest.json -o herdr-latest.json" ] || exit 2\n`
+      + `${herdrLatest ? `cp "${join(dir, "latest.json")}" herdr-latest.json` : "exit 22"}\n`, { mode: 0o755 });
     mkdirSync(join(dir, "src-tauri"));
+    mkdirSync(join(dir, "scripts"));
     writeFileSync(join(dir, "src-tauri", "tauri.conf.json"), JSON.stringify({ version: base }));
+    writeFileSync(join(dir, "src-tauri", "herdr-core.json"), JSON.stringify(PINNED));
+    writeFileSync(join(dir, "scripts", "herdr-core-pick.mjs"), readFileSync(new URL("../scripts/herdr-core-pick.mjs", import.meta.url)));
     // No system or user git config, so the machine's settings can't change the result.
     const gitEnv = { PATH: process.env.PATH, HOME: dir, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" };
     const git = (...args) => execFileSync("git", args, { cwd: dir, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], env: gitEnv });
@@ -86,7 +108,8 @@ function versionStep(ref, { latest = "", latestAtHead = false, base = "0.3.0", t
   }
 }
 
-const outputs = ({ tag, release, previous }) => `tag=${tag}\nversion=${tag.slice(1)}\nrelease=${release}\nprevious=${previous}\n`;
+const outputs = ({ tag, release, previous, herdr = "0.1.23", from = "0.1.22" }) =>
+  `tag=${tag}\nversion=${tag.slice(1)}\nrelease=${release}\nprevious=${previous}\nherdr_core=${herdr}\nherdr_core_from=${from}\n`;
 
 test("a run started anywhere but main stops before it decides a version", () => {
   for (const ref of ["refs/heads/feature", "refs/tags/v9.9.9", "refs/pull/1/merge", "refs/heads/main-old", "refs/heads/feature/main", "refs/tags/main"]) {
@@ -111,8 +134,75 @@ test("on main: the next version, or nothing when main hasn't changed since the l
     const r = versionStep("refs/heads/main", given);
     assert.equal(r.status, 0, `${why}: ${r.log}`);
     assert.equal(r.outputs, outputs(want), why);
-    assert.equal(r.calls, "release view --repo o/r --json tagName -q .tagName\n", `${why}: asks for the latest release, once`);
+    const download = given.latest ? `release download ${given.latest} --repo o/r -p herdr-core.json -O herdr-previous.json\n` : "";
+    assert.equal(r.calls, `release view --repo o/r --json tagName -q .tagName\n${download}`, `${why}: asks for the latest release, once, then what it carried`);
   }
+});
+
+test("on main: a newer herdr-core of Sheepy's generation is carried, and is reason enough to release", () => {
+  const at = { latest: "v0.2.8", latestAtHead: true, base: "0.2.0" };
+  const cases = [
+    [at, { tag: "v0.2.8", release: false, previous: "v0.2.8" }, "nothing new: nothing to release"],
+    [{ ...at, herdrLatest: { version: "0.1.24", generation: 1 } },
+      { tag: "v0.2.9", release: true, previous: "v0.2.8", herdr: "0.1.24", from: "0.1.23 0.1.22" }, "herdr-core's newer release alone: released, checked from what the last carried"],
+    [{ ...at, herdrLatest: { version: "0.2.0", generation: 2 } }, { tag: "v0.2.8", release: false, previous: "v0.2.8" }, "another generation: not carried"],
+    [{ ...at, herdrLatest: null }, { tag: "v0.2.8", release: false, previous: "v0.2.8" }, "herdr-core's latest can't be had: the pinned one"],
+    [{ ...at, carried: null }, { tag: "v0.2.9", release: true, previous: "v0.2.8" }, "the latest release published no herdr-core.json: what it carried is unknown, so released"],
+    [{ latest: "v0.2.8", base: "0.2.0", herdrLatest: { version: "0.1.25", generation: 1 }, carried: { version: "0.1.24" } },
+      { tag: "v0.2.9", release: true, previous: "v0.2.8", herdr: "0.1.25", from: "0.1.24 0.1.22" }, "main moved on too"],
+  ];
+  for (const [given, want, why] of cases) {
+    const r = versionStep("refs/heads/main", given);
+    assert.equal(r.status, 0, `${why}: ${r.log}`);
+    assert.equal(r.outputs, outputs(want), why);
+  }
+});
+
+test("the checks run against exactly the herdr-core the release carries, which the build stamps, publishes and names", () => {
+  const { checks } = release.jobs;
+  assert.deepEqual(checks.with, {
+    herdr_core: "${{ needs.version.outputs.herdr_core }}",
+    herdr_core_from: "${{ needs.version.outputs.herdr_core_from }}",
+  });
+  assert.equal(release.jobs.version.outputs.herdr_core, "${{ steps.v.outputs.herdr_core }}");
+  assert.equal(release.jobs.version.outputs.herdr_core_from, "${{ steps.v.outputs.herdr_core_from }}");
+  const callInputs = (ci.on ?? ci.true).workflow_call.inputs;
+  assert.deepEqual(Object.keys(callInputs).sort(), ["herdr_core", "herdr_core_from"]);
+  // The real herdr-core job runs on a release's run too, with them, through the gate.
+  const real = ci.jobs["real-machine"];
+  assert.equal(real.if, undefined, "not skipped on a release's run");
+  const gate = real.steps.find((s) => String(s.run ?? "").includes("herdr-core-gate.sh"));
+  assert.equal(gate.run, "sh scripts/herdr-core-gate.sh $HERDR_CORE $HERDR_CORE_FROM");
+  assert.deepEqual(gate.env, { HERDR_CORE: "${{ inputs.herdr_core }}", HERDR_CORE_FROM: "${{ inputs.herdr_core_from }}" });
+  // Nothing is built unless they pass (the app needs them; the second try too).
+  assert.deepEqual(release.jobs.app.needs, ["version", "checks"]);
+  assert.match(release.jobs["app-again"].if, /needs\.checks\.result == 'success'/);
+  // The build: stamped, published, in the notes.
+  const appIn = (app.on ?? app.true).workflow_call.inputs;
+  assert.equal(appIn.herdr_core.required, true);
+  const steps = app.jobs.build.steps;
+  const stamp = steps.find((s) => s.name === "Stamp the herdr-core release");
+  assert.equal(stamp.env.HERDR_CORE, "${{ inputs.herdr_core }}");
+  assert.match(stamp.run, /jq --arg v "\$HERDR_CORE" '\.version = \$v' src-tauri\/herdr-core\.json/);
+  assert.match(stamp.run, /cp src-tauri\/herdr-core\.json herdr-core\.json/);
+  assert.ok(steps.indexOf(stamp) < steps.findIndex((s) => String(s.run ?? "").includes("tauri build")), "before the build, which reads it");
+  assert.match(steps.find((s) => s.name === "Publish").run, / herdr-core\.json$/);
+  assert.equal(steps.find((s) => s.name === "Release notes").env.HERDR_CORE, "${{ inputs.herdr_core }}");
+});
+
+test("every day, the checks against herdr-core's latest release, as the next release would carry it", () => {
+  const on = latest.on ?? latest.true;
+  assert.deepEqual(Object.keys(on).sort(), ["schedule", "workflow_dispatch"]);
+  assert.equal(latest.jobs.checks.uses, "./.github/workflows/ci.yml");
+  assert.deepEqual(latest.jobs.checks.with, {
+    herdr_core: "${{ needs.pick.outputs.herdr_core }}",
+    herdr_core_from: "${{ needs.pick.outputs.herdr_core_from }}",
+  });
+  const pick = latest.jobs.pick.steps.find((s) => s.id === "pick").run;
+  assert.match(pick, /https:\/\/releases\.herdr\.dev\/core\/latest\.json/);
+  assert.match(pick, /node scripts\/herdr-core-pick\.mjs src-tauri\/herdr-core\.json herdr-latest\.json/);
+  assert.match(pick, /exit 1/, "no latest release known: it fails, said");
+  assert.equal(latest.permissions.contents, "read");
 });
 
 test("main waits in the line older copies of the workflow use; other branches in their own", () => {

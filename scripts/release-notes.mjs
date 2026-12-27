@@ -2,7 +2,7 @@
 // each pull request merged since the previous release (its title when it has
 // none), then the pull requests and the full changelog.
 //
-//   GH_TOKEN=… REPO=owner/name PREV=v0.2.2 TAG=v0.2.3 SHA=<commit> node scripts/release-notes.mjs > notes.md
+//   GH_TOKEN=… REPO=owner/name PREV=v0.2.2 TAG=v0.2.3 SHA=<commit> HERDR_CORE=0.1.23 node scripts/release-notes.mjs > notes.md
 //
 // The release workflow runs it; the pure parts are tested in test/release-notes.test.js.
 
@@ -34,16 +34,23 @@ export function bullets(section) {
   return para ? [`- ${para}`] : [];
 }
 
+/** The line saying which herdr-core release this Sheepy brings its computers up to. */
+export function herdrCoreLine(version) {
+  return `- Brings herdr-core up to ${version} on your computer and the machines Sheepy reaches, keeping every session running.`;
+}
+
 /**
  * The notes, from the merged pull requests ({ number, title, body }), oldest
- * first. No @mentions: nobody is notified by a release.
+ * first, and the herdr-core release it carries (`herdrCore`), when that's a
+ * release. No @mentions: nobody is notified by a release.
  */
-export function composeNotes(prs, { repo, prev, tag }) {
+export function composeNotes(prs, { repo, prev, tag, herdrCore = "" }) {
   const news = [];
   for (const pr of prs) {
     const section = releaseSection(pr.body);
     news.push(...(section ? bullets(section) : [`- ${pr.title}`]));
   }
+  if (/^\d+\.\d+\.\d+$/.test(herdrCore)) news.push(herdrCoreLine(herdrCore));
   const out = ["## What's new", "", ...(news.length ? news : ["- Small fixes and improvements."]), ""];
   if (prs.length) out.push(`**Pull requests**: ${prs.map((p) => `#${p.number}`).join(", ")}`, "");
   if (prev) out.push(`**Full changelog**: https://github.com/${repo}/compare/${prev}...${tag}`);
@@ -83,7 +90,7 @@ async function mergedSince(repo, prev, sha) {
 }
 
 if (import.meta.url === `file://${process.argv[1]}`) {
-  const { REPO: repo, PREV: prev = "", TAG: tag, SHA: sha } = process.env;
+  const { REPO: repo, PREV: prev = "", TAG: tag, SHA: sha, HERDR_CORE: herdrCore = "" } = process.env;
   const prs = await mergedSince(repo, prev, sha);
-  process.stdout.write(composeNotes(prs, { repo, prev, tag }));
+  process.stdout.write(composeNotes(prs, { repo, prev, tag, herdrCore }));
 }

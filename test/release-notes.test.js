@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { releaseSection, bullets, composeNotes, withoutRepeats } from "../scripts/release-notes.mjs";
+import { releaseSection, bullets, composeNotes, withoutRepeats, herdrCoreLine } from "../scripts/release-notes.mjs";
 
 const BODY = `## What
 Lots of detail for reviewers.
@@ -57,4 +57,13 @@ test("a pull request another one repeats (same branch, the other into main) is l
   assert.deepEqual(withoutRepeats([pr(50, "fix", "main"), pr(51, "fix", "main")]).map((p) => p.number), [50, 51]);
   assert.deepEqual(withoutRepeats([pr(60, "x", "develop"), { number: 61 }], "develop").map((p) => p.number), [60, 61]);
   assert.deepEqual(withoutRepeats([]), []);
+});
+
+test("the notes say which herdr-core the release brings, when it's a release", () => {
+  const notes = composeNotes([{ number: 3, title: "Faster start", body: "" }], { repo: "o/s", prev: "v1", tag: "v2", herdrCore: "0.1.23" });
+  assert.ok(notes.includes(`- Faster start\n${herdrCoreLine("0.1.23")}\n`), notes);
+  assert.match(herdrCoreLine("0.1.23"), /herdr-core up to 0\.1\.23/);
+  for (const herdrCore of ["", "latest", "0.1", undefined]) {
+    assert.doesNotMatch(composeNotes([], { repo: "o/s", prev: "", tag: "v1", herdrCore }), /herdr-core/, String(herdrCore));
+  }
 });

@@ -1,0 +1,46 @@
+# Every day (6 AM CST), an hour before the release's own look: Sheepy's
+# checks against herdr-core's latest published release of the protocol
+# generation Sheepy speaks, as the next release would carry it
+# (scripts/herdr-core-pick.mjs), its update checked from the previous
+# supported release and the oldest. A herdr-core Sheepy doesn't work with
+# fails here first, said with its release and the tests that failed
+# (scripts/herdr-core-gate.sh), before a release would stop on it. A
+# release of another generation is said, as a warning: Sheepy carries none
+# until it's changed for it.
+name: herdr-core latest
+on:
+  schedule:
+    - cron: "0 12 * * *" # 6 AM CST (7 AM CDT): GitHub schedules run on UTC
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: herdr-core-latest
+  cancel-in-progress: false
+jobs:
+  pick:
+    runs-on: ubuntu-latest
+    outputs:
+      herdr_core: ${{ steps.pick.outputs.herdr_core }}
+      herdr_core_from: ${{ steps.pick.outputs.herdr_core_from }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - id: pick
+        run: |
+          set -eu
+          curl -fsSL --retry 3 https://releases.herdr.dev/core/latest.json -o herdr-latest.json || {
+            echo "::error::herdr-core's latest release can't be had (releases.herdr.dev/core/latest.json)"; exit 1; }
+          node scripts/herdr-core-pick.mjs src-tauri/herdr-core.json herdr-latest.json 2> herdr-why.txt > herdr-pick.txt
+          cat herdr-why.txt herdr-pick.txt
+          if grep -q 'speaks protocol generation' herdr-why.txt; then
+            echo "::warning::$(cat herdr-why.txt)"
+          fi
+          grep -E '^herdr_core(_from)?=' herdr-pick.txt >> "$GITHUB_OUTPUT"
+  checks:
+    needs: pick
+    uses: ./.github/workflows/ci.yml
+    with:
+      herdr_core: ${{ needs.pick.outputs.herdr_core }}
+      herdr_core_from: ${{ needs.pick.outputs.herdr_core_from }}

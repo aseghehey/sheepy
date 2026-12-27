@@ -1,11 +1,23 @@
 # Releases Sheepy.app for Apple silicon Macs, zipped with its checksum, on
 # GitHub; install.sh installs it, and the app's updater offers it.
 #
-# - Every morning (7 AM CST): if main has changed since the latest release, it's released as
-#   the next version: the version in src-tauri/tauri.conf.json when that's
-#   newer (bump it for a minor or major release), else the latest release's
-#   patch plus one. The version is stamped into the build; nothing is
-#   committed.
+# - Every morning (7 AM CST): if main has changed since the latest release,
+#   or herdr-core has published a newer release than the latest Sheepy
+#   carries, it's released as the next version: the version in
+#   src-tauri/tauri.conf.json when that's newer (bump it for a minor or
+#   major release), else the latest release's patch plus one. The version
+#   is stamped into the build; nothing is committed.
+# - Each release carries herdr-core's latest published release of the
+#   protocol generation Sheepy speaks, when it's newer than the pinned one
+#   (scripts/herdr-core-pick.mjs; never herdr-core's main branch): the
+#   checks run against exactly it, its update checked from the previous
+#   supported release and from the oldest (ci.yml's real-machine job,
+#   scripts/herdr-core-gate.sh); it's stamped into the build's
+#   src-tauri/herdr-core.json, and the release has that file, so the next
+#   one knows what it carried. Sheepy then brings herdr-core up to it on
+#   the computer and every machine it reaches (core_update.rs, decision 28).
+#   A herdr-core Sheepy doesn't work with fails those checks, and nothing
+#   is released: there's no falling back to another.
 # - "Run workflow" (Actions tab): the same, now.
 #
 # This file has no tag trigger, and its run stops unless it's on main.
@@ -18,7 +30,8 @@
 # that.
 #
 # Nothing is released unless the checks pass on the commit it's built from
-# (ci.yml: types, logic, screen and Rust tests, lint, format). Publishing
+# (ci.yml: types, logic, screen and Rust tests, lint, format, and the real
+# herdr-core it carries). Publishing
 # tries again when GitHub fails, so a release doesn't need running again by
 # hand for GitHub's own errors, and the app is built again on another Mac
 # image when its first build doesn't succeed (app.yml).
@@ -50,6 +63,8 @@ jobs:
       version: ${{ steps.v.outputs.version }}
       release: ${{ steps.v.outputs.release }}
       previous: ${{ steps.v.outputs.previous }}
+      herdr_core: ${{ steps.v.outputs.herdr_core }}
+      herdr_core_from: ${{ steps.v.outputs.herdr_core_from }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -65,9 +80,19 @@ jobs:
           fi
           latest=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName -q .tagName 2>/dev/null || echo "")
           base=$(jq -r .version src-tauri/tauri.conf.json)
+          # herdr-core's latest published release, and what the latest Sheepy
+          # carried (its herdr-core.json): the release to carry, and the
+          # ones its update is checked from.
+          curl -fsSL --retry 3 https://releases.herdr.dev/core/latest.json -o herdr-latest.json || rm -f herdr-latest.json
+          rm -f herdr-previous.json
+          if [ -n "$latest" ]; then
+            gh release download "$latest" --repo "$GITHUB_REPOSITORY" -p herdr-core.json -O herdr-previous.json 2>/dev/null || rm -f herdr-previous.json
+          fi
+          node scripts/herdr-core-pick.mjs src-tauri/herdr-core.json herdr-latest.json herdr-previous.json > herdr-pick.txt
+          herdr_changed=$(sed -n 's/^herdr_core_changed=//p' herdr-pick.txt)
           if [ -n "$latest" ] && git rev-parse -q --verify "refs/tags/$latest" >/dev/null && \
-             [ "$(git rev-parse "$latest^{commit}")" = "$(git rev-parse HEAD)" ]; then
-            echo "main hasn't changed since $latest"; tag="$latest"; release=false
+             [ "$(git rev-parse "$latest^{commit}")" = "$(git rev-parse HEAD)" ] && [ "$herdr_changed" != true ]; then
+            echo "main and herdr-core haven't changed since $latest"; tag="$latest"; release=false
           else
             # The next version: the configured one if it's newer, else the latest's patch + 1.
             next=$(python3 - "$base" "${latest#v}" <<'PY'
@@ -89,11 +114,15 @@ jobs:
           echo "version=${tag#v}" >> "$GITHUB_OUTPUT"
           echo "release=$release" >> "$GITHUB_OUTPUT"
           echo "previous=${latest:-}" >> "$GITHUB_OUTPUT"
-          echo "tag $tag, release $release"
+          grep -E '^herdr_core(_from)?=' herdr-pick.txt >> "$GITHUB_OUTPUT"
+          echo "tag $tag, release $release, $(tr '\n' ' ' < herdr-pick.txt)"
   checks:
     needs: version
     if: needs.version.outputs.release == 'true'
     uses: ./.github/workflows/ci.yml
+    with:
+      herdr_core: ${{ needs.version.outputs.herdr_core }}
+      herdr_core_from: ${{ needs.version.outputs.herdr_core_from }}
   # The app, built on a Mac and published. macos-15, not macos-latest: a
   # newer image's runners have been slow to come, or not come at all. When
   # its build doesn't succeed (cancelled for want of a runner, or failed),
@@ -108,6 +137,7 @@ jobs:
       tag: ${{ needs.version.outputs.tag }}
       version: ${{ needs.version.outputs.version }}
       previous: ${{ needs.version.outputs.previous }}
+      herdr_core: ${{ needs.version.outputs.herdr_core }}
   app-again:
     needs: [version, checks, app]
     if: always() && needs.version.outputs.release == 'true' && needs.checks.result == 'success' && needs.app.result != 'success'
@@ -117,3 +147,4 @@ jobs:
       tag: ${{ needs.version.outputs.tag }}
       version: ${{ needs.version.outputs.version }}
       previous: ${{ needs.version.outputs.previous }}
+      herdr_core: ${{ needs.version.outputs.herdr_core }}

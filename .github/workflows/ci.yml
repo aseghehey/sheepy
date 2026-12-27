@@ -1,14 +1,28 @@
 # Every pull request and every push to main: the window's checks (types,
 # logic tests, screen tests, a production build) and the Rust side's
-# (format, lint, tests). Each part's share of lines the tests run is held
-# to its floor in scripts/coverage.mjs. The release runs them too
-# (workflow_call), and releases nothing unless they pass.
+# (format, lint, tests), and Sheepy against a real herdr-core
+# (scripts/herdr-core-gate.sh). Each part's share of lines the tests run
+# is held to its floor in scripts/coverage.mjs. The release runs them too
+# (workflow_call), against the herdr-core release it carries, and releases
+# nothing unless they pass; so does the daily check of herdr-core's latest
+# release (herdr-core-latest.yml).
 name: CI
 on:
   push:
     branches: [main]
   pull_request:
   workflow_call:
+    inputs:
+      herdr_core:
+        description: The herdr-core release to check against (else src-tauri/herdr-core.json's)
+        type: string
+        required: false
+        default: ""
+      herdr_core_from:
+        description: The releases its update is checked from, spaces between (else herdr-core.json's previous and oldest)
+        type: string
+        required: false
+        default: ""
 permissions:
   contents: read
 # Per workflow (a release's own run of the checks isn't the push's, which
@@ -81,17 +95,22 @@ jobs:
       - working-directory: src-tauri
         run: cargo llvm-cov --locked --no-default-ignore-filename-regex --lcov --output-path target/rust.lcov
       - run: node scripts/rust-coverage.mjs src-tauri/target/rust.lcov
-  # Sheepy's questions to a machine, asked of a real herdr-core with a
-  # machine of its own: the stand-in can't say what a release refuses (an
-  # `ls --on` only herdr-core's main had). The release is pinned in the
-  # script, with its sha256. A job of its own, because it runs a program
-  # downloaded from releases.herdr.dev: no token rights, and no cache, so
-  # nothing it leaves behind reaches the jobs or runs after it. On pull
-  # requests and pushes only: a release's run of these checks
-  # (workflow_call) skips it, so an outage there can't hold up a release.
-  # Not a required check, but a pull request passes it before it merges.
+  # Sheepy against a real herdr-core with a machine of its own
+  # (scripts/herdr-core-gate.sh): the stand-in can't say what a release
+  # refuses (an `ls --on` only herdr-core's main had), what its update
+  # does to Sheepy in use, or what a new release changed. The release is
+  # pinned with its sha256 (scripts/herdr-release.sh), or, for a newer one
+  # a release carries, its manifest's. On pull requests and pushes,
+  # src-tauri/herdr-core.json's release, its update from its `previous` and
+  # `oldest`; in a release's run (workflow_call), the release it carries,
+  # from the ones the pick chose (scripts/herdr-core-pick.mjs): a herdr-core
+  # Sheepy doesn't work with fails here, said with its release and the
+  # tests that failed, and nothing is released. An outage at
+  # releases.herdr.dev holds a release up too: nothing is let through
+  # unchecked. A job of its own, because it runs a program downloaded from
+  # releases.herdr.dev: no token rights, and no cache, so nothing it leaves
+  # behind reaches the jobs or runs after it.
   real-machine:
-    if: github.event_name == 'pull_request' || github.event_name == 'push'
     runs-on: ubuntu-latest
     permissions: {}
     steps:
@@ -107,12 +126,17 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-10; installs rust 1.100.1
         with:
           toolchain: 1.100.1
-      - name: Check against a real herdr-core and machine
-        run: sh scripts/real-machine.sh
-      # An update from the release before, here and on a machine, a move to
-      # the chat and a reopen finished on the updated cores, and a machine
-      # added from scratch (decisions 14 and 24): each core a copy of a
-      # pinned release in a home of its own; the new machine is reached
-      # through herdr-core's own stand-in for ssh, so no ssh is used.
-      - name: Check a real herdr-core update, and a machine added from scratch
-        run: sh scripts/real-update.sh
+      # scripts/real-machine.sh against the release, then
+      # scripts/real-update.sh from each: an update here and on a machine
+      # while Sheepy is used there, nothing of it noticed (decision 28), a
+      # move to the chat and a reopen finished on the updated cores, and a
+      # machine added from scratch (decision 24), each core in a home of
+      # its own; the new machine is reached through herdr-core's own
+      # stand-in for ssh, so no ssh is used; then that every command and
+      # flag of herdr-core's Sheepy gives was given the real one by those
+      # tests (scripts/herdr-core-interface.mjs).
+      - name: Check against a real herdr-core, and its update
+        env:
+          HERDR_CORE: ${{ inputs.herdr_core }}
+          HERDR_CORE_FROM: ${{ inputs.herdr_core_from }}
+        run: sh scripts/herdr-core-gate.sh $HERDR_CORE $HERDR_CORE_FROM
