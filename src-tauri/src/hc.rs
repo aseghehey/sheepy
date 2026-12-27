@@ -406,6 +406,9 @@ impl Drop for PrivateDir {
 #[cfg(test)]
 pub mod fake;
 
+/// Sheepy's calls, held across a herdr-core update (decision 28).
+pub mod hold;
+
 /// The machine an address is on (`vps/t1f`), or None for this computer.
 pub fn machine_of(address: &str) -> Option<&str> {
     address.split_once('/').map(|(m, _)| m)
@@ -492,8 +495,59 @@ impl CoreError {
     }
 }
 
-/// Runs herdr-core with `args`; what it printed.
+/// Runs herdr-core with `args`; what it printed. Held while herdr-core is
+/// updated where it goes (`hold`), and a read herdr-core cut off as it
+/// restarted is asked again (`reread`).
 pub async fn run(args: &[&str]) -> Result<Out, String> {
+    let (_under_way, _) = hold::gate()
+        .enter(&hold::target(args), hold::hold_limit())
+        .await;
+    let until = tokio::time::Instant::now() + REREAD_LIMIT;
+    loop {
+        let out = run_unheld(args).await?;
+        if !(rereadable(args) && restarted(&out)) || tokio::time::Instant::now() >= until {
+            return Ok(out);
+        }
+        tokio::time::sleep(REREAD_EVERY).await;
+    }
+}
+
+/// How soon a read herdr-core cut off is asked again, and for how long: a
+/// new core answers within herdr-core's own wait for one (15 s), and a
+/// machine's line is back within seconds.
+const REREAD_EVERY: std::time::Duration = std::time::Duration::from_millis(250);
+const REREAD_LIMIT: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// Whether `args` only read, so asking again can't do anything twice:
+/// `get`, `ls`, `read`, `machine ls`, `server status`, `--version`.
+pub fn rereadable(args: &[&str]) -> bool {
+    matches!(
+        args,
+        ["get" | "ls" | "read" | "--version", ..]
+            | ["machine", "ls", ..]
+            | ["server", "status", ..]
+    )
+}
+
+/// Whether herdr-core said it couldn't answer `out` because its core, or
+/// the machine's, restarted under the call (an update): its words in
+/// client.rs (`explain_closed`) and remote.rs (`call`). Not a machine
+/// still connecting or out of reach: that's said as it is.
+pub fn restarted(out: &Out) -> bool {
+    if out.ok() {
+        return false;
+    }
+    let Some(e) = CoreError::parse(&out.stderr) else {
+        return false;
+    };
+    e.kind == "unavailable"
+        && (e.message.starts_with("the core restarted while this ran")
+            || e.message.starts_with("lost the line to "))
+}
+
+/// Runs herdr-core with `args` at once, held by nothing: for the update
+/// itself (core_update.rs), which holds the others.
+pub async fn run_unheld(args: &[&str]) -> Result<Out, String> {
     let args = all_in_dir(args);
     let out = core_command()
         .args(args.iter().map(|a| a.as_ref()))
@@ -606,6 +660,7 @@ pub async fn exec_with_input(
     let t = timeout.to_string();
     let mut args = vec!["exec", "-i", "--on", machine, "--timeout", t.as_str(), "--"];
     args.extend(argv);
+    let (_under_way, _) = hold::gate().enter(machine, hold::hold_limit()).await;
     let args = all_in_dir(&args);
     let mut child = core_command()
         .args(args.iter().map(|a| a.as_ref()))
@@ -777,6 +832,102 @@ mod tests {
                 "hi"
             ]]
         );
+    }
+
+    /// A stand-in that says `error` (herdr-core's JSON, exit 5) to the
+    /// first `n` calls, then answers `{"ok":true}`.
+    fn cut_off(n: u32, message: &str) -> fake::Herdr {
+        let e = serde_json::json!({"error": {"kind": "unavailable", "message": message, "hint": "run the command again"}});
+        fake::Herdr::new(&format!(
+            "n=$(ls \"$(dirname \"$0\")/calls\" | wc -l); [ \"$n\" -gt {n} ] || {{ echo {} >&2; exit 5; }}; echo '{{\"ok\":true}}'",
+            fake::quote(&e.to_string())
+        ))
+    }
+
+    #[tokio::test]
+    async fn a_read_cut_off_by_a_restart_is_asked_again() {
+        for message in [
+            "the core restarted while this ran (an update?)",
+            "lost the line to vps during the call",
+        ] {
+            let herdr = cut_off(2, message);
+            let out = run(&["get", "vps/t1", "--json"]).await.unwrap();
+            assert!(out.ok(), "{message}: {out:?}");
+            assert_eq!(out.stdout.trim(), r#"{"ok":true}"#);
+            assert_eq!(herdr.calls().len(), 3, "{message}");
+        }
+        for args in [
+            &["ls", "--json"][..],
+            &["machine", "ls", "--json"],
+            &["server", "status", "--json"],
+            &["read", "t1", "--lines", "30"],
+            &["--version"],
+        ] {
+            let herdr = cut_off(1, "the core restarted while this ran (an update?)");
+            assert!(run(args).await.unwrap().ok(), "{args:?}");
+            assert_eq!(herdr.calls().len(), 2, "{args:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_change_cut_off_by_a_restart_is_never_made_twice() {
+        // It may have been done: the caller reads what herdr-core has now.
+        for args in [
+            &["send", "t1", "hello"][..],
+            &["keys", "t1", "enter"],
+            &["interrupt", "t1"],
+            &["run", "--bg", "--json", "--", "sh"],
+            &["kill", "t1"],
+            &["rm", "t1"],
+            &["label", "t1", "sheepy.group=a"],
+            &["exec", "--json", "--on", "vps", "--", "true"],
+            &["machine", "update", "vps", "--json"],
+            &["update", "--version", "0.1.23", "--json"],
+        ] {
+            let herdr = cut_off(1, "the core restarted while this ran (an update?)");
+            let out = run(args).await.unwrap();
+            assert!(!out.ok() && restarted(&out), "{args:?}: {out:?}");
+            assert_eq!(herdr.calls().len(), 1, "{args:?}");
+        }
+        // Nor any other error, for a read: a machine still connecting, or
+        // out of reach, is said as it is.
+        for (kind, message) in [
+            (Kind::NotFound, "no terminal t9"),
+            (Kind::Unavailable, "still connecting to vps"),
+            (
+                Kind::Unavailable,
+                "vps is unreachable: ssh: connection refused",
+            ),
+        ] {
+            let herdr = fake::Herdr::answering(&Answer::error(kind, message, ""));
+            let out = run(&["get", "vps/t9", "--json"]).await.unwrap();
+            assert!(!out.ok() && !restarted(&out), "{message}");
+            assert_eq!(herdr.calls().len(), 1, "{message}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_call_waits_while_herdr_core_is_updated_where_it_goes() {
+        let herdr = fake::Herdr::new("echo '{}'");
+        let closed = hold::gate()
+            .close("vps", std::time::Duration::from_secs(1))
+            .await
+            .unwrap();
+        let held = tokio::spawn(async { run(&["get", "vps/t1", "--json"]).await.unwrap() });
+        // Elsewhere: at once.
+        assert!(run(&["get", "t1", "--json"]).await.unwrap().ok());
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert_eq!(herdr.calls().len(), 1, "vps's call waits");
+        drop(closed);
+        assert!(held.await.unwrap().ok());
+        assert_eq!(herdr.calls().len(), 2);
+        // Held, and the update's own calls go at once.
+        let _closed = hold::gate()
+            .close("", std::time::Duration::from_secs(1))
+            .await
+            .unwrap();
+        assert!(run_unheld(&["--version"]).await.unwrap().ok());
+        assert_eq!(herdr.calls().len(), 3);
     }
 
     #[tokio::test]

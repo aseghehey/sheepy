@@ -67,6 +67,9 @@ pub struct Known {
     pub helpers: Helpers,
     /// Machines being updated: nothing is decided there meanwhile.
     pub updating: HashSet<String>,
+    /// When each machine's last update ended: it's shown as updating, not
+    /// checking, until it's live again (`reach`), for `UPDATED_SHOWN`.
+    pub updated: HashMap<String, i64>,
     /// Each machine's violations, as its last settled pass found them
     /// (`keep_violations`): the window shows them under the machine.
     pub violations: BTreeMap<String, Vec<Violation>>,
@@ -197,10 +200,40 @@ pub enum Reach {
     /// Its last look failed, or herdr-core can't reach it: `why`, and when
     /// it's looked at again (`retry_at`), if Sheepy knows.
     Down { why: String, retry_at: Option<i64> },
+    /// herdr-core is being updated there ("updating…", decision 28), or
+    /// just was and Sheepy is reading it again: its sessions run on, and
+    /// nothing is decided about them meanwhile.
+    Updating,
 }
+
+/// How long after its update a machine that isn't live yet is shown as
+/// updating: past it, as it is (checking, or why it's down).
+pub const UPDATED_SHOWN: i64 = 120_000;
 
 /// What `k` says of machine `name`'s sessions now.
 pub fn reach(k: &Known, name: &str) -> Reach {
+    reach_at(k, name, super::record::now_ms())
+}
+
+/// `reach`, at `now`.
+pub fn reach_at(k: &Known, name: &str, now: i64) -> Reach {
+    if k.updating.contains(name) || k.updating.contains("") {
+        return Reach::Updating;
+    }
+    let shown = reach_now(k, name);
+    let just_updated = k
+        .updated
+        .get(name)
+        .is_some_and(|at| now - at < UPDATED_SHOWN);
+    match shown {
+        Reach::Live => Reach::Live,
+        _ if just_updated => Reach::Updating,
+        other => other,
+    }
+}
+
+/// What `k` says of machine `name`'s sessions, updates aside.
+fn reach_now(k: &Known, name: &str) -> Reach {
     let Some(m) = k.machines.get(name) else {
         return Reach::Checking;
     };
@@ -650,6 +683,8 @@ fn keep_violations(known: Shared, machine: &str, pass: &Pass) {
 /// in Sheepy's folder), else at start and every hour; a machine still to
 /// be updated is looked at again every two minutes.
 struct Updates {
+    /// Whether this Sheepy brings herdr-core up to date (`rolls_out`).
+    runs: bool,
     ask: bool,
     queue: Option<crate::core_update::Queue>,
     running:
@@ -732,12 +767,19 @@ impl crate::core_update::Around for Rollout {
                     k.updating.extend(all);
                     k.updating.insert(String::new());
                 }
-                ("", false) => k.updating.clear(),
+                ("", false) => {
+                    let now = super::record::now_ms();
+                    let all: Vec<String> = k.updating.drain().collect();
+                    for m in all {
+                        k.updated.insert(m, now);
+                    }
+                }
                 (m, true) => {
                     k.updating.insert(m.to_string());
                 }
                 (m, false) => {
                     k.updating.remove(m);
+                    k.updated.insert(m.to_string(), super::record::now_ms());
                 }
             }
         }
@@ -747,6 +789,15 @@ impl crate::core_update::Around for Rollout {
             poke();
         }
     }
+}
+
+/// Whether the loops bring herdr-core up to date (decision 28): wherever
+/// they run, watching only too, as a release runs them (only one Sheepy
+/// per Mac runs them, under its lock). In a test (`test`), only the real
+/// one asked for it (`SHEEPY_REAL_ROLLOUT=1`, scripts/real-update.sh): a
+/// test's stand-in is no herdr-core to update.
+fn rolls_out(test: bool, real: Option<&str>) -> bool {
+    !test || real == Some("1")
 }
 
 /// How often herdr-core is looked at when nothing's waiting for an update.
@@ -767,8 +818,9 @@ fn unsettle(known: Shared, machine: Option<&str>) {
 }
 
 impl Updates {
-    fn new(ask: bool, path: PathBuf, app: String) -> Updates {
+    fn new(runs: bool, ask: bool, path: PathBuf, app: String) -> Updates {
         Updates {
+            runs,
             ask,
             queue: Some(Default::default()),
             running: None,
@@ -1035,6 +1087,10 @@ pub(crate) async fn watch(
     let since = super::record::now_ms();
     let tell: Tell = std::sync::Arc::new(Mutex::new(tell));
     let mut updates = Updates::new(
+        rolls_out(
+            cfg!(test),
+            std::env::var("SHEEPY_REAL_ROLLOUT").ok().as_deref(),
+        ),
         std::env::var("SHEEPY_CORE_UPDATE").as_deref() == Ok("ask"),
         path.clone(),
         app.clone(),
@@ -1075,7 +1131,7 @@ pub(crate) async fn watch(
                 );
             }
         }
-        if acting {
+        if updates.runs {
             let mut told = vec![];
             updates
                 .step(&dir, &mut record, known, &mut |n| told.push(n))
@@ -1999,6 +2055,144 @@ mod tests {
         );
         assert!(lock(known).pictured.is_some());
         assert!(lock(known).picture.terminals.contains_key("watch-test/t1"));
+    }
+
+    /// While herdr-core is updated somewhere, its sessions are shown as
+    /// updating, never down or checking (decision 28); after, as updating
+    /// until they're live again, for at most UPDATED_SHOWN; then as they are.
+    #[test]
+    fn a_machine_being_updated_is_updating_until_its_live_again() {
+        let mut k = Known::default();
+        let connected = MachineNow {
+            name: "vps".into(),
+            state: "connected".into(),
+            since: Some(10),
+            helpers_at: Some(20),
+            ..Default::default()
+        };
+        k.machines.insert("vps".into(), connected.clone());
+        k.machines.insert(
+            "".into(),
+            MachineNow {
+                name: "".into(),
+                ..connected.clone()
+            },
+        );
+        k.pictured = Some(5);
+        let now = 1_000_000;
+        assert_eq!(reach_at(&k, "vps", now), Reach::Live);
+        // vps's update: only vps's.
+        k.updating.insert("vps".into());
+        assert_eq!(reach_at(&k, "vps", now), Reach::Updating);
+        assert_eq!(reach_at(&k, "", now), Reach::Live);
+        // Its line down meanwhile: still updating, not down.
+        k.machines.insert(
+            "vps".into(),
+            MachineNow {
+                state: "unreachable".into(),
+                why: Some("ssh: connection refused".into()),
+                ..connected.clone()
+            },
+        );
+        assert_eq!(reach_at(&k, "vps", now), Reach::Updating);
+        // Done: read again from a new connection, so not live yet.
+        k.updating.remove("vps");
+        k.updated.insert("vps".into(), now);
+        k.machines.insert(
+            "vps".into(),
+            MachineNow {
+                since: None,
+                helpers_at: None,
+                ..connected.clone()
+            },
+        );
+        assert_eq!(
+            reach_at(&k, "vps", now + 1000),
+            Reach::Updating,
+            "not checking"
+        );
+        // Live again: live.
+        k.machines.insert("vps".into(), connected.clone());
+        assert_eq!(reach_at(&k, "vps", now + 2000), Reach::Live);
+        // Never live again in time: as it is, said plainly.
+        k.machines.insert(
+            "vps".into(),
+            MachineNow {
+                error: Some("took longer than 20s on vps".into()),
+                ..connected.clone()
+            },
+        );
+        assert_eq!(reach_at(&k, "vps", now + 2000), Reach::Updating);
+        assert!(matches!(
+            reach_at(&k, "vps", now + UPDATED_SHOWN),
+            Reach::Down { .. }
+        ));
+        // This computer's update: every machine with it, its picture gone
+        // meanwhile (the event feed ended as its core restarted).
+        k.pictured = None;
+        k.updating.insert("".into());
+        for m in ["", "vps", "devdesk"] {
+            assert_eq!(reach_at(&k, m, now), Reach::Updating, "{m}");
+        }
+        assert_eq!(
+            serde_json::to_value(Reach::Updating).unwrap(),
+            json!({"now": "updating"})
+        );
+    }
+
+    /// The rollout's journal marks, as the person's actions and the window
+    /// read them: told it's updating (`Around::updating`), then done.
+    #[test]
+    fn the_rollout_says_where_it_updates_and_when_it_ended() {
+        let known = own();
+        {
+            let mut k = lock(known);
+            for m in ["", "vps", "devdesk"] {
+                k.machines.insert(
+                    m.into(),
+                    MachineNow {
+                        name: m.into(),
+                        ..Default::default()
+                    },
+                );
+            }
+        }
+        let _home = crate::hc::fake::Home::new();
+        let path = crate::hc::sheepy_dir().unwrap().join("sessions.db");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let rollout = Rollout {
+            known,
+            record: Mutex::new(Record::open(&path, "test").unwrap()),
+            action: None,
+        };
+        use crate::core_update::Around;
+        rollout.updating("vps", true);
+        assert_eq!(reach(&lock(known), "vps"), Reach::Updating);
+        assert_ne!(reach(&lock(known), "devdesk"), Reach::Updating);
+        rollout.updating("vps", false);
+        assert!(lock(known).updated.contains_key("vps"));
+        rollout.updating("", true);
+        for m in ["", "vps", "devdesk"] {
+            assert_eq!(reach(&lock(known), m), Reach::Updating, "{m}");
+        }
+        rollout.updating("", false);
+        let k = lock(known);
+        assert!(k.updating.is_empty());
+        for m in ["", "vps", "devdesk"] {
+            assert!(k.updated.contains_key(m), "{m}");
+            assert_eq!(reach(&k, m), Reach::Updating, "read again first: {m}");
+        }
+    }
+
+    /// A release brings herdr-core up to date watching only (decision 28);
+    /// a test only when it runs a real one that asked.
+    #[test]
+    fn the_loops_roll_herdr_core_out_wherever_they_run() {
+        assert!(rolls_out(false, None));
+        assert!(rolls_out(false, Some("0")));
+        assert!(!rolls_out(true, None));
+        assert!(!rolls_out(true, Some("yes")));
+        assert!(rolls_out(true, Some("1")));
     }
 
     /// Live only once herdr-core's picture has come and the machine's

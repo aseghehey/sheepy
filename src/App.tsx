@@ -27,7 +27,7 @@ import { ShellPanel } from "./components/ShellPanel";
 import { EMPTY_HISTORY, navigate, goBack, goForward, forget, moved } from "./lib/history.js";
 import { newLinks, forkOf, forkedAddresses, forkParents, parentAddress, sessionOf, linksOf, recordsIn } from "./lib/forks.js";
 import { checkDue, UPDATE_EVERY } from "./lib/update.js";
-import { reconcilerLines, conversationName, endedIn, reachOf, checking, violationsOf, runsAgain, loopsOf, windowRole } from "./lib/reconciler.js";
+import { reconcilerLines, conversationName, endedIn, reachOf, checking, violationsOf, runsAgain, loopsOf, windowRole, updatingNow } from "./lib/reconciler.js";
 import { plainError } from "./lib/errors.js";
 import type { Machine } from "./lib/core";
 
@@ -354,14 +354,14 @@ export default function App() {
   }, []);
   // Each machine's herdr-core holder id ({ id, at }: read when), every 30 s
   // and when a missing session needs it.
-  const [holders, setHolders] = useState<Record<string, { id: string; at: number }>>({});
+  const [holders, setHolders] = useState<Record<string, { id: string; live: string[]; at: number }>>({});
   const readingHolder = useRef(new Set<string>());
   const readHolder = (m: string | null) => {
     const key = m ?? "";
     if (readingHolder.current.has(key)) return;
     readingHolder.current.add(key);
     const at = Date.now();
-    core.herdrHolder(m).then((id) => { if (id) setHolders((h) => ({ ...h, [key]: { id, at } })); })
+    core.herdrHolder(m).then((held) => { if (held) setHolders((h) => ({ ...h, [key]: { ...held, at } })); })
       .catch(() => {}).finally(() => readingHolder.current.delete(key));
   };
   useEffect(() => {
@@ -455,6 +455,9 @@ export default function App() {
     for (const m of reachable) {
       const key = m ?? "";
       if (!known(m)) continue;
+      // herdr-core being updated there (decision 28): nothing is missing
+      // meanwhile, and a gap it left counts for nothing after.
+      if (updatingNow(reach, m)) { delete since.current[key]; continue; }
       const gone = missing(recordsNow.current, m, { open: openNow, liveAgents, elsewhere: sessionsOf(found[key]) }, since.current[key]);
       since.current[key] = gone;
       if (!Object.keys(gone).length) continue;
@@ -465,14 +468,14 @@ export default function App() {
     if (!waiting) return;
     const t = setTimeout(() => setTick((n) => n + 1), 2000);
     return () => clearTimeout(t);
-  }, [facts, openNow, found, helperStates, holders, records, tick, reachable.join(","), decides]);
+  }, [facts, openNow, found, helperStates, holders, records, tick, reachable.join(","), decides, reach]);
   // The lost ones are reopened, in the chat, in their folder and group (each
   // tried once a run; one that won't is in Archived).
   const reopenTried = useRef(new Set<string>());
   useEffect(() => {
     if (!decides || !facts || !records) return;
     for (const m of reachable) {
-      if (!known(m)) continue;
+      if (!known(m) || updatingNow(reach, m)) continue;
       const list = toReopen(recordsNow.current, m, { tried: [...reopenTried.current], elsewhere: sessionsOf(found[m ?? ""]) });
       if (!list.length) continue;
       for (const s of list) reopenTried.current.add(s.session);
@@ -498,7 +501,7 @@ export default function App() {
         if (done === n) setTimeout(() => setNotices((x) => x.filter((y) => y.id !== id)), 8000);
       })();
     }
-  }, [records, found, helperStates, reachable.join(","), decides]);
+  }, [records, found, helperStates, reachable.join(","), decides, reach]);
   // What the reconciler did (each once: sessions/act.rs), and what it's
   // doing now, when it acts. A session that ended without a close comes
   // with Resume (its conversation, `n.conversation`), and goes to the Mac

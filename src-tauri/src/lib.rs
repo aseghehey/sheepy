@@ -47,9 +47,20 @@ fn watch_terminals(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
         loop {
             follow_events(&app, EVENTS_QUIET).await;
-            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            again_after_feed_ended().await;
         }
     });
+}
+
+/// After herdr-core's event feed ended: once an update of this computer's
+/// herdr-core is done (it ended because its core restarted, decision 28),
+/// at once, so the picture comes back as soon as herdr-core answers; else
+/// in 2 s.
+pub(crate) async fn again_after_feed_ended() {
+    let (_, waited) = hc::hold::gate().enter("", hc::hold::hold_limit()).await;
+    if waited.is_zero() {
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    }
 }
 
 /// How long `events` may say nothing before it's started again (it may
@@ -128,6 +139,8 @@ fn keep_if_full<R: Runtime>(app: &AppHandle<R>, v: &Value) -> Option<Value> {
 /// The first picture a fresh `herdr-core events` sends: everything it knows
 /// now, in full.
 async fn fresh_picture() -> Result<Value, String> {
+    // Held, as any call, while this computer's herdr-core is updated.
+    let (_under_way, _) = hc::hold::gate().enter("", hc::hold::hold_limit()).await;
     let mut child = hc::core_command()
         .args(["events", "--json"])
         .stdout(std::process::Stdio::piped())
@@ -1848,7 +1861,8 @@ async fn take_over_noted(
             title: title.clone(),
             grp: None,
         },
-    )?;
+    )
+    .await?;
     let r = take_over_timed(clock, machine, pid, agent, session, cwd, title).await;
     person::ended(doing, &r, ended_there(&r));
     r
@@ -4011,7 +4025,8 @@ async fn reopen(
             title: title.clone(),
             grp: None,
         },
-    )?;
+    )
+    .await?;
     let r = resume_timed(clock, machine, project, session, title, agent).await;
     person::ended(doing, &r, false);
     r
@@ -4548,12 +4563,12 @@ fn session_name(title: &str) -> Option<String> {
     (!name.is_empty() && !name.starts_with('-')).then_some(name)
 }
 
-/// The id of the herdr-core holder on `machine` (None: this computer): the
-/// process keeping its terminals alive. It changes only when that process
-/// starts again (the machine or herdr-core restarted), taking every terminal
+/// The herdr-core holders on `machine` (None: this computer): the processes
+/// keeping its terminals alive (`holder_of`). One changes only when it
+/// starts again (the machine or herdr-core restarted), taking its terminals
 /// with it, so it tells a restart from a session that was ended.
 #[tauri::command]
-async fn herdr_holder(machine: Option<String>) -> Result<Option<String>, String> {
+async fn herdr_holder(machine: Option<String>) -> Result<Option<Value>, String> {
     let out = match machine.as_deref() {
         None => hc::run(&["server", "status", "--json"]).await?,
         Some(m) => {
@@ -4572,11 +4587,39 @@ async fn herdr_holder(machine: Option<String>) -> Result<Option<String>, String>
     Ok(holder_of(&out.stdout))
 }
 
-/// The current holder's id in `hc server status --json`.
-fn holder_of(status: &str) -> Option<String> {
+/// The holders in `hc server status --json`: `{"id", "live"}`. `id`: the
+/// current one, which new terminals start under; when there's none (just
+/// after herdr-core was updated: the holder from before keeps its
+/// terminals, `current: false`, and a new one starts with the next
+/// terminal), the one with the most terminals. `live`: every holder still
+/// running, so a session that ends under one from before an update quit;
+/// it wasn't lost (revive.js `settle`).
+fn holder_of(status: &str) -> Option<Value> {
     let v: Value = serde_json::from_str(status.trim()).ok()?;
-    let id = v.get("holder")?.get("instance")?.as_str()?.trim();
-    (!id.is_empty()).then(|| id.to_string())
+    let instance = |h: &Value| {
+        h.get("instance")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_string)
+    };
+    let listed: Vec<&Value> = v
+        .get("holders")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().collect())
+        .unwrap_or_default();
+    let id = v.get("holder").and_then(instance).or_else(|| {
+        listed
+            .iter()
+            .filter(|h| instance(h).is_some())
+            .max_by_key(|h| h.get("terminals").and_then(Value::as_u64).unwrap_or(0))
+            .and_then(|h| instance(h))
+    })?;
+    let mut live: Vec<String> = listed.iter().filter_map(|h| instance(h)).collect();
+    if !live.contains(&id) {
+        live.insert(0, id.clone());
+    }
+    Some(serde_json::json!({ "id": id, "live": live }))
 }
 
 /// The labels of a terminal whose agent a helper runs: its key and agent.
@@ -5192,7 +5235,7 @@ async fn agent_to_terminal(
         title,
         grp: group,
     };
-    let doing = person::conversation(act::TO_TERMINAL, &c)?;
+    let doing = person::conversation(act::TO_TERMINAL, &c).await?;
     let r = to_terminal(&address, &key, &c).await;
     person::ended(doing, &r, ended_there(&r));
     if let Ok(new) = &r {
@@ -5271,7 +5314,8 @@ async fn agent_from_terminal(
             title: title.clone(),
             grp: group.clone(),
         },
-    )?;
+    )
+    .await?;
     let r = from_terminal(address, pid, agent, session, cwd, title, group).await;
     person::ended(doing, &r, ended_there(&r));
     r
@@ -5400,12 +5444,39 @@ fn login_answer(text: &str, machine: &str) -> Result<String, String> {
         }
         return Err(line.trim().to_string());
     }
-    let error = text.lines().rev().find_map(|l| {
-        let v: Value = serde_json::from_str(l.trim()).ok()?;
-        v.pointer("/error/message")
-            .and_then(Value::as_str)
-            .map(String::from)
-    });
+    // Its error as JSON, or, in the terminal `script` gives it, in words:
+    // `error: <message>` (herdr-core's cli.rs `fail`).
+    let error = text
+        .lines()
+        .rev()
+        .find_map(|l| {
+            let v: Value = serde_json::from_str(l.trim()).ok()?;
+            v.pointer("/error/message")
+                .and_then(Value::as_str)
+                .map(String::from)
+        })
+        .or_else(|| {
+            // `script` echoes the end of its input (`^D` and backspaces)
+            // where herdr-core's first line starts.
+            let start = |l: &str| {
+                let mut l = l.trim();
+                loop {
+                    let next = l
+                        .strip_prefix("^D")
+                        .unwrap_or(l)
+                        .trim_start_matches(|c: char| c.is_control() || c == ' ');
+                    if next == l {
+                        return l.to_string();
+                    }
+                    l = next;
+                }
+            };
+            text.lines().rev().find_map(|l| {
+                start(l)
+                    .strip_prefix("error: ")
+                    .map(|m| m.trim().to_string())
+            })
+        });
     Err(match error {
         Some(e) => format!("{machine}: {e}"),
         None => format!(
@@ -6518,8 +6589,8 @@ echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --
                 .script(),
         ));
         assert_eq!(
-            herdr_holder(Some("vps".into())).await.unwrap().as_deref(),
-            Some("9c3cf58a")
+            herdr_holder(Some("vps".into())).await.unwrap(),
+            Some(serde_json::json!({ "id": "9c3cf58a", "live": ["9c3cf58a"] }))
         );
         assert_eq!(
             herdr_holder(Some("bare".into())).await.unwrap_err(),
@@ -13323,10 +13394,22 @@ esac
     #[test]
     fn the_holder_is_read_from_herdr_cores_status() {
         let status = r#"{"core":{"id":"c"},"holder":{"current":true,"instance":"9c3cf58a","pid":4689,"terminals":4},"pid":4609}"#;
-        assert_eq!(holder_of(status).as_deref(), Some("9c3cf58a"));
+        let held = |id: &str, live: &[&str]| Some(serde_json::json!({ "id": id, "live": live }));
+        assert_eq!(holder_of(status), held("9c3cf58a", &["9c3cf58a"]));
         assert_eq!(holder_of(r#"{"holder":null}"#), None);
+        assert_eq!(holder_of(r#"{"holder":null,"holders":[]}"#), None);
         assert_eq!(holder_of(r#"{"holder":{"instance":" "}}"#), None);
         assert_eq!(holder_of("not json"), None);
+        // Just after an update (herdr-core 0.1.23's own answer, measured):
+        // no current holder; the one from before keeps its terminals.
+        let updated = r#"{"core":{"id":"c"},"finished":0,"holder":null,"holders":[{"current":false,"instance":"2c496a6b","pid":8797,"terminals":19}],"live":19,"pid":95953,"version":"0.1.23"}"#;
+        assert_eq!(holder_of(updated), held("2c496a6b", &["2c496a6b"]));
+        // Then a new terminal starts a new holder: current, beside the old.
+        let both = r#"{"holder":{"current":true,"instance":"new1","terminals":1},"holders":[{"current":false,"instance":"2c496a6b","terminals":19},{"current":true,"instance":"new1","terminals":1}]}"#;
+        assert_eq!(holder_of(both), held("new1", &["2c496a6b", "new1"]));
+        // No current one, several from before: the one with the most terminals.
+        let several = r#"{"holder":null,"holders":[{"instance":"a","terminals":2},{"instance":" "},{"instance":"b","terminals":5}]}"#;
+        assert_eq!(holder_of(several), held("b", &["a", "b"]));
     }
 
     use super::*;
@@ -14083,6 +14166,29 @@ echo '{"models": [{"slug": "fake-1", "display_name": "Fake", "visibility": "list
         )
         .unwrap_err();
         assert_eq!(e, "devdesk: logging in needs a terminal");
+        // In a terminal, herdr-core says it in words; `script` echoes
+        // the end of its input before them (as herdr-core 0.1.23 printed it).
+        assert_eq!(
+            login_answer(
+                "^D\u{8}\u{8}error: unknown machine \"nowhere\"\nhint: see `hc machine ls`\n",
+                "nowhere"
+            ),
+            Err("nowhere: unknown machine \"nowhere\"".to_string())
+        );
+        assert_eq!(
+            login_answer(
+                "error: unknown machine \"nowhere\"\nhint: see `hc machine ls`\n",
+                "nowhere"
+            ),
+            Err("nowhere: unknown machine \"nowhere\"".to_string())
+        );
+        assert_eq!(
+            login_answer(
+                "ssh: no route\r\nerror: logging in to vps failed\nhint: ssh said why, above\n",
+                "vps"
+            ),
+            Err("vps: logging in to vps failed".to_string())
+        );
         assert!(
             login_answer("", "devdesk")
                 .unwrap_err()
@@ -14538,7 +14644,7 @@ mod real_machine {
         let hc = std::env::var("SHEEPY_REAL_HC").ok()?;
         let id = std::env::var("SHEEPY_REAL_ID").ok()?;
         let at = std::env::var("SHEEPY_REAL_AT").ok()?;
-        Some((Herdr::new(&format!("exec '{hc}' \"$@\"")), id, at))
+        Some((Herdr::real(&hc), id, at))
     }
 
     /// The process in front of terminal `at`, as herdr-core reports it.
@@ -14590,6 +14696,102 @@ mod real_machine {
             said(&other)
         );
         assert_eq!(copies(&other), Some((None, false)), "{}", said(&other));
+    }
+
+    /// Sending to a terminal blocked by a sign-in (OSC 7501 `blocked`,
+    /// `auth`) as herdr-core refuses it: a send from the window says so; one
+    /// from acting goes again with `--force`, and only that one goes in.
+    /// Then herdr-core's words for a terminal that finished, and for one
+    /// that's gone, as Sheepy tells them apart.
+    #[tokio::test]
+    #[ignore]
+    async fn real_send_to_a_terminal_blocked_by_auth_goes_with_force() {
+        let (_herdr, _, _) = real().expect("SHEEPY_REAL_HC, SHEEPY_REAL_ID, SHEEPY_REAL_AT");
+        let dir = crate::hc::fake::Folder::new();
+        let cwd = dir.path().to_str().unwrap().to_string();
+        let program = r#"printf '\033]7501;state=blocked:kind=auth\033\\'; while IFS= read -r l; do printf '%s\n' "$l" >> got; done"#;
+        let out = crate::hc::run(&[
+            "run",
+            "--bg",
+            "--json",
+            "--no-parent",
+            "--cwd",
+            &cwd,
+            "--",
+            "sh",
+            "-c",
+            program,
+        ])
+        .await
+        .unwrap();
+        let v: serde_json::Value = serde_json::from_str(out.stdout.trim()).unwrap();
+        let at = v["address"].as_str().expect("an address").to_string();
+        let mut blocked = false;
+        for _ in 0..100 {
+            let got = crate::hc::run(&["get", &at, "--json"]).await.unwrap();
+            let t: serde_json::Value = serde_json::from_str(got.stdout.trim()).unwrap_or_default();
+            if t["status"]["state"] == "blocked" && t["status"]["kind"] == "auth" {
+                blocked = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert!(blocked, "herdr-core has {at} blocked (auth)");
+        let plain = super::send_as(at.clone(), "not yet".into(), None, false).await;
+        println!("from the window: {plain:?}");
+        assert!(
+            plain
+                .as_ref()
+                .is_err_and(|e| e.starts_with("blocked: ") && e.contains("is blocked (auth)")),
+            "{plain:?}"
+        );
+        assert_eq!(
+            super::send_as(at.clone(), "go on".into(), None, true).await,
+            Ok(())
+        );
+        let got = dir.path().join("got");
+        let mut lines = String::new();
+        for _ in 0..100 {
+            lines = std::fs::read_to_string(&got).unwrap_or_default();
+            if !lines.is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert_eq!(lines, "go on\n");
+        let kind = |out: &crate::hc::Out| crate::hc::CoreError::parse(&out.stderr).map(|e| e.kind);
+        let kill = crate::hc::run(&["kill", &at]).await.unwrap();
+        assert!(kill.ok(), "{kill:?}");
+        let ended = crate::hc::run(&["send", &at, "late"]).await.unwrap();
+        println!("finished: {ended:?}");
+        assert_eq!(kind(&ended), Some("finished".into()), "{ended:?}");
+        let rm = crate::hc::run(&["rm", &at]).await.unwrap();
+        assert!(rm.ok(), "{rm:?}");
+        let gone = crate::hc::run(&["send", &at, "later"]).await.unwrap();
+        println!("gone: {gone:?}");
+        assert_eq!(kind(&gone), Some("not_found".into()), "{gone:?}");
+    }
+
+    /// The window's "Log in" on a machine: herdr-core's `machine login`, in a
+    /// terminal of its own (`script`), for vps, reached by a command
+    /// (`--via`), logs in its own way and connects again; one herdr-core
+    /// doesn't know is said so.
+    #[tokio::test]
+    #[ignore]
+    async fn real_machine_login_connects_it_again() {
+        let (_herdr, _, _) = real().expect("SHEEPY_REAL_HC, SHEEPY_REAL_ID, SHEEPY_REAL_AT");
+        // A test machine's programs (`script` among them), as the app finds them.
+        let _home = crate::hc::fake::Home::new();
+        let r = super::machine_login("vps".into()).await;
+        println!("vps: {r:?}");
+        assert_eq!(r, Ok("vps is connected again".to_string()));
+        let r = super::machine_login("nowhere".into()).await;
+        println!("nowhere: {r:?}");
+        assert!(
+            r.as_ref()
+                .is_err_and(|e| e.starts_with("nowhere: unknown machine")),
+            "{r:?}"
+        );
     }
 
     #[tokio::test]
@@ -14649,7 +14851,7 @@ mod real_acting {
         let outside = var("SHEEPY_REAL_OUTSIDE_ID");
         let lost = var("SHEEPY_REAL_LOST_ID");
         let work = format!("{}/work", var("SHEEPY_REAL_MACHINE_HOME"));
-        let _herdr = Herdr::new(&format!("exec '{hc}' \"$@\""));
+        let _herdr = Herdr::real(&hc);
         super::ready_watch::SECS.with(|s| s.set(10));
 
         // Moving it to the chat: it isn't open in Sheepy, its chat gets
@@ -14768,9 +14970,10 @@ mod real_acting {
         let installed =
             std::path::Path::new(&var("SHEEPY_REAL_NEW_HOME")).join(".local/bin/herdr-core");
         let here = std::fs::read(var("SHEEPY_REAL_HERE_BIN")).unwrap();
-        let _herdr = Herdr::new(&format!("exec '{hc}' \"$@\""));
+        let _herdr = Herdr::real(&hc);
         assert!(!installed.exists(), "nothing there before");
-        let added = super::machine_add("devdesk".into(), None).await;
+        // Named as the window names it (`--name`).
+        let added = super::machine_add("devdesk".into(), Some("devdesk".into())).await;
         println!("added: {added:?}");
         let added = added.expect("added");
         assert_eq!(added["name"], "devdesk", "{added}");
@@ -14793,15 +14996,24 @@ mod real_acting {
                 "this computer's herdr-core, the same bytes"
             );
         }
-        let listed = crate::hc::run(&["machine", "ls", "--json"]).await.unwrap();
-        let machines: serde_json::Value = serde_json::from_str(listed.stdout.trim()).unwrap();
-        let devdesk = machines["machines"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|m| m["name"] == "devdesk")
-            .cloned()
-            .unwrap_or_default();
+        // Its line comes up on its own once it's added: 30 s at most (a
+        // loaded computer took more than one look).
+        let (mut machines, mut devdesk) = (serde_json::Value::Null, serde_json::Value::Null);
+        for _ in 0..60 {
+            let listed = crate::hc::run(&["machine", "ls", "--json"]).await.unwrap();
+            machines = serde_json::from_str(listed.stdout.trim()).unwrap();
+            devdesk = machines["machines"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|m| m["name"] == "devdesk")
+                .cloned()
+                .unwrap_or_default();
+            if devdesk["state"] != "connecting" {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        }
         assert_eq!(devdesk["state"], "connected", "{machines}");
         assert_eq!(
             devdesk["version"]

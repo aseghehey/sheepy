@@ -151,9 +151,11 @@ export function holderStale(since, holder, now = Date.now()) {
 /**
  * What became of the missing sessions of `machine` (`since`, from
  * missing()) that have been missing GRACE_MS: one being closed is closed;
- * one open, once the machine's holder (`holder`: { id, at }) was read after
- * that, quit if it's the holder it ran under; under another holder (or none known:
- * remembered from before Sheepy kept holders) it was lost.
+ * one open, once the machine's holder (`holder`: { id, live, at }) was read
+ * after that, quit if the holder it ran under is still running (the current
+ * one, or one of `live`: a herdr-core update keeps the holder from before);
+ * under another holder (or none known: remembered from before Sheepy kept
+ * holders) it was lost.
  */
 export function settle(records, machine, since, holder, now = Date.now()) {
   const out = [];
@@ -162,7 +164,7 @@ export function settle(records, machine, since, holder, now = Date.now()) {
     if (!r || key(r.machine) !== key(machine) || now - at < GRACE_MS) continue;
     if (r.state === "closing") out.push({ record: { ...r, state: "closed", why: "closed in Sheepy" }, from: r.state });
     else if (r.state === "open" && holder?.id && (holder.at ?? 0) > at + GRACE_MS) {
-      const quit = Boolean(r.holder) && r.holder === holder.id;
+      const quit = Boolean(r.holder) && (r.holder === holder.id || (Array.isArray(holder.live) && holder.live.includes(r.holder)));
       const why = quit ? "its agent ended while herdr-core kept running"
         : r.holder ? "herdr-core or its machine restarted" : "ended before Sheepy kept herdr-core's id";
       out.push({ record: { ...r, state: quit ? "quit" : "lost", why }, from: r.state });

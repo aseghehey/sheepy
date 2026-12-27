@@ -928,6 +928,36 @@ impl Herdr {
         }
     }
 
+    /// In front of a real herdr-core, `hc` (the real-*.sh scripts' own,
+    /// isolated): each command Sheepy gives it is added to the file
+    /// SHEEPY_REAL_ARGV_LOG names, when it's set (its words each ended by
+    /// \x1f, a command a line), for scripts/herdr-core-interface.mjs to
+    /// check that each part of herdr-core Sheepy relies on was given the
+    /// real one. With SHEEPY_REAL_BREAK naming a break, each goes through
+    /// scripts/herdr-core-break.py instead, which makes the real one
+    /// incompatible on purpose, to show the real tests catch it.
+    pub fn real(hc: &str) -> Herdr {
+        let log = std::env::var("SHEEPY_REAL_ARGV_LOG").unwrap_or_else(|_| "/dev/null".into());
+        let q = |s: &str| format!("'{}'", s.replace('\'', r"'\''"));
+        // The break's own notes go in this stand-in's folder ($d).
+        let to = match std::env::var("SHEEPY_REAL_BREAK") {
+            Ok(kind) if !kind.is_empty() => format!(
+                "/usr/bin/env python3 -I {} {} \"$d\" {}",
+                q(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../scripts/herdr-core-break.py"
+                )),
+                q(&kind),
+                q(hc)
+            ),
+            _ => q(hc),
+        };
+        Herdr::new(&format!(
+            "for a in \"$@\"; do printf '%s\\037' \"$a\"; done >> {log}; echo >> {log}\nexec {to} \"$@\"",
+            log = q(&log),
+        ))
+    }
+
     /// A stand-in that plays a machine: `exec` (`--json`, or `-i` and raw,
     /// on any `--on`) runs its program here, in the stand-in's own home and
     /// environment (`herdr.home()`, like a machine of its own), and answers
@@ -3210,7 +3240,8 @@ mod tests {
     /// its number, or by its words (`lose_reply_on_call`).
     #[tokio::test]
     async fn a_reply_can_be_lost_or_late_after_the_call_went_through() {
-        use crate::hc::run;
+        // As herdr-core answers: Sheepy's own reading again aside.
+        use crate::hc::run_unheld as run;
         use serde_json::json;
         use std::time::{Duration, Instant};
         let _home = Home::new();

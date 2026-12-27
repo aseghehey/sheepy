@@ -17,10 +17,17 @@
 //! (address and start): one gone, or ended by the restart, stops the
 //! rollout until Sheepy starts again, and the window is told which.
 //!
-//! The session reconciler runs it, as one of its actions
-//! (sessions/watch.rs, with `SHEEPY_RECONCILE=1`): while a machine is
-//! updated, and while it settles after, nothing is decided about its
-//! sessions (`Around::updating`).
+//! Nobody using Sheepy notices it (decision 28): before each place is
+//! updated, its gate closes (hc/hold.rs): calls under way there finish
+//! first (`drain_limit`), new ones wait until its herdr-core answers
+//! again (`back_up`), then go.
+//!
+//! The session reconciler's loops run it, acting or only watching, as a
+//! release runs them (sessions/watch.rs `rolls_out`), under the lock only
+//! one Sheepy per Mac holds: while a machine is updated, and while it
+//! settles after, nothing is decided about its sessions
+//! (`Around::updating`), and the window's decider holds off too
+//! (`Reach::Updating`).
 
 use crate::hc;
 use serde::Serialize;
@@ -48,12 +55,10 @@ fn machine_limit() -> Duration {
 }
 
 /// How long the machines may take to come back after this computer's
-/// herdr-core restarted (they're "connecting" meanwhile), and how often
-/// it looks. One that isn't back by then is in the queue (`Queue`).
+/// herdr-core restarted (they're "connecting" meanwhile). One that isn't back by then is in the queue (`Queue`).
 fn reconnect_limit() -> Duration {
     limit(Duration::from_secs(30), Duration::from_secs(90))
 }
-const RECONNECT_EVERY: Duration = Duration::from_secs(2);
 
 /// How long a machine may take to settle in Sheepy's picture before its
 /// update (just reconnected after this computer's), and how long its
@@ -66,11 +71,25 @@ fn look_every() -> Duration {
     limit(Duration::from_millis(100), Duration::from_secs(2))
 }
 
+/// How long the rollout waits for Sheepy's calls under way where it's
+/// about to update to end (`hold::Gate::close`): past it, the update waits
+/// for the next look. A call's own limit is at most a minute.
+fn drain_limit() -> Duration {
+    limit(Duration::from_secs(2), Duration::from_secs(90))
+}
+
+/// How often it looks, after an update, whether herdr-core answers there
+/// again (`back_up`) and the machines' lines are back (`older_machines`):
+/// Sheepy's held calls go once they are.
+fn back_every() -> Duration {
+    limit(Duration::from_millis(50), Duration::from_millis(200))
+}
+
 /// A limit: `short` in the unit tests, whose herdr-core is a stand-in that
 /// answers at once; else `real`, also in the tests that run a real
 /// herdr-core (`SHEEPY_REAL_HC` set: scripts/real-update.sh), where a
 /// machine's update downloads, swaps and restarts for real.
-fn limit(short: Duration, real: Duration) -> Duration {
+pub(crate) fn limit(short: Duration, real: Duration) -> Duration {
     chosen(
         cfg!(test),
         std::env::var_os("SHEEPY_REAL_HC").is_some(),
@@ -300,9 +319,10 @@ fn said(out: &hc::Out) -> String {
         .unwrap_or_else(|| format!("herdr-core exited with {}", out.code))
 }
 
-/// herdr-core with `args`, ended after `limit`.
+/// herdr-core with `args`, ended after `limit`: at once, held by nothing
+/// (the rollout's own calls are what the others wait for).
 async fn run_for(args: &[&str], limit: Duration) -> Result<hc::Out, String> {
-    tokio::time::timeout(limit, hc::run(args))
+    tokio::time::timeout(limit, hc::run_unheld(args))
         .await
         .map_err(|_| {
             format!(
@@ -357,7 +377,22 @@ pub async fn bring_up(wanted: &str, queue: &mut Queue, around: &dyn Around) -> V
             queue.here = true;
             return steps;
         }
+        // Sheepy's own calls: none under way as herdr-core restarts, and the
+        // ones that come meanwhile wait (decision 28).
+        let Some(closed) = hc::hold::gate().close("", drain_limit()).await else {
+            around.updating("", false);
+            queue.here = true;
+            return steps;
+        };
         let mut step = update_here(&here, wanted).await;
+        // herdr-core's update ends once its new core answers; the machines'
+        // lines come back after (they're "connecting"): the held calls go
+        // once they have, or once they've been waited for.
+        let older = match step.error {
+            None => Some(older_machines(wanted, reconnect_limit()).await),
+            Some(_) => None,
+        };
+        drop(closed);
         around.updating("", false);
         compare(&mut step, &before).await;
         let failed = step.error.is_some() || step.stops();
@@ -366,14 +401,21 @@ pub async fn bring_up(wanted: &str, queue: &mut Queue, around: &dyn Around) -> V
         if failed {
             return steps;
         }
+        return update_machines(wanted, queue, around, steps, older.unwrap_or_default()).await;
     }
-    // Just restarted here: its machines reconnect first.
-    let wait = if steps.is_empty() {
-        Duration::ZERO
-    } else {
-        reconnect_limit()
-    };
-    let mut older = older_machines(wanted, wait).await;
+    let older = older_machines(wanted, Duration::ZERO).await;
+    update_machines(wanted, queue, around, steps, older).await
+}
+
+/// `bring_up`'s machines: each of `older` that's reachable and due, one
+/// at a time, after `steps` (this computer's).
+async fn update_machines(
+    wanted: &str,
+    queue: &mut Queue,
+    around: &dyn Around,
+    mut steps: Vec<Step>,
+    mut older: Vec<Older>,
+) -> Vec<Step> {
     older.sort_by(|a, b| a.name.cmp(&b.name));
     queue.waiting = older.iter().map(|m| m.name.clone()).collect();
     queue.retry.retain(|name, _| queue.waiting.contains(name));
@@ -390,13 +432,19 @@ pub async fn bring_up(wanted: &str, queue: &mut Queue, around: &dyn Around) -> V
         let Some(before) = settled_live(around, &m.name).await else {
             continue;
         };
-        // As here: told, then looked at again.
+        // As here: told, then looked at again, then its calls held.
         around.updating(&m.name, true);
         if around.acting(Some(&m.name)) {
             around.updating(&m.name, false);
             continue;
         }
+        let Some(closed) = hc::hold::gate().close(&m.name, drain_limit()).await else {
+            around.updating(&m.name, false);
+            continue;
+        };
         let mut step = machine_update(&m.name, &m.version, wanted).await;
+        back_up(&m.name).await;
+        drop(closed);
         around.updating(&m.name, false);
         // Whatever the update said: one that failed may have swapped the
         // release in and restarted all the same (its answer lost, or late).
@@ -421,6 +469,33 @@ pub async fn bring_up(wanted: &str, queue: &mut Queue, around: &dyn Around) -> V
         }
     }
     steps
+}
+
+/// After machine `name`'s update, until this computer's herdr-core has
+/// its line there again (connected), for at most `reconnect_limit`:
+/// Sheepy's held calls go then, and find it answering. One that isn't back
+/// by then is the rollout's to find (`compare`); the calls go all the same.
+async fn back_up(name: &str) {
+    let until = Instant::now() + reconnect_limit();
+    loop {
+        let listed: Value =
+            match run_for(&["machine", "ls", "--json"], Duration::from_secs(20)).await {
+                Ok(out) if out.ok() => serde_json::from_str(out.stdout.trim()).unwrap_or_default(),
+                _ => Value::Null,
+            };
+        let state = listed["machines"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|m| m["name"] == name)
+            .map(|m| m["state"].clone());
+        // Gone from the list: nothing to wait for.
+        let back = listed["machines"].is_array() && state.is_none_or(|s| s == "connected");
+        if back || Instant::now() + back_every() > until {
+            return;
+        }
+        tokio::time::sleep(back_every()).await;
+    }
 }
 
 /// Updates this computer's herdr-core (on `here`) to `wanted`: what came
@@ -574,10 +649,10 @@ async fn older_machines(wanted: &str, wait: Duration) -> Vec<Older> {
         let connecting = listed["machines"]
             .as_array()
             .is_some_and(|ms| ms.iter().any(|m| m["state"] == "connecting"));
-        if !connecting || Instant::now() + RECONNECT_EVERY > until {
+        if !connecting || Instant::now() + back_every() > until {
             break listed;
         }
-        tokio::time::sleep(RECONNECT_EVERY).await;
+        tokio::time::sleep(back_every()).await;
     };
     listed["machines"]
         .as_array()
@@ -872,7 +947,10 @@ esac"#
                 "--version",
                 "machine ls --json",
                 "machine update devdesk --json",
+                // Until its line is back: then the calls held go.
+                "machine ls --json",
                 "machine update vps --json",
+                "machine ls --json",
             ],
             "never --force, and only the older machines it reaches"
         );
@@ -890,6 +968,134 @@ esac"#
             ],
             "each held back while it's updated, and only then"
         );
+    }
+
+    /// Zero downtime (decision 28): while herdr-core is updated somewhere,
+    /// Sheepy's calls there wait, and go once it's done; none is under way
+    /// as its core restarts. This computer's update holds every call; a
+    /// machine's, only that machine's.
+    #[tokio::test]
+    async fn sheepys_calls_wait_out_each_update_then_go() {
+        let _home = Home::new();
+        let machines = r#"{"machines":[{"name":"vps","state":"connected","version":"0.1.21"}]}"#;
+        let slow = |what: &str| format!("sleep 0.6; {what}");
+        // vps's runs until this computer's call has started (1.5 s at
+        // most), and notes when it's done: one that starts after that was
+        // held by it.
+        let vps_update = format!(
+            r#"n=0; until [ -e "$s/t2-started" ] || [ $n -ge 30 ]; do sleep 0.05; n=$((n + 1)); done
+touch "$s/vps-done"; {MACHINE_UPDATES}"#
+        );
+        let herdr = Herdr::new(&format!(
+            r#"s="$HERDR_STAND_IN"; [ -e "$s/here" ] || echo 0.1.21 > "$s/here"
+case "$1" in
+  --version) echo "hc $(cat "$s/here")" ;;
+  update) {} ;;
+  machine) case "$2" in ls) printf '%s\n' '{machines}' ;; update) {} ;; esac ;;
+  get) [ "$2" = t2 ] && {{ [ -e "$s/vps-done" ] && echo "t2 after vps's update" >> "$s/late"; touch "$s/t2-started"; }}
+    echo '{{"address":"'"$2"'","state":"live","created_ms":1}}' ;;
+esac"#,
+            slow(UPDATES),
+            vps_update
+        ));
+        let sheepy = Sheepy::default();
+        let rollout = async {
+            let steps = bring_up("0.1.23", &mut Queue::default(), &sheepy).await;
+            assert_eq!(steps.len(), 2, "{steps:?}");
+            assert!(steps.iter().all(|s| s.error.is_none()), "{steps:?}");
+        };
+        // The person's calls as each update runs: here, then on vps and
+        // elsewhere while vps's runs.
+        let calls_meanwhile = async {
+            while !calls(&herdr).iter().any(|c| c.starts_with("update ")) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            let here = hc::run(&["get", "t1", "--json"]).await.unwrap();
+            assert!(here.ok());
+            let after_here = calls(&herdr);
+            let update = after_here
+                .iter()
+                .position(|c| c.starts_with("update "))
+                .unwrap();
+            let got = after_here
+                .iter()
+                .position(|c| c == "get t1 --json")
+                .unwrap();
+            assert!(
+                got > update + 1,
+                "held until the update was done: {after_here:?}"
+            );
+            // vps's update: its call waits, this computer's goes at once.
+            while !calls(&herdr)
+                .iter()
+                .any(|c| c.starts_with("machine update"))
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            let (there, here) = tokio::join!(hc::run(&["get", "vps/t1", "--json"]), async {
+                hc::run(&["get", "t2", "--json"]).await.unwrap()
+            });
+            assert!(there.unwrap().ok());
+            assert!(here.ok());
+            // It went while vps's update ran: not held by it.
+            assert_eq!(std::fs::read_to_string(herdr.dir().join("late")).ok(), None);
+            let all = calls(&herdr);
+            let update = all
+                .iter()
+                .position(|c| c.starts_with("machine update"))
+                .unwrap();
+            let there = all.iter().position(|c| c == "get vps/t1 --json").unwrap();
+            let back = all
+                .iter()
+                .skip(update + 1)
+                .position(|c| c == "machine ls --json")
+                .unwrap();
+            assert!(
+                there > update + 1 + back,
+                "after vps answered again: {all:?}"
+            );
+        };
+        tokio::join!(rollout, calls_meanwhile);
+    }
+
+    /// A call of Sheepy's still under way where it's about to update
+    /// (one that takes long): the update waits for the next look rather
+    /// than cut it off, and nothing stays held.
+    #[tokio::test]
+    async fn an_update_waits_for_a_call_under_way_there() {
+        let _home = Home::new();
+        let machines = r#"{"machines":[{"name":"vps","state":"connected","version":"0.1.21"}]}"#;
+        let herdr = stand_in("0.1.23", UPDATES, machines, MACHINE_UPDATES);
+        let (long, _) = hc::hold::gate().enter("vps", hc::hold::hold_limit()).await;
+        let sheepy = Sheepy::default();
+        let mut queue = Queue::default();
+        assert_eq!(bring_up("0.1.23", &mut queue, &sheepy).await, []);
+        assert!(queue.pending(), "vps waits for the next look");
+        assert!(
+            !calls(&herdr)
+                .iter()
+                .any(|c| c.starts_with("machine update"))
+        );
+        assert_eq!(
+            sheepy.updating(),
+            [("vps".to_string(), true), ("vps".to_string(), false)]
+        );
+        assert!(!hc::hold::gate().holds("vps"), "nothing stays held");
+        drop(long);
+        let steps = bring_up("0.1.23", &mut queue, &sheepy).await;
+        assert_eq!(steps.len(), 1, "then it goes: {steps:?}");
+        assert!(!queue.pending());
+        // This computer's, the same: a call anywhere holds it.
+        let herdr = stand_in("0.1.21", UPDATES, r#"{"machines":[]}"#, MACHINE_UPDATES);
+        let (long, _) = hc::hold::gate()
+            .enter("devdesk", hc::hold::hold_limit())
+            .await;
+        let mut queue = Queue::default();
+        assert_eq!(bring_up("0.1.23", &mut queue, &sheepy).await, []);
+        assert!(queue.pending());
+        assert!(!calls(&herdr).iter().any(|c| c.starts_with("update ")));
+        drop(long);
+        assert_eq!(bring_up("0.1.23", &mut queue, &sheepy).await.len(), 1);
     }
 
     /// The machines are "connecting" for a while after this computer's
@@ -926,7 +1132,10 @@ esac"#
             .iter()
             .filter(|c| *c == "machine ls --json")
             .count();
-        assert_eq!(looks, 3, "looked until it was back");
+        assert_eq!(
+            looks, 4,
+            "looked until it was back, then once its update was done"
+        );
     }
 
     /// Nothing updated here: no waiting; a connecting machine waits for the
@@ -1498,9 +1707,11 @@ esac"#
             calls(&herdr)[2..],
             [
                 "machine update a --json",
+                "machine ls --json",
                 "get a/t1 --json",
                 "get a/t2 --json",
-                "machine update b --json"
+                "machine update b --json",
+                "machine ls --json"
             ]
         );
         assert!(!queue.pending());
@@ -1603,6 +1814,9 @@ esac"#
                 "--version",
                 "update --version 0.1.23 --json",
                 "--version",
+                // The machines' lines are waited for before the held calls
+                // go; none is updated.
+                "machine ls --json",
                 "get t1 --json"
             ]
         );

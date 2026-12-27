@@ -350,7 +350,8 @@ export function Sidebar({ hosts, target, logs, forked, forkParents, onSelect, on
           const open = !folded.has(h.id);
           const st = stateOf(h.machine);
           // Sheepy's own knowledge of its sessions, once herdr-core reaches
-          // it: not known yet, or its last look failed (decision 8).
+          // it: not known yet, its last look failed (decision 8), or
+          // herdr-core is being updated there (decision 28).
           const known = st === "connected" ? reach[h.machine ?? ""] : undefined;
           // What Sheepy's check last found wrong there (decision 22), whatever
           // its state now: a violation is never hidden.
@@ -365,6 +366,7 @@ export function Sidebar({ hosts, target, logs, forked, forkParents, onSelect, on
                   {st !== "connected" && <span className={`dot ${st === "connecting" ? "dot-working" : "dot-blocked"}`} title={st} />}
                   <span className="label">{h.name}</span>
                   {known?.now === "checking" && <span className="host-checking">checking…</span>}
+                  {known?.now === "updating" && <span className="host-checking" title="herdr-core is being updated: its sessions run on">updating…</span>}
                   {!open && h.status !== "idle" && <span className="slot"><StatusDot status={h.status} /></span>}
                 </button>
                 <span className="actions">

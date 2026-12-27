@@ -185,10 +185,9 @@ pub async fn close<H: Hands>(
         }
         Err(e) => return Err(e.to_string()),
     };
-    if let Some(why) = updating(record, &machine, now()) {
-        let _ = record.action_finished(id, "failed", &json!({"error": why}), By::Person, now());
-        return Err(why);
-    }
+    // herdr-core being updated there: the close waits until it's done
+    // (decision 28), then goes on as asked.
+    after_update(&mut *record, &machine, now).await;
     if t["state"] == "live"
         && let Err(e) = hands.end(address).await
     {
@@ -254,8 +253,8 @@ pub async fn close_here(address: &str) -> Result<(), String> {
 }
 
 /// Begins the person's `kind` on the conversation in terminal `address`,
-/// read from herdr-core. Refused while herdr-core is updated there
-/// (`updating`).
+/// read from herdr-core. While herdr-core is updated there it waits until
+/// that's done (`after_update`).
 pub async fn at(address: &str, kind: &'static str) -> Result<Option<(Record, Doing)>, String> {
     let Some(mut r) = record() else {
         return Ok(None);
@@ -274,13 +273,13 @@ pub async fn at(address: &str, kind: &'static str) -> Result<Option<(Record, Doi
         t["created_ms"].as_i64(),
         now_ms(),
     );
-    let d = not_while_updating(&mut r, &c.machine, d, now_ms())?;
+    after_update(&mut r, &c.machine, &now_ms).await;
     Ok(d.map(|d| (r, d)))
 }
 
-/// Begins the person's `kind` on conversation `c`. Refused while
-/// herdr-core is updated on its machine (`updating`).
-pub fn conversation(
+/// Begins the person's `kind` on conversation `c`. While herdr-core is
+/// updated on its machine it waits until that's done (`after_update`).
+pub async fn conversation(
     kind: &'static str,
     c: &Conversation,
 ) -> Result<Option<(Record, Doing)>, String> {
@@ -288,40 +287,45 @@ pub fn conversation(
         return Ok(None);
     };
     let d = begin(&mut r, kind, c, None, None, now_ms());
-    let d = not_while_updating(&mut r, &c.machine, d, now_ms())?;
+    after_update(&mut r, &c.machine, &now_ms).await;
     Ok(d.map(|d| (r, d)))
 }
 
-/// Why the person's action on `machine` waits, if it does: herdr-core is
-/// being updated there, or here (every machine's line runs through this
-/// computer's), as the rollout's journal step says (core_update.rs
+/// Where herdr-core is being updated that holds the person's action on
+/// `machine`, if it is: there, or here (every machine's line runs through
+/// this computer's), as the rollout's journal step says (core_update.rs
 /// `updating_step`; decision 14: never while an action runs there). Read
 /// once the action is in the journal, as the rollout reads the journal
 /// once its update is noted: whichever came second sees the other.
 pub fn updating(record: &Record, machine: &str, now: i64) -> Option<String> {
     let actions = record.actions().ok()?;
-    let on = crate::core_update::updating_now(&actions, machine, now)?;
-    Some(format!(
-        "herdr-core is being updated on {}, so nothing was done: try again in a few minutes.",
-        crate::sessions::decide::place(&on)
-    ))
+    crate::core_update::updating_now(&actions, machine, now)
 }
 
-/// `doing`, begun on `machine`, unless herdr-core is being updated there
-/// (`updating`): then it's written down as failed, and why is the error.
-fn not_while_updating(
-    record: &mut Record,
-    machine: &str,
-    doing: Option<Doing>,
-    now: i64,
-) -> Result<Option<Doing>, String> {
-    let Some(why) = updating(record, machine, now) else {
-        return Ok(doing);
-    };
-    if let Some(d) = doing {
-        let _ = record.action_finished(d.id, "failed", &json!({"error": why}), By::Person, now);
+/// How often a held action looks whether the update has ended.
+const UPDATE_LOOK: std::time::Duration =
+    std::time::Duration::from_millis(if cfg!(test) { 20 } else { 250 });
+
+/// While herdr-core is being updated where the person's action on
+/// `machine` goes (`updating`), the action waits (decision 28): it's in
+/// the journal meanwhile, so the rollout starts nothing new there, and it
+/// goes on once the update is done. Another Sheepy's rollout is seen
+/// through the journal; this one's calls are held too (hc/hold.rs). A
+/// step left by a Sheepy that stopped mid-update holds it only until the
+/// step's own limit.
+pub async fn after_update(record: &mut Record, machine: &str, now: &(dyn Fn() -> i64 + Sync)) {
+    let mut told = false;
+    while let Some(on) = updating(record, machine, now()) {
+        if !told {
+            log::info!(
+                "an action on {} waits for herdr-core's update on {}",
+                crate::sessions::decide::place(machine),
+                crate::sessions::decide::place(&on)
+            );
+            told = true;
+        }
+        tokio::time::sleep(UPDATE_LOOK).await;
     }
-    Err(why)
 }
 
 /// `end` for what `at` or `conversation` began.
@@ -367,61 +371,89 @@ mod tests {
     }
 
     /// While herdr-core is updated on a machine (the rollout's journal
-    /// step says so, until its limit), the person's close there is
-    /// refused, ends nothing, and is written down as failed (decision
-    /// 14). Elsewhere, or once the step is cleared or past its limit, it
-    /// goes ahead; one here holds every machine.
+    /// step says so, until its limit), the person's close there waits,
+    /// in the journal, until the update is done, then closes as asked
+    /// (decision 28: never an error for it). Elsewhere it goes at once; one
+    /// here holds every machine; a step past its limit holds nothing.
     #[tokio::test]
-    async fn nothing_is_closed_where_herdr_core_is_being_updated() {
-        let mut r = record();
-        let update = r
+    async fn a_close_where_herdr_core_is_being_updated_waits_then_closes() {
+        let _home = crate::hc::fake::Home::new();
+        let path = crate::hc::sheepy_dir().unwrap().join("sessions.db");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut r = Record::open(&path, "test").unwrap();
+        let mut rollout = Record::open(&path, "test").unwrap();
+        let update = rollout
             .action_begin(None, "", act::CORE_UPDATE, &json!({}), By::Reconciler, NOW)
             .unwrap()
             .unwrap();
         let hands = Fake::default();
         hands.add(chat("vps/t1", Some("c1"), None));
         hands.add(chat("devdesk/t2", Some("c2"), None));
-        r.action_step(update, &crate::core_update::updating_step("vps", NOW))
+        hands.add(chat("devdesk/t3", Some("c3"), None));
+        rollout
+            .action_step(update, &crate::core_update::updating_step("vps", NOW))
             .unwrap();
-        let refused = close(&mut r, &hands, "vps/t1", &|| NOW + 1).await;
-        assert_eq!(
-            refused,
-            Err(
-                "herdr-core is being updated on vps, so nothing was done: try again in a few minutes."
-                    .to_string()
-            )
-        );
-        assert_eq!(hands.calls(), ["get vps/t1"], "nothing ended");
-        assert!(r.archived().unwrap().is_empty());
-        assert_eq!(
-            r.actions()
-                .unwrap()
-                .iter()
-                .map(|a| a.kind.as_str())
-                .collect::<Vec<_>>(),
-            [act::CORE_UPDATE],
-            "the close is written down as failed"
-        );
+        // Elsewhere: at once.
         close(&mut r, &hands, "devdesk/t2", &|| NOW + 1)
             .await
             .unwrap();
-        // Here: every machine waits.
-        r.action_step(update, &crate::core_update::updating_step("", NOW))
-            .unwrap();
-        hands.add(chat("devdesk/t3", Some("c3"), None));
+        hands.calls.borrow_mut().clear();
+        let rollout = std::sync::Arc::new(std::sync::Mutex::new(rollout));
+        let done = {
+            let rollout = rollout.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+                let clear = std::time::Instant::now();
+                rollout.lock().unwrap().action_step(update, "").unwrap();
+                clear
+            })
+        };
+        // While it waits, its action is in the journal: the rollout
+        // starts nothing new there.
+        let started = std::time::Instant::now();
+        let waiting = close(&mut r, &hands, "vps/t1", &|| NOW + 1);
+        let looked = async {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            let actions = rollout.lock().unwrap().actions().unwrap();
+            assert!(
+                actions
+                    .iter()
+                    .any(|a| a.kind == act::CLOSE && a.state == "running" && a.machine == "vps"),
+                "{actions:?}"
+            );
+        };
+        let (closed, ()) = tokio::join!(waiting, looked);
+        closed.unwrap();
+        let cleared = done.await.unwrap();
+        assert!(started.elapsed() >= std::time::Duration::from_millis(400));
         assert!(
-            close(&mut r, &hands, "devdesk/t3", &|| NOW + 1)
-                .await
-                .is_err()
+            cleared.elapsed() < started.elapsed(),
+            "closed after the update"
         );
-        // A step past its limit (a Sheepy that stopped mid-update) holds
-        // nothing; nor does one cleared.
-        let late = NOW + 3_600_000;
-        close(&mut r, &hands, "devdesk/t3", &move || late)
-            .await
+        assert_eq!(hands.calls(), ["get vps/t1", "end vps/t1", "remove vps/t1"]);
+        assert!(
+            r.archived()
+                .unwrap()
+                .iter()
+                .any(|a| a.agent_session_id == "c1" && a.closed)
+        );
+        // Here: every machine waits, until the step's own limit at most.
+        rollout
+            .lock()
+            .unwrap()
+            .action_step(update, &crate::core_update::updating_step("", NOW))
             .unwrap();
-        r.action_step(update, "").unwrap();
-        close(&mut r, &hands, "vps/t1", &|| NOW + 1).await.unwrap();
+        assert!(updating(&r, "devdesk", NOW + 1).is_some());
+        assert!(updating(&r, "", NOW + 1).is_some());
+        let late = NOW + 3_600_000;
+        assert_eq!(updating(&r, "devdesk", late), None, "past its limit");
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            close(&mut r, &hands, "devdesk/t3", &move || late),
+        )
+        .await
+        .expect("a stale step holds nothing")
+        .unwrap();
     }
 
     #[tokio::test]

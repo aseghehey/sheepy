@@ -19,10 +19,10 @@
 # each core has only its home, its own socket and none of the caller's HC_
 # variables.
 #
-#   sh scripts/real-machine.sh [0.1.23]
+#   sh scripts/real-machine.sh [release, else src-tauri/herdr-core.json's]
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
-version=${1:-0.1.23}
+version=${1:-$(sed -n 's/.*"version": *"\([^"]*\)".*/\1/p' "$root/src-tauri/herdr-core.json")}
 
 # Only a release with a pinned sha256 (scripts/herdr-release.sh), checked
 # before anything is made.
@@ -137,7 +137,9 @@ SHEEPY_REAL_MACHINE_HC="$top/hc-vps" SHEEPY_REAL_MACHINE_HOME="$b" SHEEPY_REAL_W
 # herdr-core, as over plain ssh, in a test folder, with its own record of
 # what it runs (~/.claude/sessions/<pid>.json, idle) and its conversation's
 # log. It's left to init, which reaps it once it ends; its pid is noted.
-outside_id=66666666-7777-4888-9999-000000000000
+# Its conversation is this run's own: the look for other copies reads every
+# process on this computer (macOS), so another run's would be one.
+outside_id=66666666-7777-4888-9999-$(printf '%012d' $$)
 mkdir -p "$b/outside" "$b/.claude/sessions" "$b/.claude/projects/-outside"
 printf '%s\n' '{"type":"user","message":{"role":"user","content":"Add rate limits"}}' \
   > "$b/.claude/projects/-outside/$outside_id.jsonl"
@@ -170,6 +172,12 @@ SHEEPY_REAL_WORK="$b/work" \
   cargo test --locked real_an_existing_users_sessions_are_left_alone -- --ignored --test-threads=1 --nocapture
 # How long a start takes: the window's first look, then each machine live.
 cargo test --locked real_start_times -- --ignored --test-threads=1 --nocapture
+# A send to a terminal blocked by a sign-in: refused from the window, and
+# with --force when acting; then herdr-core's words for one finished, gone.
+cargo test --locked real_send_to_a_terminal_blocked_by_auth -- --ignored --test-threads=1 --nocapture
+# The window's "Log in" on vps: herdr-core's machine login, in a terminal
+# of its own; it connects again.
+cargo test --locked real_machine_login_connects_it_again -- --ignored --test-threads=1 --nocapture
 # The machine stops answering: its herdr-core can't be started there again.
 in_home "$b" "$b/.local/bin/herdr-core" server stop >/dev/null
 mv "$b/.local/bin" "$b/.local/bin.off"

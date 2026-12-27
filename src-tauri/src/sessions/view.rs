@@ -156,6 +156,21 @@ impl Picture {
                         merge(t, data);
                         t.insert("pid".into(), Value::Null);
                     }
+                    // `{turn, state}`: `state` is the word the turn ended
+                    // on (idle, blocked …), not the terminal's: only `turn`
+                    // is set (herdr-core's schema/README.md).
+                    "turn" => {
+                        t.insert("turn".into(), data["turn"].clone());
+                    }
+                    // `{labels}`, and `record` (the whole terminal) when it
+                    // newly matches a filter: labels are replaced, the
+                    // record taken as it is.
+                    "labels" => match data.get("record").filter(|r| r.is_object()) {
+                        Some(r) => *t = r.as_object().cloned().unwrap_or_default(),
+                        None => {
+                            t.insert("labels".into(), data["labels"].clone());
+                        }
+                    },
                     _ => merge(t, data),
                 }
             }
@@ -938,6 +953,56 @@ pub(crate) mod tests {
         let mut named = held;
         named["argv"] = json!(["python3", "-I", "-c", "…", "--hold", "0", "--resume", "c-1"]);
         assert!(!unbegun(&named), "not held");
+    }
+
+    /// A turn's end says the word it ended on (`{turn, state}`): the
+    /// terminal stays live, its session running (a chat answered once
+    /// showed as ended, "exited", until the next snapshot).
+    #[test]
+    fn the_end_of_a_turn_leaves_the_terminal_live() {
+        let mut p = picture(vec![terminal(
+            "vps/t5",
+            json!({"sheepy.agent_session_id": "c-5", "sheepy.agent": "claude", "sheepy.title": "A"}),
+            "live",
+        )]);
+        let ev = |seq: i64, kind: &str, data: Value| json!({"jsonrpc": "2.0", "method": "event", "params": {"type": kind, "terminal": "vps/t5", "seq": seq, "data": data}});
+        for (seq, word) in [(2, "idle"), (3, "blocked"), (4, "error")] {
+            assert_eq!(
+                p.apply(&ev(seq, "turn", json!({"turn": seq, "state": word}))),
+                Change::Terminal {
+                    address: "vps/t5".into(),
+                    kind: "turn".into()
+                }
+            );
+            let t = &p.terminals["vps/t5"];
+            assert_eq!((&t["state"], &t["turn"]), (&json!("live"), &json!(seq)));
+            assert_eq!(t["status"]["state"], "idle", "status says how it is");
+            let all = sessions(&p, &HashMap::new(), &[], &[]);
+            assert!(
+                matches!(all[0].now, Now::Running { .. }),
+                "after a turn ended {word}: {:?}",
+                all[0].now
+            );
+        }
+        // Labels are replaced: one taken off goes.
+        p.apply(&ev(
+            5,
+            "labels",
+            json!({"labels": {"sheepy.agent_session_id": "c-5", "sheepy.agent": "claude"}}),
+        ));
+        let t = &p.terminals["vps/t5"];
+        assert_eq!(t["labels"].get("sheepy.title"), None);
+        assert_eq!((&t["state"], &t["turn"]), (&json!("live"), &json!(4)));
+        assert_eq!(t.get("record"), None);
+        // One that newly matches a filter comes with its whole record.
+        let mut whole = terminal("vps/t5", json!({"sheepy.title": "B"}), "live");
+        whole["turn"] = json!(9);
+        p.apply(&ev(
+            6,
+            "labels",
+            json!({"labels": {"sheepy.title": "B"}, "record": whole.clone()}),
+        ));
+        assert_eq!(p.terminals["vps/t5"], whole);
     }
 
     #[test]

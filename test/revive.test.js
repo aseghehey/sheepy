@@ -127,6 +127,20 @@ test("settle: closed, quit or lost, only after the grace and a holder read after
   assert.deepEqual(settle({}, "devdesk", since, fresh, NOW + GRACE_MS + 2), []);
 });
 
+test("settle: a session that ends under the holder from before a herdr-core update quit; it wasn't lost", () => {
+  // herdr-core updated: the old holder (H1) keeps its terminals; new ones start under H2.
+  const r = byId(rec("a", { holder: "H1" }), rec("b", { holder: "H0" }), rec("c", { holder: "H2" }));
+  const since = { a: NOW, b: NOW, c: NOW };
+  const after = { id: "H2", live: ["H1", "H2"], at: NOW + GRACE_MS + 1 };
+  const got = settle(r, "devdesk", since, after, NOW + GRACE_MS + 2);
+  assert.deepEqual(states(got), ["a:open->quit", "b:open->lost", "c:open->quit"]);
+  // Without the list (an older answer): the current one only, as before.
+  assert.deepEqual(states(settle(r, "devdesk", since, { id: "H2", at: NOW + GRACE_MS + 1 }, NOW + GRACE_MS + 2)),
+    ["a:open->lost", "b:open->lost", "c:open->quit"]);
+  assert.deepEqual(states(settle(r, "devdesk", since, { id: "H2", live: "H1", at: NOW + GRACE_MS + 1 }, NOW + GRACE_MS + 2)),
+    ["a:open->lost", "b:open->lost", "c:open->quit"], "a list that isn't one counts for nothing");
+});
+
 test("holderStale: read the holder again once something's been missing the grace and it's older", () => {
   assert.equal(holderStale({}, null, NOW), false);
   assert.equal(holderStale({ a: NOW }, null, NOW + 10), false, "not yet");

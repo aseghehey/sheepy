@@ -126,16 +126,18 @@ fn command_name() -> String {
 /// How long a command for a machine's helper is held while herdr-core
 /// can't carry it there (this computer's or the machine's core restarting
 /// for an update, decision 14), and how often it's tried again meanwhile.
-const SEND_HOLD: std::time::Duration = if cfg!(test) {
-    std::time::Duration::from_secs(2)
-} else {
-    std::time::Duration::from_secs(90)
-};
-const SEND_AGAIN: std::time::Duration = if cfg!(test) {
-    std::time::Duration::from_millis(100)
-} else {
-    std::time::Duration::from_secs(2)
-};
+fn send_hold() -> std::time::Duration {
+    crate::core_update::limit(
+        std::time::Duration::from_secs(2),
+        std::time::Duration::from_secs(90),
+    )
+}
+fn send_again() -> std::time::Duration {
+    crate::core_update::limit(
+        std::time::Duration::from_millis(100),
+        std::time::Duration::from_secs(2),
+    )
+}
 
 /// Whether herdr-core's error `e` for a command means it couldn't carry it
 /// now, the line being down or restarting, and it may be tried again: its
@@ -154,7 +156,7 @@ fn held(e: &str) -> bool {
 
 /// Gives the helper of `key` on `machine` a command (send, answer,
 /// interrupt, model, effort, mode, stop). On a machine, one herdr-core
-/// can't carry now is held and tried again for up to `SEND_HOLD`, under the same
+/// can't carry now is held and tried again for up to `send_hold`, under the same
 /// name: the helper takes a name once, so it's acted on once however many
 /// tries got there.
 pub async fn command(machine: Option<&str>, key: &str, cmd: &Value) -> Result<(), String> {
@@ -168,7 +170,7 @@ pub async fn command(machine: Option<&str>, key: &str, cmd: &Value) -> Result<()
     let input = cmd.to_string();
     let code = match machine {
         Some(m) => {
-            let until = std::time::Instant::now() + SEND_HOLD;
+            let until = std::time::Instant::now() + send_hold();
             loop {
                 match hc::exec_with_input(
                     m,
@@ -179,9 +181,9 @@ pub async fn command(machine: Option<&str>, key: &str, cmd: &Value) -> Result<()
                 .await
                 {
                     Ok(code) => break code,
-                    Err(e) if held(&e) && std::time::Instant::now() + SEND_AGAIN < until => {
+                    Err(e) if held(&e) && std::time::Instant::now() + send_again() < until => {
                         log::info!("a command for {key} on {m}, held: {e}");
-                        tokio::time::sleep(SEND_AGAIN).await;
+                        tokio::time::sleep(send_again()).await;
                     }
                     Err(e) => return Err(e),
                 }
@@ -1094,7 +1096,7 @@ exit 5"#,
             Err("vps is unreachable: cannot reach vps: Connection refused; hc machine ls shows when it comes back".into())
         );
         assert!(
-            started.elapsed() >= SEND_HOLD - SEND_AGAIN,
+            started.elapsed() >= send_hold() - send_again(),
             "{:?}",
             started.elapsed()
         );

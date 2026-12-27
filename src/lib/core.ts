@@ -128,7 +128,10 @@ export const core = {
   storeApply: (changes: { record: any; from: string | null }[]) => invoke<void>("store_apply", { changes }),
   storeEvents: (session: string | null = null, limit: number | null = null) => invoke<any[]>("store_events", { session, limit }),
   // The id of the herdr-core process keeping a machine's terminals; new when it restarts.
-  herdrHolder: (machine: string | null) => invoke<string | null>("herdr_holder", { machine }),
+  // The machine's herdr-core holders: the current one, and every one still
+  // running (an older Sheepy answered with the id alone).
+  herdrHolder: (machine: string | null) => invoke<string | { id: string; live?: string[] } | null>("herdr_holder", { machine })
+    .then((h) => (typeof h === "string" ? { id: h, live: [h] } : h?.id ? { id: h.id, live: Array.isArray(h.live) ? h.live : [h.id] } : null)),
   restartSession: (address: string, log: string, model: string | null = null, effort: string | null = null) =>
     invoke<string>("restart_session", { address, log, model, effort }),
   // A new session with this one's conversation so far (src-tauri/src/lib.rs: fork_session).
