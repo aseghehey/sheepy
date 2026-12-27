@@ -1,12 +1,13 @@
 // Run as: the Claude Code agent a new session runs as (`claude --agent`),
 // picked in New session; and the agent a session runs as, in its row and header.
 import { beforeEach, describe, expect, it, vi } from "vitest";
+// @ts-expect-error type error without @types/node package (as in vite.config.ts)
 import { readFileSync } from "node:fs";
 import { render, screen, fireEvent, waitFor, within } from "@testing-library/react";
 import { NewSessionPalette } from "../src/components/NewSessionPalette";
 import { forgetAgents } from "../src/components/AgentPicker";
 import App from "../src/App";
-import { handlers, callsOf } from "./tauri";
+import { handlers, callsOf, emit } from "./tauri";
 import { HELPER_VERSION } from "../src/lib/helper.js";
 import { AGENTS_FRESH_MS } from "../src/lib/claudeAgents.js";
 
@@ -57,7 +58,7 @@ describe("the Run as picker", () => {
     expect(screen.queryByRole("button", { name: "Run as" })).toBeNull();
     fireEvent.change(screen.getByLabelText("Agent"), { target: { value: "claude" } });
     expect(trigger().textContent).toBe("Default");
-    expect(callsOf("claude_agents")).toEqual([], "nothing asked until it opens");
+    expect(callsOf("claude_agents"), "nothing asked until it opens").toEqual([]);
   });
 
   it("says it's looking on the host, then lists yours, this project's and each plugin's", async () => {
@@ -108,12 +109,12 @@ describe("the Run as picker", () => {
     await waitFor(() => expect(rows()).toContain("writer"));
     expect(highlighted()).toBe("Default");
     key(search(), "ArrowUp");
-    expect(highlighted()).toBe("Default", "not above the first");
+    expect(highlighted(), "not above the first").toBe("Default");
     key(search(), "ArrowDown");
     key(search(), "ArrowDown");
     expect(highlighted()).toBe("writer");
     for (let i = 0; i < 9; i++) key(search(), "ArrowDown");
-    expect(highlighted()).toBe("demo:lint", "not past the last");
+    expect(highlighted(), "not past the last").toBe("demo:lint");
     key(search(), "Enter");
     expect(screen.queryByRole("dialog", { name: "Run as an agent" })).toBeNull();
     expect(trigger().textContent).toBe("demo:lint");
@@ -269,7 +270,7 @@ describe("the Run as picker", () => {
     fireEvent.click(trigger());
     expect(await screen.findByText("Couldn't read the agents on devdesk")).toBeTruthy();
     expect(within(picker()).getByText("python3 isn't installed there, so Sheepy can't read its agents")).toBeTruthy();
-    expect(rows()).toEqual(["Default ✓"], "Default can still be picked");
+    expect(rows(), "Default can still be picked").toEqual(["Default ✓"]);
     fail = false;
     fireEvent.click(within(picker()).getByRole("button", { name: "Try again" }));
     await waitFor(() => expect(rows()).toContain("oncall"));
@@ -320,6 +321,24 @@ describe("the Run as picker", () => {
     expect(localStorage.getItem("new.agents.recent")).toBeNull();
   });
 
+  it("opens under its button, its right edge just inside the palette's, over the rows beside it", async () => {
+    serve();
+    open();
+    const rect = (left: number, top: number, width: number, height: number) =>
+      () => ({ left, top, width, height, right: left + width, bottom: top + height, x: left, y: top, toJSON() {} }) as DOMRect;
+    (document.querySelector(".new-session-palette") as HTMLElement).getBoundingClientRect = rect(230, 70, 820, 360);
+    trigger().getBoundingClientRect = rect(920, 150, 118, 28);
+    const wide = vi.spyOn(window, "innerWidth", "get").mockReturnValue(1280);
+    fireEvent.click(trigger());
+    await waitFor(() => expect(picker().style.width).toBe("360px"));
+    wide.mockRestore();
+    // The palette's right edge (1050) less 4: past the folder rows' (less 6).
+    expect([picker().style.left, picker().style.top]).toEqual([`${1046 - 360}px`, "184px"]);
+    // Its own edge and shadow, so it stands off the palette in dark too.
+    const css = readFileSync("src/styles.css", "utf8");
+    expect(css).toMatch(/^\.agent-picker\.popover \{ position: fixed; right: auto; z-index: 60; border: 1px solid color-mix\(in srgb, var\(--fg\) 14%, transparent\); box-shadow: var\(--shadow\);/m);
+  });
+
   it("is drawn in light and dark from the window's colours alone", async () => {
     serve();
     for (const theme of ["light", "dark"]) {
@@ -340,7 +359,7 @@ describe("the Run as picker", () => {
     // Its rules use the theme's colours only (so light, dark and every theme
     // draw it), and it moves only as the palette does (reduced motion too).
     const css = readFileSync("src/styles.css", "utf8");
-    const own = css.split("\n").filter((l) => /^\.(agent-|row-agent|new-session-options \.option)|^\.row\.on \.row-agent/.test(l));
+    const own = css.split("\n").filter((l: string) => /^\.(agent-|row-agent|new-session-options \.option)|^\.row\.on \.row-agent/.test(l));
     expect(own.length).toBeGreaterThan(15);
     for (const rule of own) expect(rule).not.toMatch(/#[0-9a-f]{3,8}\b|rgba?\(|hsl/i);
     expect(own.join("\n")).toMatch(/animation: pop-in 0\.14s ease-out/);
@@ -350,10 +369,10 @@ describe("the Run as picker", () => {
 
 describe("the agent a session runs as", () => {
   const KEY = "6b133875abcd";
-  const term = { address: "devdesk/t7", state: "live", agent: null, title: "", status: null,
-    labels: { "sheepy.helper": KEY, "sheepy.agent": "claude", "sheepy.title": "Fix checkout" },
-    foreground: { name: "Python", pid: 70, cwd: "/srv/shop" } };
-  function serveApp(agentName: string | null) {
+  function serveApp(agentName: string | null, agent: "claude" | "codex" = "claude") {
+    const term = { address: "devdesk/t7", state: "live", agent: null, title: "", status: null,
+      labels: { "sheepy.helper": KEY, "sheepy.agent": agent, "sheepy.title": "Fix checkout" },
+      foreground: { name: "Python", pid: 70, cwd: "/srv/shop" } };
     handlers.terminals = () => ({ terminals: [term] });
     handlers.machines = () => ({ machines: [{ name: "devdesk", state: "connected" }] });
     handlers.ssh_hosts = () => [];
@@ -364,46 +383,93 @@ describe("the agent a session runs as", () => {
     handlers.agent_command = () => null;
   }
   const side = () => within(document.querySelector("aside.sidebar") as HTMLElement);
-
-  it("is a quiet word in its row and its header, and in /status", async () => {
-    serveApp("oncall");
+  const one = async (selector: string) => waitFor(() => {
+    const el = document.querySelector(selector) as HTMLElement;
+    expect(el, selector).toBeTruthy();
+    return el;
+  });
+  async function openChat(agent: "claude" | "codex" = "claude") {
     render(<App />);
     fireEvent.click(await side().findByText("Fix checkout"));
-    const word = await waitFor(() => {
-      const el = document.querySelector("aside.sidebar .row .row-agent") as HTMLElement;
-      expect(el).toBeTruthy();
-      return el;
-    });
-    expect(word.textContent).toBe("oncall");
-    expect(word.title).toBe("Runs as Claude Code's oncall agent");
-    const label = await waitFor(() => {
-      const el = document.querySelector(".chat-head .agent-label") as HTMLElement;
-      expect(el).toBeTruthy();
-      return el;
-    });
-    expect(label.textContent).toBe("oncall");
+    const box = await screen.findByPlaceholderText(/^Message /);
+    // Its conversation so far: one message.
+    await waitFor(() => expect(callsOf("follow").some((f) => f.id === "session:devdesk/t7")).toBe(true));
+    emit("log", { id: "session:devdesk/t7", first: true, from: 0, to: 1, lines: [{ at: 0, line: JSON.stringify(agent === "codex"
+      ? { type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: "Fix checkout" }] } }
+      : { type: "user", message: { role: "user", content: "Fix checkout" } }) }] });
+    await screen.findByText("Fix checkout", { selector: ".bubble *" });
+    return box;
+  }
+
+  it("is a tinted pill with its icon in the chat's header, which opens /status", async () => {
+    serveApp("oncall");
+    await openChat();
+    const pill = await one(".chat-head .agent-pill");
+    expect(pill.textContent).toBe("oncall");
+    expect(pill.title).toBe("Runs as Claude Code's oncall agent");
+    expect(pill.querySelector("svg")).toBeTruthy();
+    fireEvent.click(pill);
+    const card = await screen.findByRole("dialog", { name: "Session status" });
+    expect(within(card).getByText("Runs as")).toBeTruthy();
+    expect(within(card).getByText("oncall")).toBeTruthy();
+    // Where it runs stays as it was beside it.
     expect((document.querySelector(".chat-head .chat-sub") as HTMLElement).textContent).toBe("devdesk · shop");
-    const box = await screen.findByPlaceholderText("Message Claude");
+  });
+
+  it("is on the message box, which says who you're messaging, and atop the conversation", async () => {
+    serveApp("oncall");
+    const box = await openChat();
+    expect((box as HTMLTextAreaElement).placeholder).toBe("Message oncall");
+    const on = await one(".composer-wrap .composer-as");
+    expect(on.textContent).toBe("oncall");
+    expect(on.title).toBe("Runs as Claude Code's oncall agent");
+    expect(on.querySelector("svg")).toBeTruthy();
+    expect(document.querySelector(".composer.as-agent")).toBeTruthy();
+    const note = await one(".runs-as-note");
+    expect(note.textContent).toBe("Running as Claude Code's oncall agent");
+    // /status, typed, has it too.
     fireEvent.change(box, { target: { value: "/status" } });
     fireEvent.keyDown(box, { key: "Escape" });
     fireEvent.keyDown(box, { key: "Enter" });
     const card = await screen.findByRole("dialog", { name: "Session status" });
     expect(within(card).getByText("Runs as")).toBeTruthy();
-    expect(within(card).getByText("oncall")).toBeTruthy();
   });
 
-  it("isn't shown for a session without one", async () => {
+  it("is the same pill, with its icon, in its sidebar row", async () => {
+    serveApp("demo:reviewer");
+    await openChat();
+    const row = await one("aside.sidebar .row .row-agent");
+    expect(row.querySelector(".agent-pill-name")!.textContent).toBe("demo:reviewer");
+    expect(row.title).toBe("Runs as Claude Code's demo:reviewer agent");
+    expect(row.querySelector("svg")).toBeTruthy();
+  });
+
+  it("isn't anywhere for a session on Claude Code's default, which looks as before", async () => {
     serveApp(null);
-    render(<App />);
-    fireEvent.click(await side().findByText("Fix checkout"));
-    await screen.findByPlaceholderText("Message Claude");
-    expect(document.querySelector(".row-agent")).toBeNull();
-    expect(document.querySelector(".agent-label")).toBeNull();
-    const box = screen.getByPlaceholderText("Message Claude");
+    const box = await openChat();
+    expect((box as HTMLTextAreaElement).placeholder).toBe("Message Claude");
+    for (const sel of [".agent-pill", ".composer-as", ".composer.as-agent", ".row-agent", ".runs-as-note"]) expect(document.querySelector(sel), sel).toBeNull();
     fireEvent.change(box, { target: { value: "/status" } });
     fireEvent.keyDown(box, { key: "Escape" });
     fireEvent.keyDown(box, { key: "Enter" });
     const card = await screen.findByRole("dialog", { name: "Session status" });
     expect(within(card).queryByText("Runs as")).toBeNull();
+  });
+
+  it("is never shown for Codex", async () => {
+    serveApp("oncall", "codex");
+    const box = await openChat("codex");
+    expect((box as HTMLTextAreaElement).placeholder).toBe("Message Codex");
+    for (const sel of [".agent-pill", ".composer-as", ".row-agent", ".runs-as-note"]) expect(document.querySelector(sel), sel).toBeNull();
+  });
+
+  it("keeps its icon in a narrow sidebar, and reads in light and dark from the theme's colours", () => {
+    const css = readFileSync("src/styles.css", "utf8");
+    const narrow = css.split("\n").filter((l: string) => l.includes(".row-agent") && l.startsWith("@container"));
+    expect(narrow).toEqual(["@container sidebar (max-width: 250px) { .row-agent { padding: 0 3px; } .row-agent .agent-pill-name { display: none; } }"]);
+    expect(css, "never hidden").not.toMatch(/\.row-agent\s*\{[^}]*display: none/);
+    const pills = css.split("\n").filter((l: string) => /^(\.agent-pill|\.composer-as|\.composer\.as-agent|\.row-agent|\.runs-as-note|:root \{ --agent-)/.test(l));
+    expect(pills.length).toBeGreaterThan(8);
+    for (const rule of pills) expect(rule).not.toMatch(/#[0-9a-f]{3,8}\b|rgba?\(|hsl/i);
   });
 });

@@ -78,12 +78,16 @@ function AgentList({ anchor, machine, folder, place, value, onPick, onClose }: {
   useEffect(() => (known.stale ? ask() : undefined), []);
 
   // Under its button, kept on the window (it opens out of the palette, so
-  // the palette's edge doesn't cut it off).
+  // the palette's edge doesn't cut it off). Its right edge just inside the
+  // palette's, past the list's rows, so a highlighted row doesn't show
+  // beside it.
   useLayoutEffect(() => {
     const r = anchor.current?.getBoundingClientRect();
     if (!r) return;
+    const box = anchor.current?.closest(".palette")?.getBoundingClientRect();
+    const right = box && box.width > 0 ? box.right - 4 : r.right;
     const width = Math.min(360, window.innerWidth - 16);
-    const left = Math.max(8, Math.min(r.right - width, window.innerWidth - width - 8));
+    const left = Math.max(8, Math.min(right - width, window.innerWidth - width - 8));
     setAt({ left, top: r.bottom + 6, width });
   }, []);
   useEffect(() => { input.current?.focus(); }, []);

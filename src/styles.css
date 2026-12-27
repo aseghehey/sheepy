@@ -450,7 +450,7 @@ textarea { overflow-y: auto; scrollbar-width: thin; }
 .agent-trigger:hover, .agent-trigger[aria-expanded="true"] { border-color: var(--border); }
 .agent-trigger:focus-visible { border-color: var(--accent); }
 .agent-trigger:disabled { cursor: default; }
-.agent-picker.popover { position: fixed; right: auto; z-index: 60; display: flex; flex-direction: column; max-height: min(380px, 60vh); animation: pop-in 0.14s ease-out; transform-origin: top right; }
+.agent-picker.popover { position: fixed; right: auto; z-index: 60; border: 1px solid color-mix(in srgb, var(--fg) 14%, transparent); box-shadow: var(--shadow); display: flex; flex-direction: column; max-height: min(380px, 60vh); animation: pop-in 0.14s ease-out; transform-origin: top right; }
 .agent-search { flex: none; height: 30px; margin: 0 0 4px; padding: 0 10px; font: inherit; font-size: 13px; border-radius: 8px; border: 1px solid var(--border); background: var(--bg); color: var(--fg); outline: none; }
 .agent-search:focus, .agent-search:focus-visible { outline: none; border-color: var(--accent); }
 .agent-rows { min-height: 0; overflow-y: auto; scrollbar-width: thin; }
@@ -465,10 +465,22 @@ textarea { overflow-y: auto; scrollbar-width: thin; }
 .agent-again:hover { background: var(--selected); }
 .agent-dot { display: inline-block; width: 6px; height: 6px; margin: 0 8px 1px 0; border-radius: 50%; background: var(--dim); animation: pulse 1.2s ease-in-out infinite; }
 .agent-foot { flex: none; display: flex; flex-wrap: wrap; gap: 2px 12px; margin-top: 4px; padding: 6px 8px 2px; border-top: 1px solid var(--border); font-size: 11px; color: var(--dim); }
-/* The agent a session runs as: a quiet word in its row and its header. */
-.row-agent { flex: 0 1 auto; min-width: 0; max-width: 45%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11px; color: var(--dim); }
-.row.on .row-agent { color: var(--muted); }
-.agent-label { flex: none; max-width: 160px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding: 0 6px; border-radius: 5px; font-size: 11px; line-height: 18px; color: var(--muted); background: var(--hover); }
+/* The Claude Code agent a session runs as: one accent-tinted pill, alike in
+   the header, on the message box and in the sidebar row: the tint and its
+   ring and icon from the theme's accent, the name in its text colour, so it
+   reads in every theme, a pale accent too (test/agent-pill.test.js checks
+   the contrast). */
+:root { --agent-fg: color-mix(in srgb, var(--accent) 70%, var(--fg)); --agent-bg: color-mix(in srgb, var(--accent) 14%, transparent); --agent-line: color-mix(in srgb, var(--accent) 32%, transparent); }
+.agent-pill, .composer-as, .row-agent { display: inline-flex; align-items: center; gap: 4px; min-width: 0; white-space: nowrap; color: var(--fg); background: var(--agent-bg); box-shadow: inset 0 0 0 1px var(--agent-line); font-weight: 600; }
+.agent-pill-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.agent-pill svg, .composer-as svg, .row-agent svg { flex: none; color: var(--agent-fg); }
+.agent-pill { flex: 0 1 auto; max-width: 220px; height: 22px; padding: 0 9px 0 7px; border-radius: 11px; font-size: 12px; }
+.agent-pill:hover { box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 60%, transparent); }
+.composer-as { display: flex; width: fit-content; position: relative; z-index: 1; max-width: 60%; height: 20px; margin: 0 0 -10px 16px; padding: 0 8px 0 6px; border-radius: 10px; font-size: 11.5px; background: color-mix(in srgb, var(--accent) 14%, var(--card)); }
+.composer.as-agent { box-shadow: var(--shadow), inset 0 0 0 1px var(--agent-line); }
+.row-agent { flex: 0 1 auto; max-width: 45%; height: 17px; padding: 0 6px 0 4px; border-radius: 9px; font-size: 10.5px; }
+.runs-as-note { margin: 4px auto 10px; }
+.runs-as-note b { color: var(--muted); font-weight: 600; }
 kbd { display: inline-block; min-width: 18px; padding: 0 4px; margin-right: 2px; border-radius: 4px; border: 1px solid var(--border); background: var(--bg); font: inherit; font-size: 10.5px; line-height: 16px; text-align: center; color: var(--muted); }
 .palette-foot { display: flex; flex-wrap: wrap; gap: 4px 14px; padding: 7px 14px 9px; border-top: 1px solid var(--border); font-size: 11px; color: var(--dim); }
 
@@ -1176,7 +1188,8 @@ html, body, .app { background: var(--sidebar); }
    sits and its name. */
 .sidebar { container-type: inline-size; container-name: sidebar; }
 @container sidebar (max-width: 250px) { .row-tag { display: none; } }
-@container sidebar (max-width: 220px) { .row-agent { display: none; } }
+/* A narrow sidebar: the agent's pill as its icon alone (its name on hover). */
+@container sidebar (max-width: 250px) { .row-agent { padding: 0 3px; } .row-agent .agent-pill-name { display: none; } }
 
 /* Motion: quick and quiet. Reduced motion turns it all off (above). */
 .virtuoso { transition: opacity 0.14s ease; animation: chat-in 0.22s ease-out; }

@@ -1,7 +1,7 @@
 import { useShortcutHint } from "./Shortcuts";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { isNarrow } from "../lib/placeholder.js";
-import { CheckIcon, ChevronIcon, CopyIcon, ForkIcon, TerminalIcon } from "./icons";
+import { AgentIcon, CheckIcon, ChevronIcon, CopyIcon, ForkIcon, TerminalIcon } from "./icons";
 import { useFindHighlights, canHighlight } from "./findHighlights";
 import { Virtuoso, type VirtuosoHandle } from "react-virtuoso";
 import { Outline } from "./Outline";
@@ -387,7 +387,8 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
   const followId = isSub ? `sub:${target.address}:${target.id}` : ext ? `ext:${target.address}` : `session:${target.address}`;
   // Which agent this is: Claude Code (sub-agents are Claude's) or Codex.
   const agent: "claude" | "codex" = ext ? (ext.agent === "codex" ? "codex" : "claude") : !isSub && agentOf(terminal) === "codex" ? "codex" : "claude";
-  const agentName = agent === "codex" ? "Codex" : "Claude";
+  // Who you're talking to: the Claude Code agent it runs as, else Claude or Codex.
+  const agentName = runsAs ?? (agent === "codex" ? "Codex" : "Claude");
   const { transcript, version, loading, error, truncated, from: loadedFrom, earlier, loadEarlier } = useTranscript(followId, machine, file, isSub, agent, forkOf?.parent ?? null);
   const entries: Entry[] = useMemo(() => (transcript?.entries ?? []).slice(), [transcript, version]);
 
@@ -858,7 +859,12 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
           <div className={`chat-title ${isSub || ext || agent !== "claude" ? "" : "editable"}`} title={isSub || ext || agent !== "claude" ? undefined : "Double-click to rename the session"}
             onDoubleClick={() => { if (!isSub && !ext && agent === "claude") { setNewName(title); setRenaming(true); } }}>{title}</div>
         )}
-        {runsAs && <span className="agent-label" title={`Runs as Claude Code's ${runsAs} agent`}>{runsAs}</span>}
+        {runsAs && (
+          <button type="button" className="agent-pill" title={`Runs as Claude Code's ${runsAs} agent`} aria-label={`Runs as ${runsAs}: show the session's status`}
+            onClick={() => setStatusOpen(true)}>
+            <AgentIcon size={12} /><span className="agent-pill-name">{runsAs}</span>
+          </button>
+        )}
         {/* Where it runs, briefly: the machine and the folder's name; the full path on hover. */}
         {(() => {
           const full = (ext ? ext.cwd : terminal?.foreground?.cwd ?? "") || "";
@@ -979,6 +985,8 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
                   <button className="link" disabled={earlier} onClick={() => loadEarlier()}>{earlier ? "Loading earlier messages…" : "Load earlier messages"}</button>
                 </div>
               ) : <div style={{ height: 12 }} />}
+              {/* From the conversation's start: the agent it runs as. */}
+              {runsAs && !truncated && <div className="note runs-as-note">Running as Claude Code's <b>{runsAs}</b> agent</div>}
               {forkedAt === 0 && forkedFrom}
             </>),
             footer: (
@@ -1038,7 +1046,7 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
             onReconnect={(name) => tell({ c: "mcp_reconnect", name }).catch((e) => setRenameError(plainError(e)))}
             onClose={() => setMcpOpen(false)} />}
           <AnnotationTray {...notes} />
-          <Composer agent={agent} agentName={agentName} address={target.address} narrow={narrow} note={mirror.note} onDismissNote={mirror.dismiss}
+          <Composer agent={agent} agentName={agentName} runsAs={runsAs} address={target.address} narrow={narrow} note={mirror.note} onDismissNote={mirror.dismiss}
             sendVia={helper ? (text, images) => tell(images.length ? { c: "send", text, images } : { c: "send", text }) : undefined}
             stopVia={helper ? () => tell({ c: "interrupt" }) : undefined}
             commands={helper ? (helped.commands ? withMcp(helped.commands) : agent === "codex" ? CODEX_IN_CHAT : null) : null}
