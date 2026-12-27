@@ -30,6 +30,7 @@
 //! (`Reach::Updating`).
 
 use crate::hc;
+use crate::sessions::act::Owner;
 use serde::Serialize;
 use serde_json::Value;
 use std::time::Duration;
@@ -291,15 +292,56 @@ fn plain(v: &str) -> String {
 
 /// How the rollout's action notes, in its journal step, that it updates
 /// `machine` (`""`: this computer, and every machine with it) from `now`:
-/// until when, past which a Sheepy that stopped part way doesn't hold the
-/// person's actions any more.
+/// until when (its own limit, `update_limit`), and which Sheepy updates.
 pub fn updating_step(machine: &str, now: i64) -> String {
+    updating_step_of(Owner::me(), machine, now)
+}
+
+/// `updating_step`, as Sheepy `owner` notes it.
+pub fn updating_step_of(owner: Owner, machine: &str, now: i64) -> String {
     let until = now + update_limit(machine).as_millis() as i64;
-    format!("updating {until} {machine}")
+    format!("updating {until} {}:{} {machine}", owner.pid, owner.since)
+}
+
+/// An update as its journal step notes it (`updating_step`).
+#[derive(Debug, PartialEq)]
+struct Mark {
+    until: i64,
+    /// None: unsaid (noted by a Sheepy that didn't say).
+    owner: Option<Owner>,
+    on: String,
+}
+
+fn mark(step: &str) -> Option<Mark> {
+    let rest = step.strip_prefix("updating ")?;
+    let mut words = rest.splitn(3, ' ');
+    let until = words.next()?.parse().ok()?;
+    let owner = words.next().and_then(|o| {
+        let (pid, since) = o.split_once(':')?;
+        Some(Owner {
+            pid: pid.parse().ok()?,
+            since: since.parse().ok()?,
+        })
+    });
+    let on = match owner {
+        Some(_) => words.next().unwrap_or_default().to_string(),
+        None => String::new(),
+    };
+    Some(Mark { until, owner, on })
+}
+
+/// Whether Sheepy `owner` runs: this one, or another process (a pid used
+/// again by a later process is this one's only if it began then).
+fn runs(owner: Option<Owner>) -> bool {
+    let me = Owner::me();
+    owner.is_some_and(|o| o == me || (o.pid != me.pid && crate::sessions::act::alive(o.pid)))
 }
 
 /// The machine an update runs on now (`""`: this computer) that holds an
-/// action on `machine`, as the journal's `actions` say (`updating_step`).
+/// action on `machine`, as the journal's `actions` say (`updating_step`):
+/// by a Sheepy that runs, within its limit. One a Sheepy left when it
+/// stopped holds nothing: its calls aren't held any more, and the next
+/// Sheepy clears it (`left_update`).
 pub fn updating_now(
     actions: &[crate::sessions::record::Action],
     machine: &str,
@@ -309,11 +351,37 @@ pub fn updating_now(
         if a.kind != crate::sessions::act::CORE_UPDATE {
             return None;
         }
-        let rest = a.step.as_deref()?.strip_prefix("updating ")?;
-        let (until, on) = rest.split_once(' ').unwrap_or((rest, ""));
-        let live = until.parse::<i64>().is_ok_and(|u| now < u);
-        (live && (on.is_empty() || on == machine)).then(|| on.to_string())
+        let m = mark(a.step.as_deref()?)?;
+        let holds = now < m.until && runs(m.owner) && (m.on.is_empty() || m.on == machine);
+        holds.then_some(m.on)
     })
+}
+
+/// What a rollout about to start does with its action's journal `step`.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Left {
+    /// Nothing noted: it starts.
+    Nothing,
+    /// Another Sheepy's update, within its limit: none starts until it's
+    /// past, as that update may still run (the herdr-core it ran
+    /// outlives a Sheepy that stopped).
+    Waits,
+    /// Left past its limit, or by this Sheepy's own rollout that ended:
+    /// it's cleared, then it starts.
+    Clear,
+}
+
+/// `Left` for `step` at `now`, for a rollout of this Sheepy's that isn't
+/// running.
+pub fn left_update(step: Option<&str>, now: i64) -> Left {
+    let Some(m) = step.and_then(mark) else {
+        return Left::Nothing;
+    };
+    if now < m.until && m.owner != Some(Owner::me()) {
+        Left::Waits
+    } else {
+        Left::Clear
+    }
 }
 
 /// One update done or tried: where (None: this computer), from which
@@ -1097,6 +1165,93 @@ esac"#,
             );
         };
         tokio::join!(rollout, calls_meanwhile);
+    }
+
+    /// The rollout's journal step says until when and which Sheepy
+    /// updates: only one that runs holds the person's actions, within its
+    /// limit; a rollout about to start waits out another's, and clears
+    /// one left past its limit or by its own.
+    #[test]
+    fn an_updates_step_holds_while_its_sheepy_runs_within_its_limit() {
+        use crate::sessions::record::Action;
+        let action = |step: &str| Action {
+            id: 1,
+            session: None,
+            machine: String::new(),
+            kind: crate::sessions::act::CORE_UPDATE.into(),
+            state: "running".into(),
+            step: Some(step.into()),
+            detail: Value::Null,
+            attempts: 1,
+            retry_at: None,
+            error: None,
+            started: 0,
+        };
+        let me = Owner::me();
+        // This pid before: a Sheepy that ran with it once, since gone.
+        let gone = Owner {
+            pid: me.pid,
+            since: me.since - 1,
+        };
+        // Another that runs (launchd, or init: always there).
+        let other = Owner { pid: 1, since: 5 };
+        let now = 1_000;
+        let held = |step: String, on: &str| updating_now(&[action(&step)], on, now);
+        let limit = update_limit("vps").as_millis() as i64;
+        assert_eq!(
+            held(updating_step_of(me, "vps", now), "vps"),
+            Some("vps".into())
+        );
+        assert_eq!(
+            held(updating_step_of(me, "vps", now), "devdesk"),
+            None,
+            "elsewhere"
+        );
+        assert_eq!(
+            held(updating_step_of(me, "", now), "devdesk"),
+            Some(String::new())
+        );
+        assert_eq!(
+            held(updating_step_of(other, "vps", now), "vps"),
+            Some("vps".into())
+        );
+        assert_eq!(
+            held(updating_step_of(gone, "vps", now), "vps"),
+            None,
+            "gone"
+        );
+        assert_eq!(
+            held(updating_step_of(me, "vps", now - limit), "vps"),
+            None,
+            "past"
+        );
+        assert_eq!(
+            held("updating 9999999 vps".into(), "vps"),
+            None,
+            "whose unsaid"
+        );
+        assert_eq!(held(String::new(), "vps"), None);
+        assert_eq!(held("updating soon".into(), ""), None);
+        // A rollout about to start.
+        let left = |step: String| left_update(Some(&step), now);
+        assert_eq!(left_update(None, now), Left::Nothing);
+        assert_eq!(left(String::new()), Left::Nothing);
+        assert_eq!(left(updating_step_of(gone, "", now)), Left::Waits);
+        assert_eq!(left(updating_step_of(other, "vps", now)), Left::Waits);
+        assert_eq!(left("updating 9999999 vps".into()), Left::Waits);
+        assert_eq!(
+            left(updating_step_of(
+                gone,
+                "",
+                now - 1 - update_limit("").as_millis() as i64
+            )),
+            Left::Clear
+        );
+        assert_eq!(
+            left(updating_step_of(me, "vps", now)),
+            Left::Clear,
+            "its own, ended"
+        );
     }
 
     /// An update that takes long (herdr-core's download, a machine's line

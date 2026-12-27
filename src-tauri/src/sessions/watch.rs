@@ -930,6 +930,25 @@ impl Updates {
         if !due {
             return;
         }
+        // An update another Sheepy noted: one that stopped part way (its
+        // herdr-core update may still run), or runs. None starts here
+        // until that update's own limit has passed; then its step is
+        // cleared.
+        if let Some(a) = record
+            .actions()
+            .ok()
+            .and_then(|all| all.into_iter().find(|a| a.kind == act::CORE_UPDATE))
+        {
+            match crate::core_update::left_update(a.step.as_deref(), now) {
+                crate::core_update::Left::Waits => return,
+                crate::core_update::Left::Clear => {
+                    if let Err(e) = record.action_step(a.id, "") {
+                        log::warn!("the session record, for herdr-core's update: {e}");
+                    }
+                }
+                crate::core_update::Left::Nothing => {}
+            }
+        }
         // Its own connection to the record: to look for actions running
         // where it's about to update (decision 14), between machines.
         let mut rollout = match Record::open(&self.path, &self.app) {
@@ -2271,6 +2290,71 @@ esac"#,
         assert!(!k.updated.contains_key("vps"), "{:?}", k.updated);
         assert_ne!(reach(&k, "vps"), Reach::Updating);
         assert_eq!(k.machines["vps"].since, Some(since), "still settled");
+    }
+
+    /// A Sheepy that stopped mid-update leaves its journal step, and its
+    /// herdr-core update may still run (its child outlives it). The next
+    /// Sheepy starts none of its own until that update's limit has passed,
+    /// then clears the step: it holds the person's actions no more.
+    #[tokio::test]
+    async fn an_update_a_sheepy_left_is_waited_out_then_cleared() {
+        let _home = crate::hc::fake::Home::new();
+        let dir = crate::hc::sheepy_dir().unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("sessions.db");
+        let mut record = Record::open(&path, "test").unwrap();
+        let now = super::super::record::now_ms();
+        let id = record
+            .action_begin(
+                None,
+                "",
+                act::CORE_UPDATE,
+                &json!({"to": "0.1.23"}),
+                By::Reconciler,
+                now,
+            )
+            .unwrap()
+            .unwrap();
+        // This pid before: a Sheepy that ran with it once, since gone.
+        let gone = act::Owner {
+            pid: std::process::id(),
+            since: act::Owner::me().since - 1,
+        };
+        let step = |r: &mut Record| {
+            r.actions()
+                .unwrap()
+                .into_iter()
+                .find(|a| a.id == id)
+                .unwrap()
+                .step
+        };
+        let left = crate::core_update::updating_step_of(gone, "", now);
+        record.action_step(id, &left).unwrap();
+        // Its person's actions aren't held by it: its Sheepy is gone.
+        assert_eq!(
+            crate::person::updating(&record, "vps", now),
+            None,
+            "held by a gone Sheepy's step"
+        );
+        let known = own();
+        let mut updates = Updates::new(true, false, path.clone(), "test".into());
+        updates.step(&dir, &mut record, known, &mut |_| {}).await;
+        assert!(updates.running.is_none(), "an update started meanwhile");
+        assert_eq!(step(&mut record), Some(left), "its step waits");
+        // Past its limit: cleared, and this Sheepy's own goes.
+        let long_ago = now - crate::core_update::update_limit("").as_millis() as i64 - 1;
+        record
+            .action_step(
+                id,
+                &crate::core_update::updating_step_of(gone, "", long_ago),
+            )
+            .unwrap();
+        updates.step(&dir, &mut record, known, &mut |_| {}).await;
+        assert_eq!(step(&mut record).as_deref(), Some(""));
+        assert!(updates.running.is_some());
+        if let Some(t) = updates.running.take() {
+            let _ = t.await;
+        }
     }
 
     /// A release brings herdr-core up to date watching only (decision 28);

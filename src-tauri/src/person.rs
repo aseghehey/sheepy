@@ -311,8 +311,9 @@ const UPDATE_LOOK: std::time::Duration =
 /// the journal meanwhile, so the rollout starts nothing new there, and it
 /// goes on once the update is done. Another Sheepy's rollout is seen
 /// through the journal; this one's calls are held too (hc/hold.rs). A
-/// step left by a Sheepy that stopped mid-update holds it only until the
-/// step's own limit.
+/// step left by a Sheepy that stopped mid-update holds nothing: that
+/// Sheepy's calls aren't held any more either (core_update.rs
+/// `updating_now`).
 pub async fn after_update(record: &mut Record, machine: &str, now: &(dyn Fn() -> i64 + Sync)) {
     let mut told = false;
     while let Some(on) = updating(record, machine, now()) {

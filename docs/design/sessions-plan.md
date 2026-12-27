@@ -283,7 +283,13 @@ journal for multi-step actions, history, and backups.
     moment isn't a new one. A view attaches again when herdr-core cut it
     off (`ATTACH_AGAIN`, 30 s at most), and what's typed in it waits while
     the gate is closed for its place, then goes in order. The feed starts
-    again at once.
+    again at once. An update called off before it ran (an action began,
+    or a call under way didn't end in time) isn't shown as one. A Sheepy
+    that stops mid-update leaves its journal step, which says whose it
+    is (pid and start): it holds no person's action, and the next Sheepy
+    starts no update of its own until that update's limit has passed
+    (the herdr-core update it ran may still be going), then clears it.
+    That case alone isn't bridged: the Sheepy holding the calls is gone.
 
     **In a release** (watching only, decision 26), the update runs too:
     without it, nobody on a release would get herdr-core's updates. It's
