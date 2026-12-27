@@ -335,9 +335,11 @@ async fn real_outside_session_moves_to_chat() {
         });
         std::fs::write(&record, r.to_string()).unwrap();
     };
-    let move_it = || async {
-        crate::take_over_timed(
-            &mut crate::timing::Clock::new(),
+    // The move, and how long each of its steps took.
+    let move_timed = || async {
+        let mut clock = crate::timing::Clock::new();
+        let r = crate::take_over_timed(
+            &mut clock,
             Some("vps".into()),
             pid,
             "claude".into(),
@@ -345,8 +347,10 @@ async fn real_outside_session_moves_to_chat() {
             cwd.clone(),
             Some("Outside".into()),
         )
-        .await
+        .await;
+        (r, clock)
     };
+    let move_it = || async { move_timed().await.0 };
     status("busy");
     assert_eq!(
         move_it().await,
@@ -367,9 +371,24 @@ async fn real_outside_session_moves_to_chat() {
     std::fs::remove_file(&broken).unwrap();
     let starts = || std::fs::read_to_string(home.join("claude-starts")).unwrap_or_default();
     let before = starts().lines().count();
-    let began = std::time::Instant::now();
-    let at = move_it().await.expect("moved to the chat");
-    eprintln!("moved to {at} in {:?}", began.elapsed());
+    let (r, clock) = move_timed().await;
+    let at = r.expect("moved to the chat");
+    eprintln!(
+        "moved to {at} in {}",
+        crate::timing::describe(clock.ms(), clock.steps())
+    );
+    // The looks before it ends the copy: a few programs each on vps, a
+    // few tenths of a second on Linux, a second or so on a Mac, where
+    // each program started is checked first (before, dozens, 2 to 2.5 s
+    // each there). Given plenty, for a Mac or CI runner busy with other
+    // work, where everything takes several times as long: how many
+    // programs a look starts is held exactly by
+    // a_macos_look_starts_a_few_programs_however_many_processes_run.
+    for (step, ms) in clock.steps() {
+        if step == "look" || step == "again" {
+            assert!(*ms < 8000, "{step} took {ms} ms");
+        }
+    }
     assert!(!alive(), "it ended there");
     let t = crate::Hands.get(&at).await.unwrap().expect("its chat");
     assert_eq!(t["state"], "live");
@@ -388,6 +407,62 @@ async fn real_outside_session_moves_to_chat() {
                 && a.iter().any(|w| w == "stream-json")),
         "{since:?}"
     );
+    crate::end_and_remove(&at).await.unwrap();
+}
+
+/// Against a real herdr-core and machine (scripts/real-machine.sh): a copy
+/// on vps outside herdr-core that, asked to quit, waits for a tool of its
+/// own that ignores SIGTERM, as Claude Code waits on what it ends as it
+/// quits. The tool is ended outright once the copy has had its time to end
+/// it (STOP's GRACE), the copy then quits, and the move goes on: Sheepy's
+/// chat on vps is the conversation's. Before, the move gave up at 10 s and
+/// said to quit it where it runs, and the copy quit a moment later: the
+/// conversation ran nowhere.
+#[tokio::test]
+#[ignore]
+async fn real_outside_session_waiting_on_its_tool_moves_to_chat() {
+    let var = |k: &str| std::env::var(k).unwrap_or_else(|_| panic!("{k}"));
+    let (hc, id, cwd) = (
+        var("SHEEPY_REAL_HC"),
+        var("SHEEPY_REAL_OUTSIDE_ID"),
+        var("SHEEPY_REAL_OUTSIDE_CWD"),
+    );
+    let pid: u64 = var("SHEEPY_REAL_OUTSIDE_PID").parse().unwrap();
+    let tool = var("SHEEPY_REAL_OUTSIDE_TOOL");
+    let _home = fake::Home::new();
+    let _herdr = Herdr::new(&format!("exec '{hc}' \"$@\""));
+    // Running, not a zombie waiting to be reaped: the system's ps, as the
+    // harness's sees only the test's processes.
+    let alive = |pid: &str| {
+        let ps = fake::command("/bin/ps")
+            .args(["-o", "stat=", "-p", pid])
+            .output()
+            .unwrap();
+        let stat = String::from_utf8_lossy(&ps.stdout).trim().to_string();
+        !stat.is_empty() && !stat.starts_with('Z')
+    };
+    assert!(alive(&tool), "its tool runs");
+    let mut clock = crate::timing::Clock::new();
+    let r = crate::take_over_timed(
+        &mut clock,
+        Some("vps".into()),
+        pid,
+        "claude".into(),
+        id.clone(),
+        cwd,
+        Some("Outside".into()),
+    )
+    .await;
+    let at = r.expect("moved to the chat");
+    eprintln!(
+        "moved to {at} in {}",
+        crate::timing::describe(clock.ms(), clock.steps())
+    );
+    assert!(!alive(&pid.to_string()), "it quit there");
+    assert!(!alive(&tool), "and its tool was ended");
+    let t = crate::Hands.get(&at).await.unwrap().expect("its chat");
+    assert_eq!(t["state"], "live");
+    assert_eq!(t["labels"][view::CONVERSATION_LABEL], id.as_str());
     crate::end_and_remove(&at).await.unwrap();
 }
 
