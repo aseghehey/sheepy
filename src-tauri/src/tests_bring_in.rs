@@ -36,8 +36,8 @@ const WAIT: Duration = Duration::from_secs(15);
 /// gone, as when an update moved it), `term-waits` (in a terminal, it runs
 /// a tool that ignores SIGTERM, its pid in `~/tool`, and on SIGTERM waits
 /// for it to end before it ends: as Claude Code waits on what it ends
-/// itself), `quits-late` (in a terminal, SIGTERM ends it the seconds in
-/// `~/quits-after` later, and it notes when in `~/quit`), `signed-out` (it isn't signed in, as
+/// itself), `quits-late` (in a terminal, on SIGTERM it quits once the test
+/// writes `~/may-quit`, and it notes when in `~/quit`), `signed-out` (it isn't signed in, as
 /// its sign-in check says), `broken` (its `--version` fails: an install
 /// half gone), `turns-busy` (a held chat's checks mark its records busy),
 /// `copy-appears` (they list the processes staged in `~/later` on its
@@ -136,7 +136,8 @@ def terminal(said):
         signal.signal(signal.SIGTERM, waits)
     if "quits-late" in does:
         def late(*_):
-            time.sleep(float(open(os.path.join(home, "quits-after")).read()))
+            while not os.path.exists(os.path.join(home, "may-quit")):
+                time.sleep(0.05)
             with open(os.path.join(home, "quit"), "w") as f:
                 f.write(str(time.time()))
             gone()
@@ -786,8 +787,8 @@ async fn a_session_that_ignores_sigterm_is_left_running_and_said() {
         assert_eq!(
             r,
             Err(
-                "It ignores Sheepy's request to quit on this computer, so it was left running \
-                 there and nothing was moved: quit it there, then move it to the chat again."
+                "It ignores Sheepy's request to quit on this computer, so nothing of it was \
+                 signalled and nothing was moved: quit it there, then move it to the chat again."
                     .into()
             )
         );
@@ -797,9 +798,9 @@ async fn a_session_that_ignores_sigterm_is_left_running_and_said() {
             r,
             Err(format!(
                 "It hasn't quit on this computer yet, 3 s after Sheepy asked it to, so its chat \
-                 here was called off. It may still be quitting: once it no longer runs there, \
-                 resume it from Archived (⌘⇧F), or run `{}` on this computer; if it doesn't \
-                 quit, quit it there first.",
+                 here was called off. It may still be quitting: once it has, resume it from \
+                 Archived (⌘⇧F), or run `{}` on this computer; if it doesn't quit, quit it there \
+                 first.",
                 resume_command(w.to_str().unwrap(), Agent::Claude, SID)
             ))
         );
@@ -852,19 +853,21 @@ async fn a_copy_waiting_on_a_tool_that_ignores_sigterm_as_it_quits_is_moved() {
 }
 
 /// A copy that quits, but only after the move's wait for it (here 2 s; it
-/// quits 6 s after it's asked, a margin a loaded computer's slow looks
-/// can't eat into): the move is called off, saying as it is
-/// that it hasn't quit yet and may still be quitting, and how to go on once
-/// it has; it's noted as ended there (`ended_there`), for the reconciler to
-/// go on with once nothing runs it. Nothing started here meanwhile; once it
-/// has quit, a resume goes on with it, once.
+/// quits when the test lets it, so however slow a loaded computer is, it
+/// still runs at each look until then): the move is called off, saying as it is that it
+/// hasn't quit yet and may still be quitting, and how to go on once it
+/// has. That's the person's to do: it isn't noted as ended there, so the
+/// reconciler doesn't go on with it too. A resume meanwhile starts nothing,
+/// though the look can't find it (as it quits it dropped its record): that
+/// process itself is still there. Once it has quit, a resume goes on with
+/// it, once. Before, the move was noted as ended there, and a resume went
+/// on by what the look found alone, so two copies could run.
 #[tokio::test]
 async fn a_copy_that_quits_after_the_wait_is_said_to_be_quitting_still() {
     stop_watch::SECS.with(|s| s.set(Some(2)));
     let home = Home::new();
     agents_in(&home);
     home.write("agent-does", "quits-late");
-    home.write("quits-after", "6");
     let herdr = Herdr::with_terminals("");
     let mut outside = Outside::start(&home, &home.join("bin/claude"), &["--resume", SID]);
     let w = home.join("w");
@@ -873,15 +876,27 @@ async fn a_copy_that_quits_after_the_wait_is_said_to_be_quitting_still() {
         r,
         Err(format!(
             "It hasn't quit on this computer yet, 2 s after Sheepy asked it to, so its chat here \
-             was called off. It may still be quitting: once it no longer runs there, resume it \
-             from Archived (⌘⇧F), or run `{}` on this computer; if it doesn't quit, quit it \
-             there first.",
+             was called off. It may still be quitting: once it has, resume it from Archived \
+             (⌘⇧F), or run `{}` on this computer; if it doesn't quit, quit it there first.",
             resume_command(w.to_str().unwrap(), Agent::Claude, SID)
         ))
     );
-    assert!(ended_there(&r));
+    assert!(!ended_there(&r), "nothing goes on with it unasked");
     called_off(&herdr, "t1").await;
     assert_eq!(runs(&home).len(), 1, "nothing started here");
+    fake::unlist_process(&home, outside.pid());
+    assert_eq!(
+        resume_sid(None, &w).await,
+        Err(format!(
+            "The copy of it Sheepy asked to quit on this computer (process {}) hasn't quit yet, \
+             so nothing was started: once it has, resume it again; if it doesn't, quit it there \
+             first.",
+            outside.pid()
+        ))
+    );
+    assert!(outside.running(), "still quitting");
+    assert_eq!(runs(&home).len(), 1, "nothing started here");
+    home.write("may-quit", "");
     let until = Instant::now() + WAIT;
     while outside.running() && Instant::now() < until {
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -1147,6 +1162,46 @@ async fn a_lost_answer_as_it_ends_is_looked_at_again() {
     assert_eq!(r.as_deref(), Ok("vps/t1"));
     assert!(!outside.running());
     assert_eq!(agents_on(&m, SID).await.0.len(), 1);
+}
+
+/// STOP's answer is lost on a line that dropped after it asked the copy to
+/// quit, and the copy, quitting, still runs when it's looked at again: as
+/// at the end of the wait, it may still be quitting, so it's said so, and
+/// noted, so a resume starts nothing until that process is gone. Before,
+/// it said it "still runs there: nothing was moved", and the copy quit a
+/// moment later.
+#[tokio::test]
+async fn a_lost_answer_while_it_quits_says_it_may_still_be_quitting() {
+    stop_watch::SECS.with(|s| s.set(Some(2)));
+    let _home = Home::new();
+    let herdr = Herdr::with_terminals("");
+    let m = herdr.home();
+    agents_in(&m);
+    std::fs::write(m.join("agent-does"), "quits-late").unwrap();
+    let mut outside = Outside::start(&m, &m.join("bin/claude"), &["--resume", SID]);
+    let stop = STOP.lines().next().unwrap();
+    herdr.lose_reply_on_call(&format!(
+        "exec --json --on vps --timeout 22 -- sh -c {stop}"
+    ));
+    let w = m.join("w");
+    let r = take_over_of(Some("vps"), &outside, "claude", SID, &w).await;
+    assert!(herdr.came().is_some(), "the end's answer was lost");
+    let e = r.unwrap_err();
+    assert!(
+        e.starts_with("It hasn't quit on vps yet: Sheepy lost touch with vps while ending it (")
+            && e.ends_with(&format!(
+                "and it still runs there, so its chat here was called off. It may still be \
+                 quitting: once it has, resume it from Archived (⌘⇧F), or run `{}` on vps; if it \
+                 doesn't quit, quit it there first.",
+                resume_command(w.to_str().unwrap(), Agent::Claude, SID)
+            )),
+        "{e}"
+    );
+    assert!(outside.running(), "still quitting");
+    assert_eq!(
+        quitting::of(Some("vps"), SID).map(|q| q.pid),
+        Some(outside.pid())
+    );
 }
 
 /// A chat readied for a move that was called off (`call_off`): never

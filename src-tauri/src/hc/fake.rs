@@ -348,7 +348,8 @@ exec /bin/sh -c "$p$c" "$@"
 "#;
 
 /// `ps` on a test machine: the system's, for the test process's
-/// descendants only; any other process is as if it weren't there, so no
+/// descendants only (and those of them whose parent has ended since);
+/// any other process is as if it weren't there, so no
 /// script a test runs can list or signal (`kill $(ps …)`) the developer's.
 /// The root is the whole test binary, not the one test: a test can still
 /// see the programs other tests running beside it started. But the listing
@@ -361,15 +362,22 @@ exec /bin/sh -c "$p$c" "$@"
 /// tells them.
 const PS: &str = r#"#!/bin/sh
 for real in /bin/ps /usr/bin/ps; do [ -x "$real" ] && break; done
-# The test's own processes, " <pid> " each.
+# The test's own processes, " <pid> " each: those under the test's
+# process, and those seen under it before that still run (each one's pid
+# and start, noted in ~/.harness/seen): one whose parent ended was given
+# to launchd, and is the test's all the same.
 ours() {
-  "$real" -e -o pid= -o ppid= | awk -v root="$SHEEPY_TEST_PROCESS" '
-  { up[$1] = $2; pid[NR] = $1 }
+  "$real" -e -o pid= -o ppid= -o lstart= | awk -v root="$SHEEPY_TEST_PROCESS" -v seen="$HOME/.harness/seen" '
+  BEGIN { while ((getline l < seen) > 0) was[l] = 1; close(seen) }
+  { up[$1] = $2; pid[NR] = $1; st[$1] = $1 " " $3 " " $4 " " $5 " " $6 " " $7 }
   END {
     for (i = 1; i <= NR; i++) {
-      q = up[pid[i]]; n = 0
+      p = pid[i]; q = up[p]; n = 0
       while (q != "" && q != root && q + 0 > 1 && n < 1000) { q = up[q]; n++ }
-      if (q == root) printf " %s ", pid[i]
+      if (q == root) {
+        printf " %s ", p
+        if (!(st[p] in was)) print st[p] >> seen
+      } else if (st[p] in was) printf " %s ", p
     }
   }'
 }
@@ -594,6 +602,13 @@ pub fn add_process(home: &Path, p: &Process) {
 /// From now on, `home`'s machine no longer runs process `pid`.
 pub fn remove_process(home: &Path, pid: u64) {
     let _ = std::fs::remove_dir_all(home.join(PROC).join(pid.to_string()));
+    unlist_process(home, pid);
+}
+
+/// From now on, `home`'s listing (`processes`) no longer shows process
+/// `pid`, as if its command line no longer told what it runs; the process
+/// is still there, as it was, to a look at it by its pid.
+pub fn unlist_process(home: &Path, pid: u64) {
     let Ok(lines) = std::fs::read_to_string(home.join(PROCESSES)) else {
         return;
     };

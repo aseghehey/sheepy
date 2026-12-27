@@ -1430,6 +1430,18 @@ macro_rules! quit_secs {
     };
 }
 
+/// How long STOP waits for what an ended agent left once it's sent
+/// SIGKILL, in seconds: the first whole second past the 0.05 s at most a
+/// process took to be gone after SIGKILL (reaped by its parent, or, its
+/// parent gone, by init; 10 runs, macOS). One still there is in a wait
+/// SIGKILL can't interrupt (a mount that doesn't answer), and waiting
+/// longer wouldn't end it: nothing runs the conversation by then.
+macro_rules! left_secs {
+    () => {
+        "1"
+    };
+}
+
 /// Where STOP reads a Linux machine's processes (`$proc`): its /proc. In
 /// tests, a folder of links made for this run to just the processes the
 /// test itself started (the test binary's descendants, as the harness's
@@ -1481,26 +1493,45 @@ for real in /bin/ps /usr/bin/ps; do [ -x "$real" ] && break; done
 /// start as ps tells it (`lstart`, its spaces made single, as the look for
 /// copies reads it: RESUMERS' `B` lines).
 ///
+/// Everything below it is listed once, each with its start (Linux: stat
+/// field 22; macOS: `lstart`), and each look drops what has ended since:
+/// a pid that ends and is given to another process (Codex's restarted
+/// shared server, say) is never signalled, as only a process still
+/// running with the start it was listed with is (`sure`). One whose start
+/// can't be read now is waited for, never signalled.
+///
+/// Before anything is signalled: an agent that's stopped (state T: Ctrl-Z,
+/// a debugger) keeps SIGTERM pending until it's continued, so it's left as
+/// it is (exit 9), not continued: it was stopped on purpose, and once
+/// continued it would run on in the background if it didn't quit. And an
+/// agent that, with its own program, ignores SIGTERM (Linux tells: SigIgn
+/// in /proc/<pid>/status, proc(5); ps doesn't) wouldn't end by being
+/// asked, so nothing of it is signalled (exit 8): what it started is still
+/// all there.
+///
 /// While it quits, an agent may wait on what it started: a tool or an MCP
 /// server that ignores SIGTERM keeps it from ending, and the two would wait
 /// on each other. So what it started that's still there `GRACE` after the
 /// SIGTERM is ended outright (SIGKILL), unless it's the agent's own program
 /// (`selves`: a launcher's real program, the agent still, and quitting).
 /// That's no sooner than the agent ends such a process itself (Claude Code
-/// 2.1.358: 2.0 to 2.5 s after SIGTERM, measured; Codex 0.180 doesn't wait
-/// on them at all, it ends in 0.15 s and leaves them). The agent ended
-/// (itself and its own program), what's left of what it started is ended
-/// outright at once: nothing would end it otherwise, and a tool that
-/// ignored SIGTERM would make it look as though the conversation ran on.
-/// The agent's own processes are never sent SIGKILL.
+/// 2.1.358: 2.0 to 2.5 s after SIGTERM, measured). The same `GRACE` is
+/// given to what an agent that has ended left (Codex 0.180 doesn't wait on
+/// them at all: it ends in 0.15 s and leaves them, each to quit as asked
+/// in its own time); nothing would end what's still there after it, so it
+/// is then ended outright too, and waited for `LEFT` (`left_secs!()`)
+/// more, no longer: one that's still there is in a wait SIGKILL can't
+/// interrupt (exit 4). `GRACE`, `LEFT` and $5 are told by the clock, in
+/// whole seconds, not by counting looks: a look takes as long as it
+/// takes, and a `sleep` that can't sleep a fraction (BusyBox built
+/// without it) sleeps a second instead. The agent's own processes are
+/// never sent SIGKILL.
 ///
 /// $5: how long the agent itself is waited for, in seconds, at most
 /// (`quit_secs!()` unless the caller says: a move says as long as its
-/// chat holds, `quit_limit`). Where every process left ignores
-/// SIGTERM (Linux tells: SigIgn in /proc/<pid>/status, proc(5)), for two
-/// looks running, nothing is going to end: exit 8 at once. Two, as a
-/// launcher that ignores it ends a moment after its program does (one look
-/// apart is a quarter of a second, far longer).
+/// chat holds, `quit_limit`); past it, it's still quitting, perhaps (exit
+/// 7), and what of it had ended by then is told (`quitting <count>`): what
+/// it started may have been ended outright.
 /// Never Codex's shared background server or its helpers (`app_servers`:
 /// `shared` and `daemon`), nor anything below one, whichever move ends a
 /// process it's under: the server runs other terminals' conversations, its
@@ -1511,12 +1542,14 @@ for real in /bin/ps /usr/bin/ps; do [ -x "$real" ] && break; done
 /// pid-update-loop`; pr-79-round10.md, defect 1; pr-79-round11.md, defect
 /// 1).
 /// Exit 0: stopped (or already gone); 3: it's something else now; 4: the
-/// agent ended, but what it started is still there past $5 though ended
-/// outright (`left <pid>…`: in an uninterruptible wait, as on a mount that
-/// doesn't answer); 5: its processes can't be read; 6: it's Codex's shared
-/// background server or one of its helpers; 7: the agent itself still
-/// runs after $5, told to quit (`quitting`); 8: it ignores SIGTERM
-/// (`ignores`), and so does all of it that's left, which is left running.
+/// agent ended, but what it started is still there `LEFT` after it was
+/// ended outright (`left <pid>…`: in an uninterruptible wait, as on a
+/// mount that doesn't answer); 5: its processes can't be read; 6: it's
+/// Codex's shared background server or one of its helpers; 7: the agent
+/// itself still runs after $5, told to quit (`quitting <count>`, the count
+/// of its processes that have ended); 8: it ignores SIGTERM (`ignores`),
+/// and nothing was signalled; 9: it's stopped (`suspended`), and nothing
+/// was signalled.
 const STOP: &str = concat!(
     stop_root!(),
     process_tools!(),
@@ -1541,13 +1574,26 @@ if [ "$(uname -s)" = Linux ]; then
   command -v xargs > /dev/null || { echo "xargs isn't installed (findutils has it)" >&2; exit 5; }
   tree=$(printf '%s\n' "$proc"/[0-9]*/stat | xargs cat 2>/dev/null)
   [ $? -lt 124 ] || { echo "/proc can't be read" >&2; exit 5; }
-  tree=$(printf '%s\n' "$tree" | sed -n 's/^\([0-9]*\) (.*) . \([0-9]*\) .*/\1 \2/p')
+  # Each one's pid, parent and start (stat field 22).
+  tree=$(printf '%s\n' "$tree" | sed -n 's/^\([0-9]*\) (.*) \(. .*\)$/\1 \2/p' | awk '{ print $1, $3, $21 }')
   found=$(printf '%s\n' "$proc"/[0-9]*/cmdline | xargs grep -lF -- app-server 2>/dev/null)
   [ $? -lt 124 ] || { echo "/proc can't be read" >&2; exit 5; }
   servers=$(printf '%s\n' "$found" | sed -n 's|^.*/\([0-9]*\)/cmdline$|\1|p' | while read -r p; do
     printf 'A %s - %s\n' "$p" "$(tr '\000\n' '\037 ' 2>/dev/null < "$proc/$p/cmdline")"
   done | app_servers)
-  alive() { if s=$(statline "$1"); then [ "${s%% *}" != Z ]; else [ -d "$proc/$1" ]; fi; }
+  # Its start if it runs, `?` if it runs but that can't be read; it
+  # fails if it's gone (a zombie is).
+  now_of() {
+    if s=$(statline "$1"); then
+      [ "${s%% *}" != Z ] || return 1
+      set -- $s; shift 19; printf '%s' "${1:-?}"
+    else
+      [ -d "$proc/$1" ] || return 1
+      printf '?'
+    fi
+  }
+  # Stopped (Ctrl-Z, a debugger): state T or t.
+  stopped() { s=$(statline "$1") && case $s in [Tt]*) true ;; *) false ;; esac; }
   # Whether it ignores SIGTERM (bit 15 of SigIgn), so asking won't end it.
   ignores() {
     m=$(sed -n 's/^SigIgn:[[:space:]]*//p' "$proc/$1/status" 2>/dev/null)
@@ -1563,17 +1609,28 @@ else
   if [ -n "$born" ]; then
     [ "$(ps -o lstart= -p "$pid" 2>/dev/null | tr -s ' ' | sed 's/^ //; s/ $//')" = "$born" ] || { echo "not $want"; exit 3; }
   fi
-  listed=$(ps -ww -A -o pid= -o ppid= -o args=) || { echo "ps can't list processes" >&2; exit 5; }
-  tree=$(printf '%s\n' "$listed" | awk '{ print $1, $2 }')
-  servers=$(printf '%s\n' "$listed" | grep -F -- app-server | while read -r p _ args; do
+  # Each one's pid, parent, start (lstart: five words) and command line.
+  listed=$(ps -ww -A -o pid= -o ppid= -o lstart= -o args=) || { echo "ps can't list processes" >&2; exit 5; }
+  tree=$(printf '%s\n' "$listed" | awk '{ print $1, $2, $3 "_" $4 "_" $5 "_" $6 "_" $7 }')
+  servers=$(printf '%s\n' "$listed" | grep -F -- app-server | while read -r p _ _ _ _ _ _ args; do
     printf 'A %s - %s\n' "$p" "$(argv "$args")"
   done | app_servers)
-  alive() { kill -0 "$1" 2>/dev/null && case "$(ps -o stat= -p "$1" 2>/dev/null)" in Z*) false ;; *) true ;; esac; }
+  now_of() {
+    kill -0 "$1" 2>/dev/null || return 1
+    o=$(ps -o stat= -o lstart= -p "$1" 2>/dev/null)
+    [ -n "$o" ] || { printf '?'; return 0; }
+    set -- $o
+    case $1 in Z*) return 1 ;; esac
+    shift; printf '%s' "$*" | tr ' ' _
+  }
+  stopped() { case "$(ps -o stat= -p "$1" 2>/dev/null)" in T*) true ;; *) false ;; esac; }
   # ps doesn't tell what a process ignores.
   ignores() { return 1; }
-  commands() { printf '%s\n' "$listed" | awk -v want=" $* " 'index(want, " " $1 " ") { $2 = ""; print }'; }
+  commands() {
+    printf '%s\n' "$listed" | awk -v want=" $* " 'index(want, " " $1 " ") {
+      s = $0; sub(/^ *[^ ]+ +[^ ]+ +[^ ]+ +[^ ]+ +[^ ]+ +[^ ]+ +[^ ]+ */, "", s); print $1, s }'
+  }
 fi
-living() { for p in "$@"; do alive "$p" && echo "$p"; done; }
 case "$a" in *"$want"*) ;; *) echo "not $want"; exit 3 ;; esac
 # Codex's shared background servers and their helpers: never signalled,
 # nor what's below one.
@@ -1587,6 +1644,25 @@ while [ -n "$next" ]; do
   kids=$(printf '%s\n' "$tree" | awk -v want=" $next " -v servers="$servers" 'index(want, " " $2 " ") && !index(servers, " " $1 " ") { print $1 }' | tr '\n' ' ')
   all="$all $kids"; next=$(echo $kids)
 done
+# Each one's start, as listed: a pid that's another process's by the time
+# it would be signalled (one that ended, its pid given to a new one) is
+# never signalled, and counts as gone.
+born_of=" $(printf '%s\n' "$tree" | awk -v all=" $all " 'index(all, " " $1 " ") { printf "%s=%s ", $1, $3 }') "
+case $born_of in *" $pid="*) ;; *) echo "process $pid can't be read" >&2; exit 5 ;; esac
+# Of $all, those still running as listed (`sure`), and those too whose
+# start can't be read now (`running`: waited for, never signalled); the
+# rest have ended, and are dropped.
+look() {
+  running= sure=
+  for p in $all; do
+    s=$(now_of "$p") || continue
+    case $s in
+      '?') running="$running $p" ;;
+      *) case $born_of in *" $p=$s "*) running="$running $p"; sure="$sure $p" ;; esac ;;
+    esac
+  done
+  all=$running
+}
 # The agent, and its own program among what it started (a launcher's
 # real one): the first word of its command line, or the script a
 # JavaScript runtime runs, named $2 (its release binary's name too:
@@ -1595,42 +1671,49 @@ selves=" $pid $(commands $all | awk -v want="$want" '
   function base(w) { sub(/.*\//, "", w); return w }
   { w = base($2); if (w == "node" || w == "nodejs" || w == "bun") w = base($3)
     if (index(w, want) == 1) printf "%s ", $1 }') "
-kill -TERM $all 2>/dev/null
-# GRACE: 3 s, the first whole second past the 2.5 s Claude Code took at
-# most to end a tool that ignored SIGTERM itself (measured, 5 runs: see the
-# doc above). Twelve looks a quarter of a second apart, or the clock past
-# it, whichever comes first (looks take longer on a busy machine). The
-# clock tells whole seconds: past the second it was asked in, and 3 more,
-# is 3 s at least, and less than one more; so is $5 s.
+look
+mine=
+for p in $sure; do case $selves in *" $p "*) mine="$mine $p" ;; esac; done
+case " $running " in *" $pid "*) ;; *) echo gone; exit 0 ;; esac
+case " $sure " in *" $pid "*) ;; *) echo "process $pid can't be read" >&2; exit 5 ;; esac
+# Before anything is signalled. Stopped (Ctrl-Z), it would only quit once
+# continued, which is the person's to do: left as it is (exit 9). If it,
+# and its own program, ignore SIGTERM, asking won't end it: left as it is
+# (exit 8).
+for p in $mine; do stopped "$p" && { echo suspended; exit 9; }; done
+every=1
+for p in $mine; do ignores "$p" || every=; done
+[ -n "$every" ] && { echo ignores; exit 8; }
+n=$(echo $all | wc -w)
+kill -TERM $sure 2>/dev/null
+# GRACE (3 s, the first whole second past the 2.5 s Claude Code took at
+# most to end a tool that ignored SIGTERM itself: see the doc above), by
+# the clock, whole seconds: past the second it was asked in and 3 more is
+# 3 s at least, and less than one more. So is $5. And `LEFT` (1 s) after
+# what's left was sent SIGKILL.
 asked=$(date +%s)
-grace=12 graced=$((asked + 3)) until=$((asked + limit))
-t=0 ignoring=
+graced=$((asked + 3)) until=$((asked + limit)) killed=
 while :; do
-  left=$(living $all)
-  [ -n "$left" ] || { echo stopped; exit 0; }
+  look
+  [ -n "$running" ] || { echo stopped; exit 0; }
   now=$(date +%s)
-  others= on= every=1
-  for p in $left; do
-    case $selves in *" $p "*) on=1 ;; *) others="$others $p" ;; esac
-    ignores "$p" || every=
-  done
+  on= others=
+  for p in $running; do case $selves in *" $p "*) on=1 ;; *) others="$others $p" ;; esac; done
+  # What the agent may be waiting on as it quits, or what it left when it
+  # ended (it would run on alone): ended outright once GRACE is past.
+  if [ -n "$others" ] && [ "$now" -gt "$graced" ]; then
+    k=
+    for p in $others; do case " $sure " in *" $p "*) k="$k $p" ;; esac; done
+    [ -n "$k" ] && { kill -KILL $k 2>/dev/null; killed=${killed:-$now}; }
+  fi
   if [ -z "$on" ]; then
-    # The agent has ended: what it started and that's left is ended
-    # outright, or it would run on alone.
-    kill -KILL $others 2>/dev/null
-  elif [ -n "$every" ]; then
-    [ -n "$ignoring" ] && { echo ignores; exit 8; }
-    ignoring=1
-  else
-    ignoring=
-    # What the agent may be waiting on, as it quits.
-    if [ $t -ge $grace ] || [ "$now" -gt "$graced" ]; then kill -KILL $others 2>/dev/null; fi
+    [ "$now" -gt $((${killed:-$graced} + "#,
+    left_secs!(),
+    r#")) ] && { echo "left$others"; exit 4; }
+  elif [ "$now" -gt "$until" ]; then
+    echo "quitting $((n - $(echo $running | wc -w)))"; exit 7
   fi
-  if [ "$now" -gt "$until" ]; then
-    [ -n "$on" ] && { echo quitting; exit 7; }
-    echo "left$others"; exit 4
-  fi
-  sleep 0.25; t=$((t + 1))
+  sleep 0.25 2>/dev/null || sleep 1
 done"#
 );
 
@@ -1838,13 +1921,31 @@ async fn stop_agent(
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let out = hc::sh(machine, STOP, &args, limit + STOP_READ_SECS).await?;
     stop_said(&out, kind, limit).map_err(|e| match e {
-        NotStopped::Quitting(secs) => format!(
-            "it hasn't quit yet, {secs} s after Sheepy asked it to: it may still be quitting; if \
-             it still runs in a moment, {quit_it}"
+        NotStopped::Quitting { secs, ended } => format!(
+            "it hasn't quit yet, {secs} s after Sheepy asked it to{}: it may still be quitting; \
+             if it still runs in a moment, {quit_it}",
+            ended_of_it(ended)
         ),
-        NotStopped::Ignores => format!("it ignores Sheepy's request to quit: {quit_it}"),
+        NotStopped::Ignores => format!(
+            "it ignores Sheepy's request to quit, so nothing of it was signalled: {quit_it}"
+        ),
+        NotStopped::Suspended => format!(
+            "it's suspended where it runs (as by Ctrl-Z), so nothing of it was signalled: \
+             continue it there (`fg`), then try again, or {quit_it}"
+        ),
         NotStopped::Not(e) => e,
     })
+}
+
+/// What a copy still quitting had started that ended meanwhile (`ended`
+/// processes: its tools, its MCP servers), as said after "N s after Sheepy
+/// asked it to".
+fn ended_of_it(ended: u64) -> String {
+    match ended {
+        0 => String::new(),
+        1 => " (one process it had started has ended)".into(),
+        n => format!(" ({n} processes it had started have ended)"),
+    }
 }
 
 /// How long STOP is given besides its wait for the agent to quit: what it
@@ -1869,10 +1970,15 @@ fn stop_args(pid: u64, kind: Agent, seen: (Option<&str>, Option<&str>), limit: u
 /// Why STOP didn't end an agent (`stop_said`).
 #[derive(Debug, PartialEq)]
 enum NotStopped {
-    /// Asked to quit, it still ran this many seconds after (exit 7).
-    Quitting(u64),
-    /// It ignores SIGTERM: it won't quit when asked (exit 8).
+    /// Asked to quit, it still ran `secs` seconds after, and `ended` of the
+    /// processes it had started have ended meanwhile (exit 7).
+    Quitting { secs: u64, ended: u64 },
+    /// It, and its own program, ignore SIGTERM: it won't quit when asked,
+    /// and nothing was signalled (exit 8).
     Ignores,
+    /// It's suspended (stopped, as by Ctrl-Z): nothing was signalled
+    /// (exit 9).
+    Suspended,
     /// Why not, in words: it's another process now, or its processes
     /// couldn't be read.
     Not(String),
@@ -1898,8 +2004,17 @@ fn stop_said(out: &hc::Out, kind: Agent, limit: u64) -> Result<(), NotStopped> {
             );
             Ok(())
         }
-        7 => Err(NotStopped::Quitting(limit)),
+        7 => Err(NotStopped::Quitting {
+            secs: limit,
+            ended: out
+                .stdout
+                .trim()
+                .strip_prefix("quitting ")
+                .and_then(|n| n.parse().ok())
+                .unwrap_or(0),
+        }),
         8 => Err(NotStopped::Ignores),
+        9 => Err(NotStopped::Suspended),
         _ => Err(NotStopped::Not(format!(
             "couldn't stop it: {}",
             out.stderr.trim()
@@ -2021,15 +2136,15 @@ async fn take_over_noted(
 }
 
 /// Whether a move that failed (`r`) had ended the copy it moved from, or
-/// may have, or is ending it (`after_it_ended`, `not_closed`, `end_there`):
-/// the session is then stopped, and the reconciler starts it again once
-/// nothing runs it.
+/// may have (`after_it_ended`, `not_closed`, `end_there`): the session is
+/// then stopped, and the reconciler starts it again once nothing runs it.
+/// Not one still quitting there (`end_there`, "It hasn't quit"): the person
+/// is told to resume it once it has, and that resume waits for that
+/// process itself to be gone (`quitting`); nothing else starts it.
 fn ended_there<T>(r: &Result<T, String>) -> bool {
-    r.as_ref().err().is_some_and(|e| {
-        e.starts_with("It ended")
-            || e.starts_with("It may have ended")
-            || e.starts_with("It hasn't quit")
-    })
+    r.as_ref()
+        .err()
+        .is_some_and(|e| e.starts_with("It ended") || e.starts_with("It may have ended"))
 }
 
 /// Whether herdr-core's error `e` leaves open whether its call happened
@@ -2185,10 +2300,13 @@ async fn call_off(address: &str) {
 /// Ends the copy of conversation `session` (in `cwd`) that a move takes
 /// over, process `pid` (STOP, only if it's still `agent`, waited for
 /// `limit` seconds at most): Ok once it has ended. Else why not: it runs
-/// there still; it was still running at the end of the wait, maybe
-/// quitting yet, an error that begins "It hasn't quit"; or, its answer lost and a look again
-/// unable to tell, an error that begins "It may have ended there"; with the
-/// command that goes on with it once it has, for both.
+/// there still, as it was; it was still running at the end of the wait, or
+/// still runs once a lost answer is looked at again, maybe quitting yet: an
+/// error that begins "It hasn't quit", the copy noted as quitting
+/// (`quitting`), so nothing starts the conversation until that process is
+/// gone; or, a lost answer that can't be looked at again, an error that
+/// begins "It may have ended there". With the command that goes on with
+/// it once it has ended.
 async fn end_there(
     machine: Option<&str>,
     pid: u64,
@@ -2202,19 +2320,35 @@ async fn end_there(
     let seen = (taking.started.as_deref(), taking.born.as_deref());
     let args = stop_args(pid, agent, seen, limit);
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let copy = Quitting {
+        pid,
+        started: taking.started.clone(),
+        born: taking.born.clone(),
+    };
+    let resume = resume_command(cwd, agent, session);
+    let then = format!(
+        "It may still be quitting: once it has, resume it from Archived (⌘⇧F), or run \
+         `{resume}` on {place}; if it doesn't quit, quit it there first."
+    );
     let e = match hc::sh(machine, STOP, &args, limit + STOP_READ_SECS).await {
         Ok(out) => {
             return stop_said(&out, agent, limit).map_err(|e| match e {
-                NotStopped::Quitting(secs) => format!(
-                    "It hasn't quit on {place} yet, {secs} s after Sheepy asked it to, so its \
-                     chat here was called off. It may still be quitting: once it no longer runs \
-                     there, resume it from Archived (⌘⇧F), or run `{}` on {place}; if it \
-                     doesn't quit, quit it there first.",
-                    resume_command(cwd, agent, session)
-                ),
+                NotStopped::Quitting { secs, ended } => {
+                    quitting::note(machine, session, copy);
+                    format!(
+                        "It hasn't quit on {place} yet, {secs} s after Sheepy asked it to{}, so \
+                         its chat here was called off. {then}",
+                        ended_of_it(ended)
+                    )
+                }
                 NotStopped::Ignores => format!(
-                    "It ignores Sheepy's request to quit on {place}, so it was left running \
-                     there and nothing was moved: quit it there, then move it to the chat \
+                    "It ignores Sheepy's request to quit on {place}, so nothing of it was \
+                     signalled and nothing was moved: quit it there, then move it to the chat \
+                     again."
+                ),
+                NotStopped::Suspended => format!(
+                    "It's suspended on {place} (as by Ctrl-Z), so nothing of it was signalled \
+                     and nothing was moved: continue it there (`fg`), then move it to the chat \
                      again."
                 ),
                 NotStopped::Not(e) => e,
@@ -2227,22 +2361,38 @@ async fn end_there(
         }
         Err(e) => e,
     };
-    // STOP may have ended it: a look again says.
-    match look_for_copies(machine, session, &[pid]).await {
-        Ok(copies) if copies.held.iter().any(|h| h.pid == pid) || copies.found.is_some() => {
-            Err(format!(
-                "Sheepy lost touch with {place} while ending it ({e}), and it still runs there: \
-                 nothing was moved."
-            ))
-        }
-        Ok(_) => Ok(()),
-        Err(not_known) => Err(format!(
+    // STOP may have asked it to quit, or ended it: whether that process
+    // itself still runs says, then whether anything else does.
+    let cant_tell = |why: &str| {
+        format!(
             "It may have ended there: Sheepy lost touch with {place} while ending it ({e}), and \
-             can't tell ({}). If it no longer runs there, run `{}` on {place} to go on with it.",
-            not_known.why(),
-            resume_command(cwd, agent, session)
-        )),
+             can't tell ({why}). If it no longer runs there, run `{resume}` on {place} to go on \
+             with it."
+        )
+    };
+    match runs_still(machine, &copy).await {
+        Ok(true) => {}
+        Ok(false) => match look_for_copies(machine, session, &[pid]).await {
+            // Seen running it still, by its command line or its record.
+            Ok(copies) if copies.held.iter().any(|h| h.pid == pid) => {}
+            Ok(copies) => match copies.elsewhere() {
+                Some(elsewhere) => {
+                    return Err(format!(
+                        "It ended there. {}",
+                        runs_already(machine, elsewhere, &RESUMING)
+                    ));
+                }
+                None => return Ok(()),
+            },
+            Err(not_known) => return Err(cant_tell(not_known.why())),
+        },
+        Err(why) => return Err(cant_tell(&why)),
     }
+    quitting::note(machine, session, copy);
+    Err(format!(
+        "It hasn't quit on {place} yet: Sheepy lost touch with {place} while ending it ({e}), \
+         and it still runs there, so its chat here was called off. {then}"
+    ))
 }
 
 /// Begins held chat `key` in `address` on conversation `session`, the copy
@@ -3501,19 +3651,141 @@ const A_MOMENT: std::time::Duration = std::time::Duration::from_secs(1);
 /// (`RESUMERS`), the processes `except` (one about to end or be taken over)
 /// and those above and below each left out; once more a moment later when
 /// what it found may last only a moment (`Copies::may_pass`), which then
-/// counts only if it's still there. Else why it can't be told.
+/// counts only if it's still there. A copy Sheepy asked to quit that was
+/// still running when Sheepy stopped waiting (`quitting`) runs it until
+/// that process itself is seen gone, whatever the look finds: as it quits
+/// it may drop its record before it ends. Else why it can't be told.
 async fn look_for_copies(
     machine: Option<&str>,
     session: &str,
     except: &[u64],
 ) -> Result<Copies, NotKnown> {
-    let copies = look_once(machine, session, except).await?;
-    if !copies.may_pass() {
-        return Ok(copies);
+    let mut copies = look_once(machine, session, except).await?;
+    if copies.may_pass() {
+        tokio::time::sleep(A_MOMENT).await;
+        copies = look_once(machine, session, except).await?;
     }
-    tokio::time::sleep(A_MOMENT).await;
-    look_once(machine, session, except).await
+    if copies.found.is_none()
+        && let Some(q) = quitting::of(machine, session).filter(|q| !except.contains(&q.pid))
+    {
+        if runs_still(machine, &q)
+            .await
+            .map_err(NotKnown::Unanswered)?
+        {
+            copies.found = Some(Elsewhere::Quitting(q.pid));
+        } else {
+            quitting::gone(machine, session, q.pid);
+        }
+    }
+    Ok(copies)
 }
+
+/// A copy of a conversation Sheepy asked to quit, and that was still
+/// running when it stopped waiting for it: process `pid`, started at
+/// `started` (Linux) or `born` (as ps tells it, macOS), as the look saw it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Quitting {
+    pid: u64,
+    started: Option<String>,
+    born: Option<String>,
+}
+
+/// The copies Sheepy asked to quit that hadn't yet (`Quitting`), by
+/// machine and conversation: whatever starts the conversation again waits
+/// for that process itself to be gone (`look_for_copies`). For the whole
+/// app; in tests, for the test's thread (as `moving`).
+mod quitting {
+    use super::Quitting;
+    use std::collections::HashMap;
+
+    fn with<R>(f: impl FnOnce(&mut HashMap<String, Quitting>) -> R) -> R {
+        #[cfg(not(test))]
+        {
+            static ALL: std::sync::OnceLock<std::sync::Mutex<HashMap<String, Quitting>>> =
+                std::sync::OnceLock::new();
+            f(&mut ALL.get_or_init(Default::default).lock().unwrap())
+        }
+        #[cfg(test)]
+        {
+            thread_local! {
+                static ALL: std::cell::RefCell<HashMap<String, Quitting>> = Default::default();
+            }
+            ALL.with(|m| f(&mut m.borrow_mut()))
+        }
+    }
+
+    fn id(machine: Option<&str>, session: &str) -> String {
+        format!("{}\u{0}{session}", machine.unwrap_or(""))
+    }
+
+    /// Notes copy `q` of `session` on `machine` as quitting.
+    pub fn note(machine: Option<&str>, session: &str, q: Quitting) {
+        with(|m| m.insert(id(machine, session), q));
+    }
+
+    /// The copy of `session` on `machine` noted as quitting, if any.
+    pub fn of(machine: Option<&str>, session: &str) -> Option<Quitting> {
+        with(|m| m.get(&id(machine, session)).cloned())
+    }
+
+    /// Process `pid`, noted as quitting, is gone.
+    pub fn gone(machine: Option<&str>, session: &str, pid: u64) {
+        with(|m| {
+            let k = id(machine, session);
+            if m.get(&k).is_some_and(|q| q.pid == pid) {
+                m.remove(&k);
+            }
+        });
+    }
+}
+
+/// Whether copy `q` on `machine` still runs: its pid, started as it was
+/// seen (`STILL`).
+async fn runs_still(machine: Option<&str>, q: &Quitting) -> Result<bool, String> {
+    let pid = q.pid.to_string();
+    let args = [
+        pid.as_str(),
+        q.started.as_deref().unwrap_or(""),
+        q.born.as_deref().unwrap_or(""),
+    ];
+    let out = hc::sh(machine, STILL, &args, STOP_READ_SECS).await?;
+    match (out.code, out.stdout.trim()) {
+        (0, "runs") => Ok(true),
+        (0, "gone") => Ok(false),
+        _ => Err(format!(
+            "process {pid} couldn't be read: {}",
+            out.stderr.trim()
+        )),
+    }
+}
+
+/// Whether process $1 still runs as the process it was: started at $2
+/// (/proc/<pid>/stat field 22, Linux) or $3 (its start as ps tells it,
+/// spaces made single: macOS), when given. "runs" or "gone" (a zombie is;
+/// so is another start, or, on macOS, a process of another account's);
+/// exit 5 when it can't be read. It signals nothing. Where it reads
+/// processes is STOP's (`stop_root`).
+const STILL: &str = concat!(
+    stop_root!(),
+    r#"pid=$1 started=${2-} born=${3-}
+if [ "$(uname -s)" = Linux ]; then
+  s=$(cat "$proc/$pid/stat" 2>/dev/null) || {
+    [ -d "$proc/$pid" ] && { echo "process $pid can't be read" >&2; exit 5; }
+    echo gone; exit 0
+  }
+  s=${s##*) }
+  [ "${s%% *}" = Z ] && { echo gone; exit 0; }
+  set -- $s; shift 19
+  [ -z "$started" ] || [ "${1-}" = "$started" ] || { echo gone; exit 0; }
+else
+  kill -0 "$pid" 2>/dev/null || { echo gone; exit 0; }
+  case "$(ps -o stat= -p "$pid" 2>/dev/null)" in Z*) echo gone; exit 0 ;; esac
+  if [ -n "$born" ]; then
+    [ "$(ps -o lstart= -p "$pid" 2>/dev/null | tr -s ' ' | sed 's/^ //; s/ $//')" = "$born" ] || { echo gone; exit 0; }
+  fi
+fi
+echo runs"#
+);
 
 /// One look for copies (`look_for_copies`).
 async fn look_once(
@@ -3610,6 +3882,9 @@ enum Elsewhere {
     /// Codex's shared background server, which runs every Codex
     /// conversation of the terminals on it: never ended for one.
     CodexServer,
+    /// Process `pid`, a copy Sheepy asked to quit that hadn't when it
+    /// stopped waiting (`quitting`).
+    Quitting(u64),
 }
 
 /// A process the look was asked about (`except`), seen running the
@@ -4215,6 +4490,13 @@ fn runs_already(machine: Option<&str>, elsewhere: Elsewhere, then: &Then) -> Str
             then.again
         ),
         Elsewhere::CodexServer => in_codex_server(machine, then),
+        Elsewhere::Quitting(pid) => format!(
+            "The copy of it Sheepy asked to quit on {} (process {pid}) hasn't quit yet, so {}: \
+             once it has, {}; if it doesn't, quit it there first.",
+            machine.unwrap_or("this computer"),
+            then.left,
+            then.again
+        ),
     }
 }
 
@@ -8710,8 +8992,16 @@ echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --
         };
         assert_eq!(said(0, "stopped\n", ""), Ok(()));
         assert_eq!(said(4, "left 77 78\n", ""), Ok(()));
-        assert_eq!(said(7, "quitting\n", ""), Err(NotStopped::Quitting(42)));
+        assert_eq!(
+            said(7, "quitting 3\n", ""),
+            Err(NotStopped::Quitting { secs: 42, ended: 3 })
+        );
+        assert_eq!(
+            said(7, "quitting\n", ""),
+            Err(NotStopped::Quitting { secs: 42, ended: 0 })
+        );
         assert_eq!(said(8, "ignores\n", ""), Err(NotStopped::Ignores));
+        assert_eq!(said(9, "suspended\n", ""), Err(NotStopped::Suspended));
         assert_eq!(
             said(3, "not codex\n", ""),
             Err(NotStopped::Not("the process isn't Codex any more".into()))
@@ -8929,11 +9219,13 @@ echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --
         }
     }
 
-    /// An agent that doesn't stop where it runs is left there, and said as
-    /// it is: one that ignores the request to quit runs on as it was; one
-    /// still quitting at the end of the wait (as long as its chat holds) may
-    /// yet end, and how to go on once it has is said. Either way the chat
-    /// readied for it is called off, and nothing begins.
+    /// An agent that doesn't stop where it runs is said as it is: one that
+    /// ignores the request to quit, or is suspended, runs on as it was,
+    /// nothing of it signalled; one still quitting at the end of the wait
+    /// (as long as its chat holds) may yet end, and how to go on once it
+    /// has is said, and how much of what it started ended. Either way the
+    /// chat readied for it is called off, nothing begins, and the move
+    /// isn't noted as ended there: nothing goes on with it unasked.
     #[tokio::test]
     async fn taking_over_an_agent_that_wont_stop_says_what_it_does() {
         let cmd = resume_command("/w", Agent::Codex, CLAUDE_SESSION);
@@ -8941,18 +9233,25 @@ echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --
             (
                 8,
                 "ignores\n",
-                "It ignores Sheepy's request to quit on tk, so it was left running there and \
+                "It ignores Sheepy's request to quit on tk, so nothing of it was signalled and \
                  nothing was moved: quit it there, then move it to the chat again."
                     .to_string(),
             ),
             (
+                9,
+                "suspended\n",
+                "It's suspended on tk (as by Ctrl-Z), so nothing of it was signalled and nothing \
+                 was moved: continue it there (`fg`), then move it to the chat again."
+                    .to_string(),
+            ),
+            (
                 7,
-                "quitting\n",
+                "quitting 2\n",
                 format!(
-                    "It hasn't quit on tk yet, 120 s after Sheepy asked it to, so its chat here \
-                     was called off. It may still be quitting: once it no longer runs there, \
-                     resume it from Archived (⌘⇧F), or run `{cmd}` on tk; if it doesn't quit, \
-                     quit it there first."
+                    "It hasn't quit on tk yet, 120 s after Sheepy asked it to (2 processes it had \
+                     started have ended), so its chat here was called off. It may still be \
+                     quitting: once it has, resume it from Archived (⌘⇧F), or run `{cmd}` on tk; \
+                     if it doesn't quit, quit it there first."
                 ),
             ),
         ] {
@@ -8979,10 +9278,11 @@ echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --
             )
             .await;
             assert_eq!(r, Err(why), "{code}");
+            assert!(!ended_there(&r), "nothing goes on with it unasked");
             assert_eq!(
-                ended_there(&r),
-                code == 7,
-                "the session stopped there, or soon"
+                quitting::of(Some("tk"), CLAUDE_SESSION).map(|q| q.pid),
+                (code == 7).then_some(300),
+                "a copy still quitting is noted, for what starts it later"
             );
             let mut got = herdr.calls();
             looked_again(&mut got, 8, "tk", CLAUDE_SESSION, 300);
@@ -9217,7 +9517,8 @@ echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --
         assert_eq!(
             r,
             Err(
-                "it ignores Sheepy's request to quit: quit it in the terminal, then try again"
+                "it ignores Sheepy's request to quit, so nothing of it was signalled: quit it in \
+                 the terminal, then try again"
                     .to_string()
             )
         );
@@ -9533,7 +9834,9 @@ echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --
             .found
             .map(|found| match found {
                 Elsewhere::Process(pid) | Elsewhere::OtherProgram(pid) => pid,
-                Elsewhere::CodexServer => unreachable!("the server is no copy"),
+                Elsewhere::CodexServer | Elsewhere::Quitting(_) => {
+                    unreachable!("neither is a copy the look finds")
+                }
             })
     }
 
@@ -14116,7 +14419,7 @@ esac
 
     /// Whether process `pid` (one of the test's own) runs: not ended, nor
     /// waiting to be reaped.
-    async fn runs_still(pid: &str) -> bool {
+    async fn still_up(pid: &str) -> bool {
         let r = hc::sh(None, r#"kill -0 "$1" 2>/dev/null && case "$(ps -o stat= -p "$1")" in Z*) echo gone ;; *) echo running ;; esac || echo gone"#, &[pid], 10).await.unwrap();
         r.stdout.trim() == "running"
     }
@@ -14131,6 +14434,33 @@ esac
         line.trim().to_string()
     }
 
+    /// `sh -c script` with `args`, on this computer, its stdout piped: its
+    /// pid, and the first line it prints (once it's set up). Nothing of it
+    /// may print more: its reader is gone by then.
+    async fn spawned(script: &str, args: &[&str]) -> (hc::LocalChild, String, String) {
+        let mut child = hc::spawn_local(
+            hc::local_command("sh")
+                .arg("-c")
+                .arg(script)
+                .arg("sh")
+                .args(args)
+                .stdout(std::process::Stdio::piped()),
+        )
+        .unwrap();
+        let pid = child.id().unwrap().to_string();
+        let said = first_line(&mut child).await;
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        (child, pid, said)
+    }
+
+    /// An agent that, asked to quit, waits for a tool of its own that
+    /// ignores SIGTERM: the first line it prints is the tool's pid; it
+    /// writes "quit" to $1 as it quits by itself.
+    const WAITS_ON_ITS_TOOL: &str = r#"sh -c 'trap "" TERM; exec sleep 3600' & k=$!
+trap 'wait $k; echo quit > "$1"; exit 0' TERM
+echo $k
+while :; do sleep 1 & wait $!; done"#;
+
     /// What happened on a machine: asked to quit, the agent waited for a
     /// tool of its own that ignores SIGTERM, so neither ended, and STOP gave
     /// up on it at 10 s though it was quitting. Now what the agent started
@@ -14141,23 +14471,7 @@ esac
     async fn stop_ends_what_a_quitting_agent_waits_on_so_it_can_quit() {
         let home = hc::fake::Home::new();
         let quit = home.path().join("quit");
-        let mut agent = hc::spawn_local(
-            hc::local_command("sh")
-                .args([
-                    "-c",
-                    r#"sh -c 'trap "" TERM; exec sleep 3600' & k=$!
-trap 'wait $k; echo quit > "$1"; exit 0' TERM
-echo $k
-while :; do sleep 1 & wait $!; done"#,
-                    "sh",
-                    quit.to_str().unwrap(),
-                ])
-                .stdout(std::process::Stdio::piped()),
-        )
-        .unwrap();
-        let pid = agent.id().unwrap().to_string();
-        let tool = first_line(&mut agent).await;
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let (agent, pid, tool) = spawned(WAITS_ON_ITS_TOOL, &[quit.to_str().unwrap()]).await;
         let began = std::time::Instant::now();
         let r = hc::sh(None, STOP, &[&pid, "sh", "", "", "60"], 90)
             .await
@@ -14174,14 +14488,69 @@ while :; do sleep 1 & wait $!; done"#,
             "quit",
             "it quit by itself"
         );
-        assert!(!runs_still(&tool).await, "its tool was ended");
+        assert!(!still_up(&tool).await, "its tool was ended");
+    }
+
+    /// GRACE is the clock's, not a count of looks: where `sleep` takes only
+    /// whole seconds (BusyBox's, built without fractions) and fails at
+    /// once on a quarter, STOP sleeps a whole second instead, and the tool
+    /// is ended no sooner. Before, the looks followed each other at once
+    /// (on Linux, twelve in a moment), and the tool was ended at once, with
+    /// no time for the agent to end it itself: each quarter that failed
+    /// was followed by the next look, not a second's sleep.
+    #[tokio::test]
+    async fn stop_gives_grace_by_the_clock_whatever_sleep_takes() {
+        let home = hc::fake::Home::new();
+        let sleep = home.join(".harness/bin/sleep");
+        let real = std::fs::read_link(&sleep).unwrap();
+        std::fs::remove_file(&sleep).unwrap();
+        let slept = home.path().join("slept");
+        hc::fake::write_program(
+            &sleep,
+            &format!(
+                "#!/bin/sh\necho \"$PPID $1\" >> '{}'\ncase $1 in *.*) echo \"sleep: invalid number '$1'\" >&2; exit 1 ;; esac\nexec '{}' \"$@\"\n",
+                slept.display(),
+                real.display()
+            ),
+        );
+        let quit = home.path().join("quit");
+        let (agent, pid, _) = spawned(WAITS_ON_ITS_TOOL, &[quit.to_str().unwrap()]).await;
+        let began = std::time::Instant::now();
+        let r = hc::sh(None, STOP, &[&pid, "sh", "", "", "60"], 90)
+            .await
+            .unwrap();
+        let took = began.elapsed();
+        assert_eq!((r.code, r.stdout.trim()), (0, "stopped"), "{}", r.stderr);
+        assert!(
+            took >= std::time::Duration::from_secs(3),
+            "its GRACE first: {took:?}"
+        );
+        let _ = agent.wait().await;
+        let slept = std::fs::read_to_string(&slept).unwrap();
+        let lines: Vec<(&str, &str)> = slept.lines().filter_map(|l| l.split_once(' ')).collect();
+        let stop: Vec<&str> = lines
+            .iter()
+            .filter(|(_, a)| *a == "0.25")
+            .map(|(p, _)| *p)
+            .collect();
+        assert!(!stop.is_empty(), "{slept}");
+        let its: Vec<&str> = lines
+            .iter()
+            .filter(|(p, _)| stop.contains(p))
+            .map(|(_, a)| *a)
+            .collect();
+        assert!(
+            its.chunks(2).all(|c| c == ["0.25", "1"] || c == ["0.25"]),
+            "a second after each quarter that failed: {its:?}"
+        );
     }
 
     /// The agent's own program below a launcher (named as the agent: here
     /// `agentx-real` below `agentx`) is the agent still, and never ended
     /// outright: it's quitting. Still there at the end of the wait (`$5`,
-    /// here 2 s), STOP says the agent still runs (7), and both are left as
-    /// they are.
+    /// here 6 s, well past GRACE: were it ended then, the launcher would
+    /// end too, and STOP say stopped), STOP says the agent still runs (7),
+    /// and both are left as they are.
     #[tokio::test]
     async fn stop_never_ends_the_agents_own_program_outright() {
         let home = hc::fake::Home::new();
@@ -14211,42 +14580,203 @@ while :; do sleep 1 & wait $!; done"#,
         let pid = agent.id().unwrap().to_string();
         let program = first_line(&mut agent).await;
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-        let r = hc::sh(None, STOP, &[&pid, "agentx", "", "", "2"], 30)
+        let r = hc::sh(None, STOP, &[&pid, "agentx", "", "", "6"], 30)
             .await
             .unwrap();
-        assert_eq!((r.code, r.stdout.trim()), (7, "quitting"), "{}", r.stderr);
-        assert!(runs_still(&pid).await && runs_still(&program).await);
+        assert_eq!(r.code, 7, "{} {}", r.stdout, r.stderr);
+        assert!(r.stdout.starts_with("quitting "), "{}", r.stdout);
+        assert!(still_up(&pid).await && still_up(&program).await);
         let _ = hc::sh(None, r#"kill -KILL "$@""#, &[&pid, &program], 10).await;
         let _ = agent.wait().await;
     }
 
-    /// An agent that ignores SIGTERM itself won't quit when asked: on Linux
-    /// STOP sees so (its SigIgn) and says it (8) at once, not after its
-    /// wait; macOS can't tell, so it says the agent still runs (7) at the
-    /// end of the wait (here 1 s). It's left running either way.
+    /// An agent that ignores SIGTERM itself won't quit when asked. On
+    /// Linux STOP sees so (its SigIgn) before it signals anything, and says
+    /// it (8): what it started runs on as it was. Before, it sent SIGTERM
+    /// to all of it first, ending what it started, and said after two
+    /// looks that it ignores it, as if it had been left as it was. macOS
+    /// can't tell, so there it's asked, and STOP says it still runs (7) at
+    /// the end of the wait (here 1 s), and how many of what it started
+    /// ended.
     #[tokio::test]
     async fn stop_says_an_agent_that_ignores_sigterm_does() {
         let _home = hc::fake::Home::new();
-        let mut agent = hc::spawn_local(
-            hc::local_command("sh")
-                .args(["-c", "trap '' TERM; echo set; while :; do sleep 1; done"])
-                .stdout(std::process::Stdio::piped()),
+        let (agent, pid, kid) = spawned(
+            "trap '' TERM; (trap - TERM; exec sleep 3600) & echo $!; while :; do sleep 1; done",
+            &[],
         )
-        .unwrap();
-        let pid = agent.id().unwrap().to_string();
-        assert_eq!(first_line(&mut agent).await, "set");
+        .await;
         let r = hc::sh(None, STOP, &[&pid, "sh", "", "", "1"], 30)
             .await
             .unwrap();
         let said = (r.code, r.stdout.trim());
         if cfg!(target_os = "linux") {
             assert_eq!(said, (8, "ignores"), "{}", r.stderr);
+            assert!(still_up(&kid).await, "nothing of it was signalled");
         } else {
-            assert_eq!(said, (7, "quitting"), "{}", r.stderr);
+            assert_eq!(r.code, 7, "{}", r.stderr);
+            let ended: u64 = r
+                .stdout
+                .trim()
+                .strip_prefix("quitting ")
+                .unwrap()
+                .parse()
+                .unwrap();
+            assert!(
+                ended >= 1,
+                "what it started ended, and is said to: {}",
+                r.stdout
+            );
+            assert!(!still_up(&kid).await);
         }
-        assert!(runs_still(&pid).await, "left running");
+        assert!(still_up(&pid).await, "left running");
         // Ended with its group.
         drop(agent);
+    }
+
+    /// A suspended agent (Ctrl-Z) would only act on SIGTERM once continued,
+    /// which is the person's to do: STOP signals nothing and says so (9),
+    /// at once. Before, SIGTERM waited, pending, for the whole wait, and the
+    /// move said it might still be quitting.
+    #[tokio::test]
+    async fn stop_leaves_a_suspended_agent_as_it_is() {
+        let _home = hc::fake::Home::new();
+        let (agent, pid, kid) =
+            spawned("sleep 3600 & echo $!; while :; do sleep 1; done", &[]).await;
+        let _ = hc::sh(None, r#"kill -STOP "$1""#, &[&pid], 10).await;
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let began = std::time::Instant::now();
+        let r = hc::sh(None, STOP, &[&pid, "sh", "", "", "6"], 30)
+            .await
+            .unwrap();
+        assert_eq!((r.code, r.stdout.trim()), (9, "suspended"), "{}", r.stderr);
+        assert!(
+            began.elapsed() < std::time::Duration::from_secs(6),
+            "at once"
+        );
+        assert!(still_up(&kid).await, "nothing of it was signalled");
+        let stat = hc::sh(None, r#"ps -o stat= -p "$1""#, &[&pid], 10)
+            .await
+            .unwrap();
+        assert!(
+            stat.stdout.trim().starts_with('T'),
+            "still suspended: {stat:?}"
+        );
+        drop(agent);
+    }
+
+    /// The agent ended at once (as Codex does, in 0.15 s), what it started
+    /// still has GRACE to quit as asked: an MCP server that takes a moment
+    /// to shut down isn't ended outright. Before, once the agent was gone,
+    /// what it left was sent SIGKILL at the next look.
+    #[tokio::test]
+    async fn stop_gives_what_an_ended_agent_left_its_grace() {
+        let home = hc::fake::Home::new();
+        let done = home.path().join("done");
+        // A shell named otherwise: not the agent's own program (`selves`).
+        let mcp = home.path().join("mcp");
+        std::os::unix::fs::symlink("/bin/sh", &mcp).unwrap();
+        let (agent, pid, kid) = spawned(
+            r#""$2" -c 'trap "sleep 1; echo done > \"$1\"; exit 0" TERM; while :; do sleep 1 & wait $!; done' mcp "$1" & echo $!; wait"#,
+            &[done.to_str().unwrap(), mcp.to_str().unwrap()],
+        )
+        .await;
+        let r = hc::sh(None, STOP, &[&pid, "sh", "", "", "60"], 90)
+            .await
+            .unwrap();
+        assert_eq!((r.code, r.stdout.trim()), (0, "stopped"), "{}", r.stderr);
+        assert_eq!(
+            std::fs::read_to_string(&done)
+                .map(|d| d.trim().to_string())
+                .ok(),
+            Some("done".to_string()),
+            "it quit as asked"
+        );
+        assert!(!still_up(&kid).await);
+        let _ = agent.wait().await;
+    }
+
+    /// A pid among what the agent started that's another process's by the
+    /// time it would be signalled (it ended, and the pid was given to a
+    /// new one: its start isn't the one listed) is never signalled, and
+    /// counts as gone. ps here says the tool started at another time, as
+    /// a new process with its pid would. Before, every pid listed at the
+    /// start was signalled while it ran, whatever ran it by then.
+    #[tokio::test]
+    async fn stop_never_signals_a_pid_given_to_another_process() {
+        let home = hc::fake::Home::new();
+        hc::fake::runs_on(&home, "Darwin");
+        let (agent, pid, tool) = spawned(
+            r#"sh -c 'trap "" TERM; exec sleep 3600' & echo $!; wait"#,
+            &[],
+        )
+        .await;
+        let ps = home.join(".harness/bin/ps");
+        let harness = home.join(".harness/bin/ps.harness");
+        std::fs::rename(&ps, &harness).unwrap();
+        hc::fake::write_program(
+            &ps,
+            &format!(
+                "#!/bin/sh\nif [ \"$*\" = \"-o stat= -o lstart= -p {tool}\" ]; then echo 'S Thu Jan  1 00:00:00 1970'; exit 0; fi\nexec '{}' \"$@\"\n",
+                harness.display()
+            ),
+        );
+        let r = hc::sh(None, STOP, &[&pid, "sh", "", "", "60"], 90)
+            .await
+            .unwrap();
+        assert_eq!((r.code, r.stdout.trim()), (0, "stopped"), "{}", r.stderr);
+        std::fs::rename(&harness, &ps).unwrap();
+        assert!(
+            still_up(&tool).await,
+            "not signalled: another process's now"
+        );
+        let _ = hc::sh(None, r#"kill -KILL "$1""#, &[&tool], 10).await;
+        let _ = agent.wait().await;
+    }
+
+    /// What an ended agent left that STOP can't end (here one whose start
+    /// can't be read: it's never signalled) is waited for `left_secs!()`
+    /// past GRACE, not the whole wait (here 60 s): nothing runs the
+    /// conversation, and a move's wait would spend its chat's hold. STOP
+    /// says what's left (4), which is stopped.
+    #[tokio::test]
+    async fn stop_waits_for_what_it_cant_end_only_a_moment() {
+        let home = hc::fake::Home::new();
+        hc::fake::runs_on(&home, "Darwin");
+        let (agent, pid, tool) = spawned(
+            r#"sh -c 'trap "" TERM; exec sleep 3600' & echo $!; wait"#,
+            &[],
+        )
+        .await;
+        let ps = home.join(".harness/bin/ps");
+        let harness = home.join(".harness/bin/ps.harness");
+        std::fs::rename(&ps, &harness).unwrap();
+        hc::fake::write_program(
+            &ps,
+            &format!(
+                "#!/bin/sh\n[ \"$*\" = \"-o stat= -o lstart= -p {tool}\" ] && exit 1\nexec '{}' \"$@\"\n",
+                harness.display()
+            ),
+        );
+        let began = std::time::Instant::now();
+        let r = hc::sh(None, STOP, &[&pid, "sh", "", "", "60"], 90)
+            .await
+            .unwrap();
+        let took = began.elapsed();
+        std::fs::rename(&harness, &ps).unwrap();
+        assert_eq!(
+            (r.code, r.stdout.trim()),
+            (4, format!("left {tool}").as_str()),
+            "{}",
+            r.stderr
+        );
+        assert!(
+            took < std::time::Duration::from_secs(30),
+            "not the whole wait: {took:?}"
+        );
+        assert_eq!(super::stop_said(&r, Agent::Claude, 60), Ok(()));
+        let _ = hc::sh(None, r#"kill -KILL "$1""#, &[&tool], 10).await;
+        let _ = agent.wait().await;
     }
 
     /// On macOS, with no start time from /proc, STOP is given the
@@ -14358,7 +14888,7 @@ while :; do sleep 1 & wait $!; done"#,
         hc::fake::write_program(
             &ps,
             &format!(
-                "#!/bin/sh\n[ \"$*\" = \"-ww -A -o pid= -o ppid= -o args=\" ] && exit 1\nexec {} \"$@\"\n",
+                "#!/bin/sh\n[ \"$*\" = \"-ww -A -o pid= -o ppid= -o lstart= -o args=\" ] && exit 1\nexec {} \"$@\"\n",
                 harness.display()
             ),
         );
