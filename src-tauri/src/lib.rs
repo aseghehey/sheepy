@@ -15042,7 +15042,7 @@ mod real_acting {
         fn live(&self, _: &str) -> Option<Vec<crate::core_update::Identity>> {
             Some(vec![])
         }
-        fn updating(&self, machine: &str, _: bool) {
+        fn updating(&self, machine: &str, _: crate::core_update::Updating) {
             panic!("nothing is updated, yet {machine:?} was")
         }
     }

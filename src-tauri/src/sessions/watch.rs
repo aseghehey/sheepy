@@ -745,11 +745,14 @@ impl crate::core_update::Around for Rollout {
         )
     }
 
-    fn updating(&self, machine: &str, on: bool) {
+    fn updating(&self, machine: &str, now: crate::core_update::Updating) {
+        use crate::core_update::Updating;
         if let Some(id) = self.action {
-            let step = match on {
-                true => crate::core_update::updating_step(machine, super::record::now_ms()),
-                false => String::new(),
+            let step = match now {
+                Updating::Begins => {
+                    crate::core_update::updating_step(machine, super::record::now_ms())
+                }
+                Updating::Ran | Updating::CalledOff => String::new(),
             };
             let mut record = self
                 .record
@@ -761,32 +764,41 @@ impl crate::core_update::Around for Rollout {
         }
         {
             let mut k = lock(self.known);
-            match (machine, on) {
-                ("", true) => {
+            let at = super::record::now_ms();
+            match (machine, now) {
+                ("", Updating::Begins) => {
                     let all: Vec<String> = k.machines.keys().cloned().collect();
                     k.updating.extend(all);
                     k.updating.insert(String::new());
                 }
-                ("", false) => {
-                    let now = super::record::now_ms();
+                ("", done) => {
                     let all: Vec<String> = k.updating.drain().collect();
-                    for m in all {
-                        k.updated.insert(m, now);
+                    if done == Updating::Ran {
+                        for m in all {
+                            k.updated.insert(m, at);
+                        }
                     }
                 }
-                (m, true) => {
+                (m, Updating::Begins) => {
                     k.updating.insert(m.to_string());
                 }
-                (m, false) => {
+                (m, done) => {
                     k.updating.remove(m);
-                    k.updated.insert(m.to_string(), super::record::now_ms());
+                    if done == Updating::Ran {
+                        k.updated.insert(m.to_string(), at);
+                    }
                 }
             }
         }
-        if !on {
+        match now {
+            Updating::Begins => {}
             // Its facts count again only once it has settled anew.
-            unsettle(self.known, (!machine.is_empty()).then_some(machine));
-            poke();
+            Updating::Ran => {
+                unsettle(self.known, (!machine.is_empty()).then_some(machine));
+                poke();
+            }
+            // Nothing changed there: as it was, the window told at once.
+            Updating::CalledOff => poke(),
         }
     }
 }
@@ -2174,22 +2186,91 @@ mod tests {
             action: None,
         };
         use crate::core_update::Around;
-        rollout.updating("vps", true);
+        use crate::core_update::Updating::{Begins, CalledOff, Ran};
+        rollout.updating("vps", Begins);
         assert_eq!(reach(&lock(known), "vps"), Reach::Updating);
         assert_ne!(reach(&lock(known), "devdesk"), Reach::Updating);
-        rollout.updating("vps", false);
+        rollout.updating("vps", Ran);
         assert!(lock(known).updated.contains_key("vps"));
-        rollout.updating("", true);
+        // Called off: not shown as updated.
+        rollout.updating("devdesk", Begins);
+        rollout.updating("devdesk", CalledOff);
+        assert!(!lock(known).updated.contains_key("devdesk"));
+        assert_ne!(reach(&lock(known), "devdesk"), Reach::Updating);
+        rollout.updating("", Begins);
+        rollout.updating("", CalledOff);
+        assert!(lock(known).updating.is_empty());
+        assert!(!lock(known).updated.contains_key(""));
+        rollout.updating("", Begins);
         for m in ["", "vps", "devdesk"] {
             assert_eq!(reach(&lock(known), m), Reach::Updating, "{m}");
         }
-        rollout.updating("", false);
+        rollout.updating("", Ran);
         let k = lock(known);
         assert!(k.updating.is_empty());
         for m in ["", "vps", "devdesk"] {
             assert!(k.updated.contains_key(m), "{m}");
             assert_eq!(reach(&k, m), Reach::Updating, "read again first: {m}");
         }
+    }
+
+    /// An update called off before it ran (a call of Sheepy's still under
+    /// way there past the drain's limit, or an action begun) isn't shown
+    /// as one: vps isn't "updating…" after, and its facts still count.
+    #[tokio::test]
+    async fn an_update_called_off_isnt_shown_as_one() {
+        let known = own();
+        let since = super::super::record::now_ms() - decide::SETTLE_MS - 1;
+        {
+            let mut k = lock(known);
+            k.pictured = Some(since);
+            for m in ["", "vps"] {
+                k.machines.insert(
+                    m.into(),
+                    MachineNow {
+                        name: m.into(),
+                        state: "connected".into(),
+                        since: Some(since),
+                        helpers_at: Some(since),
+                        ..Default::default()
+                    },
+                );
+            }
+        }
+        let _home = crate::hc::fake::Home::new();
+        let herdr = crate::hc::fake::Herdr::new(
+            r#"case "$1" in
+  --version) echo "hc 0.1.23" ;;
+  machine) case "$2" in
+    ls) echo '{"machines":[{"name":"vps","state":"connected","version":"0.1.21"}]}' ;;
+    update) echo '{"machine":"vps","version":"hc 0.1.23"}' ;;
+  esac ;;
+esac"#,
+        );
+        let path = crate::hc::sheepy_dir().unwrap().join("sessions.db");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let rollout = Rollout {
+            known,
+            record: Mutex::new(Record::open(&path, "test").unwrap()),
+            action: None,
+        };
+        // A call there that doesn't end before the drain's limit.
+        let (long, _) = crate::hc::hold::gate().enter("vps").await;
+        let mut queue = crate::core_update::Queue::default();
+        let steps = crate::core_update::bring_up("0.1.23", &mut queue, &rollout).await;
+        drop(long);
+        assert_eq!(steps, []);
+        assert!(
+            !herdr
+                .calls()
+                .iter()
+                .any(|c| c.first().is_some_and(|a| a == "machine")
+                    && c.get(1).is_some_and(|a| a == "update"))
+        );
+        let k = lock(known);
+        assert!(!k.updated.contains_key("vps"), "{:?}", k.updated);
+        assert_ne!(reach(&k, "vps"), Reach::Updating);
+        assert_eq!(k.machines["vps"].since, Some(since), "still settled");
     }
 
     /// A release brings herdr-core up to date watching only (decision 28);

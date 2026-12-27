@@ -148,6 +148,20 @@ pub struct Identity {
     pub created_ms: u64,
 }
 
+/// Where an update is, as the rollout tells the rest of Sheepy
+/// (`Around::updating`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Updating {
+    /// About to run: nothing is decided there from now.
+    Begins,
+    /// It ran, done or not (herdr-core may have restarted all the same):
+    /// what's there counts again once it has settled anew.
+    Ran,
+    /// Called off before it ran (an action began there, or a call under
+    /// way didn't end in time): nothing changed there.
+    CalledOff,
+}
+
 /// What the rollout needs of the rest of Sheepy: the reconciler's
 /// (watch.rs), or a test's.
 pub trait Around: Sync {
@@ -156,10 +170,11 @@ pub trait Around: Sync {
     /// The terminals live on `machine` (`""`: this computer) as Sheepy's
     /// picture has them, once it has settled there: None until then.
     fn live(&self, machine: &str) -> Option<Vec<Identity>>;
-    /// `machine` is being updated (`on`), or not any more: nothing is
-    /// decided there meanwhile, and it settles again after. `""` is this
-    /// computer, and every machine with it (their lines run through it).
-    fn updating(&self, machine: &str, on: bool);
+    /// Where `machine`'s update is (`Updating`): nothing is decided there
+    /// while it's about to run or runs, and it settles again after one
+    /// that ran. `""` is this computer, and every machine with it (their
+    /// lines run through it).
+    fn updating(&self, machine: &str, now: Updating);
 }
 
 /// How long a machine whose update failed waits before it's tried again:
@@ -391,9 +406,9 @@ pub async fn bring_up(wanted: &str, queue: &mut Queue, around: &dyn Around) -> V
         // Told first, then looked at again: an action that began while it
         // settled is seen now, and one beginning from now sees the update
         // (person.rs `updating`), so the two never overlap.
-        around.updating("", true);
+        around.updating("", Updating::Begins);
         if around.acting(None) {
-            around.updating("", false);
+            around.updating("", Updating::CalledOff);
             queue.here = true;
             return steps;
         }
@@ -403,7 +418,7 @@ pub async fn bring_up(wanted: &str, queue: &mut Queue, around: &dyn Around) -> V
             .close("", drain_limit(), update_limit(""))
             .await
         else {
-            around.updating("", false);
+            around.updating("", Updating::CalledOff);
             queue.here = true;
             return steps;
         };
@@ -416,7 +431,7 @@ pub async fn bring_up(wanted: &str, queue: &mut Queue, around: &dyn Around) -> V
             Some(_) => None,
         };
         drop(closed);
-        around.updating("", false);
+        around.updating("", Updating::Ran);
         compare(&mut step, &before).await;
         let failed = step.error.is_some() || step.stops();
         queue.halted = step.stops();
@@ -456,22 +471,22 @@ async fn update_machines(
             continue;
         };
         // As here: told, then looked at again, then its calls held.
-        around.updating(&m.name, true);
+        around.updating(&m.name, Updating::Begins);
         if around.acting(Some(&m.name)) {
-            around.updating(&m.name, false);
+            around.updating(&m.name, Updating::CalledOff);
             continue;
         }
         let Some(closed) = hc::hold::gate()
             .close(&m.name, drain_limit(), update_limit(&m.name))
             .await
         else {
-            around.updating(&m.name, false);
+            around.updating(&m.name, Updating::CalledOff);
             continue;
         };
         let mut step = machine_update(&m.name, &m.version, wanted).await;
         back_up(&m.name).await;
         drop(closed);
-        around.updating(&m.name, false);
+        around.updating(&m.name, Updating::Ran);
         // Whatever the update said: one that failed may have swapped the
         // release in and restarted all the same (its answer lost, or late).
         compare(&mut step, &before).await;
@@ -874,11 +889,11 @@ esac"#
         looked: std::sync::atomic::AtomicUsize,
         live: std::collections::HashMap<&'static str, Vec<Identity>>,
         unsettled: Vec<&'static str>,
-        updating: std::sync::Mutex<Vec<(String, bool)>>,
+        updating: std::sync::Mutex<Vec<(String, Updating)>>,
     }
 
     impl Sheepy {
-        fn updating(&self) -> Vec<(String, bool)> {
+        fn updating(&self) -> Vec<(String, Updating)> {
             self.updating.lock().unwrap().clone()
         }
     }
@@ -897,8 +912,8 @@ esac"#
             (!self.unsettled.contains(&machine))
                 .then(|| self.live.get(machine).cloned().unwrap_or_default())
         }
-        fn updating(&self, machine: &str, on: bool) {
-            self.updating.lock().unwrap().push((machine.into(), on));
+        fn updating(&self, machine: &str, now: Updating) {
+            self.updating.lock().unwrap().push((machine.into(), now));
         }
     }
 
@@ -979,16 +994,18 @@ esac"#
             "never --force, and only the older machines it reaches"
         );
         let told = sheepy.updating();
-        let updating: Vec<(&str, bool)> = told.iter().map(|(m, on)| (m.as_str(), *on)).collect();
+        let updating: Vec<(&str, Updating)> =
+            told.iter().map(|(m, on)| (m.as_str(), *on)).collect();
+        use Updating::{Begins, Ran};
         assert_eq!(
             updating,
             [
-                ("", true),
-                ("", false),
-                ("devdesk", true),
-                ("devdesk", false),
-                ("vps", true),
-                ("vps", false)
+                ("", Begins),
+                ("", Ran),
+                ("devdesk", Begins),
+                ("devdesk", Ran),
+                ("vps", Begins),
+                ("vps", Ran)
             ],
             "each held back while it's updated, and only then"
         );
@@ -1171,7 +1188,10 @@ esac"#
         );
         assert_eq!(
             sheepy.updating(),
-            [("vps".to_string(), true), ("vps".to_string(), false)]
+            [
+                ("vps".to_string(), Updating::Begins),
+                ("vps".to_string(), Updating::CalledOff)
+            ]
         );
         assert!(!hc::hold::gate().holds("vps"), "nothing stays held");
         drop(long);
@@ -1644,8 +1664,8 @@ esac"#
         assert_eq!(
             begins.updating(),
             [
-                ("devdesk".to_string(), true),
-                ("devdesk".to_string(), false)
+                ("devdesk".to_string(), Updating::Begins),
+                ("devdesk".to_string(), Updating::CalledOff)
             ]
         );
         assert_eq!(queue.waiting(), ["devdesk"], "tried at the next look");
@@ -1660,7 +1680,10 @@ esac"#
         assert_eq!(calls(&herdr), ["--version"]);
         assert_eq!(
             begins.updating(),
-            [(String::new(), true), (String::new(), false)]
+            [
+                (String::new(), Updating::Begins),
+                (String::new(), Updating::CalledOff)
+            ]
         );
         assert_eq!(queue.waiting(), ["this computer"]);
     }
