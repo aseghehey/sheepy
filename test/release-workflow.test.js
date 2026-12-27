@@ -5,7 +5,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -184,7 +184,9 @@ test("app.yml builds for the target it's given, or for the runner's own when non
 // what they're asked. Returns the exit code, the log, the calls and the
 // workspace's path (gone by then).
 function packageStep({ target = "", bundleDir, archs }) {
-  const dir = mkdtempSync(join(tmpdir(), "sheepy-package-"));
+  // The real path: on macOS the temp folder is a link to /private/var, and
+  // the script's `cd` reports where it really is.
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), "sheepy-package-")));
   try {
     const bin = join(dir, "bin");
     mkdirSync(bin);
