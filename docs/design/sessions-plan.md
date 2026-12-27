@@ -267,7 +267,12 @@ journal for multi-step actions, history, and backups.
     `core_update.rs`): before it updates a place (this computer, `""`, or
     machine M) it closes a gate for it: calls already under way there
     finish first (at most 90 s, else the update waits for the next look),
-    and new ones wait until it's back, at most 120 s, then go anyway. A
+    and new ones wait for as long as the update runs: until it's back,
+    at most that update's own limit (`core_update::update_limit`, the sum
+    of its steps' limits: here 90 + 600 + 20 + 90 + 30 = 830 s, a machine
+    90 + 300 + 90 + 30 = 510 s), then go anyway. The held ones go in the
+    order they came, each once the one before it to the same place has
+    ended, so a person's sends and keys reach herdr-core as made. A
     read cut off by a restart is asked again (every 250 ms, for 15 s at
     most); a send, keys or an interrupt is never given twice (they wait
     at the gate, so none is under way). What a person does waits

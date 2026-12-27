@@ -8,8 +8,11 @@
 //! it was done. So the rollout (core_update.rs) closes the gate for where
 //! it updates before it starts: no new call goes there until it's done,
 //! and it waits for the ones under way to end. A call that comes meanwhile
-//! waits (at most `hold_limit`), then goes as usual: to the person it's a
-//! slower answer, never an error.
+//! waits for as long as the update runs (its `Closed` kept), at most that
+//! update's own limit, then goes as usual: to the person it's a slower
+//! answer, never an error. The held calls go in the order they came, each
+//! once the one before it to the same place has ended, so herdr-core gets
+//! a person's sends and keys as they were made.
 //!
 //! Where a call goes (`target`): this computer (`""`), or the machine its
 //! `--on` or its terminal's address names. Closed for `""` (this computer's
@@ -26,14 +29,8 @@ use std::time::Duration;
 use tokio::sync::Notify;
 use tokio::time::Instant;
 
-/// The longest a call waits for an update to end before it goes all the
-/// same: herdr-core's own swap and restart takes a second or two (and its
-/// clients wait 15 s for a new core), a machine's a few more for the copy.
-pub fn hold_limit() -> Duration {
-    crate::core_update::limit(Duration::from_secs(5), Duration::from_secs(120))
-}
-
-/// The gate: where it's closed, and the calls under way by where they go.
+/// The gate: where it's closed, the calls under way by where they go, and
+/// the ones waiting.
 #[derive(Default)]
 pub struct Gate {
     state: Mutex<State>,
@@ -42,15 +39,33 @@ pub struct Gate {
 
 #[derive(Default)]
 struct State {
-    /// Where it's closed, and how many times (each `Closed` once).
-    closed: BTreeMap<String, usize>,
+    /// Where it's closed: each `Closed` by its number, with where, and
+    /// until when at most (its update's own limit).
+    closed: BTreeMap<u64, (String, Instant)>,
     /// The calls under way, by where they go.
     under_way: HashMap<String, usize>,
+    /// The calls waiting, by their number (the order they came): where
+    /// each goes.
+    waiting: BTreeMap<u64, String>,
+    /// The calls that waited and are under way, by where they go: the
+    /// next one waiting there goes once it has ended.
+    going: HashMap<String, usize>,
+    /// The next number, for a `Closed` or a call waiting.
+    next: u64,
 }
 
 impl State {
-    fn holds(&self, target: &str) -> bool {
-        self.closed.contains_key("") || self.closed.contains_key(target)
+    /// The latest a hold on `target` lasts until, if it's held at `now`.
+    fn held_until(&self, target: &str, now: Instant) -> Option<Instant> {
+        self.closed
+            .values()
+            .filter(|(scope, until)| (scope.is_empty() || scope == target) && now < *until)
+            .map(|(_, until)| *until)
+            .max()
+    }
+
+    fn holds(&self, target: &str, now: Instant) -> bool {
+        self.held_until(target, now).is_some()
     }
 
     /// The calls under way that an update of `scope` would cut off.
@@ -59,6 +74,19 @@ impl State {
             "" => self.under_way.values().sum(),
             m => self.under_way.get(m).copied().unwrap_or(0),
         }
+    }
+
+    /// The first call waiting to go to `target`.
+    fn first_waiting(&self, target: &str) -> Option<u64> {
+        self.waiting
+            .iter()
+            .find(|(_, t)| *t == target)
+            .map(|(n, _)| *n)
+    }
+
+    fn number(&mut self) -> u64 {
+        self.next += 1;
+        self.next
     }
 }
 
@@ -107,81 +135,133 @@ pub fn target(args: &[&str]) -> String {
         .unwrap_or_default()
 }
 
+impl Gate {
+    fn state(&self) -> std::sync::MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|p| p.into_inner())
+    }
+}
+
 /// A call under way: counted until it's dropped.
 #[must_use = "the call counts as under way only while this is kept"]
 pub struct UnderWay {
     gate: &'static Gate,
     target: String,
+    /// It waited: the next one waiting there goes once it has ended.
+    waited: bool,
 }
 
 impl Drop for UnderWay {
     fn drop(&mut self) {
         {
-            let mut st = self.gate.state.lock().unwrap_or_else(|p| p.into_inner());
-            if let Some(n) = st.under_way.get_mut(&self.target) {
-                *n -= 1;
-                if *n == 0 {
-                    st.under_way.remove(&self.target);
+            let mut st = self.gate.state();
+            let count = |m: &mut HashMap<String, usize>, t: &str| {
+                if let Some(n) = m.get_mut(t) {
+                    *n -= 1;
+                    if *n == 0 {
+                        m.remove(t);
+                    }
                 }
+            };
+            count(&mut st.under_way, &self.target);
+            if self.waited {
+                count(&mut st.going, &self.target);
             }
         }
         self.gate.changed.notify_waiters();
     }
 }
 
+/// A call's place among the ones waiting, given up if the call is (its
+/// caller stopped waiting): the ones after it don't wait for it.
+struct Waiting {
+    gate: &'static Gate,
+    /// None once it has gone.
+    number: Option<u64>,
+}
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        if let Some(n) = self.number {
+            self.gate.state().waiting.remove(&n);
+            self.gate.changed.notify_waiters();
+        }
+    }
+}
+
 /// The gate closed for an update of `scope`: open again when dropped
-/// (whatever becomes of the update, a panic too).
+/// (whatever becomes of the update, a panic too), or once its limit has
+/// passed.
 #[must_use = "the gate opens again as soon as this is dropped"]
 pub struct Closed {
     gate: &'static Gate,
-    scope: String,
+    number: u64,
 }
 
 impl Drop for Closed {
     fn drop(&mut self) {
-        {
-            let mut st = self.gate.state.lock().unwrap_or_else(|p| p.into_inner());
-            if let Some(n) = st.closed.get_mut(&self.scope) {
-                *n -= 1;
-                if *n == 0 {
-                    st.closed.remove(&self.scope);
-                }
-            }
-        }
+        self.gate.state().closed.remove(&self.number);
         self.gate.changed.notify_waiters();
     }
 }
 
 impl Gate {
-    /// Waits while the gate is closed for `target`, for at most `limit`,
-    /// then counts the call as under way. How long it waited, too (zero:
-    /// it didn't).
-    pub async fn enter(&'static self, target: &str, limit: Duration) -> (UnderWay, Duration) {
+    /// Waits while the gate is closed for `target` (as long as its update
+    /// runs, at most until its limit), and after the calls there that came
+    /// before it and waited, until each has ended; then counts the call as
+    /// under way. How long it waited, too (zero: it didn't).
+    pub async fn enter(&'static self, target: &str) -> (UnderWay, Duration) {
         let started = Instant::now();
-        let until = started + limit;
-        let mut held = false;
+        let mut place: Option<Waiting> = None;
         loop {
-            // Registered before the state is read: an opening between the
+            // Registered before the state is read: a change between the
             // two still wakes it.
-            let opened = self.changed.notified();
-            {
-                let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
-                if !st.holds(target) || Instant::now() >= until {
+            let changed = self.changed.notified();
+            let wake = {
+                let mut st = self.state();
+                let now = Instant::now();
+                let mine = place.as_ref().and_then(|p| p.number);
+                let first = st.first_waiting(target) == mine;
+                let free = !st.holds(target, now) && !st.going.contains_key(target);
+                if first && free {
+                    let waited = mine.is_some();
+                    if let Some(n) = mine {
+                        st.waiting.remove(&n);
+                        *st.going.entry(target.to_string()).or_default() += 1;
+                    }
+                    if let Some(p) = place.as_mut() {
+                        p.number = None;
+                    }
                     *st.under_way.entry(target.to_string()).or_default() += 1;
                     let way = UnderWay {
                         gate: self,
                         target: target.to_string(),
+                        waited,
                     };
-                    let waited = if held {
+                    let waited = if waited {
                         started.elapsed()
                     } else {
                         Duration::ZERO
                     };
                     return (way, waited);
                 }
+                if place.is_none() {
+                    let n = st.number();
+                    st.waiting.insert(n, target.to_string());
+                    place = Some(Waiting {
+                        gate: self,
+                        number: Some(n),
+                    });
+                }
+                // A hold that ends by its limit wakes no one: it's looked
+                // at again then.
+                st.held_until(target, now)
+            };
+            match wake {
+                Some(until) => {
+                    let _ = tokio::time::timeout_at(until, changed).await;
+                }
+                None => changed.await,
             }
-            held = true;
-            let _ = tokio::time::timeout_at(until, opened).await;
         }
     }
 
@@ -189,26 +269,26 @@ impl Gate {
     /// so every machine; else that machine), then waits for the calls under
     /// way that it would cut off, for at most `drain`. None, the gate open
     /// again, if they hadn't all ended by then: the update waits for
-    /// another time.
-    pub async fn close(&'static self, scope: &str, drain: Duration) -> Option<Closed> {
-        {
-            let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            *st.closed.entry(scope.to_string()).or_default() += 1;
-        }
-        let closed = Closed {
-            gate: self,
-            scope: scope.to_string(),
+    /// another time. Closed, it holds the calls there until it's dropped
+    /// or `limit` has passed since it closed (the update's own limit, its
+    /// drain with it): an update that ran away holds nothing for ever.
+    pub async fn close(
+        &'static self,
+        scope: &str,
+        drain: Duration,
+        limit: Duration,
+    ) -> Option<Closed> {
+        let closed = {
+            let mut st = self.state();
+            let number = st.number();
+            st.closed
+                .insert(number, (scope.to_string(), Instant::now() + limit));
+            Closed { gate: self, number }
         };
         let until = Instant::now() + drain;
         loop {
             let ended = self.changed.notified();
-            if self
-                .state
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .cut_off_by(scope)
-                == 0
-            {
+            if self.state().cut_off_by(scope) == 0 {
                 return Some(closed);
             }
             if tokio::time::timeout_at(until, ended).await.is_err() {
@@ -217,26 +297,28 @@ impl Gate {
         }
     }
 
-    /// Whether calls to `target` wait now.
+    /// Whether calls to `target` wait now (for an update there).
     pub fn holds(&self, target: &str) -> bool {
-        self.state
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .holds(target)
+        self.state().holds(target, Instant::now())
     }
 
     /// How many calls are under way to `target`.
     #[cfg(test)]
     pub fn under_way(&self, target: &str) -> usize {
-        self.state
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .under_way
-            .get(target)
-            .copied()
-            .unwrap_or(0)
+        self.state().under_way.get(target).copied().unwrap_or(0)
+    }
+
+    /// How many calls are waiting.
+    #[cfg(test)]
+    fn waiting(&self) -> usize {
+        self.state().waiting.len()
     }
 }
+
+/// A limit for a test's update longer than any test: what holds the
+/// calls is the update running (its `Closed` kept).
+#[cfg(test)]
+pub(crate) const LONG: Duration = Duration::from_secs(600);
 
 #[cfg(test)]
 mod tests {
@@ -269,62 +351,152 @@ mod tests {
     #[tokio::test]
     async fn a_call_waits_while_its_place_is_updated_then_goes() {
         let g = gate();
-        let closed = g.close("vps", Duration::from_secs(1)).await.unwrap();
+        let closed = g.close("vps", Duration::from_secs(1), LONG).await.unwrap();
         assert!(g.holds("vps") && !g.holds("") && !g.holds("devdesk"));
         // Elsewhere: at once.
-        let (here, waited) = g.enter("", hold_limit()).await;
+        let (here, waited) = g.enter("").await;
         assert_eq!(waited, Duration::ZERO);
         drop(here);
+        // Timed from before it's spawned: the task may start late.
+        let before = Instant::now();
         let held = tokio::spawn(async move {
-            let (_way, waited) = gate().enter("vps", hold_limit()).await;
-            waited
+            let (_way, waited) = gate().enter("vps").await;
+            (waited, before.elapsed())
         });
         tokio::time::sleep(Duration::from_millis(700)).await;
         assert!(!held.is_finished(), "held while it's closed");
         drop(closed);
-        let waited = held.await.unwrap();
-        assert!(waited >= Duration::from_millis(700), "{waited:?}");
+        let (waited, took) = held.await.unwrap();
+        assert!(waited > Duration::ZERO, "it waited");
+        assert!(took >= Duration::from_millis(700), "{took:?}");
         assert!(!g.holds("vps"));
     }
 
     #[tokio::test]
     async fn this_computers_update_holds_every_call() {
         let g = gate();
-        let closed = g.close("", Duration::from_secs(1)).await.unwrap();
+        let closed = g.close("", Duration::from_secs(1), LONG).await.unwrap();
         for t in ["", "vps", "devdesk"] {
             assert!(g.holds(t), "{t}");
         }
-        let held = tokio::spawn(async move { gate().enter("devdesk", hold_limit()).await.1 });
+        let before = Instant::now();
+        let held = tokio::spawn(async move {
+            let waited = gate().enter("devdesk").await.1;
+            (waited, before.elapsed())
+        });
         tokio::time::sleep(Duration::from_millis(500)).await;
         assert!(!held.is_finished());
         drop(closed);
-        assert!(held.await.unwrap() >= Duration::from_millis(500));
+        let (waited, took) = held.await.unwrap();
+        assert!(waited > Duration::ZERO && took >= Duration::from_millis(500));
     }
 
+    /// An update that ran past its own limit (stuck) holds nothing more:
+    /// its calls go, though it isn't over.
     #[tokio::test]
-    async fn a_call_held_past_its_limit_goes_all_the_same() {
+    async fn a_call_held_past_its_updates_limit_goes_all_the_same() {
         let g = gate();
-        let _closed = g.close("vps", Duration::from_secs(1)).await.unwrap();
-        let (_way, waited) = g.enter("vps", Duration::from_millis(400)).await;
-        assert!(waited >= Duration::from_millis(400), "{waited:?}");
+        let before = Instant::now();
+        let _closed = g
+            .close("vps", Duration::from_secs(1), Duration::from_millis(400))
+            .await
+            .unwrap();
+        let (way, waited) = g.enter("vps").await;
+        assert!(waited > Duration::ZERO);
+        assert!(before.elapsed() >= Duration::from_millis(400));
         assert_eq!(g.under_way("vps"), 1, "and it counts as under way");
+        assert!(!g.holds("vps"));
+        drop(way);
+        // Another update there, closed meanwhile, holds for its own limit.
+        let _again = g.close("vps", Duration::ZERO, LONG).await.unwrap();
+        assert!(g.holds("vps"));
+    }
+
+    /// The held calls go in the order they came, each once the one before
+    /// it there has ended; elsewhere, nothing waits for them.
+    #[tokio::test]
+    async fn held_calls_go_one_at_a_time_in_the_order_they_came() {
+        let g = gate();
+        let closed = g.close("vps", Duration::from_secs(1), LONG).await.unwrap();
+        let went = std::sync::Arc::new(Mutex::new(vec![]));
+        let mut calls = vec![];
+        for i in 0..5 {
+            let went = went.clone();
+            calls.push(tokio::spawn(async move {
+                let (way, _) = gate().enter("vps").await;
+                went.lock().unwrap().push((i, "went"));
+                // The one that came first takes longest.
+                tokio::time::sleep(Duration::from_millis(100 - 20 * i)).await;
+                went.lock().unwrap().push((i, "ended"));
+                drop(way);
+            }));
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(g.waiting(), 5);
+        // Somewhere else: at once.
+        assert_eq!(g.enter("devdesk").await.1, Duration::ZERO);
+        drop(closed);
+        for c in calls {
+            c.await.unwrap();
+        }
+        let want: Vec<_> = (0..5).flat_map(|i| [(i, "went"), (i, "ended")]).collect();
+        assert_eq!(*went.lock().unwrap(), want);
+        assert_eq!(g.waiting(), 0);
+    }
+
+    /// A call that comes as the held ones are still going waits behind
+    /// them: it doesn't overtake what was sent before it.
+    #[tokio::test]
+    async fn a_call_after_the_update_waits_for_the_held_ones_before_it() {
+        let g = gate();
+        let closed = g.close("vps", Duration::from_secs(1), LONG).await.unwrap();
+        let first = tokio::spawn(async move { gate().enter("vps").await });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        drop(closed);
+        let (first_way, _) = first.await.unwrap();
+        let late = tokio::spawn(async move { gate().enter("vps").await.1 });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!late.is_finished(), "behind the held call still under way");
+        drop(first_way);
+        assert!(late.await.unwrap() > Duration::ZERO);
+        // Once none is left, calls go at once again.
+        assert_eq!(g.enter("vps").await.1, Duration::ZERO);
+    }
+
+    /// A held call given up (its caller stopped) holds up none after it.
+    #[tokio::test]
+    async fn a_held_call_given_up_holds_up_none_after_it() {
+        let g = gate();
+        let closed = g.close("vps", Duration::from_secs(1), LONG).await.unwrap();
+        let given_up = tokio::spawn(async move { gate().enter("vps").await });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let next = tokio::spawn(async move { gate().enter("vps").await.1 });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(g.waiting(), 2);
+        given_up.abort();
+        let _ = given_up.await;
+        assert_eq!(g.waiting(), 1);
+        drop(closed);
+        assert!(next.await.unwrap() > Duration::ZERO);
+        assert_eq!(g.waiting(), 0);
+        assert_eq!(g.under_way("vps"), 0);
     }
 
     #[tokio::test]
     async fn an_update_waits_for_the_calls_it_would_cut_off() {
         let g = gate();
-        let (there, _) = g.enter("vps", hold_limit()).await;
-        let (here, _) = g.enter("", hold_limit()).await;
+        let (there, _) = g.enter("vps").await;
+        let (here, _) = g.enter("").await;
         // vps's update: only vps's call is waited for.
         let closing = tokio::spawn(async move {
             let started = Instant::now();
-            let c = gate().close("vps", Duration::from_secs(10)).await;
+            let c = gate().close("vps", Duration::from_secs(10), LONG).await;
             (c.is_some(), started.elapsed())
         });
         tokio::time::sleep(Duration::from_millis(400)).await;
         assert!(!closing.is_finished(), "vps's call is still under way");
         // A new call there waits meanwhile: nothing new starts as it drains.
-        let late = tokio::spawn(async move { gate().enter("vps", hold_limit()).await.1 });
+        let late = tokio::spawn(async move { gate().enter("vps").await.1 });
         tokio::time::sleep(Duration::from_millis(10)).await;
         assert!(!late.is_finished());
         drop(there);
@@ -341,9 +513,13 @@ mod tests {
     #[tokio::test]
     async fn this_computers_update_waits_for_every_call() {
         let g = gate();
-        let (there, _) = g.enter("vps", hold_limit()).await;
-        let closing =
-            tokio::spawn(async move { gate().close("", Duration::from_secs(10)).await.is_some() });
+        let (there, _) = g.enter("vps").await;
+        let closing = tokio::spawn(async move {
+            gate()
+                .close("", Duration::from_secs(10), LONG)
+                .await
+                .is_some()
+        });
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert!(
             !closing.is_finished(),
@@ -356,10 +532,14 @@ mod tests {
     #[tokio::test]
     async fn an_update_that_cant_drain_in_time_opens_the_gate_again() {
         let g = gate();
-        let (_long, _) = g.enter("vps", hold_limit()).await;
-        assert!(g.close("vps", Duration::from_millis(300)).await.is_none());
+        let (_long, _) = g.enter("vps").await;
+        assert!(
+            g.close("vps", Duration::from_millis(300), LONG)
+                .await
+                .is_none()
+        );
         assert!(!g.holds("vps"), "nothing stays held");
-        let (_next, waited) = g.enter("vps", hold_limit()).await;
+        let (_next, waited) = g.enter("vps").await;
         assert_eq!(waited, Duration::ZERO);
     }
 
@@ -367,7 +547,10 @@ mod tests {
     async fn the_gate_opens_when_the_update_ends_whatever_way_it_ends() {
         let g = gate();
         let task = tokio::spawn(async move {
-            let _closed = gate().close("vps", Duration::from_secs(1)).await.unwrap();
+            let _closed = gate()
+                .close("vps", Duration::from_secs(1), LONG)
+                .await
+                .unwrap();
             tokio::time::sleep(Duration::from_secs(60)).await;
         });
         tokio::time::sleep(Duration::from_millis(200)).await;

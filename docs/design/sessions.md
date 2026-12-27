@@ -563,8 +563,9 @@ runs it: otherwise nobody on a release would get herdr-core's updates
   the last 1000 commands' names).
 - Before each place is updated, a gate closes for it (hc/hold.rs): calls
   under way there finish first (90 s at most, else the update waits for
-  the next look), new ones wait until its herdr-core answers again (120 s
-  at most, then they go). A read cut off by the restart is asked again; a
+  the next look), new ones wait until its herdr-core answers again, for
+  as long as the update runs (at most its own limit, then they go), and
+  then go in the order they came. A read cut off by the restart is asked again; a
   person's action waits instead of being refused; a view attaches again
   and what's typed in it waits, then goes in order. The machine shows
   "updating…", and neither the reconciler nor the window's decider takes

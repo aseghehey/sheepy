@@ -499,9 +499,7 @@ impl CoreError {
 /// updated where it goes (`hold`), and a read herdr-core cut off as it
 /// restarted is asked again (`reread`).
 pub async fn run(args: &[&str]) -> Result<Out, String> {
-    let (_under_way, _) = hold::gate()
-        .enter(&hold::target(args), hold::hold_limit())
-        .await;
+    let (_under_way, _) = hold::gate().enter(&hold::target(args)).await;
     let until = tokio::time::Instant::now() + REREAD_LIMIT;
     loop {
         let out = run_unheld(args).await?;
@@ -660,7 +658,7 @@ pub async fn exec_with_input(
     let t = timeout.to_string();
     let mut args = vec!["exec", "-i", "--on", machine, "--timeout", t.as_str(), "--"];
     args.extend(argv);
-    let (_under_way, _) = hold::gate().enter(machine, hold::hold_limit()).await;
+    let (_under_way, _) = hold::gate().enter(machine).await;
     let args = all_in_dir(&args);
     let mut child = core_command()
         .args(args.iter().map(|a| a.as_ref()))
@@ -910,7 +908,7 @@ mod tests {
     async fn a_call_waits_while_herdr_core_is_updated_where_it_goes() {
         let herdr = fake::Herdr::new("echo '{}'");
         let closed = hold::gate()
-            .close("vps", std::time::Duration::from_secs(1))
+            .close("vps", std::time::Duration::from_secs(1), hold::LONG)
             .await
             .unwrap();
         let held = tokio::spawn(async { run(&["get", "vps/t1", "--json"]).await.unwrap() });
@@ -923,11 +921,43 @@ mod tests {
         assert_eq!(herdr.calls().len(), 2);
         // Held, and the update's own calls go at once.
         let _closed = hold::gate()
-            .close("", std::time::Duration::from_secs(1))
+            .close("", std::time::Duration::from_secs(1), hold::LONG)
             .await
             .unwrap();
         assert!(run_unheld(&["--version"]).await.unwrap().ok());
         assert_eq!(herdr.calls().len(), 3);
+    }
+
+    /// Sends held by an update go once it's done in the order they came,
+    /// each after the one before it ended: herdr-core gets them as the
+    /// person sent them, whichever takes longer.
+    #[tokio::test]
+    async fn held_calls_go_in_the_order_they_came() {
+        // The first sent takes longest: let go together, it'd land last.
+        let herdr = fake::Herdr::new(
+            r#"case "$3" in m*) sleep "0.$(( 8 - ${3#m} ))" ;; esac; echo "$3" >> "$HERDR_STAND_IN/got"; echo '{}'"#,
+        );
+        let closed = hold::gate()
+            .close("vps", std::time::Duration::from_secs(1), hold::LONG)
+            .await
+            .unwrap();
+        let mut sends = vec![];
+        for i in 0..6 {
+            sends.push(tokio::spawn(async move {
+                run(&["send", "vps/t1", &format!("m{i}"), "--json"])
+                    .await
+                    .unwrap()
+            }));
+            // Each held before the next comes.
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        }
+        assert!(herdr.calls().is_empty(), "held");
+        drop(closed);
+        for s in sends {
+            assert!(s.await.unwrap().ok());
+        }
+        let got = std::fs::read_to_string(herdr.dir().join("got")).unwrap();
+        assert_eq!(got, "m0\nm1\nm2\nm3\nm4\nm5\n");
     }
 
     #[tokio::test]

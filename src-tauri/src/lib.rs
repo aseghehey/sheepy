@@ -57,7 +57,7 @@ fn watch_terminals(app: AppHandle) {
 /// at once, so the picture comes back as soon as herdr-core answers; else
 /// in 2 s.
 pub(crate) async fn again_after_feed_ended() {
-    let (_, waited) = hc::hold::gate().enter("", hc::hold::hold_limit()).await;
+    let (_, waited) = hc::hold::gate().enter("").await;
     if waited.is_zero() {
         tokio::time::sleep(std::time::Duration::from_secs(2)).await;
     }
@@ -140,7 +140,7 @@ fn keep_if_full<R: Runtime>(app: &AppHandle<R>, v: &Value) -> Option<Value> {
 /// now, in full.
 async fn fresh_picture() -> Result<Value, String> {
     // Held, as any call, while this computer's herdr-core is updated.
-    let (_under_way, _) = hc::hold::gate().enter("", hc::hold::hold_limit()).await;
+    let (_under_way, _) = hc::hold::gate().enter("").await;
     let mut child = hc::core_command()
         .args(["events", "--json"])
         .stdout(std::process::Stdio::piped())

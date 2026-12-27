@@ -378,16 +378,15 @@ pub(crate) fn input(ptys: &Ptys, id: &str, data: &str) -> Result<(), String> {
 }
 
 /// Writes what's `held` once herdr-core's update at `place` is done (the
-/// gate open there), or once it has been waited for as long as a call
-/// would (`hold::hold_limit`).
+/// gate open there), or past that update's own limit, as a call would
+/// (`hold::Gate::enter`).
 fn written_after_update(
     gate: &'static hc::hold::Gate,
     place: &str,
     held: &Mutex<Held>,
     writer: &Mutex<Box<dyn Write + Send>>,
 ) {
-    let until = std::time::Instant::now() + hc::hold::hold_limit();
-    while gate.holds(place) && std::time::Instant::now() < until {
+    while gate.holds(place) {
         std::thread::sleep(HELD_EVERY);
     }
     let mut held = held.lock().unwrap_or_else(|p| p.into_inner());
@@ -709,7 +708,9 @@ while IFS= read -r line; do printf 'typed %s\n' "$line"; done"#;
             .unwrap();
         let wait = std::time::Duration::from_millis(400);
         // vps's update: its view's typing waits; this computer's doesn't.
-        let closed = rt.block_on(hc::hold::gate().close("vps", wait)).unwrap();
+        let closed = rt
+            .block_on(hc::hold::gate().close("vps", wait, hc::hold::LONG))
+            .unwrap();
         input(&ptys, "there", "one\r").unwrap();
         input(&ptys, "there", "two\r").unwrap();
         input(&ptys, "here", "near\r").unwrap();
@@ -729,7 +730,9 @@ while IFS= read -r line; do printf 'typed %s\n' "$line"; done"#;
                 .ends_with("typed three\r\n")
         );
         // This computer's update: every view waits, the shell doesn't.
-        let closed = rt.block_on(hc::hold::gate().close("", wait)).unwrap();
+        let closed = rt
+            .block_on(hc::hold::gate().close("", wait, hc::hold::LONG))
+            .unwrap();
         input(&ptys, "there", "four\r").unwrap();
         input(&ptys, "here", "five\r").unwrap();
         input(&ptys, "shell", "six\r").unwrap();
