@@ -3653,8 +3653,9 @@ const A_MOMENT: std::time::Duration = std::time::Duration::from_secs(1);
 /// what it found may last only a moment (`Copies::may_pass`), which then
 /// counts only if it's still there. A copy Sheepy asked to quit that was
 /// still running when Sheepy stopped waiting (`quitting`) runs it until
-/// that process itself is seen gone, whatever the look finds: as it quits
-/// it may drop its record before it ends. Else why it can't be told.
+/// that process itself is seen gone, though the look finds nothing (as it
+/// quits it may drop its record before it ends), and is told as that copy
+/// when the look finds that process. Else why it can't be told.
 async fn look_for_copies(
     machine: Option<&str>,
     session: &str,
@@ -3665,8 +3666,13 @@ async fn look_for_copies(
         tokio::time::sleep(A_MOMENT).await;
         copies = look_once(machine, session, except).await?;
     }
-    if copies.found.is_none()
-        && let Some(q) = quitting::of(machine, session).filter(|q| !except.contains(&q.pid))
+    if let Some(q) = quitting::of(machine, session).filter(|q| !except.contains(&q.pid))
+        && match copies.found {
+            None => true,
+            // Found by its command line still: the copy that's quitting.
+            Some(Elsewhere::Process(p)) => p == q.pid,
+            Some(_) => false,
+        }
     {
         if runs_still(machine, &q)
             .await
@@ -14557,17 +14563,16 @@ while :; do sleep 1 & wait $!; done"#;
         let bin = home.path().join("agentbin");
         std::fs::create_dir_all(&bin).unwrap();
         let (launcher, real) = (bin.join("agentx"), bin.join("agentx-real"));
-        let sleep = ["/bin/sleep", "/usr/bin/sleep"]
-            .into_iter()
-            .find(|p| std::path::Path::new(p).exists())
-            .unwrap();
+        // Both are sh, by other names: a multi-call build of the system's
+        // tools (uutils coreutils, as Ubuntu 26.04's) refuses to run as
+        // a name not its own, so a linked `sleep` would end at once.
         std::os::unix::fs::symlink("/bin/sh", &launcher).unwrap();
-        std::os::unix::fs::symlink(sleep, &real).unwrap();
+        std::os::unix::fs::symlink("/bin/sh", &real).unwrap();
         let mut agent = hc::spawn_local(
             hc::local_command(&launcher)
                 .args([
                     "-c",
-                    r#"(trap "" TERM; exec "$1" 3600) & k=$!
+                    r#"(trap "" TERM; exec "$1" -c 'while :; do sleep 1; done') & k=$!
 trap 'wait $k; exit 0' TERM
 echo $k
 while :; do sleep 1 & wait $!; done"#,

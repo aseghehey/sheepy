@@ -858,8 +858,10 @@ async fn a_copy_waiting_on_a_tool_that_ignores_sigterm_as_it_quits_is_moved() {
 /// hasn't quit yet and may still be quitting, and how to go on once it
 /// has. That's the person's to do: it isn't noted as ended there, so the
 /// reconciler doesn't go on with it too. A resume meanwhile starts nothing,
-/// though the look can't find it (as it quits it dropped its record): that
-/// process itself is still there. Once it has quit, a resume goes on with
+/// saying it's that copy, quitting: on macOS though the look can't find it
+/// (as it quits it dropped its record; the stand-in's listing no longer
+/// shows it), as that process itself is still there; on Linux, where the
+/// look reads the stand-in /proc, as the look finds that process. Once it has quit, a resume goes on with
 /// it, once. Before, the move was noted as ended there, and a resume went
 /// on by what the look found alone, so two copies could run.
 #[tokio::test]
