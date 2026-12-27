@@ -5407,12 +5407,15 @@ async fn machine_login(machine: String) -> Result<String, String> {
     if !valid_machine_name(&machine) {
         return Err("not a machine name".into());
     }
-    let bin = hc::bin();
+    let bin = hc::bin().to_string_lossy().into_owned();
+    let words = script_args(
+        cfg!(target_os = "linux"),
+        &bin,
+        &["machine", "login", &machine],
+    );
     let run = hc::output_local(
         hc::local_command("script")
-            .args(["-q", "/dev/null"])
-            .arg(&bin)
-            .args(["machine", "login", &machine])
+            .args(&words)
             .stdin(std::process::Stdio::null()),
     );
     let out = tokio::time::timeout(hc::patience(std::time::Duration::from_secs(45)), run)
@@ -5426,6 +5429,26 @@ async fn machine_login(machine: String) -> Result<String, String> {
         answer.as_ref().map_or_else(|e| e.as_str(), |o| o.as_str())
     );
     answer
+}
+
+/// `script`'s arguments to run `program` with `args` in a terminal of its own, what it
+/// prints on stdout and in no file: BSD's (macOS) takes the command after
+/// the file (`script -q /dev/null cmd args…`); util-linux's (`linux`)
+/// takes it as one line for a shell (`script -q -e -c 'cmd args' /dev/null`,
+/// `-e`: the command's exit code).
+fn script_args(linux: bool, program: &str, args: &[&str]) -> Vec<String> {
+    let argv: Vec<&str> = std::iter::once(program)
+        .chain(args.iter().copied())
+        .collect();
+    let mut words: Vec<String> = vec!["-q".into()];
+    if linux {
+        let line: Vec<String> = argv.iter().map(|a| pty::shell_quote(a)).collect();
+        words.extend(["-e".into(), "-c".into(), line.join(" "), "/dev/null".into()]);
+    } else {
+        words.push("/dev/null".into());
+        words.extend(argv.iter().map(|a| a.to_string()));
+    }
+    words
 }
 
 /// A machine's name as herdr-core takes it: letters, digits, `.`, `-`, `_`.
@@ -14149,6 +14172,32 @@ echo '{"models": [{"slug": "fake-1", "display_name": "Fake", "visibility": "list
         assert!(!valid_machine_name("--help"));
         assert!(!valid_machine_name("a b"));
         assert!(!valid_machine_name("x;rm"));
+    }
+
+    #[test]
+    fn a_login_runs_in_a_terminal_of_its_own_on_either_system() {
+        let login = ["machine", "login", "vps"];
+        assert_eq!(
+            script_args(false, "/Applications/Sheepy It.app/hc", &login),
+            [
+                "-q",
+                "/dev/null",
+                "/Applications/Sheepy It.app/hc",
+                "machine",
+                "login",
+                "vps"
+            ]
+        );
+        assert_eq!(
+            script_args(true, "/opt/it's/hc", &login),
+            [
+                "-q",
+                "-e",
+                "-c",
+                r"'/opt/it'\''s/hc' 'machine' 'login' 'vps'",
+                "/dev/null"
+            ]
+        );
     }
 
     #[test]
