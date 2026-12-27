@@ -70,7 +70,7 @@ is done only when its "done when" holds.
    *Done when* `claude` started over plain ssh outside herdr-core, in a
    test folder, shows read-only; Move to chat brings it in with the same
    conversation; a failure at any step leaves the old copy running.
-6. **herdr-core updates and new machines** (14, 24, 25).
+6. **herdr-core updates and new machines** (14, 24, 25, 28, 29).
    *Done when* `scripts/real-update.sh` passes with the before/after
    terminal comparison, and adding a machine from scratch installs
    herdr-core.
@@ -169,13 +169,15 @@ journal for multi-step actions, history, and backups.
 13. **Automatic actions** (helper moves, herdr-core updates, crash
     retries) run in one Sheepy per Mac, under an OS lock; development builds
     only with `SHEEPY_RECONCILE=1`. Everything a person does goes straight
-    to herdr-core.
+    to herdr-core. The one exception: herdr-core's update runs in a
+    release that only watches too, under the same lock (decision 28).
 14. **herdr-core updates:** only herdr-core's latest release; this
     computer first, then each machine, one at a time, never while an action
     runs there, retried with backoff; after each, compare the terminal list
     before and after (by identity) and stop the rollout on any loss.
-    Messages sent during a core restart are held and sent once (an id the
-    helper ignores if seen).
+    Never `--force`, never back to an older one. Messages sent during a
+    core restart are held and sent once (an id the helper ignores if
+    seen). Nobody using Sheepy notices one: decision 28.
 15. **No fork of herdr-core.** Anything missing goes in
     `docs/design/sessions.md` as an upstream proposal, with a workaround.
 16. **One record for every Sheepy on a Mac**, development builds
@@ -221,6 +223,102 @@ journal for multi-step actions, history, and backups.
 27. **Tests that break things on purpose:** the stand-in drops, delays
     and reorders herdr-core's answers; the isolated real herdr-core in CI;
     a soak run that must keep the check empty.
+28. **herdr-core updates with zero downtime.** "Zero downtime" means:
+    while herdr-core is updated on this computer and then on a machine,
+    with sessions running, nobody using Sheepy can tell, except for an
+    "updating…" beside the machine. Each part is checked against the real
+    herdr-core by `scripts/real-update.sh`
+    (`src-tauri/src/sessions/real_update.rs`):
+    - every agent is the same process, and every terminal keeps its
+      address and start time (pids, `created_ms`, before and after);
+    - a message, keys, an interrupt or a read given during the update is
+      done once, never failed: it waits and then goes (each counted on the
+      other side, exactly once);
+    - typing in a terminal's view (`pty.rs`) goes in once, in order; the
+      view stays open;
+    - the event feed resumes with nothing missed: the picture after it
+      equals herdr-core's own (`events` afresh);
+    - no session shows as ended, lost, down or "not answering"; a machine
+      shows only Live or Updating, and is Live after;
+    - nothing is reopened, retried, archived or started twice: the record
+      has only the update, herdr-core is given no run, kill, rm or label,
+      each agent started once;
+    - the same for the window's own decider (`src/lib/revive.js`, what a
+      release runs): `scripts/legacy-decider-replay.mjs` replays what the
+      window was given during the update and must find nothing ended or
+      lost and reopen nothing;
+    - herdr-core doesn't answer for less than 10 s at a time, measured by
+      calls Sheepy doesn't hold.
+
+    **What herdr-core does in its update** (0.1.22 to 0.1.23, measured,
+    isolated cores on a Mac, a call every 50 ms not held by Sheepy): the
+    core here doesn't answer for 0.49–1.09 s, a machine's for 0.55–0.86 s
+    (2–3.2 s with the computer loaded, load averages of 30–50); a call under
+    way when the core restarts is cut off (`the core restarted while this
+    ran (an update?)`, `lost the line to vps during the call`); a view
+    (`attach`) of a terminal here ends, exit 0, saying `[lost the core; it
+    keeps t1 running: hc attach t1]`; keys typed in a view of a terminal
+    on the machine while its line reconnects are dropped; the event feed
+    ends and starts again with a new `seq`; `server status` has no
+    current holder for a moment. Its terminals, programs and holders are
+    untouched.
+
+    **How Sheepy bridges it** (`src-tauri/src/hc/hold.rs`,
+    `core_update.rs`): before it updates a place (this computer, `""`, or
+    machine M) it closes a gate for it: calls already under way there
+    finish first (at most 90 s, else the update waits for the next look),
+    and new ones wait until it's back, at most 120 s, then go anyway. A
+    read cut off by a restart is asked again (every 250 ms, for 15 s at
+    most); a send, keys or an interrupt is never given twice (they wait
+    at the gate, so none is under way). What a person does waits
+    instead of being refused. A machine being updated is
+    `Reach::Updating`: the window shows "updating…", and neither decider
+    takes anything missing there as lost (the window's holds off,
+    `updatingNow`). A holder is `{id, live}`: no current holder for a
+    moment isn't a new one. A view attaches again when herdr-core cut it
+    off (`ATTACH_AGAIN`, 30 s at most), and what's typed in it waits while
+    the gate is closed for its place, then goes in order. The feed starts
+    again at once.
+
+    **In a release** (watching only, decision 26), the update runs too:
+    without it, nobody on a release would get herdr-core's updates. It's
+    safe there because the window's decider holds off for a machine
+    shown updating, and the update is the only thing a watching Sheepy
+    does, under the reconciler's lock (one per Mac). Main's rules stand:
+    one place at a time, this computer first; never while an action runs
+    there; the terminals compared after each; halt on any loss; never
+    `--force`, never back.
+
+    **Proposals to herdr-core** (decision 15): an update that starts the
+    new core before the old one lets go (no gap at all); a view that
+    stays attached across it; keys typed while a machine's line
+    reconnects kept, not dropped.
+29. **A herdr-core Sheepy doesn't work with blocks the release.** The
+    release carries one herdr-core: the pinned one
+    (`src-tauri/herdr-core.json`), or a newer one of the same generation
+    `scripts/herdr-core-pick.mjs` picks. Its checks
+    (`scripts/herdr-core-gate.sh`, in CI's real-machine job, on every
+    run, a release's too) run Sheepy's real tests against exactly that
+    one: `scripts/real-machine.sh`, then `scripts/real-update.sh` from the
+    previous supported release (what the last release carried, the
+    pinned one or its `previous`) and from the oldest (`oldest`) when
+    that differs. Any failure stops the release, naming herdr-core's
+    release, the script and the failing tests; nothing is skipped and
+    nothing falls back. Every command, flag, field, label, OSC report and
+    error of herdr-core's Sheepy relies on is listed with the real tests
+    that give it the real one (`scripts/herdr-core-interface.mjs`): a
+    command or flag in Sheepy's code that isn't listed fails
+    `test/herdr-core-interface.test.js`, and one listed that the real
+    tests didn't give the real one fails the gate. A scheduled run
+    (`.github/workflows/herdr-core-latest.yml`, daily) checks herdr-core's
+    latest of the generation the same way. The gate is shown to catch
+    breaks: with `SHEEPY_REAL_BREAK` the real tests talk to herdr-core
+    through `scripts/herdr-core-break.py`, which renames `created_ms`
+    (caught by `real_machine_observed`), refuses `run --keep`
+    (`real_close_ends_a_kept_chat_for_good`), changes the error's shape
+    (`real_machine_open_and_not_open`), or keeps the core from answering
+    for 30 s after its update
+    (`real_update_here_then_the_machine_nothing_noticed`).
 
 ## Where the code is
 

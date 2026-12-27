@@ -278,7 +278,7 @@ a test setup.
   `SHEEPY_RECONCILE=1` (watch.rs `enabled`).
 - It acts only with `SHEEPY_RECONCILE=1` (act.rs `acting`). Otherwise it
   only watches: it writes what it would do, once each while it holds, as
-  `would` events, and changes nothing.
+  `would` events, and changes nothing but herdr-core's release (below).
 
 ### What it sees
 
@@ -517,8 +517,10 @@ the session still shows ended, with Resume (question 5).
 ## herdr-core updates and new machines
 
 Sheepy wants the herdr-core release in `src-tauri/herdr-core.json`
-(0.1.23, protocol generation 1). The reconciler, when it acts, brings
-herdr-core up to it (src-tauri/src/core_update.rs):
+(0.1.23, protocol generation 1). The reconciler brings herdr-core up to
+it (src-tauri/src/core_update.rs), acting or only watching, as a release
+runs it: otherwise nobody on a release would get herdr-core's updates
+(decision 28). Nobody using Sheepy notices one:
 
 - When: at its start and every hour (watch.rs `UPDATE_EVERY`); with
   `SHEEPY_CORE_UPDATE=ask`, only when the file `update-herdr-core` appears
@@ -545,6 +547,17 @@ herdr-core up to it (src-tauri/src/core_update.rs):
   held and sent once: agentd.rs tries a command again every 2 s for up to
   90 s, and the helper ignores a command it has taken already (it keeps
   the last 1000 commands' names).
+- Before each place is updated, a gate closes for it (hc/hold.rs): calls
+  under way there finish first (90 s at most, else the update waits for
+  the next look), new ones wait until its herdr-core answers again (120 s
+  at most, then they go). A read cut off by the restart is asked again; a
+  person's action waits instead of being refused; a view attaches again
+  and what's typed in it waits, then goes in order. The machine shows
+  "updating…", and neither the reconciler nor the window's decider takes
+  anything missing there as lost. scripts/real-update.sh checks all of it
+  against the real herdr-core, while it's used (decision 28).
+- A release carries only a herdr-core that passed Sheepy's real tests
+  (scripts/herdr-core-gate.sh, decision 29).
 
 Adding a machine (the window's Machines, or a new session on a machine
 herdr-core doesn't know yet) runs `machine add … --install`, which
@@ -876,6 +889,36 @@ them, not verified against its source here.
     *Effect:* Sheepy needs two fields to know a terminal.
     *Sheepy now:* address and `created_ms` (act.rs `same`).
     *Proposal:* a terminal id never used again on a core.
+
+12. **An update leaves a gap.**
+    *Gap:* `update` stops the old core before the new one answers: 0.6 to
+    0.9 s here and on a machine (decision 28, measured from 0.1.22 to
+    0.1.23), and a call under way is cut off ("the core restarted while
+    this ran (an update?)", "lost the line to vps during the call").
+    *Effect:* without Sheepy holding them, calls fail or are lost.
+    *Sheepy now:* a gate per place (hc/hold.rs): calls under way finish
+    first, new ones wait until the core is back; reads cut off are asked
+    again (hc.rs `rereadable`).
+    *Proposal:* start the new core while the old one still answers, and
+    hand over its connections.
+
+13. **A view ends when the core restarts.**
+    *Gap:* `attach` ends, exit 0, with `[lost the core; it keeps t1
+    running: hc attach t1]` on stderr; the terminal runs on.
+    *Effect:* a view in the window would close.
+    *Sheepy now:* pty.rs `ATTACH_AGAIN` attaches again (30 s at most).
+    *Proposal:* an attach that waits for the new core and goes on, or a
+    distinct exit code for "attach again".
+
+14. **Keys typed while a machine's line reconnects are dropped.**
+    *Gap:* after `machine update`, a view of a terminal there stays
+    attached ("[line to vps lost; reconnecting...]"), but what's typed
+    before the line is back doesn't arrive.
+    *Effect:* a line typed in a view goes missing.
+    *Sheepy now:* what's typed in a view waits while the gate is closed
+    for its place, then goes in order (pty.rs `input`).
+    *Proposal:* keep what's typed while the line reconnects, and send it
+    once it's back.
 
 ## Rollout
 
