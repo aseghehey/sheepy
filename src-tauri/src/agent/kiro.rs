@@ -123,9 +123,10 @@ impl Behaviour for Kiro {
     /// a value for ends them as well: then its chat asks, the safe side.
     fn trusts_all(&self, args: &[&str]) -> bool {
         let mut in_chat = false;
-        // What a wrapper runs it with comes before its own name.
-        let is_kiro = |a: &&&str| matches!(super::file_name(a), "kiro-cli" | "kiro-cli-chat");
-        let mut options = args.iter().skip_while(|a| !is_kiro(a)).skip(1);
+        // Its options come after its own name, which isn't the first word
+        // when it's a script: its interpreter is (`/bin/sh …/kiro-cli chat`).
+        let is_its_name = |a: &&&str| matches!(super::file_name(a), "kiro-cli" | "kiro-cli-chat");
+        let mut options = args.iter().skip_while(|a| !is_its_name(a)).skip(1);
         while let Some(&option) = options.next() {
             let short = option.starts_with('-') && !option.starts_with("--");
             if option == "--trust-all-tools" || (short && option.contains('a')) {

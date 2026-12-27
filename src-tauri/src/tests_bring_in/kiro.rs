@@ -262,11 +262,12 @@ fn what_a_kiro_session_is_doing_is_told_by_its_logs_end() {
     // log written last says.
     let other = home.join(".kiro/sessions/0000000000000000").join(KID);
     std::fs::create_dir_all(&other).unwrap();
-    std::fs::copy(
-        home.join(FOLDER).join(KID).join("messages.jsonl"),
-        other.join("messages.jsonl"),
-    )
-    .unwrap();
+    let older = other.join("messages.jsonl");
+    let ended = r#"{"id":"1","payload":{"type":"turn_end"}}"#;
+    std::fs::write(&older, format!("{ended}\n")).unwrap();
+    let an_hour_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+    let file = std::fs::File::options().write(true).open(&older).unwrap();
+    file.set_modified(an_hour_ago).unwrap();
     assert_eq!(doing(), "busy");
     std::fs::remove_dir_all(&other).unwrap();
     log(&home, KID, &["turn_start", "turn_end"]);

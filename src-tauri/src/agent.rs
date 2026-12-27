@@ -407,6 +407,8 @@ mod tests {
             ("kiro-cli chat -r", false),
             ("kiro-cli chat chat -a", false),
             ("kiro-cli acp -a", false),
+            ("/bin/sh /home/me/bin/kiro-cli chat -a", true),
+            ("/bin/sh -a /home/me/bin/kiro-cli chat", false),
             ("kiro-cli", false),
             ("kiro-cli chat", false),
             ("kiro-cli chat why does ls -a fail", false),
