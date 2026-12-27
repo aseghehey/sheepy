@@ -141,6 +141,31 @@ test("settle: a session that ends under the holder from before a herdr-core upda
     ["a:open->lost", "b:open->lost", "c:open->quit"], "a list that isn't one counts for nothing");
 });
 
+test("observe then settle: a session under the holder from before an update keeps it, and is lost when that holder dies", () => {
+  // Open under H1. herdr-core is updated: H1 keeps its terminals, H2 is current.
+  let r = byId(rec("a", { holder: "H1" }), rec("b", { holder: "H1" }));
+  const open = { a: opened("a"), b: opened("b", { address: "devdesk/t9" }) };
+  const updated = { devdesk: { id: "H2", live: ["H1", "H2"], at: NOW - 1000 } };
+  r = applied(r, observe(r, open, updated, NOW), NOW);
+  assert.equal(r.a.holder, "H1", "still in its terminal, under the holder from before");
+  assert.equal(r.b.holder, "H2", "in another terminal: under the current one");
+  // H1 dies, taking a's terminal: a is missing, and was lost, not quit.
+  const later = NOW + 60_000;
+  const gone = { devdesk: { id: "H2", live: ["H2"], at: later } };
+  r = applied(r, observe(r, { b: opened("b", { address: "devdesk/t9" }) }, gone, later), later);
+  const since = missing(r, "devdesk", { open: { b: r.b } }, {}, later);
+  assert.deepEqual(Object.keys(since), ["a"]);
+  const got = settle(r, "devdesk", since, { ...gone.devdesk, at: later + GRACE_MS + 1 }, later + GRACE_MS + 2);
+  assert.deepEqual(states(got), ["a:open->lost"]);
+  assert.equal(got[0].record.why, "herdr-core or its machine restarted");
+  // Its holder gone but the session still in its terminal (herdr-core
+  // started it again under the new one): the new one from then on.
+  const back = applied(byId(rec("c", { holder: "H1" })), observe(byId(rec("c", { holder: "H1" })), { c: opened("c") }, gone, later), later);
+  assert.equal(back.c.holder, "H2");
+  // An answer without the list (an older herdr-core): the current one, as before.
+  assert.equal(observe(byId(rec("d", { holder: "H1" })), { d: opened("d") }, holders.devdesk ? { devdesk: { id: "H2", at: NOW - 1000 } } : {}, NOW)[0].record.holder, "H2");
+});
+
 test("holderStale: read the holder again once something's been missing the grace and it's older", () => {
   assert.equal(holderStale({}, null, NOW), false);
   assert.equal(holderStale({ a: NOW }, null, NOW + 10), false, "not yet");

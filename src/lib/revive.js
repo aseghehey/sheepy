@@ -74,7 +74,13 @@ const FIELDS = ["machine", "agent", "address", "cwd", "title", "group", "state",
  * openSessions): each open session's record made current and open, unless
  * it's being closed (for up to CLOSE_MS). `holders`: { [machine, "" here]: { id, at } }; a
  * session is recorded once its machine's holder is known (read in the last
- * HOLDER_FRESH_MS), and its record takes the holder it runs under.
+ * HOLDER_FRESH_MS), and its record takes the holder it runs under: the
+ * current one when it starts, or when it's in another terminal, or when the
+ * one it ran under has gone (herdr-core started it again under the new
+ * one). One still in its terminal whose holder still runs keeps it: after a
+ * herdr-core update the holder from before keeps its terminals while new
+ * ones start under another, and a session of one that dies later was lost,
+ * not quit.
  */
 export function observe(records, open, holders = {}, now = Date.now()) {
   const out = [];
@@ -83,6 +89,7 @@ export function observe(records, open, holders = {}, now = Date.now()) {
     const h = holders[key(s.machine)];
     const holder = h?.id && now - (h.at ?? 0) < HOLDER_FRESH_MS ? h.id : null;
     if (!r && !holder) continue;
+    const kept = r?.holder && r.address === s.address && holder && Array.isArray(h.live) && h.live.includes(r.holder);
     const stuck = r?.state === "closing" && now - (r.changed ?? 0) > CLOSE_MS;
     const closing = r?.state === "closing" && r.address === s.address && !stuck;
     const why = stuck ? "its close didn't finish" : closing || r?.state === "open" ? r.why
@@ -91,7 +98,7 @@ export function observe(records, open, holders = {}, now = Date.now()) {
     const next = {
       session: s.session, machine: s.machine ?? null, agent: s.agent ?? r?.agent ?? null, address: s.address,
       cwd: s.cwd || r?.cwd || null, title: s.title || r?.title || null, group: s.group ?? null,
-      state: closing ? "closing" : "open", why: why ?? null, holder: holder ?? r?.holder ?? null,
+      state: closing ? "closing" : "open", why: why ?? null, holder: (kept ? r.holder : holder) ?? r?.holder ?? null,
       seen: r && r.state === (closing ? "closing" : "open") && now - (r.seen ?? 0) < SEEN_EVERY_MS ? r.seen : now,
       changed: r?.changed ?? now,
     };
