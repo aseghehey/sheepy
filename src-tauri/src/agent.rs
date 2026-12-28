@@ -87,9 +87,10 @@ trait Behaviour: Sync {
     /// For an agent whose processes don't record what they're doing: a
     /// shell script that prints what its conversation `$1` is doing by its
     /// log's end, `busy` or `waiting` (for the person), or nothing for idle.
-    fn doing(&self) -> Option<&'static str> {
-        None
-    }
+    /// None for one whose process records it, as the look reads it
+    /// (`Held::status`: Claude Code's). No default: a move to the chat ends
+    /// a copy only while it's idle, so each agent says how that's told.
+    fn doing(&self) -> Option<&'static str>;
 
     /// Whether its command line `args` tells it to run any tool without
     /// asking, for an agent that keeps no such choice with the conversation:
