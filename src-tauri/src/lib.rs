@@ -4088,12 +4088,14 @@ fn copies_in(listing: &str, session: &str, except: &[u64]) -> Copies {
     // One that runs others too isn't ended for this one.
     let holds_another = |pid: u64| leased.get(&pid).is_some_and(|ids| ids.len() > 1);
     // A Codex app-server's that has it loaded, the shared server's aside,
-    // runs it too.
+    // runs it too. Each agent named: a new one must say how it's told,
+    // not be told as these are (clippy holds the match to that).
+    #[deny(clippy::wildcard_enum_match_arm)]
     let runs: Vec<u64> = agents
         .iter()
         .filter(|a| match a.agent {
             Agent::Kiro => holds_lease(a.pid, a.resumes_it),
-            _ => {
+            Agent::Claude | Agent::Codex => {
                 runs_it(a.pid, a.resumes_it)
                     || (locks.contains(&a.pid) && !servers.contains(&a.pid))
             }
