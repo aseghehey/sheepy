@@ -4,6 +4,9 @@
 
 import { can } from "./agents.js";
 
+/** Why a model's effort can't be chosen or shown: it has none. */
+export const NO_EFFORT = "This model has no effort setting";
+
 export const OUTPUT_STYLES = ["default", "Explanatory", "Learning"];
 
 /**

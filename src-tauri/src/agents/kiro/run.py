@@ -150,9 +150,17 @@ class KiroRunner(AcpRunner):
             self.h.set(model=models.get("currentModelId") or self.h.state.get("model"))
         super().opened(result)
 
+    def set_options(self, options):
+        # The v2 engine has no config options: its model and effort are its own (below).
+        if not self.v2:
+            super().set_options(options)
+
     def choose(self, setting, value, what="option"):
         if not self.v2:
             return super().choose(setting, value, what)
+        if setting == "effort" and not self.has_effort():
+            self.no_effort(value)
+            return False
         if setting == "model":
             self.request("session/set_model", {"sessionId": self.session, "modelId": value}, ("v2", setting, value, what))
         else:
@@ -179,6 +187,10 @@ class KiroRunner(AcpRunner):
             refused = self.refusal(message)
             if refused is not None:
                 self.h.emit("error", text=refused or "%s refused that %s: %s" % (self.NAME, setting, value))
+            elif setting == "model":
+                # Which efforts it takes comes with its next metadata.
+                self.efforts = None
+                self.h.set(model=value, efforts=None)
             else:
                 self.h.set(**{setting: value})
         finally:
@@ -196,9 +208,8 @@ class KiroRunner(AcpRunner):
 
     def told(self, method, params):
         if method == "_kiro.dev/metadata":
-            effort = (params.get("reasoning") or {}).get("effort")
-            if effort and params.get("sessionId") in (None, self.session, self.opening):
-                self.h.set(effort=effort)
+            if params.get("sessionId") in (None, self.session, self.opening):
+                self.reasoning(params.get("reasoning") or {})
         elif method in ("_kiro.dev/mcp/server_initialized", "_kiro.dev/mcp/server_init_failure"):
             # Each server as it starts, or doesn't: the whole list is asked for.
             self.ask_mcp()
@@ -212,6 +223,21 @@ class KiroRunner(AcpRunner):
                 self.h.emit("mcp", servers=servers)
         else:
             super().told(method, params)
+
+    def reasoning(self, said):
+        """The v2 engine's word on its model's effort (`reasoning` in its
+        metadata): whether it has one ("unavailable" when not), the efforts
+        it takes, and the one it runs with."""
+        if said.get("support") == "unavailable":
+            self.efforts = []
+            self.h.set(effort=None, efforts=[])
+            return
+        levels = said.get("effortLevels")
+        if isinstance(levels, list) and levels:
+            self.efforts = [x for x in levels if isinstance(x, str)]
+            self.h.set(efforts=self.efforts)
+        if said.get("effort"):
+            self.h.set(effort=said["effort"])
 
     def ask_mcp(self):
         if self.v2 and self.session:

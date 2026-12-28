@@ -8,6 +8,7 @@ import { NewSessionPalette } from "../src/components/NewSessionPalette";
 import { Palette } from "../src/components/Palette";
 import { PickCard } from "../src/components/PickCard";
 import { HELPER_VERSION } from "../src/lib/helper.js";
+import { NO_EFFORT } from "../src/lib/models.js";
 import { handlers, emit, callsOf } from "./tauri";
 
 const ID = "sess_00000000-0000-4000-8000-000000000019";
@@ -154,6 +155,52 @@ describe("Kiro sessions of its v2 engine", () => {
   });
 });
 
+describe("a Kiro model without an effort setting", () => {
+  // Its helper says which efforts its model takes now: [] for none.
+  async function openWith(efforts: string[] | undefined) {
+    handlers.agent_states = () => [{ key: KEY, state: "idle", session: ID, log: LOG, title: "Brie Otter", model: "auto", effort: null, efforts, version: HELPER_VERSION }];
+    handlers.agent_events = () => `/home/me/.sheepy/agents/${KEY}/events.jsonl`;
+    await open(helperTerm, "Brie Otter");
+  }
+
+  it("an effort typed for it opens the card, which says there's none, and nothing is sent", async () => {
+    await openWith([]);
+    await run("/effort high");
+    const card = await screen.findByRole("dialog", { name: "Choose the effort" });
+    expect(within(card).getByText(NO_EFFORT)).toBeTruthy();
+    expect(within(card).queryAllByRole("button").map((b) => b.textContent)).toEqual(["Close"]);
+    expect(told().filter((c: any) => c.c === "effort")).toEqual([]);
+  });
+
+  it("the model card's way to the effort is off, saying why", async () => {
+    await openWith([]);
+    await run("/model");
+    const card = await screen.findByRole("dialog", { name: "Choose the model" });
+    const effort = within(card).getByRole("button", { name: "Effort…" }) as HTMLButtonElement;
+    expect(effort.disabled).toBe(true);
+    expect(effort.title).toBe(NO_EFFORT);
+  });
+
+  it("a model with one: the efforts its session says are offered, and one picked is sent", async () => {
+    await openWith(["low", "xhigh"]);
+    await run("/model");
+    const card = await screen.findByRole("dialog", { name: "Choose the model" });
+    const effort = within(card).getByRole("button", { name: "Effort…" }) as HTMLButtonElement;
+    expect(effort.disabled).toBe(false);
+    fireEvent.click(effort);
+    const efforts = await screen.findByRole("dialog", { name: "Choose the effort" });
+    expect(within(efforts).getAllByRole("button").map((b) => b.querySelector(".choice-label")?.textContent ?? b.textContent)).toEqual(["low", "xhigh", "Close"]);
+    fireEvent.click(within(efforts).getByText("xhigh"));
+    await waitFor(() => expect(told().slice(-1)).toEqual([{ c: "effort", effort: "xhigh" }]));
+  });
+
+  it("a helper that doesn't say: the efforts Kiro lists for the model, as before", async () => {
+    await openWith(undefined);
+    await run("/effort high");
+    await waitFor(() => expect(told().slice(-1)).toEqual([{ c: "effort", effort: "high" }]));
+  });
+});
+
 describe("starting a Kiro session", () => {
   const palette = (onStarted = vi.fn()) => {
     handlers.list_dirs = () => ({ state: "dir", path: "/home/me", dirs: [] });
@@ -198,7 +245,7 @@ describe("Kiro's choices and lists", () => {
     const props = { agent: "kiro" as const, onPick: async () => {}, onClose: () => {} };
     const { rerender } = render(<PickCard {...props} what="effort" machine="vps" current={{ model: "auto", effort: null }} />);
     expect(screen.getByText("Reading the models…")).toBeTruthy();
-    expect(await screen.findByText("This model has no efforts to choose from.")).toBeTruthy();
+    expect(await screen.findByText(NO_EFFORT)).toBeTruthy();
     handlers.agent_models = () => { throw "kiro-cli isn't installed there"; };
     rerender(<PickCard {...props} what="model" machine="devhost" current={{ model: null, effort: null }} />);
     expect(await screen.findByText(/^Its models couldn't be read\. Type \/model and a model's id/)).toBeTruthy();

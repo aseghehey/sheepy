@@ -353,7 +353,7 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
 
   // A session Sheepy's helper runs (lib/helper.js): its agent through its own
   // protocol. Its log and what it asks come from the helper.
-  const helper: { key: string; agent: AgentId; session: string | null; log: string | null; model: string | null; effort: string | null } | null =
+  const helper: { key: string; agent: AgentId; session: string | null; log: string | null; model: string | null; effort: string | null; efforts?: string[] | null } | null =
     !isSub && !ext ? (terminal as any)?.helper ?? null : null;
   const helped = useHelperEvents(machine, helper?.key ?? null);
   const helperLog = helper ? helper.log ?? helped.log : null;
@@ -834,7 +834,10 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
     else await tell({ c: "effort", effort: c.effort });
     onModelChanged(c);
   };
-  const shownNow = helper && !model.model ? { model: helper.model, effort: helper.effort } : { model: model.id ?? model.model, effort: model.effort };
+  // Its model has no effort setting, as its session says: none is shown or offered.
+  const noEffort = Array.isArray(helper?.efforts) && helper!.efforts!.length === 0;
+  const shown = helper && !model.model ? { model: helper.model, effort: helper.effort } : { model: model.id ?? model.model, effort: model.effort };
+  const shownNow = noEffort ? { ...shown, effort: null } : shown;
   // The model and effort picker: /model and /effort without a value, and the model's badge (pick-model).
   const openPicker = (what: "model" | "effort") => { setStatusOpen(false); setPicking(what); };
   // The slash commands this session offers (lib/slash.js): in Sheepy's chat,
@@ -846,7 +849,8 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
   const runs: Record<string, (arg: string, name: string, pick?: "model" | "effort") => boolean | string> = {
     pick: (arg, _name, what = "model") => {
       if (!hasModelMenu(agent)) return false;
-      if (!arg) { openPicker(what); return true; }
+      // An effort for a model without one: the picker, which says why there's none.
+      if (!arg || (what === "effort" && noEffort)) { openPicker(what); return true; }
       if (what === "model" && !validModel(arg)) return `“${arg}” isn't a model's id.`;
       applyModel(what === "model" ? { model: arg } : { effort: arg }).catch((e) => setRenameError(plainError(e)));
       return true;
@@ -1098,10 +1102,10 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
             machine={machine} session={can(agent, "filesAsks") ? thisSession : null}
             watch={status !== "blocked"} onGone={() => setMenuOpen(false)} />}
           {helper && helped.error && <div className="banner" role="alert">{helped.error}</div>}
-          {helper && picking && <PickCard what={picking} agent={agent} machine={machine} current={shownNow}
-            onPick={applyModel} onClose={() => setPicking(null)} />}
+          {helper && picking && <PickCard what={picking} agent={agent} machine={machine} current={shownNow} efforts={helper?.efforts ?? null}
+            onPick={applyModel} onEffort={() => setPicking("effort")} onClose={() => setPicking(null)} />}
           {helper && statusOpen && <StatusCard onClose={() => setStatusOpen(false)} rows={[
-            ["Session", title], ["Session ID", helper.session ?? helped.session], ["Model", model.model ?? helper.model], ["Effort", model.effort ?? helper.effort],
+            ["Session", title], ["Session ID", helper.session ?? helped.session], ["Model", model.model ?? helper.model], ["Effort", noEffort ? null : model.effort ?? helper.effort],
             ["Permissions", transcript?.mode ?? null], ["Folder", cwdHere], ["Machine", machine ?? "This computer"],
             ["Context", contextText(usage && { used: usage.used, window: (usage as any).max ?? (usage as any).window, percent: (usage as any).percent })], ["Agent", agentLabel],
           ]} />}
