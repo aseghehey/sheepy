@@ -90,6 +90,9 @@ export const core = {
   // The models an agent offers there, asked of its program (feature "asksForModels").
   agentModels: (machine: string | null, agent: AgentId) =>
     invoke<{ models: AgentModel[]; default?: string | null }>("agent_models", { machine, agent }),
+  // Claude Code's agents for a session in `folder` there: src-tauri/src/agents.py claude-agents.
+  claudeAgents: (machine: string | null, folder: string) =>
+    invoke<{ agents: { name: string; description: string; source: string; plugin: string | null; path: string }[]; skipped: { path: string; why: string }[]; partial: boolean }>("claude_agents", { machine, folder }),
   discover: (machine: string | null) => invoke<{ sessions: any[]; note?: string }>("discover", { machine }),
   takeOver: (machine: string | null, pid: number, agent: string, session: string, cwd: string, title: string | null) =>
     invoke<string>("take_over", { machine, pid, agent, session, cwd, title }),
@@ -106,8 +109,9 @@ export const core = {
     invoke<{ pid: number; model: string | null; effort: string | null; at: string | null }[]>("models", { machine, pids }),
   machineStats: (machine: string | null) => invoke<string>("machine_stats", { machine }),
   setGroup: (address: string, group: string) => invoke<void>("set_group", { address, group }),
-  newSession: (machine: string | null, folder: string | null, group: string | null, model: string | null = null, effort: string | null = null, create = false, agent: AgentId = DEFAULT_AGENT, structured: boolean | null = null, title: string | null = null) =>
-    invoke<string>("new_session", { machine, folder, group, model, effort, create, agent, structured, title }),
+  // `agentName`: an agent of its own to run as (Claude Code's `claude --agent <name>`), none for its default.
+  newSession: (machine: string | null, folder: string | null, group: string | null, model: string | null = null, effort: string | null = null, create = false, agent: AgentId = DEFAULT_AGENT, structured: boolean | null = null, title: string | null = null, agentName: string | null = null) =>
+    invoke<string>("new_session", { machine, folder, group, model, effort, create, agent, structured, title, agentName }),
   // Sessions run through the agent's own protocol (src-tauri/src/agentd.rs).
   agentCommand: (machine: string | null, key: string, command: Record<string, unknown>) => invoke<void>("agent_command", { machine, key, command }),
   saveImage: (machine: string | null, ext: string, data: string) => invoke<string>("save_image", { machine, ext, data }),
@@ -141,6 +145,9 @@ export const core = {
   // A new session with this one's conversation so far (src-tauri/src/lib.rs: fork_session).
   // `at`: from a point in the conversation (Transcript.forkPoint), else all of it.
   forkSession: (address: string, log: string, title: string, at: string | null = null) => invoke<string>("fork_session", { address, log, title, at }),
+  // A fresh session as another Claude Code agent (null: none), given this one's
+  // conversation so far; this one is archived (src-tauri/src/lib.rs: switch_to). The new address.
+  switchAgent: (address: string, key: string, agentName: string | null) => invoke<string>("switch_agent", { address, key, agentName }),
   // Which sessions are forks of which (src-tauri/src/store.rs).
   storeForks: () => invoke<any[]>("store_forks"),
   storeTimings: () => invoke<{ kind: string; machine: string | null; count: number; failed: number; p50: number; p90: number; max: number; last: number; steps: [string, number][] }[]>("store_timings"),

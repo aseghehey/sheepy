@@ -1,7 +1,7 @@
 import { useShortcutHint } from "./Shortcuts";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { isNarrow } from "../lib/placeholder.js";
-import { CheckIcon, ChevronIcon, CopyIcon, ForkIcon, TerminalIcon } from "./icons";
+import { AgentIcon, CheckIcon, ChevronIcon, CopyIcon, ForkIcon, TerminalIcon } from "./icons";
 import { useFindHighlights, canHighlight } from "./findHighlights";
 import { Virtuoso, type VirtuosoHandle } from "react-virtuoso";
 import { Outline } from "./Outline";
@@ -15,6 +15,7 @@ import { Markdown, copyToClipboard, FilePlace, filesMayHaveChanged } from "./Mar
 import { Composer } from "./Composer";
 import { QuestionCard } from "./QuestionCard";
 import { isSlash, inChatOf, withMcp } from "../lib/slash.js";
+import { handoffStart, agentCommand, withAgent, switchBody, agentLabel as runsAsLabel } from "../lib/handoff.js";
 import { McpCard } from "./McpCard";
 import { type Shown } from "./ModelMenu";
 import { PickCard } from "./PickCard";
@@ -34,6 +35,7 @@ import { asEarlier, forkBoundary, parentLog } from "../lib/forkjoin.js";
 import { savedImages } from "../lib/images.js";
 import { AskCard } from "./AskCard";
 import { StatusCard, contextText } from "./StatusCard";
+import { AgentList } from "./AgentPicker";
 import { TerminalView } from "./TerminalView";
 import { useDraftMirror } from "./draftMirror";
 import { notYet } from "../lib/elsewhere.js";
@@ -80,11 +82,25 @@ function useTranscript(id: string, machine: string | null, file: string | null, 
   // A Claude Code fork: where its log joins its parent's (lib/forkjoin.js),
   // once its own log is all loaded. Earlier history then goes on into the
   // parent's log, its lines at offsets below 0 (view only).
-  const join = useRef<{ file: string; end: number } | null>(null);
+  // A session switched from another agent (lib/handoff.js) joins the log
+  // of the conversation it took over the same way, where that one ended
+  // when it was passed on; its earlier messages are read at once.
+  const join = useRef<{ file: string; end: number; handoff?: boolean } | null>(null);
   const joinAsked = useRef<string | null>(null);
   const more = (from: number) => from > 0 || (join.current != null && from > -join.current.end);
+  const earlierNow = useRef<(() => Promise<void>) | null>(null);
   const findJoin = async () => {
     const p = parentNow.current, file = fileNow.current;
+    const handed = can(kind, "hasAgents") && !sidechain && file && !p && fromRef.current === 0 ? handoffStart(raw.current) : null;
+    const took = handed && file ? parentLog(file, handed.from) : null;
+    if (handed && took) {
+      if (joinAsked.current === `${file}:${took}`) return;
+      joinAsked.current = `${file}:${took}`;
+      join.current = { file: took, end: handed.end, handoff: true };
+      setState((s) => ({ ...s, truncated: more(fromRef.current) }));
+      setTimeout(() => earlierNow.current?.(), 0);
+      return;
+    }
     const log = can(kind, "forkSharesLog") && !sidechain && file && p ? parentLog(file, p) : null;
     if (!log || fromRef.current !== 0 || joinAsked.current === `${file}:${log}`) return;
     joinAsked.current = `${file}:${log}`;
@@ -162,9 +178,10 @@ function useTranscript(id: string, machine: string | null, file: string | null, 
       setVersion((v) => v + 1);
       if (fromRef.current === 0) findJoin();
     } catch (e) {
-      setState((s) => ({ ...s, earlier: false, error: j ? `Couldn't read the earlier conversation it was forked from: ${plainError(e)}` : plainError(e) }));
+      setState((s) => ({ ...s, earlier: false, error: j ? `Couldn't read the earlier conversation it was ${j.handoff ? "switched" : "forked"} from: ${plainError(e)}` : plainError(e) }));
     }
   };
+  earlierNow.current = loadEarlier;
   return { transcript: t.current, version, loadEarlier, ...state };
 }
 
@@ -295,6 +312,7 @@ function EntryView({ e, machine, subagents, onOpenSubagent, words, onFork }: { e
     case "tools":
       return <ToolGroup items={e.items} subagents={subagents} onOpenSubagent={onOpenSubagent} />;
     case "note":
+      if (e.handoff) return <div className="handoff-divider" role="separator" aria-label={e.text}><span>{e.text}</span></div>;
       return <div className={`note ${e.error ? "error" : ""}`} role={e.error ? "alert" : undefined}>{e.text}{e.summary && <details><summary>Summary</summary><Markdown text={e.summary} /></details>}</div>;
     case "output":
       return <pre className="output">{e.text}</pre>;
@@ -347,8 +365,10 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
 
   // A session Sheepy's helper runs (lib/helper.js): its agent through its own
   // protocol. Its log and what it asks come from the helper.
-  const helper: { key: string; agent: AgentId; session: string | null; log: string | null; model: string | null; effort: string | null } | null =
+  const helper: { key: string; agent: AgentId; session: string | null; log: string | null; model: string | null; effort: string | null; agentName?: string | null } | null =
     !isSub && !ext ? (terminal as any)?.helper ?? null : null;
+  // The Claude Code agent it runs as (`claude --agent`), if any.
+  const runsAs = can(helper?.agent, "hasAgents") ? helper!.agentName ?? null : null;
   const helped = useHelperEvents(machine, helper?.key ?? null);
   const helperLog = helper ? helper.log ?? helped.log : null;
   const tell = (command: Record<string, unknown>) => core.agentCommand(machine, helper!.key, command);
@@ -387,7 +407,9 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
   const followId = isSub ? `sub:${target.address}:${target.id}` : ext ? `ext:${target.address}` : `session:${target.address}`;
   // Which agent this is (a sub-agent's conversation is its session's agent's).
   const agent: AgentId = agentId(ext ? ext.agent : agentOf(terminal));
-  const { short: agentName, label: agentLabel } = agentNamed(agent);
+  const { short, label: agentLabel } = agentNamed(agent);
+  // Who you're talking to: the agent of its own it runs as, else the agent's short name.
+  const agentName = runsAs ?? short;
   // Named from its header: with the agent's /rename, or (in Sheepy's chat) through its protocol.
   // Not a session its agent can't rename, though it renames others (Kiro's
   // v2 engine's): its title says why.
@@ -796,7 +818,15 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
   const shownNow = helper && !model.model ? { model: helper.model, effort: helper.effort } : { model: model.id ?? model.model, effort: model.effort };
   const localCommand = (text: string) => {
     const t = text.trim();
-    if (t === "/status") { setStatusOpen(true); return true; }
+    if (t === "/status") { setSwitchOpen(false); setStatusOpen(true); return true; }
+    // /agent: the list to switch from; /agent <name> or none, that one.
+    const switchTo = canSwitch ? agentCommand(t) : null;
+    if (switchTo) {
+      if ("error" in switchTo) setRenameError(switchTo.error ?? null);
+      else if ("open" in switchTo) openSwitch();
+      else askSwitch(switchTo.to ?? null);
+      return true;
+    }
     if (t === "/mcp") { setMcpOpen(true); askMcp(); return true; }
     if (t === "/config" && can(agent, "settingsFile")) { window.dispatchEvent(new Event("sheepy:agent-settings")); return true; }
     // /model and /effort: their choices as a card; with a name, that one.
@@ -811,6 +841,54 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
   };
   const group = (terminal as any)?.labels?.["sheepy.group"] || null;
   const cwdHere = terminal?.foreground?.cwd ?? (terminal as any)?.cwd ?? "";
+  // Switching to another of Claude Code's agents (src-tauri/src/lib.rs
+  // `switch_to`): a fresh conversation as it, given this one so far; this
+  // one is archived. Not a resume as the new agent, which would keep this
+  // one's system prompt. From the header (its pill, or Choose an agent…)
+  // and /agent. Only while it's idle; asked while it's busy, it switches
+  // once it's finished, if the person says so.
+  const canSwitch = Boolean(helper) && can(agent, "hasAgents");
+  const [switchOpen, setSwitchOpen] = useState(false);
+  const [switching, setSwitching] = useState<{ to: string | null } | null>(null);
+  const [switchLater, setSwitchLater] = useState<{ to: string | null } | null>(null);
+  const [confirmSwitch, setConfirmSwitch] = useState<ConfirmRequest | null>(null);
+  const switchAnchor = useRef<HTMLButtonElement>(null);
+  const busyToSwitch = status === "working" || status === "blocked" || (helper as any)?.queued > 0 || ((helper as any)?.background?.length ?? 0) > 0;
+  useEffect(() => { setSwitchOpen(false); setSwitchLater(null); setConfirmSwitch(null); }, [target.address]);
+  const doSwitch = async (to: string | null) => {
+    if (!helper || switching) return;
+    setSwitching({ to });
+    setRenameError(null);
+    try {
+      const address = await core.switchAgent(target.address, helper.key, to);
+      core.refreshNow().catch(() => {});
+      onOpenSubagent({ kind: "session", address, title });
+    } catch (e) { setRenameError(plainError(e)); } finally { setSwitching(null); }
+  };
+  const openSwitch = () => { if (canSwitch && !switching) { setStatusOpen(false); setSwitchOpen(true); } };
+  const askSwitch = (to: string | null) => {
+    setSwitchOpen(false);
+    if (!canSwitch || switching) return;
+    if (to === runsAs) { setRenameError(to ? `It runs as ${to} already.` : "It runs as Claude Code on its own already."); return; }
+    const name = runsAsLabel(to);
+    if (busyToSwitch) {
+      const why = status === "blocked" || (helper as any)?.asks?.length
+        ? "It's waiting on your answer, so it can't switch now."
+        : status === "working"
+          ? "It's working, so it can't switch now: what it's doing would be cut off."
+          : "It still has work under way, so it can't switch now.";
+      setConfirmSwitch({ title: `Switch to ${name} once it's finished?`, body: `${why} ${switchBody(to)}`, action: "Switch when it's finished", safe: true, run: () => setSwitchLater({ to }) });
+      return;
+    }
+    setConfirmSwitch({ title: `Switch to ${name}?`, body: switchBody(to), action: "Switch", safe: true, run: () => doSwitch(to) });
+  };
+  // Asked to switch once it's finished: now it has.
+  useEffect(() => {
+    if (!switchLater || busyToSwitch || switching) return;
+    const to = switchLater.to;
+    setSwitchLater(null);
+    doSwitch(to);
+  }, [switchLater, busyToSwitch, switching]);
   // Where the files its agent names are: paths in its messages open beside it.
   const placeFolder = (ext ? ext.cwd : cwdHere) || "";
   // Its address too, so comments on a file opened from here are sent here
@@ -866,6 +944,13 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
           <div className={`chat-title ${renamable ? "editable" : ""}`} title={renamable ? "Double-click to rename the session" : cantRename ?? undefined}
             onDoubleClick={() => { if (renamable) { setNewName(title); setRenaming(true); } }}>{title}</div>
         )}
+        {runsAs && (
+          <button ref={switchAnchor} type="button" className="agent-pill" title={`Runs as Claude Code's ${runsAs} agent: switch to another`} aria-label={`Runs as ${runsAs}: switch to another agent`}
+            aria-haspopup="dialog" aria-expanded={switchOpen} disabled={Boolean(switching)}
+            onClick={() => (switchOpen ? setSwitchOpen(false) : openSwitch())}>
+            <AgentIcon size={12} /><span className="agent-pill-name">{runsAs}</span>
+          </button>
+        )}
         {/* Where it runs, briefly: the machine and the folder's name; the full path on hover. */}
         {(() => {
           const full = (ext ? ext.cwd : terminal?.foreground?.cwd ?? "") || "";
@@ -873,7 +958,19 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
           const sub = isSub ? "sub-agent" : [ext ? ext.app ?? "Running elsewhere" : null, machine ?? "this computer", folder].filter(Boolean).join(" · ");
           return <div className="chat-sub" style={{ flex: 1 }} title={full ? full.replace(/^\/(local\/)?home\/[^/]+/, "~") : undefined}>{sub}</div>;
         })()}
-        <button className={`head-btn ${finding ? "on" : ""}`} title={`Find in this conversation${hint.find}`} onClick={() => { setFinding(!finding); setTimeout(() => findBox.current?.focus(), 0); }}>
+        {canSwitch && !runsAs && (
+          <button ref={switchAnchor} type="button" className={`head-btn agent-choose ${switchOpen ? "on" : ""}`} title="Choose an agent… (switch this session to one of Claude Code's agents)" aria-label="Choose an agent…"
+            aria-haspopup="dialog" aria-expanded={switchOpen} disabled={Boolean(switching)}
+            onClick={() => (switchOpen ? setSwitchOpen(false) : openSwitch())}>
+            <AgentIcon size={14} />
+          </button>
+        )}
+        {switchOpen && canSwitch && (
+          <AgentList anchor={switchAnchor} machine={machine} folder={cwdHere || "~"} place={machine ?? "this computer"} value={runsAs}
+            title="Switch to…" align="left" onPick={askSwitch}
+            onClose={(back) => { setSwitchOpen(false); if (back) switchAnchor.current?.focus(); }} />
+        )}
+                <button className={`head-btn ${finding ? "on" : ""}`} title={`Find in this conversation${hint.find}`} onClick={() => { setFinding(!finding); setTimeout(() => findBox.current?.focus(), 0); }}>
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round"><circle cx="11" cy="11" r="7" /><path d="m20 20-3.5-3.5" /></svg>
         </button>
         {helper && (helper.session ?? helped.session) && (
@@ -909,6 +1006,7 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
         <ViewMenu view={view} setView={setView} />
       </header>
       <Confirm request={confirmRestart} onClose={() => setConfirmRestart(null)} />
+      <Confirm request={confirmSwitch} onClose={() => setConfirmSwitch(null)} />
       {restarting && <div className="banner info">Restarting the session…</div>}
       {ended && (
         <div className="banner info ended-bar" role="status">
@@ -952,6 +1050,12 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
       {showTerminal ? <TerminalView address={target.address} onStarted={mirror.onTerminalStarted} onTyped={mirror.onTyped} /> : (<div className={`conversation ${fading ? "fading" : ""}`} ref={conv}>
         {!isSub && !ext && <QuoteLayer root={conv} onAdd={notes.add} />}
         {(locateError || error || renameError) && <div className="banner">{error ?? locateError ?? renameError}</div>}
+        {switching && <div className="banner switch-note" role="status">Switching to {runsAsLabel(switching.to)}…</div>}
+        {switchLater && !switching && (
+          <div className="banner switch-note" role="status">
+            Switches to {runsAsLabel(switchLater.to)} once it's finished. <button type="button" className="link" onClick={() => setSwitchLater(null)}>Don't switch</button>
+          </div>
+        )}
         {loading && file && <div className="hint center">Loading…</div>}
         {!file && !isSub && (
           <div className="new-chat">
@@ -986,6 +1090,8 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
                   <button className="link" disabled={earlier} onClick={() => loadEarlier()}>{earlier ? "Loading earlier messages…" : "Load earlier messages"}</button>
                 </div>
               ) : <div style={{ height: 12 }} />}
+              {/* From the conversation's start: the agent it runs as. */}
+              {runsAs && !truncated && !transcript?.handoff && <div className="note runs-as-note">Running as Claude Code's <b>{runsAs}</b> agent</div>}
               {forkedAt === 0 && forkedFrom}
             </>),
             footer: (
@@ -1036,6 +1142,7 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
             onPick={applyModel} onClose={() => setPicking(null)} />}
           {helper && statusOpen && <StatusCard onClose={() => setStatusOpen(false)} rows={[
             ["Session", title], ["Session ID", helper.session ?? helped.session], ["Model", model.model ?? helper.model], ["Effort", model.effort ?? helper.effort],
+            ["Runs as", runsAs],
             ["Permissions", transcript?.mode ?? null], ["Folder", cwdHere], ["Machine", machine ?? "This computer"],
             ["Context", contextText(transcript?.context)], ["Agent", agentLabel],
           ]} />}
@@ -1044,10 +1151,10 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
             onReconnect={(name) => tell({ c: "mcp_reconnect", name }).catch((e) => setRenameError(plainError(e)))}
             onClose={() => setMcpOpen(false)} />}
           <AnnotationTray {...notes} />
-          <Composer agent={agent} agentName={agentName} address={target.address} narrow={narrow} note={mirror.note} onDismissNote={mirror.dismiss}
+          <Composer agent={agent} agentName={agentName} runsAs={runsAs} address={target.address} narrow={narrow} note={mirror.note} onDismissNote={mirror.dismiss}
             sendVia={helper ? (text, images) => tell(images.length ? { c: "send", text, images } : { c: "send", text }) : undefined}
             stopVia={helper ? () => tell({ c: "interrupt" }) : undefined}
-            commands={helper ? (helped.commands ? withMcp(helped.commands, agent) : inChatOf(agent)) : null}
+            commands={helper ? (helped.commands ? withAgent(withMcp(helped.commands, agent), agent) : inChatOf(agent)) : null}
             local={helper ? localCommand : undefined} working={status === "working"} blocked={status === "blocked"} annos={notes.annos} onSentAnnos={notes.clear}
             onSent={(text, busy) => {
               // Sent through the terminal's input, with whatever was unsent there.

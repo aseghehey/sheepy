@@ -450,7 +450,8 @@ test("taking a key a dialog uses for itself comes with a warning", () => {
   assert.match(s.warning ?? "", /saves the file in Agent settings/);
   assert.deepEqual(s.changes, { sidebar: ["cmd+s"] });
   assert.match(setChord({}, "sidebar", "cmd+enter").warning ?? "", /New session/);
-  assert.equal(setChord({}, "sidebar", "cmd+j").warning, undefined);
+  assert.match(setChord({}, "sidebar", "cmd+j").warning ?? "", /chooses the Claude agent in New session/);
+  assert.equal(setChord({}, "sidebar", "cmd+y").warning, undefined);
 });
 
 test("the = key shows as + only for ⌘+", () => {

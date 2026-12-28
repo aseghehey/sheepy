@@ -135,6 +135,7 @@ export const TEXT_EDITING = {
  */
 export const DIALOG_KEYS = {
   "cmd+s": "saves the file in Agent settings", "cmd+enter": "starts the first choice in New session",
+  "cmd+j": "chooses the Claude agent in New session",
 };
 
 /**

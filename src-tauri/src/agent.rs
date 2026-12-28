@@ -63,6 +63,13 @@ trait Behaviour: Sync {
         vec![]
     }
 
+    /// Its flags to run as one of its own agents, `name` (one
+    /// `agentd::valid_agent_name` takes), for an agent that has them; None
+    /// for one that hasn't.
+    fn as_agent_flags(&self, _name: &str) -> Option<Vec<String>> {
+        None
+    }
+
     /// The flags that have it run any tool without asking, where that's not
     /// how it always starts (`trusts_all`).
     fn trust_flags(&self) -> Vec<String> {
@@ -224,6 +231,26 @@ impl Agent {
 
     pub(crate) fn name_flags(self, name: &str) -> Vec<String> {
         self.behaviour().name_flags(name)
+    }
+
+    /// Whether it has agents of its own to run as (Claude Code's `--agent`).
+    pub(crate) fn has_agents(self) -> bool {
+        self.behaviour().as_agent_flags("agent").is_some()
+    }
+
+    /// Whether it runs as an agent of its own called `name`: it has agents
+    /// (Claude Code's `--agent`), and `name` is one Sheepy passes on.
+    pub(crate) fn takes_agent(self, name: &str) -> bool {
+        crate::agentd::valid_agent_name(name) && self.behaviour().as_agent_flags(name).is_some()
+    }
+
+    /// Its flags to run as its agent `name`; none where it doesn't take it
+    /// (`takes_agent`).
+    pub(crate) fn as_agent_flags(self, name: &str) -> Vec<String> {
+        if !crate::agentd::valid_agent_name(name) {
+            return vec![];
+        }
+        self.behaviour().as_agent_flags(name).unwrap_or_default()
     }
 
     pub(crate) fn trust_flags(self) -> Vec<String> {
@@ -502,5 +529,25 @@ mod tests {
             Err("Sheepy doesn't edit Kiro's settings".into())
         );
         assert_eq!(Agent::Kiro.check_settings("anything"), Ok(()));
+    }
+
+    /// Only Claude Code runs as one of its own agents (`claude --agent`):
+    /// Kiro's `--agent` is something else, so it's never passed one; and
+    /// only by a name Sheepy passes on.
+    #[test]
+    fn only_claude_code_runs_as_an_agent_of_its_own() {
+        assert!(Agent::Claude.has_agents());
+        assert!(Agent::Claude.takes_agent("shop:oncall"));
+        assert_eq!(
+            Agent::Claude.as_agent_flags("oncall"),
+            ["--agent", "oncall"]
+        );
+        assert!(!Agent::Claude.takes_agent("--help"));
+        assert!(Agent::Claude.as_agent_flags("../x").is_empty());
+        for agent in [Agent::Codex, Agent::Kiro] {
+            assert!(!agent.has_agents(), "{agent:?}");
+            assert!(!agent.takes_agent("oncall"), "{agent:?}");
+            assert!(agent.as_agent_flags("oncall").is_empty(), "{agent:?}");
+        }
     }
 }

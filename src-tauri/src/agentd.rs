@@ -72,7 +72,10 @@ pub fn valid_key(key: &str) -> bool {
 }
 
 /// What runs in the terminal: the helper, for `agent` at `program`, in the
-/// terminal's folder, resuming `resume` when given.
+/// terminal's folder, resuming `resume` when given; as Claude Code's agent
+/// `agent_name` when given (a name `valid_agent_name` takes; without one, a
+/// resumed conversation runs as the agent its log says).
+#[allow(clippy::too_many_arguments)] // the helper's options, one each
 pub fn helper_argv(
     key: &str,
     agent: &str,
@@ -80,6 +83,7 @@ pub fn helper_argv(
     resume: Option<&str>,
     model: Option<&str>,
     effort: Option<&str>,
+    agent_name: Option<&str>,
     name: Option<&str>,
 ) -> Vec<String> {
     let mut argv: Vec<String> = vec![
@@ -101,7 +105,6 @@ pub fn helper_argv(
         ("--resume", resume),
         ("--model", model),
         ("--effort", effort),
-        ("--name", name),
     ] {
         if let Some(v) = value
             .map(str::trim)
@@ -110,7 +113,34 @@ pub fn helper_argv(
             argv.extend([flag.to_string(), v.to_string()]);
         }
     }
+    // Any name it may have, "default" too: no agent is none given.
+    if let Some(a) = agent_name.filter(|a| valid_agent_name(a)) {
+        argv.extend(["--agent".to_string(), a.to_string()]);
+    }
+    if let Some(v) = name
+        .map(str::trim)
+        .filter(|v| !v.is_empty() && *v != "default")
+    {
+        argv.extend(["--name".to_string(), v.to_string()]);
+    }
     argv
+}
+
+/// A name of Claude Code's agent that Sheepy passes on (`claude --agent`):
+/// a plugin's name and its folders, then the agent's (`plugin:agent`,
+/// `plugin:folder:agent`), each 1 to 64 letters, digits, ".", "_" or "-",
+/// starting with a letter or a digit; nothing a program could take for an
+/// option or a path. As sheepy_agent.py and agents.py take them
+/// (`AGENT_NAME`).
+pub fn valid_agent_name(name: &str) -> bool {
+    let parts: Vec<&str> = name.split(':').collect();
+    (1..=4).contains(&parts.len())
+        && parts.iter().all(|p| {
+            (1..=64).contains(&p.len())
+                && p.starts_with(|c: char| c.is_ascii_alphanumeric())
+                && p.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
+        })
 }
 
 // A command into the inbox, written whole before it's named .json, so the
@@ -497,11 +527,23 @@ pub async fn running_with(machine: Option<&str>, session: &str) -> Result<Option
 }
 
 /// What a helper's state says of its start: taking messages (with how long
-/// its agent took, when it says), stopped, or not yet (None).
+/// its agent took, when it says), stopped, or not yet (None). Stopped
+/// because Claude Code has no agent of the name it was to run as
+/// (`agent_missing`): `missing_agent` reads that error.
 pub fn ready_of(state: &str) -> Said {
     let v: Value = serde_json::from_str(state.trim()).ok()?;
     match v.get("state").and_then(Value::as_str)? {
         "idle" | "working" | "waiting" => Some(Ok(v.get("ready_ms").and_then(Value::as_u64))),
+        "exited" if v.get("agent_missing").and_then(Value::as_str).is_some() => {
+            let name: String = v["agent_missing"]
+                .as_str()
+                .unwrap_or_default()
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(80)
+                .collect();
+            Some(Err(format!("{AGENT_MISSING}{name}")))
+        }
         "exited" => Some(Err(
             match v.get("error").and_then(Value::as_str).map(str::trim) {
                 Some(why) if !why.is_empty() => format!("the chat stopped as it started: {why}"),
@@ -510,6 +552,15 @@ pub fn ready_of(state: &str) -> Said {
         )),
         _ => None,
     }
+}
+
+/// How `ready_of` says a helper stopped as it started because Claude Code
+/// has no agent of the name it was to run as: the name follows.
+const AGENT_MISSING: &str = "no such agent: ";
+
+/// The agent a start's error (`ready_of`'s) says Claude Code doesn't have.
+pub fn missing_agent(e: &str) -> Option<&str> {
+    e.strip_prefix(AGENT_MISSING)
 }
 
 /// What a held helper's state says (`HOLD`): ready to begin, stopped, or
@@ -568,6 +619,21 @@ mod tests {
             Some(Ok(None))
         );
         assert!(matches!(ready_of(r#"{"state": "exited"}"#), Some(Err(_))));
+        let gone = ready_of(
+            r#"{"state": "exited", "error": "Claude Code has no agent", "agent_missing": "shop:on\u0007call"}"#,
+        );
+        assert_eq!(
+            gone.clone()
+                .and_then(Result::err)
+                .as_deref()
+                .and_then(missing_agent),
+            Some("shop:oncall"),
+            "its agent missing, by name, without control characters"
+        );
+        assert_eq!(
+            missing_agent("the chat stopped as it started: codex: no such thread"),
+            None
+        );
         assert_eq!(ready_of(r#"{"ready_ms": 5}"#), None, "no state: not yet");
         assert_eq!(
             ready_of(r#"{"state": "exited", "error": "codex: no such thread"}"#),
@@ -861,7 +927,7 @@ mod tests {
     /// character is never cut in two.
     #[test]
     fn the_helpers_source_comes_in_parts_any_system_takes() {
-        let argv = helper_argv("abc12345", "claude", "claude", None, None, None, None);
+        let argv = helper_argv("abc12345", "claude", "claude", None, None, None, None, None);
         assert!(argv.iter().all(|a| a.len() <= PART), "every argument fits");
         const { assert!(PART < 128 * 1024) };
         // A source three times the size of the limit, with characters of
@@ -1645,6 +1711,7 @@ esac"#,
             Some("s-1"),
             Some("sonnet"),
             Some(" "),
+            None,
             Some("Brie Otter"),
         );
         assert_eq!(&argv[..3], &["python3", "-I", "-c"]);
@@ -1675,8 +1742,100 @@ esac"#,
             Some("default"),
             None,
             None,
+            None,
         );
         assert_eq!(none.len(), 8 + source_parts(HELPER).len());
+    }
+
+    #[test]
+    fn the_helper_runs_as_the_agent_asked_for_and_only_one_by_a_plausible_name() {
+        let tail = |agent_name: Option<&str>| {
+            let argv = helper_argv(
+                "abc12345",
+                "claude",
+                "/bin/claude",
+                Some("s-1"),
+                None,
+                Some("high"),
+                agent_name,
+                Some("Brie Otter"),
+            );
+            argv[argv.len() - 8..].to_vec()
+        };
+        assert_eq!(
+            tail(Some("shop:oncall")),
+            [
+                "--resume",
+                "s-1",
+                "--effort",
+                "high",
+                "--agent",
+                "shop:oncall",
+                "--name",
+                "Brie Otter"
+            ],
+            "after its model and effort, before its name"
+        );
+        assert_eq!(
+            tail(Some("default"))[4..6],
+            ["--agent", "default"],
+            "an agent named default is one"
+        );
+        for not in [
+            "",
+            "-p",
+            "--help",
+            "../reviewer",
+            "a b",
+            "a;rm",
+            ":x",
+            "x:",
+            "x::y",
+        ] {
+            assert!(
+                !tail(Some(not)).contains(&"--agent".to_string()),
+                "{not:?} isn't passed on"
+            );
+        }
+    }
+
+    #[test]
+    fn an_agent_name_is_letters_digits_dots_and_dashes_and_a_plugins_name_before_it() {
+        for ok in [
+            "reviewer",
+            "oncall-2",
+            "a",
+            "web_dev.v2",
+            "shop:oncall",
+            "shop:team:oncall",
+            "A9",
+            &"x".repeat(64),
+        ] {
+            assert!(valid_agent_name(ok), "{ok:?}");
+        }
+        for not in [
+            "",
+            "-r",
+            "--agent",
+            ".hidden",
+            "_x",
+            "a b",
+            "a/b",
+            "../x",
+            "a\nb",
+            "a\u{0}",
+            "réviseur",
+            "x:",
+            ":x",
+            "a::b",
+            "a:b:c:d:e",
+            "$(id)",
+            "a;b",
+            "a'b",
+            &"x".repeat(65),
+        ] {
+            assert!(!valid_agent_name(not), "{not:?}");
+        }
     }
 
     /// Started as Sheepy starts it, in a terminal of herdr-core's, the
@@ -1693,6 +1852,7 @@ esac"#,
             "claude",
             "/no/such/claude",
             Some("s-1"),
+            None,
             None,
             None,
             None,
@@ -1755,7 +1915,7 @@ esac"#,
             "json.py",
             "raise SystemExit(\"the folder's json.py ran\")\n",
         );
-        let argv = helper_argv("abc12345", "claude", "claude", None, None, None, None);
+        let argv = helper_argv("abc12345", "claude", "claude", None, None, None, None, None);
         // Python and its options up to `-c`, with other code to run.
         let code = argv.iter().position(|a| a == "-c").unwrap();
         let out = local(&argv[0])
