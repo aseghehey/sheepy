@@ -27,28 +27,28 @@ const lines = [
 ].map((l, i) => ({ at: i * 100, line: JSON.stringify(l) }));
 const MODELS = { models: [{ slug: "auto", name: "Auto", efforts: [], effort: null }, { slug: "sonnet-x", name: "Sonnet X", efforts: ["low", "high"], effort: "high" }], default: "auto" };
 
-function serve(terminal: any) {
+function serve(terminal: any, log = LOG) {
   handlers.terminals = () => ({ terminals: [terminal] });
   handlers.machines = () => ({ machines: [] });
   handlers.ssh_hosts = () => [];
   handlers.models = () => [];
   handlers.discover = () => ({ sessions: [] });
-  handlers.locate = () => LOG;
+  handlers.locate = () => log;
   handlers.agent_models = () => MODELS;
 }
 const side = () => within(document.querySelector("aside.sidebar") as HTMLElement);
-async function open(terminal: any, name: string) {
-  serve(terminal);
+async function open(terminal: any, name: string, log = LOG, logLines = lines) {
+  serve(terminal, log);
   render(<App />);
   fireEvent.click(await side().findByText(name, { selector: ".row .label" }));
-  await waitFor(() => expect(callsOf("follow").some((f) => f.file === LOG)).toBe(true));
-  emit("log", { id: `session:${terminal.address}`, first: true, lines, from: 0, to: 600 });
+  await waitFor(() => expect(callsOf("follow").some((f) => f.file === log)).toBe(true));
+  emit("log", { id: `session:${terminal.address}`, first: true, lines: logLines, from: 0, to: 600 });
   expect(await screen.findByText("Added /health to the router.")).toBeTruthy();
 }
-async function openInChat() {
-  handlers.agent_states = () => [{ key: KEY, state: "idle", session: ID, log: LOG, title: "Brie Otter", model: "auto", version: HELPER_VERSION }];
+async function openInChat(id = ID, log = LOG, logLines = lines) {
+  handlers.agent_states = () => [{ key: KEY, state: "idle", session: id, log, title: "Brie Otter", model: "auto", version: HELPER_VERSION }];
   handlers.agent_events = () => `/home/me/.sheepy/agents/${KEY}/events.jsonl`;
-  await open(helperTerm, "Brie Otter");
+  await open(helperTerm, "Brie Otter", log, logLines);
 }
 async function run(command: string) {
   const box = screen.getByPlaceholderText("Message Kiro");
@@ -103,6 +103,53 @@ describe("Kiro sessions", () => {
     const card = await screen.findByRole("dialog", { name: "Session status" });
     expect(within(card).getByText("42%")).toBeTruthy();
     expect(within(card).getByText("Kiro")).toBeTruthy();
+  });
+});
+
+// A session of Kiro's v2 engine (kiro-cli 2's default): its log is
+// ~/.kiro/sessions/cli/<id>.jsonl, a line for each message.
+const V2 = "0b0e7a52-3f0c-4d0e-9f5e-2f6f0a4f6f10";
+const V2_LOG = `/home/me/.kiro/sessions/cli/${V2}.jsonl`;
+const v2Lines = [
+  { version: "v1", kind: "Prompt", data: { message_id: "m1", content: [{ kind: "text", data: "Add a health check" }], meta: { timestamp: 1798000000 } } },
+  { version: "v1", kind: "AssistantMessage", data: { message_id: "m2", content: [{ kind: "thinking", data: { text: "Where are the routes?" } }, { kind: "text", data: "Added /health to the router." }] } },
+].map((l, i) => ({ at: i * 100, line: JSON.stringify(l) }));
+const V2_FORKS = "Kiro's v2 engine can't fork a session: only a session of its v3 engine (kiro-cli chat --v3) can be forked.";
+const V2_RENAMES = "Kiro's v2 engine can't rename a session: it names one itself.";
+
+describe("Kiro sessions of its v2 engine", () => {
+  it("open as a chat read from its log, and move to Sheepy's chat", async () => {
+    await open(kiroTerm, "api", V2_LOG, v2Lines);
+    expect(screen.getByText("Add a health check")).toBeTruthy();
+    expect(screen.queryByText("Where are the routes?")).toBeNull();
+    handlers.agent_from_terminal = () => "t7";
+    fireEvent(window, new Event("sheepy:move-to-chat"));
+    await waitFor(() => expect(callsOf("agent_from_terminal")[0]).toMatchObject({ address: "t2", pid: 71, agent: "kiro", session: V2 }));
+  });
+
+  it("can't be forked, and Fork says why rather than starting one", async () => {
+    await open(kiroTerm, "api", V2_LOG, v2Lines);
+    handlers.fork_session = () => "t9";
+    const fork = screen.getByLabelText("Fork this session");
+    expect(fork.getAttribute("aria-disabled")).toBe("true");
+    expect(fork.title).toBe(V2_FORKS);
+    fireEvent.click(fork);
+    expect(await screen.findByText(V2_FORKS)).toBeTruthy();
+    expect(screen.queryByLabelText("Fork")).toBeNull();
+    expect(callsOf("fork_session")).toEqual([]);
+  });
+
+  it("in Sheepy's chat can't be renamed, its title saying why, but take a model and an effort", async () => {
+    await openInChat(V2, V2_LOG, v2Lines);
+    const title = document.querySelector(".chat-title") as HTMLElement;
+    expect(title.classList.contains("editable")).toBe(false);
+    expect(title.title).toBe(V2_RENAMES);
+    fireEvent.doubleClick(title);
+    expect(document.querySelector("input.rename")).toBeNull();
+    await run("/effort high");
+    await waitFor(() => expect(told().slice(-1)).toEqual([{ c: "effort", effort: "high" }]));
+    await run("/model sonnet-x");
+    await waitFor(() => expect(told().slice(-1)).toEqual([{ c: "model", model: "sonnet-x" }]));
   });
 });
 

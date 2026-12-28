@@ -9,7 +9,7 @@ import * as kiro from "./agents/kiro/log.js";
 const READERS = {
   claude: { Log: claude.ClaudeLog, idOfLog: claude.idOfLog },
   codex: { Log: codex.CodexLog, idOfLog: codex.idOfLog },
-  kiro: { Log: kiro.KiroLog, idOfLog: kiro.idOfLog },
+  kiro: { Log: kiro.KiroLog, idOfLog: kiro.idOfLog, whyNot: kiro.whyNot },
 };
 
 /**
@@ -27,4 +27,18 @@ export function sessionOfLog(file) {
     if (id) return id;
   }
   return null;
+}
+
+/**
+ * Why `agent`'s session whose log is `file` can't do `action` ("fork",
+ * "rename") though its agent can, where it can't: a session of an engine
+ * that doesn't (agents/kiro/engine.js). Null where nothing says.
+ * @param {unknown} agent
+ * @param {unknown} file
+ * @param {"fork" | "rename"} action
+ * @returns {string | null}
+ */
+export function whyNot(agent, file, action) {
+  const reader = /** @type {{ whyNot?: (file: string, action: string) => string | null }} */ (READERS[isAgent(agent) ? agent : DEFAULT_AGENT]);
+  return reader.whyNot?.(String(file ?? ""), action) ?? null;
 }

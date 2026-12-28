@@ -7,7 +7,7 @@ import { Virtuoso, type VirtuosoHandle } from "react-virtuoso";
 import { Outline } from "./Outline";
 import { outlineOf, readingOf, jumpKind } from "../lib/outline.js";
 import { core, machineOf, type Terminal, type SubAgent } from "../lib/core";
-import { logReader, sessionOfLog } from "../lib/logs.js";
+import { logReader, sessionOfLog, whyNot } from "../lib/logs.js";
 import { DEFAULT_AGENT, agentId, agentNamed, can } from "../lib/agents.js";
 import type { AgentId } from "../lib/agents.js";
 import { statusOf, activityOf, subagentRow, agentOf, lockedElsewhere, isLeftShell } from "../lib/sessions.js";
@@ -389,7 +389,10 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
   const agent: AgentId = agentId(ext ? ext.agent : agentOf(terminal));
   const { short: agentName, label: agentLabel } = agentNamed(agent);
   // Named from its header: with the agent's /rename, or (in Sheepy's chat) through its protocol.
-  const renamable = !isSub && !ext && (can(agent, "renameByCommand") || (Boolean(helper) && can(agent, "renamesInChat")));
+  // Not a session its agent can't rename, though it renames others (Kiro's
+  // v2 engine's): its title says why.
+  const cantRename = isSub || ext ? null : whyNot(agent, file, "rename");
+  const renamable = !isSub && !ext && !cantRename && (can(agent, "renameByCommand") || (Boolean(helper) && can(agent, "renamesInChat")));
   const { transcript, version, loading, error, truncated, from: loadedFrom, earlier, loadEarlier } = useTranscript(followId, machine, file, isSub, agent, forkOf?.parent ?? null);
   const entries: Entry[] = useMemo(() => (transcript?.entries ?? []).slice(), [transcript, version]);
 
@@ -580,10 +583,12 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
   const [forking, setForking] = useState(false);
   const forkable = !isSub && !ext && Boolean(terminal);
   const begun = Boolean(file) && (loading || entries.length > 0);
-  const canFork = forkable && begun;
-  // Why Fork is dimmed: no first message yet, or its log couldn't be read
-  // (then there may be one: it's not known).
-  const forkNot = !file || entries.length > 0 || loading || !error ? FORK_FIRST : `Its conversation couldn't be read, so it can't be forked: ${error}`;
+  // A session its agent can't fork, though it forks others (Kiro's v2 engine's).
+  const cantFork = forkable ? whyNot(agent, file, "fork") : null;
+  const canFork = forkable && begun && !cantFork;
+  // Why Fork is dimmed: its agent can't fork it, no first message yet, or its
+  // log couldn't be read (then there may be one: it's not known).
+  const forkNot = cantFork ?? (!file || entries.length > 0 || loading || !error ? FORK_FIRST : `Its conversation couldn't be read, so it can't be forked: ${error}`);
   const doFork = async (from: { at: string | null; draft: string | null } | null = null) => {
     if (!canFork || !file || forking) {
       if (!canFork) setRenameError(isSub ? "Fork the session itself, not one of its sub-agents." : forkable ? forkNot : "Only a running session in Sheepy can be forked.");
@@ -858,7 +863,7 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
             onBlur={() => setRenaming(false)}
             onKeyDown={(e) => { if (e.key === "Enter") rename(); else if (e.key === "Escape") setRenaming(false); }} />
         ) : (
-          <div className={`chat-title ${renamable ? "editable" : ""}`} title={renamable ? "Double-click to rename the session" : undefined}
+          <div className={`chat-title ${renamable ? "editable" : ""}`} title={renamable ? "Double-click to rename the session" : cantRename ?? undefined}
             onDoubleClick={() => { if (renamable) { setNewName(title); setRenaming(true); } }}>{title}</div>
         )}
         {/* Where it runs, briefly: the machine and the folder's name; the full path on hover. */}

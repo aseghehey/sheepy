@@ -1,8 +1,8 @@
 // Kiro's session log as a conversation (src/lib/agents/kiro/log.js).
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { idOfLog, toolOf } from "../src/lib/agents/kiro/log.js";
-import { logReader } from "../src/lib/logs.js";
+import { idOfLog, toolOf, toolOfV2 } from "../src/lib/agents/kiro/log.js";
+import { logReader, whyNot } from "../src/lib/logs.js";
 
 let n = 0;
 const line = (type, rest = {}, id = `m${++n}`) => ({ id, timestamp: "2026-12-26T10:00:00Z", payload: { type, ...rest } });
@@ -142,4 +142,87 @@ test("two turns with no message of the person's between them are two replies, ea
     user("The build is done", { _meta: { kiro: { notification: {} } } }), start("T2"), say("It passed.", "T2"), end("T2", "e2"));
   assert.deepEqual(texts(t).slice(1), [["assistant", "Started."], ["assistant", "It passed."]]);
   assert.deepEqual([1, 2].map((i) => t.forkPoint(i)?.at), ["e1", "e2"]);
+});
+
+// Kiro's v2 engine's log: ~/.kiro/sessions/cli/<id>.jsonl, a line for each
+// message, made up here as the engine writes them.
+const V2 = "0b0e7a52-3f0c-4d0e-9f5e-2f6f0a4f6f10";
+const V2_LOG = `/home/me/.kiro/sessions/cli/${V2}.jsonl`;
+const v2 = (kind, data) => ({ version: "v1", kind, data: { message_id: `m${++n}`, ...data } });
+const asked = (...content) => v2("Prompt", { content: content.map((c) => (typeof c === "string" ? { kind: "text", data: c } : c)), meta: { timestamp: 1798000000 } });
+const said = (...content) => v2("AssistantMessage", { content: content.map((c) => (typeof c === "string" ? { kind: "text", data: c } : c)) });
+const uses = (toolUseId, name, input) => ({ kind: "toolUse", data: { toolUseId, name, input } });
+const gave = (toolUseId, content, status = "success") => ({ kind: "toolResult", data: { toolUseId, content, status } });
+const ran = (results, kinds = {}) => v2("ToolResults", { content: results, results: Object.fromEntries(Object.entries(kinds).map(([id, kind]) => [id, { tool: { kind }, result: { Success: {} } }])) });
+
+test("a v2 session is known by its log's name", () => {
+  assert.equal(idOfLog(V2_LOG), V2);
+  assert.equal(idOfLog(`/home/me/.kiro/sessions/cli/${V2}.json`), null, "its other file");
+  assert.equal(idOfLog(`/home/me/.kiro/sessions/cli/${V2}.history`), null);
+  assert.equal(idOfLog("/home/me/.kiro/sessions/cli/notes.jsonl"), null, "not a session's");
+  assert.equal(idOfLog(`/srv/shop/${V2}.jsonl`), null, "not Kiro's");
+});
+
+test("a v2 log: what's said, without what the engine puts around the person's message or its thinking", () => {
+  const t = read(
+    asked("<context_entry>AGENTS.md: be brief</context_entry>\n<user_message>Fix the cart</user_message>"),
+    said({ kind: "thinking", data: { text: "Let me look", signature: "s" } }, "Looking."),
+    said("Fixed."), asked("Thanks"), said("Any time."), { version: "v1", kind: "SomethingNew", data: {} }, { version: "v1" },
+  );
+  assert.deepEqual(texts(t), [["user", "Fix the cart"], ["assistant", "Looking.\n\nFixed."], ["user", "Thanks"], ["assistant", "Any time."]]);
+});
+
+test("a v2 log's tools go by the names the other agents' have, with what they did", () => {
+  const t = read(asked("go"),
+    said(uses("a", "shell", { command: "npm test", __tool_use_purpose: "Run the tests", working_dir: "/srv/shop" }),
+      uses("b", "read", { operations: [{ mode: "Line", path: "/srv/shop/cart.js" }] }),
+      uses("c", "read", { operations: [{ mode: "Directory", path: "/srv/shop/docs" }] }),
+      uses("d", "write", { command: "strReplace", path: "/srv/shop/lib/tax.js", oldStr: "1", newStr: "2" }),
+      uses("e", "write", { command: "create", path: "/srv/shop/README.md", content: "# Shop" }),
+      uses("f", "glob", { pattern: "**/*.js", path: "/srv/shop" }),
+      uses("g", "create_issue", { title: "Tax" }), uses("h", "brand_new", { x: "y" })),
+    ran([gave("a", [{ kind: "json", data: { exit_status: "1", stdout: "1 failing", stderr: "oops" } }], "error"),
+      gave("b", [{ kind: "text", data: "const cart = [];" }]), gave("g", [{ kind: "json", data: { content: [{ type: "text", text: "#12" }] } }])],
+    { a: { BuiltIn: { ExecuteCmd: {} } }, g: { Mcp: { toolName: "create_issue", serverName: "github", params: {} } } }),
+    said("Done."));
+  const items = t.entries[1].items;
+  assert.deepEqual(items.map((i) => [i.name, i.summary]), [["Bash", "Run the tests"], ["Read", "/srv/shop/cart.js"], ["LS", "/srv/shop/docs"],
+    ["Edit", "/srv/shop/lib/tax.js"], ["Write", "/srv/shop/README.md"], ["Glob", "/srv/shop"], ["mcp__github__create_issue", "Tax"], ["brand_new", "y"]]);
+  assert.equal(items[0].command, "npm test");
+  assert.deepEqual([items[0].result, items[0].error], ["1 failing\noops", true], "a failed command, with its output");
+  assert.deepEqual([items[1].result, items[1].error], ["const cart = [];", false]);
+  assert.equal(items[6].result, "#12", "an MCP tool's answer");
+  assert.equal(items[7].result, null, "no result yet");
+  assert.deepEqual(texts(t).at(-1), ["assistant", "Done."]);
+});
+
+test("each of the v2 engine's tools has its card's name", () => {
+  const names = { shell: "Bash", execute_bash: "Bash", read: "Read", fs_read: "Read", write: "Write", fs_write: "Write", glob: "Glob", grep: "Grep",
+    web_fetch: "WebFetch", web_search: "WebSearch", use_subagent: "Agent", subagent: "Agent", delegate: "Agent", todo_list: "todo_list", use_aws: "use_aws" };
+  for (const [tool, name] of Object.entries(names)) assert.equal(toolOfV2(tool, {}).name, name, tool);
+  assert.deepEqual(toolOfV2("write", { command: "insert", path: "/srv/shop/a.js", content: "x" }), { name: "Edit", input: { file_path: "/srv/shop/a.js", old_string: undefined, new_string: "x" } });
+  assert.deepEqual(toolOfV2("read", null), { name: "Read", input: {} });
+  assert.deepEqual(toolOfV2(undefined, undefined), { name: "tool", input: {} });
+});
+
+test("a v2 turn stopped while a tool ran: the call shows, and its result sent with the next message", () => {
+  const t = read(asked("go"), said(uses("a", "shell", { command: "sleep 100" })), asked(gave("a", [{ kind: "text", data: "Cancelled" }], "error"), "Never mind"));
+  assert.deepEqual(texts(t), [["user", "go"], ["tools", "Bash sleep 100"], ["user", "Never mind"]]);
+  assert.deepEqual([t.entries[1].items[0].result, t.entries[1].items[0].error], ["Cancelled", true]);
+});
+
+test("a v2 conversation summarized: said once, with its summary", () => {
+  const t = read(asked("go"), said("Went."), v2("Compaction", { summary: " We went. ", strategy: "default", messages_snapshot: [] }), asked("And now?"));
+  assert.deepEqual(texts(t), [["user", "go"], ["assistant", "Went."], ["note", "Conversation compacted"], ["user", "And now?"]]);
+  assert.equal(t.entries[2].summary, "We went.");
+});
+
+test("what a v2 session can't do is said, and only of a v2 session's log", () => {
+  assert.match(whyNot("kiro", V2_LOG, "fork"), /v2 engine can't fork/);
+  assert.match(whyNot("kiro", V2_LOG, "rename"), /v2 engine can't rename/);
+  assert.equal(whyNot("kiro", V2_LOG, "resume"), null);
+  assert.equal(whyNot("kiro", `/home/me/.kiro/sessions/0123456789abcdef/sess_${V2}/messages.jsonl`, "fork"), null, "a v3 session's");
+  assert.equal(whyNot("kiro", null, "fork"), null);
+  assert.equal(whyNot("claude", V2_LOG, "fork"), null, "another agent's");
+  assert.equal(whyNot("nobody", V2_LOG, "fork"), null);
 });
