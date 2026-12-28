@@ -38,10 +38,11 @@ const readLines = (file) => (existsSync(file) ? jsonLines(readFileSync(file, "ut
  * `chat(t, agent, plan, options)`, for agents whose stand-in programs are
  * `standIns` (by agent): the helper started on `agent`'s, following `plan`, in a
  * temporary home (`home`, or a new one) with the shell's environment off,
- * run as Sheepy runs it, with `env` besides; its folder is removed when
+ * run as Sheepy runs it, with `env` besides (or by `launch`, the arguments
+ * of python3 for the helper's own arguments); its folder is removed when
  * test `t` is done. `terminal()`: what it wrote on its terminal so far.
  */
-export const chatWith = (standIns) => function chat(t, agent, plan, { args = [], home, cwd, env = {}, folder: inFolder } = {}) {
+export const chatWith = (standIns) => function chat(t, agent, plan, { args = [], home, cwd, env = {}, folder: inFolder, launch } = {}) {
   // Resolved: on macOS the temporary folder is a link (/var to /private/var),
   // and what the helper reports is where it really runs.
   const root = realpathSync(mkdtempSync(join(tmpdir(), `sheepy-chat-${agent}-`)));
@@ -55,7 +56,8 @@ export const chatWith = (standIns) => function chat(t, agent, plan, { args = [],
     mkdirSync(home);
   }
   const folder = inFolder ?? join(root, "agent");
-  const p = spawn("python3", helperArgs(HELPER, [folder, agent, cwd ?? root, program, ...args]), {
+  const helperArgv = [folder, agent, cwd ?? root, program, ...args];
+  const p = spawn("python3", launch ? launch(helperArgv) : helperArgs(HELPER, helperArgv), {
     stdio: ["ignore", "pipe", "ignore"],
     env: { ...without(process.env, IN_HERDR), HOME: home, SHEEPY_SHELL_ENV: "0", PYTHONDONTWRITEBYTECODE: "1", ...PATIENCE_ENV, ...env },
   });

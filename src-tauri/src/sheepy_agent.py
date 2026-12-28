@@ -52,7 +52,7 @@
 # agent's own part is agents/<agent>/run.py, and agents/run.py starts it all.
 # Sheepy joins them into one program (agentd.rs HELPER), so they share these
 # imports and names.
-import base64, collections, glob, hashlib, itertools, json, math, os, pwd, re, select, signal, stat, subprocess, sys, tempfile, threading, time
+import abc, base64, collections, glob, hashlib, itertools, json, math, os, pwd, re, select, signal, stat, subprocess, sys, tempfile, threading, time
 
 POLL = 0.15
 # How many taken command names it remembers: a command sent again comes
@@ -573,7 +573,7 @@ def now_ms():
     return int(time.time() * 1000)
 
 
-class Runner:
+class Runner(abc.ABC):
     """Runs one agent for a session. The order of things is the same for
     every agent and is here (`run`): start its program, connect to it, act on
     each of Sheepy's commands, read all it says, end it and say why. What
@@ -588,6 +588,11 @@ class Runner:
       after_ask        its state once its questions have changed
       closing          the last thing before it's ended
       signed_in        whether the person is signed in to it there
+      ask_mcp          its MCP servers, for /mcp
+
+    The steps without a body here are abstract: a class that leaves one out
+    can't be made, so a new agent's helper fails at once, by name, never at
+    the first command that needs the step (agent-runners.test.js).
     """
 
     # Its name as the person knows it, and what signs them in to it.
@@ -616,40 +621,43 @@ class Runner:
 
     # ---- the steps
 
+    @abc.abstractmethod
     def argv(self):
-        raise NotImplementedError
+        """Its program and arguments."""
 
     def env(self):
         """Its environment; None for the helper's own."""
         return None
 
+    @abc.abstractmethod
     def connect(self):
-        raise NotImplementedError
+        """The first thing said to it."""
 
+    @abc.abstractmethod
     def heard(self, message):
-        raise NotImplementedError
+        """A message from it."""
 
+    @abc.abstractmethod
     def reply(self, rid, ask, cmd):
         """Tells the agent the person's answer (`cmd`) to its question `rid`."""
-        raise NotImplementedError
 
+    @abc.abstractmethod
     def after_ask(self):
         """The state's fields once its questions have changed. Under asks_lock."""
-        raise NotImplementedError
 
+    @abc.abstractmethod
     def ask_mcp(self):
         """Asks for its MCP servers, for show_mcp."""
-        raise NotImplementedError
 
     def closing(self):
         pass
 
     @classmethod
+    @abc.abstractmethod
     def signed_in(cls, program, cwd):
         """Whether the person is signed in to it there: "yes", "no", or
         "unknown" when it can't be told (an answer Sheepy doesn't know, or
         none in time)."""
-        raise NotImplementedError
 
     # ---- the order of things
 
@@ -682,6 +690,8 @@ class Runner:
                 except (BrokenPipeError, OSError) as e:
                     h.emit("error", text="%s stopped taking input: %s" % (self.NAME, e))
                     break
+                except Exception as e:  # one command that fails isn't the end of the session
+                    h.emit("error", text="couldn't do %s: %r" % (cmd.get("c"), e))
         finally:
             self.closing()
             stop(p)
@@ -815,17 +825,17 @@ class RpcRunner(Runner):
         elif not self.asked_to(method, message["id"], message.get("params") or {}):
             self.write({"jsonrpc": "2.0", "id": message["id"], "error": {"code": -32601, "message": "not supported by Sheepy"}})
 
+    @abc.abstractmethod
     def told(self, method, params):
         """It says something happened."""
-        raise NotImplementedError
 
+    @abc.abstractmethod
     def answered(self, what, message):
         """Its answer to our request, which was `what`."""
-        raise NotImplementedError
 
+    @abc.abstractmethod
     def asked_to(self, method, rid, params):
         """It asks for something: whether this helper does that."""
-        raise NotImplementedError
 
     def sent(self, text):
         """The person sent `text`: the first one titles a session without a
@@ -835,9 +845,9 @@ class RpcRunner(Runner):
         self.first = False
         self.h.set(input_at=now_ms(), stopped=False, failed=None)
 
+    @abc.abstractmethod
     def own_turn(self):
         """Whether a turn of this conversation runs, or was asked for."""
-        raise NotImplementedError
 
     def now(self):
         """What it's doing: waiting while it lists a question, else working

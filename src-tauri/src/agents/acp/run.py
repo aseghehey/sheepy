@@ -110,6 +110,17 @@ class AcpRunner(RpcRunner):
     def rename(self, name):
         """Gives the session `name`, where the agent keeps one."""
 
+    def ask_mcp(self):
+        """Its MCP servers, where it says them: ACP has no way to ask, so by
+        default it's said that it doesn't (the window shows that for /mcp)."""
+        self.h.emit("mcp", error="%s doesn't say which MCP servers it runs" % self.NAME)
+
+    @classmethod
+    def signed_in(cls, program, cwd):
+        """ACP has no way to ask before a session starts: "unknown" by default,
+        and a held start goes on (it's told at the first message)."""
+        return "unknown"
+
     # ---- the session
 
     def connect(self):
