@@ -3,8 +3,11 @@
 // tones' colours in styles.css, and the row in a working session's chat.
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { render, screen, fireEvent, within } from "@testing-library/react";
+// @ts-expect-error no @types/node here (as in vite.config.ts and shortcuts.test.tsx)
 import { readFileSync } from "node:fs";
+// @ts-expect-error the same
 import { dirname, join } from "node:path";
+// @ts-expect-error the same
 import { fileURLToPath } from "node:url";
 import { composerBadges, PROVIDERS, ORDER, type BadgeSpec, type ChatView, type Registered } from "../src/lib/badges";
 import working from "../src/lib/badges/working";
@@ -204,7 +207,7 @@ describe("the row of badges", () => {
 // themes and every colour theme, as a browser would: color-mix in sRGB of
 // "#rrggbb", "transparent" and var(--x).
 describe("the tones' colours", () => {
-  const css = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "../src/styles.css"), "utf8");
+  const css: string = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "../src/styles.css"), "utf8");
   const block = (selector: string) => {
     const at = css.indexOf(`${selector} {`);
     return at < 0 ? "" : css.slice(at, css.indexOf("}", at));
