@@ -186,3 +186,67 @@ test("a whole life: started, Sheepy closed, herdr-core restarted: lost and reope
   assert.equal(r.a.state, "quit");
   assert.deepEqual(toReopen(r, "devdesk", {}, NOW), []);
 });
+
+test("a reopen that fails for a reason that can clear is tried again after 5 s, 15 s, 30 s, then every minute, for 10 minutes", async () => {
+  const { afterFailure, afterSuccess, notDue, nextDue, REOPEN_FOR_MS } = await import("../src/lib/revive.js");
+  const why = "Sheepy can't tell whether it's open on vps already (lsof didn't answer in 5 s), so nothing was started: try again in a moment.";
+  let t = afterFailure({}, "s1", why, 1000);
+  assert.deepEqual(t.s1, { first: 1000, attempts: 1, next: 6000, why });
+  assert.deepEqual(notDue(t, 5999), ["s1"], "not due before its time");
+  assert.deepEqual(notDue(t, 6000), [], "due then");
+  assert.equal(nextDue(t), 6000);
+  const waits = [];
+  let at = 1000;
+  for (let i = 0; i < 20 && t.s1.next != null; i++) {
+    waits.push(t.s1.next - at);
+    at = t.s1.next;
+    t = afterFailure(t, "s1", why, at);
+  }
+  assert.deepEqual(waits.slice(0, 5), [5000, 15000, 30000, 60000, 60000]);
+  assert.ok(at - 1000 <= REOPEN_FOR_MS && at - 1000 > REOPEN_FOR_MS - 60000, `given up at ${at - 1000} ms`);
+  assert.equal(t.s1.next, null, "given up: it waits for the person");
+  assert.equal(nextDue(t), null);
+  assert.deepEqual(notDue(t, at + 1e9), ["s1"], "never tried again on its own");
+  // Back: nothing more to try, nothing to list.
+  const back = afterSuccess(t, "s1");
+  assert.equal(back.s1.back, true);
+  assert.equal(back.s1.next, null);
+});
+
+test("a reopen that fails for good isn't tried again: it runs outside Sheepy, or it's not a conversation; one open where the sidebar shows it is back", async () => {
+  const { afterFailure, mayClear, backAlready } = await import("../src/lib/revive.js");
+  for (const why of ["Another copy of it runs on vps already, outside Sheepy, so nothing was started: quit that copy, then resume it again.",
+    "It's open in another program's Codex on vps (an editor's, or the Codex app's), so nothing was started.", "not a session id"]) {
+    assert.equal(mayClear(why), false, why);
+    assert.equal(afterFailure({}, "s1", why, 0).s1.next, null, why);
+  }
+  const shown = "It's open in Sheepy already: “Fix the cart” on vps, in the sidebar.";
+  assert.equal(backAlready(shown), true);
+  assert.equal(mayClear(shown), false);
+  // A helper nothing shows holds it: its claim may be found stale (its
+  // machine's boot, its process gone), so it's tried again meanwhile.
+  const unseen = JSON.stringify({ error: { message: "It's open in Sheepy already, but in nothing Sheepy shows: chat helper abcd1234abcd on vps has it", holder: { key: "abcd1234abcd" } } });
+  assert.equal(backAlready(unseen), false);
+  assert.equal(mayClear(unseen), true);
+  assert.equal(mayClear("Sheepy is already continuing this conversation"), true, "another action of Sheepy's on it ends");
+});
+
+test("the sessions that couldn't come back yet: by machine, still lost, oldest try first, with why and when", async () => {
+  const { afterFailure, afterSuccess, notBack } = await import("../src/lib/revive.js");
+  const records = {
+    s1: { session: "s1", machine: "vps", state: "lost", title: "Fix checkout" },
+    s2: { session: "s2", machine: "vps", state: "lost", title: "Tune cache" },
+    s3: { session: "s3", machine: null, state: "lost" },
+    s4: { session: "s4", machine: "vps", state: "open" },
+    s5: { session: "s5", machine: "vps", state: "lost" },
+  };
+  let t = afterFailure({}, "s2", "busy", 100);
+  t = afterFailure(t, "s1", "busy", 200);
+  t = afterFailure(t, "s3", "busy", 300);
+  t = afterFailure(t, "s4", "busy", 400);
+  t = afterSuccess(afterFailure(t, "s5", "busy", 50), "s5");
+  assert.deepEqual(notBack(records, t, "vps").map((x) => [x.record.session, x.why, x.next]), [["s2", "busy", 5100], ["s1", "busy", 5200]],
+    "s4 runs again, s5 came back, s3 is this computer's");
+  assert.deepEqual(notBack(records, t, null).map((x) => x.record.session), ["s3"]);
+  assert.deepEqual(notBack(null, t, "vps"), []);
+});

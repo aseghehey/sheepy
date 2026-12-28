@@ -30,3 +30,16 @@ test("no ids in an error as the window shows it: addresses, process ids, convers
   assert.equal(plainError("see /tmp/t1/x"), "see /tmp/t1/x");
   assert.equal(plainError("hc machine login devdesk"), "hc machine login devdesk");
 });
+
+test("what holds a conversation though nothing shows it, from a resume's error; nothing from any other", async () => {
+  const { holderOf } = await import("../src/lib/errors.js");
+  const e = JSON.stringify({ error: { message: "It's open in Sheepy already, but in nothing Sheepy shows: chat helper abcd1234abcd on vps has it, running for 2 days, with no terminal of its own. End that helper to go on with it here",
+    holder: { machine: "vps", key: "abcd1234abcd", since: 1700000000000, sure: true } } });
+  assert.deepEqual(holderOf(e), { machine: "vps", key: "abcd1234abcd", since: 1700000000000, sure: true });
+  assert.equal(plainError(e), "It's open in Sheepy already, but in nothing Sheepy shows: chat helper abcd1234abcd on vps has it, running for 2 days, with no terminal of its own. End that helper to go on with it here.");
+  assert.deepEqual(holderOf(JSON.stringify({ error: { message: "m", holder: { machine: null, key: "abcd1234abcd", since: null, sure: false } } })),
+    { machine: null, key: "abcd1234abcd", since: null, sure: false }, "this computer's, and unsure");
+  for (const other of ["It's open in Sheepy already: “Fix” on vps, in the sidebar.", '{"error":{"message":"m","holder":{"key":"../x"}}}', '{"error":', null, '{"error":{"message":"m"}}']) {
+    assert.equal(holderOf(other), null, String(other));
+  }
+});

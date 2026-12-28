@@ -116,6 +116,71 @@ describe("sessions lost to a restart", () => {
   });
 });
 
+describe("sessions that couldn't come back after a restart", () => {
+  const CANT_TELL = "Sheepy can't tell whether it's open on devdesk already (lsof didn't answer in 5 s), so nothing was started: try again in a moment.";
+  const UNSEEN = JSON.stringify({ error: {
+    message: "It's open in Sheepy already, but in nothing Sheepy shows: chat helper abcd1234abcd on devdesk has it, running for 2 days, with no terminal of its own. End that helper to go on with it here",
+    holder: { machine: "devdesk", key: "abcd1234abcd", since: 1700000000000, sure: true } } });
+  const later = async (ms: number) => { for (let i = 0; i < Math.ceil(ms / 2500); i++) await act(async () => { await vi.advanceTimersByTimeAsync(2500); }); };
+
+  it("are tried again when what failed can clear, and listed with why meanwhile, until they're back", async () => {
+    base([], "H1");
+    let failing = true;
+    handlers.resume = ({ session }: any) => { if (failing) throw CANT_TELL; return `devdesk/n-${session}`; };
+    store([rec("s1")]);
+    render(<App />);
+    await pastGrace();
+    expect(await screen.findByText(/A session on devdesk couldn't come back after the restart yet/)).toBeTruthy();
+    expect(screen.getByText(/“Fix checkout”: Sheepy can't tell whether it's open on devdesk already/)).toBeTruthy();
+    expect(screen.getByText(/Sheepy tries again at/)).toBeTruthy();
+    const tried = callsOf("resume").length;
+    expect(tried).toBeGreaterThanOrEqual(1);
+    failing = false;
+    await later(31000);
+    await waitFor(() => expect(callsOf("resume").length).toBe(tried + 1));
+    await waitFor(() => expect(screen.queryByText(/couldn't come back after the restart yet/)).toBeNull());
+    await waitFor(() => expect(callsOf("set_group")).toEqual([{ address: "devdesk/n-s1", group: "Shop" }]));
+  });
+
+  it("stop being tried after 10 minutes, and wait for the person, whose Resume brings them back", async () => {
+    base([], "H1");
+    let failing = true;
+    handlers.resume = ({ session }: any) => { if (failing) throw CANT_TELL; return `devdesk/n-${session}`; };
+    store([rec("s1")]);
+    render(<App />);
+    await pastGrace();
+    await later(11 * 60 * 1000);
+    const tries = callsOf("resume").length;
+    // 5 s, 15 s, 30 s, then each minute within 10 minutes of the first.
+    expect(tries).toBeGreaterThanOrEqual(10);
+    expect(tries).toBeLessThanOrEqual(13);
+    expect(await screen.findByText(/Sheepy stopped trying on its own/)).toBeTruthy();
+    await later(5 * 60 * 1000);
+    expect(callsOf("resume").length).toBe(tries);
+    failing = false;
+    fireEvent.click(screen.getByText("Resume"));
+    await waitFor(() => expect(callsOf("resume").length).toBe(tries + 1));
+    expect(callsOf("resume")[tries]).toEqual({ machine: "devdesk", project: "/srv/shop", session: "s1", title: "Fix checkout", agent: "claude" });
+    await waitFor(() => expect(callsOf("set_group")).toEqual([{ address: "devdesk/n-s1", group: "Shop" }]));
+    await waitFor(() => expect(screen.queryByText(/couldn't come back after the restart yet/)).toBeNull());
+  });
+
+  it("held by a helper nothing shows: said exactly, with a way through that ends that helper and resumes", async () => {
+    base([], "H1");
+    handlers.resume = ({ session, clear }: any) => { if (clear !== "abcd1234abcd") throw UNSEEN; return `devdesk/n-${session}`; };
+    store([rec("s1")]);
+    render(<App />);
+    await pastGrace();
+    expect(await screen.findByText(/but in nothing Sheepy shows: chat helper abcd1234abcd on devdesk has it, running for 2 days/)).toBeTruthy();
+    expect(screen.getByText(/“Fix checkout”: a chat helper nothing shows holds it \(said below\)/)).toBeTruthy();
+    expect(screen.queryByText(/"error"/)).toBeNull();
+    fireEvent.click(screen.getByText("End that helper and resume"));
+    await waitFor(() => expect(callsOf("resume").slice(-1)[0]).toEqual({ machine: "devdesk", project: "/srv/shop", session: "s1", title: "Fix checkout", agent: "claude", clear: "abcd1234abcd" }));
+    await waitFor(() => expect(screen.queryByText("End that helper and resume")).toBeNull());
+    await waitFor(() => expect(screen.queryByText(/couldn't come back after the restart yet/)).toBeNull());
+  });
+});
+
 describe("a session that ended while open", () => {
   it("says why on its page, and resumes from there in its folder and group", async () => {
     handlers.terminals = () => ({ terminals: [{ address: "t1", state: "live", agent: "zsh", title: "", labels: {}, foreground: { name: "zsh", pid: 5, cwd: "/srv/shop" } }] });

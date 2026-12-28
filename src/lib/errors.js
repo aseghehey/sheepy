@@ -42,3 +42,22 @@ function wordsOf(e) {
   }
   return text;
 }
+
+/**
+ * What holds a conversation open in Sheepy though nothing Sheepy shows
+ * does, from a resume's error (src-tauri/src/lib.rs `unseen_error`): a
+ * chat's helper on a machine with no terminal of its own, `{ machine, key,
+ * since, sure }`; else null. Its way through: end that helper and resume
+ * (the `resume` command's `clear`).
+ */
+export function holderOf(e) {
+  const text = String(e ?? "");
+  const at = text.indexOf("{");
+  if (at < 0) return null;
+  try {
+    const h = JSON.parse(text.slice(at))?.error?.holder;
+    if (!h || typeof h.key !== "string" || !/^[0-9a-f]{8,48}$/i.test(h.key)) return null;
+    return { machine: typeof h.machine === "string" && h.machine ? h.machine : null, key: h.key,
+      since: Number.isFinite(h.since) ? h.since : null, sure: h.sure !== false };
+  } catch { return null; }
+}

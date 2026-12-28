@@ -1,3 +1,4 @@
+import { plainError } from "../lib/errors.js";
 import { useEffect, useRef, useState } from "react";
 import { useReturnFocus } from "./focus";
 import { pressable } from "./pressable";
@@ -105,7 +106,7 @@ export function Palette({ open, tab: initialTab = "search", onClose, machines, k
       const address = await core.resume(machine, full.project ?? "", full.session, sessionLabel(full), full.agent === "codex" ? "codex" : undefined);
       onOpen({ kind: "session", address, title: sessionLabel(full), jump });
       onClose();
-    } catch (e) { setError(String(e)); } finally { setBusy(false); }
+    } catch (e) { setError(plainError(e)); } finally { setBusy(false); }
   };
 
   const rename = async (machine: string | null, s: any, name: string) => {

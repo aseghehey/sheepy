@@ -229,3 +229,46 @@ describe("a conversation running twice", () => {
     expect(callsOf("take_over")).toEqual([]);
   });
 });
+
+describe("a session moving between Sheepy's chat and a terminal", () => {
+  it("never shows outside Sheepy when the terminal it ran in ends (Move to chat), though the last look still lists it", async () => {
+    serve();
+    render(<App />);
+    await side().findByText("API work");
+    expect(side().queryByText("Mine (Sheepy's)")).toBeNull();
+    // Its terminal ended (the move to the chat ends it); the machine's last
+    // look, from before, still lists its agent.
+    act(() => emit("terminals", { terminals: [] }));
+    await waitFor(() => expect(side().queryByText("Mine")).toBeNull());
+    expect(side().queryByText("Mine (Sheepy's)")).toBeNull();
+    expect(side().getByText("API work")).toBeTruthy();
+  });
+
+  it("is Sheepy's from the first moment of the terminal it opens in (Open in terminal, a resume), before herdr-core shows what's in front", async () => {
+    serve();
+    const opened = { address: "t2", state: "live", agent: "claude", title: "Opened", labels: { "sheepy.agent_session_id": "s-new" }, pid: 801, foreground: null, status: null };
+    handlers.terminals = () => ({ terminals: [mine, opened] });
+    handlers.discover = () => ({ sessions: [...outside, { agent: "claude", pid: 801, ancestors: [7, 1], cwd: "/srv/shop", session: "s-new", log: "/h/n.jsonl", title: "Just opened", status: "idle", app: "herdr" }] });
+    render(<App />);
+    await side().findByText("API work");
+    expect(side().queryByText("Just opened")).toBeNull();
+  });
+
+  it("moved to the chat from outside: gone from outside at once, and the machine looked at again", async () => {
+    serveIdle();
+    let moved = false;
+    handlers.take_over = () => { moved = true; return "t7"; };
+    // Until the next look, discovery's answer from before the move.
+    const before = [{ ...outside[0], status: "idle" }, outside[1]];
+    handlers.discover = () => ({ sessions: moved ? [outside[1]] : before });
+    render(<App />);
+    await side().findByText("Sessions outside Sheepy");
+    fireEvent.click(side().getByText("API work"));
+    fireEvent.click(await screen.findByText("Move to chat"));
+    const looks = callsOf("discover").length;
+    fireEvent.click(within(screen.getByRole("alertdialog")).getByText("Move to chat"));
+    await waitFor(() => expect(callsOf("take_over").length).toBe(1));
+    await waitFor(() => expect(side().queryByText("API work")).toBeNull());
+    expect(callsOf("discover").length).toBeGreaterThan(looks);
+  });
+});
