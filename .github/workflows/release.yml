@@ -1,9 +1,11 @@
 # Releases Sheepy.app for Apple silicon Macs, zipped with its checksum, on
 # GitHub; install.sh installs it, and the app's updater offers it.
 #
-# - Every morning (7 AM CST): if main has changed since the latest release,
-#   or herdr-core has published a newer release than the latest Sheepy
-#   carries, it's released as the next version: the version in
+# - Only when asked: "Run workflow" (Actions tab). Nothing is released on a
+#   schedule; the person who owns Sheepy decides when main is released,
+#   after using a build of it. If main has changed since the latest
+#   release, or herdr-core has published a newer release than the latest
+#   Sheepy carries, it's released as the next version: the version in
 #   src-tauri/tauri.conf.json when that's newer (bump it for a minor or
 #   major release), else the latest release's patch plus one. The version
 #   is stamped into the build; nothing is committed.
@@ -18,7 +20,6 @@
 #   the computer and every machine it reaches (core_update.rs, decision 28).
 #   A herdr-core Sheepy doesn't work with fails those checks, and nothing
 #   is released: there's no falling back to another.
-# - "Run workflow" (Actions tab): the same, now.
 #
 # This file has no tag trigger, and its run stops unless it's on main.
 # GitHub runs the copy of this file in the commit or branch a run starts
@@ -34,15 +35,14 @@
 # herdr-core it carries). Publishing
 # tries again when GitHub fails, so a release doesn't need running again by
 # hand for GitHub's own errors, and the app is built again on another Mac
-# image when its first build doesn't succeed (app.yml).
+# image when its first build doesn't succeed, then on an Intel Mac when
+# neither does (app.yml).
 #
 # Its notes (scripts/release-notes.mjs): what's new, from the "Release
 # notes" section of each pull request merged since the previous release
 # (its title when it has none), then the pull requests and the changelog.
 name: Release
 on:
-  schedule:
-    - cron: "0 13 * * *" # 7 AM CST (8 AM CDT): GitHub schedules run on UTC
   workflow_dispatch:
 permissions:
   contents: write
@@ -127,6 +127,11 @@ jobs:
   # its build doesn't succeed (cancelled for want of a runner, or failed),
   # it's built again on macos-26 (macos-14 is retired: GitHub no longer
   # runs it, "The configuration 'macos-14-arm64-us-default' is not supported").
+  # When that doesn't succeed either, it's built on an Intel Mac: Apple-chip
+  # runners are one pool, and when it's short (as on 2026-12-22 and 23:
+  # "jobs targeting macOS arm64 runners may experience longer queue times")
+  # neither of the first two comes. Intel runners are another pool. There
+  # the app is cross-compiled for Apple silicon, and app.yml checks it is.
   app:
     needs: [version, checks]
     if: needs.version.outputs.release == 'true'
@@ -143,6 +148,17 @@ jobs:
     uses: ./.github/workflows/app.yml
     with:
       runner: macos-26
+      tag: ${{ needs.version.outputs.tag }}
+      version: ${{ needs.version.outputs.version }}
+      previous: ${{ needs.version.outputs.previous }}
+      herdr_core: ${{ needs.version.outputs.herdr_core }}
+  app-intel:
+    needs: [version, checks, app, app-again]
+    if: always() && needs.version.outputs.release == 'true' && needs.checks.result == 'success' && needs.app.result != 'success' && needs.app-again.result != 'success'
+    uses: ./.github/workflows/app.yml
+    with:
+      runner: macos-15-intel
+      target: aarch64-apple-darwin
       tag: ${{ needs.version.outputs.tag }}
       version: ${{ needs.version.outputs.version }}
       previous: ${{ needs.version.outputs.previous }}

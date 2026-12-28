@@ -33,9 +33,15 @@ const WAIT: Duration = Duration::from_secs(15);
 /// machine: `quit` (it quits as it starts in Sheepy's chat, with its reason
 /// on stderr), `ignore-term` (in a terminal, SIGTERM doesn't end it),
 /// `uninstall-on-term` (in a terminal, SIGTERM ends it and its program is
-/// gone, as when an update moved it), `signed-out` (it isn't signed in, as
+/// gone, as when an update moved it), `term-waits` (in a terminal, it runs
+/// a tool that ignores SIGTERM, its pid in `~/tool`, and on SIGTERM waits
+/// for it to end before it ends: as Claude Code waits on what it ends
+/// itself), `quits-late` (in a terminal, on SIGTERM it quits once the test
+/// writes `~/may-quit`, and it notes when in `~/quit`), `signed-out` (it isn't signed in, as
 /// its sign-in check says), `broken` (its `--version` fails: an install
-/// half gone). Without a conversation's log it can't resume it, and says so
+/// half gone), `turns-busy` (a held chat's checks mark its records busy),
+/// `copy-appears` (they list the processes staged in `~/later` on its
+/// machine). Without a conversation's log it can't resume it, and says so
 /// as the agent does. Every start is noted in `~/agent-runs` (its
 /// arguments); the checks a held chat makes before it begins
 /// (`--version`, the sign-in's) in `~/agent-checks` instead.
@@ -60,6 +66,24 @@ if args in (["--version"], ["auth", "status"], ["login", "status"]):
             record["status"] = "busy"
             with open(path, "w") as f:
                 json.dump(record, f)
+    # The person started the conversation again elsewhere meanwhile: what
+    # ~/later lists (fake::add_process into it) joins the machine's
+    # processes, once (the first check to claim it).
+    if "copy-appears" in does:
+        claimed = os.path.join(home, "later-%d" % os.getpid())
+        try:
+            os.rename(os.path.join(home, "later"), claimed)
+        except OSError:
+            claimed = None
+        if claimed:
+            staged = os.path.join(claimed, ".harness")
+            for pid in os.listdir(os.path.join(staged, "proc")):
+                os.rename(os.path.join(staged, "proc", pid), os.path.join(home, ".harness/proc", pid))
+            with open(os.path.join(staged, "processes")) as f:
+                lines = f.read()
+            with open(os.path.join(home, ".harness/processes"), "a") as f:
+                f.write(lines)
+            shutil.rmtree(claimed)
     if args == ["--version"]:
         if "broken" in does:
             sys.stderr.write("Error: Cannot find module '../lib/cli.js'\n")
@@ -101,6 +125,23 @@ def terminal(said):
             os.remove(sys.argv[0])
             gone()
         signal.signal(signal.SIGTERM, uninstalled)
+    if "term-waits" in does:
+        import subprocess
+        tool = subprocess.Popen(["sh", "-c", "trap '' TERM; while :; do sleep 1; done"])
+        with open(os.path.join(home, "tool"), "w") as f:
+            f.write(str(tool.pid))
+        def waits(*_):
+            tool.wait()
+            gone()
+        signal.signal(signal.SIGTERM, waits)
+    if "quits-late" in does:
+        def late(*_):
+            while not os.path.exists(os.path.join(home, "may-quit")):
+                time.sleep(0.05)
+            with open(os.path.join(home, "quit"), "w") as f:
+                f.write(str(time.time()))
+            gone()
+        signal.signal(signal.SIGTERM, late)
     print(said, flush=True)
     while True:
         time.sleep(1)
@@ -724,27 +765,196 @@ async fn a_folder_thats_gone_leaves_the_session_running() {
     );
 }
 
-/// A Claude Code that ignores SIGTERM (busy, or a wrapper that traps it):
-/// after its 10 s, Sheepy says to quit it where it runs, and starts nothing.
+/// A Claude Code that ignores SIGTERM (a wrapper that traps it): nothing is
+/// moved, its chat is called off, and it's said as it is. Linux tells that
+/// it ignores the request (its SigIgn), at once; macOS can't, so there it's
+/// waited for as long as a move waits (here 3 s), then said to run still,
+/// maybe quitting. Before, either way: "it didn't stop: quit it where it
+/// runs", after 10 s.
 #[tokio::test]
 async fn a_session_that_ignores_sigterm_is_left_running_and_said() {
+    stop_watch::SECS.with(|s| s.set(Some(3)));
     let home = Home::new();
     agents_in(&home);
     std::fs::write(home.join("agent-does"), "ignore-term").unwrap();
     let herdr = Herdr::with_terminals("");
     let mut outside = Outside::start(&home, &home.join("bin/claude"), &["--resume", SID]);
+    let w = home.join("w");
     let began = Instant::now();
-    let r = take_over_of(None, &outside, "claude", SID, &home.join("w")).await;
+    let r = take_over_of(None, &outside, "claude", SID, &w).await;
     let took = began.elapsed();
-    assert_eq!(
-        r,
-        Err("it didn't stop: quit it where it runs, then try again".into())
-    );
-    // At least its 10 s; how much more depends on the computer's load.
-    assert!(took >= Duration::from_secs(9), "its 10 s: {took:?}");
+    if cfg!(target_os = "linux") {
+        assert_eq!(
+            r,
+            Err(
+                "It ignores Sheepy's request to quit on this computer, so nothing of it was \
+                 signalled and nothing was moved: quit it there, then move it to the chat again."
+                    .into()
+            )
+        );
+        assert!(!ended_there(&r));
+    } else {
+        assert_eq!(
+            r,
+            Err(format!(
+                "It hasn't quit on this computer yet, 3 s after Sheepy asked it to, so its chat \
+                 here was called off. It may still be quitting: once it has, resume it from \
+                 Archived (⌘⇧F), or run `{}` on this computer; if it doesn't quit, quit it there \
+                 first.",
+                resume_command(w.to_str().unwrap(), Agent::Claude, SID)
+            ))
+        );
+        // At least its 3 s; how much more depends on the computer's load.
+        assert!(took >= Duration::from_secs(3), "its 3 s: {took:?}");
+    }
     assert!(outside.running());
     called_off(&herdr, "t1").await;
     assert_eq!(runs(&home).len(), 1, "the agent never started here");
+}
+
+/// What happened on a machine: asked to quit, the copy there waited for a
+/// tool of its own that ignores SIGTERM, and was still running at the end
+/// of the move's 10 s, so the move was called off, said to quit it where it
+/// runs, and the copy quit by itself a moment later: the conversation ran
+/// nowhere. Now the tool is ended outright once the copy has had the time
+/// Claude Code takes to end such a tool itself (STOP's GRACE, 3 s), the
+/// copy then quits, and the move goes on: the conversation goes on in the
+/// chat, and nothing of the copy runs.
+#[tokio::test]
+async fn a_copy_waiting_on_a_tool_that_ignores_sigterm_as_it_quits_is_moved() {
+    let home = Home::new();
+    agents_in(&home);
+    home.write("agent-does", "term-waits");
+    let herdr = Herdr::with_terminals("");
+    let mut outside = Outside::start(&home, &home.join("bin/claude"), &["--resume", SID]);
+    let until = Instant::now() + WAIT;
+    let tool = loop {
+        match std::fs::read_to_string(home.join("tool")).map(|t| t.parse::<u64>()) {
+            Ok(Ok(pid)) => break pid,
+            _ if Instant::now() < until => std::thread::sleep(Duration::from_millis(10)),
+            _ => panic!("no tool started"),
+        }
+    };
+    assert!(alive(tool));
+    let address = take_over_of(None, &outside, "claude", SID, &home.join("w")).await;
+    assert_eq!(address.as_deref(), Ok("t1"));
+    assert_eq!(gave_up(), Vec::<String>::new());
+    assert!(!outside.running(), "the copy there quit");
+    assert!(!alive(tool), "and its tool was ended");
+    assert_eq!(starts(&herdr).len(), 1, "one chat, begun");
+    let (keys, _) = agents_on(&home, SID).await;
+    assert_eq!(keys.len(), 1);
+    let state = state_of(&home, &keys[0]);
+    assert_eq!(
+        (state["state"].as_str(), state["session"].as_str()),
+        (Some("idle"), Some(SID)),
+        "the conversation goes on in the chat"
+    );
+}
+
+/// A copy that quits, but only after the move's wait for it (here 2 s; it
+/// quits when the test lets it, so however slow a loaded computer is, it
+/// still runs at each look until then): the move is called off, saying as it is that it
+/// hasn't quit yet and may still be quitting, and how to go on once it
+/// has. That's the person's to do: it isn't noted as ended there, so the
+/// reconciler doesn't go on with it too. A resume meanwhile starts nothing,
+/// saying it's that copy, quitting: on macOS though the look can't find it
+/// (as it quits it dropped its record; the stand-in's listing no longer
+/// shows it), as that process itself is still there; on Linux, where the
+/// look reads the stand-in /proc, as the look finds that process. Once it has quit, a resume goes on with
+/// it, once. Before, the move was noted as ended there, and a resume went
+/// on by what the look found alone, so two copies could run.
+#[tokio::test]
+async fn a_copy_that_quits_after_the_wait_is_said_to_be_quitting_still() {
+    stop_watch::SECS.with(|s| s.set(Some(2)));
+    let home = Home::new();
+    agents_in(&home);
+    home.write("agent-does", "quits-late");
+    let herdr = Herdr::with_terminals("");
+    let mut outside = Outside::start(&home, &home.join("bin/claude"), &["--resume", SID]);
+    let w = home.join("w");
+    let r = take_over_of(None, &outside, "claude", SID, &w).await;
+    assert_eq!(
+        r,
+        Err(format!(
+            "It hasn't quit on this computer yet, 2 s after Sheepy asked it to, so its chat here \
+             was called off. It may still be quitting: once it has, resume it from Archived \
+             (⌘⇧F), or run `{}` on this computer; if it doesn't quit, quit it there first.",
+            resume_command(w.to_str().unwrap(), Agent::Claude, SID)
+        ))
+    );
+    assert!(!ended_there(&r), "nothing goes on with it unasked");
+    called_off(&herdr, "t1").await;
+    assert_eq!(runs(&home).len(), 1, "nothing started here");
+    fake::unlist_process(&home, outside.pid());
+    assert_eq!(
+        resume_sid(None, &w).await,
+        Err(format!(
+            "The copy of it Sheepy asked to quit on this computer (process {}) hasn't quit yet, \
+             so nothing was started: once it has, resume it again; if it doesn't, quit it there \
+             first.",
+            outside.pid()
+        ))
+    );
+    assert!(outside.running(), "still quitting");
+    assert_eq!(runs(&home).len(), 1, "nothing started here");
+    home.write("may-quit", "");
+    let until = Instant::now() + WAIT;
+    while outside.running() && Instant::now() < until {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(home.join("quit").exists(), "it quit by itself");
+    assert!(!outside.running());
+    let address = resume_sid(None, &w).await;
+    assert!(address.is_ok(), "{address:?}");
+    let chats = runs(&home)
+        .into_iter()
+        .filter(|r| r.iter().any(|a| a == "stream-json"))
+        .count();
+    assert_eq!(chats, 1, "it goes on here, once");
+}
+
+/// A move ends the copy by its pid, checked first to be the process it
+/// looked at: by its start time (Linux), or by its start as ps tells it
+/// (macOS, the look's `B`). Where ps can't tell that, the copy is left
+/// running and nothing starts: by the time it's ended, the pid may be
+/// another program's. Before, it was ended by its pid alone. Once ps tells
+/// it again, it moves.
+#[tokio::test]
+async fn a_macos_copy_whose_start_ps_cant_tell_is_left_running() {
+    let home = Home::new();
+    agents_in(&home);
+    let herdr = Herdr::with_terminals("");
+    fake::runs_on(&home, "Darwin");
+    let mut outside = Outside::start(&home, &home.join("bin/claude"), &["--resume", SID]);
+    let pid = outside.pid();
+    home.write(
+        &format!(".claude/sessions/{pid}.json"),
+        &serde_json::json!({ "pid": pid, "sessionId": SID, "kind": "interactive", "status": "idle" })
+            .to_string(),
+    );
+    let ps = home.join(".harness/bin/ps");
+    let real = home.join(".harness/ps-that-tells");
+    std::fs::rename(&ps, &real).unwrap();
+    fake::write_program(
+        &ps,
+        &format!(
+            "#!/bin/sh\ncase \" $* \" in *lstart*) exit 1 ;; esac\nexec '{}' \"$@\"\n",
+            real.display()
+        ),
+    );
+    let w = home.join("w");
+    let r = take_over_of(None, &outside, "claude", SID, &w).await;
+    assert_eq!(
+        r,
+        Err("Sheepy can't tell when the copy on this computer started, so it can't make sure it ends that process and no other, and it was left running there.".into())
+    );
+    assert!(outside.running());
+    assert_eq!(starts(&herdr), Vec::<Vec<String>>::new(), "nothing started");
+    std::fs::rename(&real, &ps).unwrap();
+    let r = take_over_of(None, &outside, "claude", SID, &w).await;
+    assert_eq!(r.as_deref(), Ok("t1"));
+    assert!(!outside.running());
 }
 
 /// Claude Code's own record says what it's doing: moved only while it's
@@ -814,6 +1024,55 @@ async fn a_session_that_starts_working_while_its_chat_readies_is_left_running() 
         Err("It's working on this computer now, so it was left running there: move it to the chat once it's idle.".into())
     );
     assert!(outside.running(), "not ended mid-turn");
+    assert!(!checks(&home).is_empty(), "its chat was readied first");
+    assert!(
+        herdr.calls().iter().any(|c| c[0] == "rm"),
+        "and called off: {:?}",
+        herdr.calls()
+    );
+}
+
+/// The person may also start the conversation again elsewhere while the
+/// chat readies (another terminal's `claude --resume`): the look just
+/// before the move ends the copy sees it too. Ending one copy then would
+/// leave the other writing the conversation beside the chat, so neither is
+/// ended, and the readied chat is called off. Before, only the copy taken
+/// over was looked at again, and the move went ahead.
+#[tokio::test]
+async fn a_copy_started_elsewhere_while_its_chat_readies_stops_the_move() {
+    let home = Home::new();
+    agents_in(&home);
+    let herdr = Herdr::with_terminals("");
+    let mut outside = Outside::start(&home, &home.join("bin/claude"), &["--resume", SID]);
+    let pid = outside.pid();
+    home.write(
+        &format!(".claude/sessions/{pid}.json"),
+        &serde_json::json!({ "pid": pid, "sessionId": SID, "kind": "interactive", "status": "idle" })
+            .to_string(),
+    );
+    // The other copy: a process of this test's, listed once the chat's
+    // checks run.
+    let mut other = fake::command("sleep")
+        .arg("600")
+        .stdin(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let line = format!("{} --resume {SID}", home.join("bin/claude").display());
+    let mut listed = fake::Process::new(fake::my_uid(), other.id().into(), 1, &line);
+    let cwd = home.join("w");
+    listed.cwd = cwd.to_str();
+    fake::add_process(&home.join("later"), &listed);
+    home.write("agent-does", "copy-appears");
+    let r = take_over_of(None, &outside, "claude", SID, &home.join("w")).await;
+    let _ = other.kill();
+    let _ = other.wait();
+    fake::remove_process(&home, other.id().into());
+    assert_eq!(
+        r,
+        Err("Another copy of it runs on this computer already, outside Sheepy, so it was left running there: quit that copy, then take it over again.".into())
+    );
+    assert!(!home.join("later").exists(), "the copy was listed");
+    assert!(outside.running(), "neither copy was ended");
     assert!(!checks(&home).is_empty(), "its chat was readied first");
     assert!(
         herdr.calls().iter().any(|c| c[0] == "rm"),
@@ -898,13 +1157,53 @@ async fn a_lost_answer_as_it_ends_is_looked_at_again() {
     let mut outside = Outside::start(&m, &m.join("bin/claude"), &["--resume", SID]);
     let stop = STOP.lines().next().unwrap();
     herdr.lose_reply_on_call(&format!(
-        "exec --json --on vps --timeout 30 -- sh -c {stop}"
+        "exec --json --on vps --timeout 140 -- sh -c {stop}"
     ));
     let r = take_over_of(Some("vps"), &outside, "claude", SID, &m.join("w")).await;
     assert!(herdr.came().is_some(), "the end's answer was lost");
     assert_eq!(r.as_deref(), Ok("vps/t1"));
     assert!(!outside.running());
     assert_eq!(agents_on(&m, SID).await.0.len(), 1);
+}
+
+/// STOP's answer is lost on a line that dropped after it asked the copy to
+/// quit, and the copy, quitting, still runs when it's looked at again: as
+/// at the end of the wait, it may still be quitting, so it's said so, and
+/// noted, so a resume starts nothing until that process is gone. Before,
+/// it said it "still runs there: nothing was moved", and the copy quit a
+/// moment later.
+#[tokio::test]
+async fn a_lost_answer_while_it_quits_says_it_may_still_be_quitting() {
+    stop_watch::SECS.with(|s| s.set(Some(2)));
+    let _home = Home::new();
+    let herdr = Herdr::with_terminals("");
+    let m = herdr.home();
+    agents_in(&m);
+    std::fs::write(m.join("agent-does"), "quits-late").unwrap();
+    let mut outside = Outside::start(&m, &m.join("bin/claude"), &["--resume", SID]);
+    let stop = STOP.lines().next().unwrap();
+    herdr.lose_reply_on_call(&format!(
+        "exec --json --on vps --timeout 22 -- sh -c {stop}"
+    ));
+    let w = m.join("w");
+    let r = take_over_of(Some("vps"), &outside, "claude", SID, &w).await;
+    assert!(herdr.came().is_some(), "the end's answer was lost");
+    let e = r.unwrap_err();
+    assert!(
+        e.starts_with("It hasn't quit on vps yet: Sheepy lost touch with vps while ending it (")
+            && e.ends_with(&format!(
+                "and it still runs there, so its chat here was called off. It may still be \
+                 quitting: once it has, resume it from Archived (⌘⇧F), or run `{}` on vps; if it \
+                 doesn't quit, quit it there first.",
+                resume_command(w.to_str().unwrap(), Agent::Claude, SID)
+            )),
+        "{e}"
+    );
+    assert!(outside.running(), "still quitting");
+    assert_eq!(
+        quitting::of(Some("vps"), SID).map(|q| q.pid),
+        Some(outside.pid())
+    );
 }
 
 /// A chat readied for a move that was called off (`call_off`): never

@@ -1,9 +1,14 @@
 # Builds Sheepy.app on a Mac runner and publishes it as the release's
 # files and notes. release.yml calls it: on one Mac image, then on another
-# when that build doesn't succeed (GitHub's Mac runners are sometimes not
-# to be had: a build waits, then is cancelled). Publishing carries on with
-# a release a first try made (scripts/publish-release.sh), so running it
-# twice can't make two releases.
+# when that build doesn't succeed, then on an Intel Mac when neither does
+# (GitHub's Mac runners are sometimes not to be had: a build waits, then is
+# cancelled). Publishing carries on with a release an earlier try made
+# (scripts/publish-release.sh), so running it again can't make two releases.
+#
+# The released app is for Apple silicon (Sheepy-aarch64.zip). On an Intel
+# Mac it's cross-compiled for Apple silicon (the `target` input), and
+# whatever the runner, the app's binaries are checked to be arm64 before
+# they're packaged, so an Intel app is never published under that name.
 name: App
 on:
   workflow_call:
@@ -26,6 +31,11 @@ on:
         description: The herdr-core release this Sheepy brings its computers up to (the one the checks ran against)
         type: string
         required: true
+      target:
+        description: The Rust target to build for (aarch64-apple-darwin on an Intel Mac); empty builds for the runner's own
+        type: string
+        required: false
+        default: ""
 permissions:
   contents: write
 jobs:
@@ -38,6 +48,11 @@ jobs:
           node-version: 22
           cache: npm
       - uses: dtolnay/rust-toolchain@stable
+      - name: Add the target
+        if: inputs.target != ''
+        env:
+          TARGET: ${{ inputs.target }}
+        run: rustup target add "$TARGET"
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: src-tauri
@@ -59,10 +74,31 @@ jobs:
           echo "$HERDR_CORE" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' || { echo "::error::not a herdr-core release: $HERDR_CORE"; exit 1; }
           jq --arg v "$HERDR_CORE" '.version = $v' src-tauri/herdr-core.json > h.json && mv h.json src-tauri/herdr-core.json
           cp src-tauri/herdr-core.json herdr-core.json && cat herdr-core.json
-      - run: npx tauri build --bundles app
-      - name: Package
+      - name: Build
+        env:
+          TARGET: ${{ inputs.target }}
         run: |
-          cd src-tauri/target/release/bundle/macos
+          if [ -n "$TARGET" ]; then
+            npx tauri build --bundles app --target "$TARGET"
+          else
+            npx tauri build --bundles app
+          fi
+      # A build for another target is under target/<target>/.
+      - name: Package
+        env:
+          TARGET: ${{ inputs.target }}
+        run: |
+          bundle=src-tauri/target/release/bundle/macos
+          if [ -n "$TARGET" ]; then bundle="src-tauri/target/$TARGET/release/bundle/macos"; fi
+          cd "$bundle"
+          for binary in Sheepy.app/Contents/MacOS/*; do
+            archs=$(lipo -archs "$binary")
+            echo "$binary: $archs"
+            if [ "$archs" != arm64 ]; then
+              echo "::error::$binary is built for $archs, not arm64: it can't be released as Sheepy-aarch64.zip."
+              exit 1
+            fi
+          done
           ditto -c -k --keepParent Sheepy.app "$GITHUB_WORKSPACE/Sheepy-aarch64.zip"
           cd "$GITHUB_WORKSPACE"
           shasum -a 256 Sheepy-aarch64.zip > Sheepy-aarch64.zip.sha256
