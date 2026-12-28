@@ -277,6 +277,13 @@ fn what_a_kiro_session_is_doing_is_told_by_its_logs_end() {
     let text = std::fs::read_to_string(&file).unwrap() + quoted + "\n";
     std::fs::write(&file, text).unwrap();
     assert_eq!(doing(), "");
+    // A tool call's arguments, JSON as they are, may hold what looks like a
+    // line's own payload: only the line's own, the first, says.
+    log(&home, KID, &["turn_start"]);
+    let call = r#"{"id":"3","payload":{"type":"tool_use","input":{"file":{"payload":{"type":"turn_end"}}}}}"#;
+    let text = std::fs::read_to_string(&file).unwrap() + call + "\n";
+    std::fs::write(&file, text).unwrap();
+    assert_eq!(doing(), "busy", "still at work");
 }
 
 /// A Kiro in a terminal on `home`'s machine, on `KID`, with its engine.

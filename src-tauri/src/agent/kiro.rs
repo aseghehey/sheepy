@@ -32,12 +32,19 @@ const SHORT_FLAGS: &str = "r";
 /// What conversation $1 is doing, by the last of the lines of its log that
 /// say: a turn started, one ended, a question asked or answered. A line's
 /// own type is the first key of its payload, which text inside a message
-/// can't look like (its quotes are escaped). Its newest log: a folder reached
-/// by two paths has two folders here.
+/// can't look like (its quotes are escaped). Only the line's own payload,
+/// the first: one in a tool call's arguments, as JSON, comes after it, and
+/// says nothing of the turn. Its newest log: a folder reached by two paths
+/// has two folders here.
 const DOING: &str = r#"f=$(ls -t "$HOME"/.kiro/sessions/*/"$1"/messages.jsonl 2>/dev/null | sed -n 1p)
 [ -n "$f" ] || exit 0
-grep -o -E '"payload":\{"type":"(turn_start|turn_end|pending_interaction|interaction_resolved)"' "$f" |
-  sed -n '$s/.*:"\(.*\)"/\1/p' | sed -n 's/^turn_start$/busy/p; s/^interaction_resolved$/busy/p; s/^pending_interaction$/waiting/p'"#;
+awk '{
+  i = index($0, "\"payload\":{\"type\":\""); if (!i) next
+  t = substr($0, i + 19); sub(/".*/, "", t)
+  if (t == "turn_start" || t == "interaction_resolved") last = "busy"
+  else if (t == "pending_interaction") last = "waiting"
+  else if (t == "turn_end") last = ""
+} END { if (last != "") print last }' "$f""#;
 
 /// For the look for what runs a conversation (lib.rs `RESUMERS`): a shell
 /// function that prints `K <pid> <id>` for each Kiro process of a session,
