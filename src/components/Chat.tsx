@@ -717,6 +717,9 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
   const [renameError, setRenameError] = useState<string | null>(null);
   // Stop the agent, as the message box's stop button does: from a badge saying it may be stuck.
   const stopAgent = () => { (helper ? tell({ c: "interrupt" }) : core.interrupt(target.address)).catch((e) => setRenameError(plainError(e))); };
+  // What a badge's button does, by its `action` (lib/badges.ts BadgeSpec):
+  // the background tasks' list, and Stop for an agent that may be stuck.
+  const badgeActions: Record<string, () => void> = { tasks: () => setTasksOpen((o) => !o), stop: stopAgent };
   // Send what waits at once (lib/doing.js waitingWhy): Claude Code takes it as
   // the step that runs is stopped; Codex's helper steers it into the turn.
   const sendNow = helper ? () => { tell(agent === "codex" ? { c: "steer" } : { c: "interrupt" }).catch((e) => setRenameError(plainError(e))); } : undefined;
@@ -1035,10 +1038,7 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
       </div>)}
       {docked && terminal && (
         <div className="dock" ref={dock}>
-          <ChatBadges view={badgeView} onAction={(action) => {
-            if (action === "tasks") setTasksOpen((o) => !o);
-            else if (action === "stop") stopAgent();
-          }} />
+          <ChatBadges view={badgeView} onAction={(action) => badgeActions[action]?.()} />
           {tasksOpen && <TasksCard tasks={doing?.tasks ?? []} agentName={agentName} onClose={() => setTasksOpen(false)} />}
           {helper ? (helped.asks[0] && <AskCard key={String(helped.asks[0].id)} ask={helped.asks[0]} agentName={agentName}
             onAnswer={(a) => tell({ c: "answer", ...a })} />)

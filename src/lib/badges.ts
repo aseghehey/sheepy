@@ -38,8 +38,9 @@ export type ChatView = {
  * One badge. `tone` names its colours: Badge reads `--badge-<tone>-fg`,
  * `-bg` and `-border` (neutral's when a tone has none); `icon` is the name
  * of an icon in components/icons.tsx ("TerminalIcon"); `action` makes it a
- * button, whose press BadgeRow hands to the chat with that name; `order`
- * places it in the row (smallest first; see ORDER).
+ * button, whose press BadgeRow hands to the chat by that name (Chat.tsx
+ * badgeActions: "tasks", "stop"; one it has none for does nothing);
+ * `order` places it in the row (smallest first; see ORDER).
  */
 export type BadgeSpec = {
   id: string;
