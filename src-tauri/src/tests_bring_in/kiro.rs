@@ -626,8 +626,11 @@ fn a_v2_kiro_lock_left_behind_is_nobodys() {
     };
     let mut list = chain2(100, 1, "chat");
     list.push((300, 1, "/usr/bin/vim notes".into()));
+    // Its number another program's now, one that names kiro-cli, under a
+    // Kiro's screen: the Kiro above isn't on that session for it.
+    list.push((301, 101, "/usr/bin/vim /opt/kiro/kiro-cli".into()));
     runs_these(&home, &list);
-    for engine in [900, 300] {
+    for engine in [900, 300, 301] {
         lock2(&home, V2, engine, 1);
         assert_eq!(found2(&home), None, "{engine}");
     }
@@ -880,4 +883,72 @@ async fn a_v2_kiro_session_isnt_forked() {
     .await
     .unwrap_err();
     assert!(e.contains("v2 engine can't fork"), "{e}");
+}
+
+/// A Kiro that quits only after the move's wait for it (here 2 s; it quits
+/// when the test lets it): the move is called off, saying it may still be
+/// quitting, and it isn't noted as ended there. Until that process is gone,
+/// a resume starts nothing and says it's that copy, quitting: the look
+/// finds it by the lease its engine holds, and it still runs with the start
+/// it was noted with. Once it has quit, and its engine with it, a resume
+/// goes on with it, once.
+#[tokio::test]
+async fn a_kiro_that_quits_after_the_wait_is_said_to_be_quitting_still() {
+    stop_watch::SECS.with(|s| s.set(Some(2)));
+    let home = Home::new();
+    agents_in(&home);
+    std::fs::write(home.join("agent-does"), "quits-late").unwrap();
+    let herdr = Herdr::with_terminals("");
+    log(&home, KID, &["turn_end"]);
+    let mut outside = kiro_outside(&home, &["chat"]);
+    let w = home.join("w");
+    let r = take_over_of(None, &outside, "kiro", KID, &w).await;
+    assert_eq!(
+        r,
+        Err(format!(
+            "It hasn't quit on this computer yet, 2 s after Sheepy asked it to, so its chat here \
+             was called off. It may still be quitting: once it has, resume it from Archived \
+             (⌘⇧F), or run `{}` on this computer; if it doesn't quit, quit it there first.",
+            resume_command(w.to_str().unwrap(), Agent::Kiro, KID)
+        ))
+    );
+    assert!(!ended_there(&r), "nothing goes on with it unasked");
+    called_off(&herdr, "t1").await;
+    let resume = || async {
+        resume_timed(
+            &mut timing::Clock::new(),
+            None,
+            w.to_str().unwrap().into(),
+            KID.into(),
+            None,
+            Some("kiro".into()),
+        )
+        .await
+    };
+    assert_eq!(
+        resume().await,
+        Err(format!(
+            "The copy of it Sheepy asked to quit on this computer (process {}) hasn't quit yet, \
+             so nothing was started: once it has, resume it again; if it doesn't, quit it there \
+             first.",
+            outside.pid()
+        ))
+    );
+    assert!(outside.running(), "still quitting");
+    std::fs::write(home.join("may-quit"), "").unwrap();
+    let until = Instant::now() + WAIT;
+    while outside.running() && Instant::now() < until {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(!outside.running(), "it quit by itself");
+    // Its engine ends with it, and lets go of the lease.
+    fake::remove_process(&home, outside.pid() + 1_000_000);
+    std::fs::remove_file(home.join(format!(".kiro/session-leases/{KID}.lease"))).unwrap();
+    let address = resume().await;
+    assert!(address.is_ok(), "{address:?}");
+    let chats = runs(&home)
+        .into_iter()
+        .filter(|r| r.get(1).is_some_and(|a| a == "acp"))
+        .count();
+    assert_eq!(chats, 1, "it goes on here, once");
 }

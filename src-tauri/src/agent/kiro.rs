@@ -100,14 +100,21 @@ esac"#;
 /// be another Kiro) is where they end. With no `kiro-cli` there, another
 /// program runs the engine itself (an editor): `E <engine's pid> <id>`.
 ///
-/// It asks the look's own `still_under`, which passes on the lines `<id>
-/// <pid> <parent>` whose process runs under that parent, `parent_of <pid>`,
-/// `words_of <pid>`, its command line's words with \037 after each, as each
-/// system tells them, and `younger <pid> <file>`, whether that process
+/// On Linux it asks the look's own `still_under`, which passes on the lines
+/// `<id> <pid> <parent>` whose process runs under that parent, `parent_of
+/// <pid>`, `words_of <pid>`, its command line's words with \037 after each,
+/// as /proc tells them, and `younger <pid> <file>`, whether that process
 /// started after the file was last written (false when it can't be told).
 /// The leases and locks are read by a grep each, which goes on past one let
 /// go of meanwhile (/dev/null: it names each line's file, were there one
 /// only).
+///
+/// On macOS, where each program started costs 10 ms or more, the look reads
+/// one `ps` listing with a few programs for all of it, never programs for
+/// each process (lib.rs `RESUMERS`): the leases and locks are read, and the
+/// processes above each engine listed, by the awk that reads that listing
+/// (`kiro_chains`), and `kiro_chain` tells the same lines from those with
+/// the shell's builtins alone, one line at a time.
 macro_rules! kiro_leases {
     () => {
         r#"kiro_leases() {
@@ -150,14 +157,144 @@ kiro_of() {
   done
   [ -n "$ours" ] || printf 'E %s %s\n' "$2" "$1"
 }
+# macOS: line $1 of those `kiro_chains` printed, `k <id> <engine>` for a
+# lease, `v <id> <engine>` for a v2 lock, `a <pid> <uid> <acp> <how>` for
+# each process from its engine up; none once all are read. Adds its `K`
+# and `E` lines, as `kiro_leases` tells them, to $leases. True for a Kiro
+# process of this conversation ($sid), to be read too: `$kp`, of account
+# `$ku`, its program `$prog`, as the look's `prog_of` finds it from
+# `<how>`. A lock's first process is its engine: one that isn't a kiro-cli
+# is another program with that number, nobody's session.
+kiro_chain() {
+  case ${1-} in
+  'a '*)
+    [ -z "$k_past" ] || return 1
+    l=${1#a }; kp=${l%% *}; l=${l#* }; ku=${l%% *}; l=${l#* }; acp=${l%% *}
+    prog_of "${l#* }"
+    if [ -n "$k_lock" ]; then
+      k_lock=
+      case ${prog##*/} in kiro-cli|kiro-cli-chat) ;; *) k_past=1 k_ours=1; return 1 ;; esac
+    fi
+    case ${prog##*/} in
+    node) [ "$acp" = 0 ] || k_past=1; return 1 ;;
+    kiro-cli|kiro-cli-chat)
+      # A v2 engine above: another session's.
+      [ "$acp" != 2 ] || { k_past=1; return 1; }
+      k_ours=1; leases="${leases}K $kp $k_id
+"
+      [ "$k_id" = "$sid" ] ;;
+    *) return 1 ;;
+    esac ;;
+  *)
+    [ -z "${k_id-}" ] || [ -n "$k_ours" ] || leases="${leases}E $k_engine $k_id
+"
+    k_id= k_engine= k_ours= k_past= k_lock=
+    case ${1-} in
+    'k '*) l=${1#k }; k_id=${l%% *}; k_engine=${l#* } ;;
+    'v '*) l=${1#v }; k_id=${l%% *}; k_engine=${l#* }; k_lock=1 ;;
+    esac
+    return 1 ;;
+  esac
+}
 "#
     };
 }
 pub(crate) use kiro_leases;
 
+/// For the awk of the look on macOS that reads its one `ps` listing (lib.rs
+/// `RESUMERS`), with `line[<pid>]` each process's line of it (its age,
+/// etime, its fourth word), `up[<pid>]` its parent, `args(<line>)` its
+/// command line, `how(<args>)` how to find its program, `name(<word>)` a
+/// program's name and `now` the time after the listing: an awk function
+/// that reads Kiro's leases (the files named in $LEASES, a line each) and
+/// v2 locks (in $LOCKS, `<mtime> <file>` a line), as `kiro_leases` does,
+/// with no program started for them. For each lease that counts (its
+/// engine runs under the parent it names), `k <id> <engine>`, then `a <pid>
+/// <uid> <acp> <how>` for each process above the engine, the parent first,
+/// at most 32. For each lock that counts (its engine runs as a kiro-cli
+/// that didn't start more than 2 s after the lock was last written, or
+/// whose start can't be told), `v <id> <engine>`, then the same from the
+/// engine itself up. `<acp>`: 1 for Kiro's v3 engine (node running
+/// acp-server.js), 2 for a v2 one (`kiro-cli acp`) above the first, where
+/// the chain ends; else 0. Which of them are kiro-cli is the shell's to
+/// tell (`kiro_chain`): a program's path may hold spaces, and only a file's
+/// test says where it ends.
+macro_rules! kiro_chains {
+    () => {
+        r#"
+    function kiro_chains(   n, lf, i, f, id, l, engine, parent, at, age, fl) {
+      n = split(ENVIRON["LEASES"], lf, "\n")
+      for (i = 1; i <= n; i++) {
+        f = lf[i]; id = f; sub(/.*\//, "", id); sub(/\.lease$/, "", id)
+        if (f == "" || id !~ /^[0-9A-Za-z_-]+$/) continue
+        while ((getline l < f) > 0) {
+          if (!index(l, "\"pid\"")) continue
+          engine = parent = ""
+          if (match(l, /"pid": *[0-9]+/)) { engine = substr(l, RSTART, RLENGTH); sub(/.*[: ]/, "", engine) }
+          if (match(l, /"parentPid": *[0-9]+/)) { parent = substr(l, RSTART, RLENGTH); sub(/.*[: ]/, "", parent) }
+          if (engine == "" || parent == "" || !(engine in up) || up[engine] != parent) continue
+          print "k", id, engine
+          kiro_up(parent)
+        }
+        close(f)
+      }
+      n = split(ENVIRON["LOCKS"], lf, "\n")
+      for (i = 1; i <= n; i++) {
+        if (!match(lf[i], /^[0-9]+ \/.*\.lock$/)) continue
+        at = lf[i] + 0; f = lf[i]; sub(/^[0-9]+ /, "", f)
+        id = f; sub(/.*\//, "", id); sub(/\.lock$/, "", id)
+        if (id !~ /^[0-9A-Za-z_-]+$/) continue
+        engine = ""
+        while ((getline l < f) > 0)
+          if (match(l, /"pid": *[0-9]+/)) { engine = substr(l, RSTART, RLENGTH); sub(/.*[: ]/, "", engine) }
+        close(f)
+        if (engine == "" || !(engine in line) || !kiro_word(args(line[engine]))) continue
+        split(line[engine], fl, " "); age = kiro_secs(fl[4])
+        if (age >= 0 && now ~ /^[0-9]+$/ && now - age > at + 2) continue
+        print "v", id, engine
+        kiro_up(engine)
+      }
+    }
+    # The `a` lines of the processes from $1 up.
+    function kiro_up(p,   steps, a, m, w, j, acp, fl) {
+      for (steps = 0; p + 0 > 1 && steps < 32 && (p in line); p = up[p]) {
+        a = args(line[p]); m = split(a, w, " "); acp = 0
+        for (j = 1; j <= m; j++) if (w[j] ~ /\/acp-server\.js$/) acp = 1
+        if (steps && (j = kiro_word(a)) && w[j + 1] == "acp") acp = 2
+        split(line[p], fl, " ")
+        print "a", p, fl[3], acp, how(a)
+        steps++
+      }
+    }
+    # Which word of command line $1 is the first kiro-cli; 0 for none.
+    function kiro_word(a,   m, w, j) {
+      m = split(a, w, " ")
+      for (j = 1; j <= m; j++) if (name(w[j]) == "kiro-cli" || name(w[j]) == "kiro-cli-chat") return j
+      return 0
+    }
+    # An age as ps tells it, [[dd-]hh:]mm:ss, in seconds; -1 for none.
+    function kiro_secs(t,   n, f, s) {
+      if (t !~ /^([0-9]+-)?([0-9]+:)?[0-9]+:[0-9]+$/) return -1
+      n = split(t, f, /[-:]/)
+      s = f[n] + 60 * f[n - 1]
+      if (n > 2) s += 3600 * f[n - 2]
+      if (n > 3) s += 86400 * f[n - 3]
+      return s
+    }
+"#
+    };
+}
+pub(crate) use kiro_chains;
+
 impl Behaviour for Kiro {
     fn start_flags(&self) -> Vec<String> {
         vec![CHAT.into()]
+    }
+
+    /// Its engine, which holds the session's lease and writes its log: node
+    /// running acp-server.js below kiro-cli-chat (`kiro_leases`).
+    fn own_scripts(&self) -> &'static [&'static str] {
+        &["acp-server.js"]
     }
 
     fn settings_flags(
