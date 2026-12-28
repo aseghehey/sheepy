@@ -271,13 +271,14 @@ herdr-core, and a React window (`src/`) draws the chat in macOS's own WebKit.
 
 ## Releasing
 
-Releases go out every morning on their own (the Release workflow, 7 AM CST,
-13:00 UTC). If `main` has changed since the latest release, it's built for Apple silicon
+Releases go out only when asked: **Run workflow** on the Release workflow
+in the Actions tab. Nothing is released on a schedule; `main` is released
+once it's been used for a while as a build of its own. If `main` has
+changed since the latest release, it's built for Apple silicon
 and published, zipped with its checksum, as the next version: the latest
 release's patch plus one, or the `version` in `src-tauri/tauri.conf.json`
 when that's newer (bump it there for a minor or major release). `install.sh`
-installs it and the app's updater offers it. **Run workflow** in the
-Actions tab releases now the same way. The workflow has no tag trigger,
+installs it and the app's updater offers it. The workflow has no tag trigger,
 and a run started on a branch other than `main` stops before it builds.
 GitHub runs the workflow file of the commit or branch a run starts from,
 so a `v*` tag pushed on a commit from before 2026-12-18 (when the tag
