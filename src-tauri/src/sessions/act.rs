@@ -241,13 +241,54 @@ pub fn alive(pid: u32) -> bool {
 }
 
 /// Whether running action `a` was left part way: the Sheepy that runs it
-/// is gone (its process ended, or its pid is this later process's).
+/// is gone (its process ended, or its pid is a later process's: this one's,
+/// or one that began after that Sheepy acted, as after the Mac restarted,
+/// when any program may have that pid).
 pub fn left(a: &Action) -> bool {
     match Owner::of(a) {
         None => true,
         Some(o) if o == Owner::me() => false,
-        Some(o) => o.pid == std::process::id() || !alive(o.pid),
+        Some(o) => {
+            o.pid == std::process::id()
+                || !alive(o.pid)
+                || began_ms(o.pid).is_some_and(|b| b > o.since + BEGAN_SLACK_MS)
+        }
     }
+}
+
+/// How much later than a Sheepy first acted (`Owner::since`) its process
+/// may seem to have begun, and still be it: ps tells a process's age in
+/// whole seconds, cut short, so the start it gives may be up to a second
+/// late, and the clock is read again after ps answers.
+const BEGAN_SLACK_MS: i64 = 2000;
+
+/// When process `pid` began (ms since the epoch), from its age as ps tells
+/// it (`etime`, on Linux and macOS alike); None when ps can't say.
+fn began_ms(pid: u32) -> Option<i64> {
+    let out = crate::hc::local_std_command("ps")
+        .args(["-o", "etime=", "-p", &pid.to_string()])
+        .output()
+        .ok()?;
+    let age = etime_secs(String::from_utf8_lossy(&out.stdout).trim())?;
+    Some(super::record::now_ms() - age * 1000)
+}
+
+/// ps's `etime`, `[[dd-]hh:]mm:ss`, in seconds.
+fn etime_secs(t: &str) -> Option<i64> {
+    let (days, rest) = match t.split_once('-') {
+        Some((d, r)) => (d.parse::<i64>().ok()?, r),
+        None => (0, t),
+    };
+    let parts: Vec<i64> = rest
+        .split(':')
+        .map(|p| p.parse().ok())
+        .collect::<Option<_>>()?;
+    let (h, m, sec) = match parts[..] {
+        [m, s] => (0, m, s),
+        [h, m, s] => (h, m, s),
+        _ => return None,
+    };
+    Some(((days * 24 + h) * 60 + m) * 60 + sec)
 }
 
 /// Whether action `a` is one to carry out now: left part way, or waiting
