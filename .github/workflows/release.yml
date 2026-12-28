@@ -1,12 +1,13 @@
 # Releases Sheepy.app for Apple silicon Macs, zipped with its checksum, on
 # GitHub; install.sh installs it, and the app's updater offers it.
 #
-# - Every morning (7 AM CST): if main has changed since the latest release, it's released as
-#   the next version: the version in src-tauri/tauri.conf.json when that's
+# - Only when asked: "Run workflow" (Actions tab). Nothing is released on a
+#   schedule; the person who owns Sheepy decides when main is released,
+#   after using a build of it. If main has changed since the latest
+#   release, it's released as the next version: the version in src-tauri/tauri.conf.json when that's
 #   newer (bump it for a minor or major release), else the latest release's
 #   patch plus one. The version is stamped into the build; nothing is
 #   committed.
-# - "Run workflow" (Actions tab): the same, now.
 #
 # This file has no tag trigger, and its run stops unless it's on main.
 # GitHub runs the copy of this file in the commit or branch a run starts
@@ -29,8 +30,6 @@
 # (its title when it has none), then the pull requests and the changelog.
 name: Release
 on:
-  schedule:
-    - cron: "0 13 * * *" # 7 AM CST (8 AM CDT): GitHub schedules run on UTC
   workflow_dispatch:
 permissions:
   contents: write

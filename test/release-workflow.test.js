@@ -59,10 +59,11 @@ test("when neither Apple-chip build succeeds, it's cross-compiled for Apple sili
   for (const key of ["tag", "version", "previous"]) assert.equal(intel.with[key], release.jobs.app.with[key], key);
 });
 
-test("only the schedule and Run workflow start a release: a pushed tag doesn't", () => {
+test("only Run workflow starts a release: no schedule, and a pushed tag doesn't", () => {
+  // Releases are by hand: the owner says when, after using a build of main.
   // YAML 1.1 readers take the key "on" for true.
   const on = release.on ?? release.true;
-  assert.deepEqual(Object.keys(on).sort(), ["schedule", "workflow_dispatch"]);
+  assert.deepEqual(Object.keys(on), ["workflow_dispatch"]);
 });
 
 // The version step's script, run as GitHub would on `ref`, in a scratch
