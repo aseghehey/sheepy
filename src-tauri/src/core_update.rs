@@ -31,6 +31,9 @@
 
 use crate::hc;
 use crate::sessions::act::Owner;
+pub use process::{Process, Seen, still_runs};
+
+pub(crate) mod process;
 use serde::Serialize;
 use serde_json::Value;
 use std::time::Duration;
@@ -176,6 +179,13 @@ pub trait Around: Sync {
     /// that ran. `""` is this computer, and every machine with it (their
     /// lines run through it).
     fn updating(&self, machine: &str, now: Updating);
+    /// `machine`'s update's own process is `child` now (its journal step
+    /// says so: a Sheepy that finds it after this one stopped holds its
+    /// calls while it runs).
+    fn process(&self, _machine: &str, _child: &Child) {}
+    /// The terminals live on `machine` before its update (`before`), for a
+    /// Sheepy that finds it after this one stopped to compare after it.
+    fn before(&self, _machine: &str, _before: &[Identity]) {}
 }
 
 /// How long a machine whose update failed waits before it's tried again:
@@ -230,6 +240,11 @@ impl Queue {
     }
 
     /// Whether the rollout stopped on a loss: nothing more is updated.
+    /// Stops the rollout, as a loss does, until Sheepy starts again.
+    pub fn halt(&mut self) {
+        self.halted = true;
+    }
+
     pub fn halted(&self) -> bool {
         self.halted
     }
@@ -292,7 +307,8 @@ fn plain(v: &str) -> String {
 
 /// How the rollout's action notes, in its journal step, that it updates
 /// `machine` (`""`: this computer, and every machine with it) from `now`:
-/// until when (its own limit, `update_limit`), and which Sheepy updates.
+/// until when (its own limit, `update_limit`), which Sheepy updates, and
+/// its update's own process (`Child`), not begun yet.
 pub fn updating_step(machine: &str, now: i64) -> String {
     updating_step_of(Owner::me(), machine, now)
 }
@@ -300,34 +316,93 @@ pub fn updating_step(machine: &str, now: i64) -> String {
 /// `updating_step`, as Sheepy `owner` notes it.
 pub fn updating_step_of(owner: Owner, machine: &str, now: i64) -> String {
     let until = now + update_limit(machine).as_millis() as i64;
-    format!("updating {until} {}:{} {machine}", owner.pid, owner.since)
+    note(until, Some(owner), &Child::NotYet, machine)
+}
+
+/// herdr-core's own process for an update (`update`, `machine update`), as
+/// its journal step notes it: it outlives a Sheepy that stopped, and a
+/// later Sheepy holds its calls while it runs (`wait_out`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Child {
+    /// Not begun: nothing of the update runs yet.
+    NotYet,
+    /// Being begun: it may run, though which process isn't known yet.
+    Starting,
+    /// It runs as this process.
+    Runs(Process),
+}
+
+impl Child {
+    fn word(&self) -> String {
+        match self {
+            Child::NotYet => "-".into(),
+            Child::Starting => "?".into(),
+            Child::Runs(p) => format!("{}@{}", p.pid, p.start),
+        }
+    }
+
+    fn of(word: &str) -> Option<Child> {
+        match word {
+            "-" => Some(Child::NotYet),
+            "?" => Some(Child::Starting),
+            _ => {
+                let (pid, start) = word.split_once('@')?;
+                (!start.is_empty() && !start.contains(' ')).then_some(())?;
+                Some(Child::Runs(Process {
+                    pid: pid.parse().ok()?,
+                    start: start.to_string(),
+                }))
+            }
+        }
+    }
+}
+
+fn note(until: i64, owner: Option<Owner>, child: &Child, machine: &str) -> String {
+    let owner = owner.map_or("-".to_string(), |o| format!("{}:{}", o.pid, o.since));
+    format!("updating {until} {owner} {} {machine}", child.word())
+}
+
+/// `step` with its update's process now `child`: None if it's no update's
+/// step.
+pub fn with_child(step: &str, child: &Child) -> Option<String> {
+    let m = mark(step)?;
+    Some(note(m.until, m.owner, child, &m.on))
 }
 
 /// An update as its journal step notes it (`updating_step`).
 #[derive(Debug, PartialEq)]
 struct Mark {
     until: i64,
-    /// None: unsaid (noted by a Sheepy that didn't say).
+    /// None: unsaid.
     owner: Option<Owner>,
+    child: Child,
     on: String,
 }
 
+/// The update `step` notes: None if it's none, or unreadable (it then
+/// holds nothing, and nothing waits for it).
 fn mark(step: &str) -> Option<Mark> {
     let rest = step.strip_prefix("updating ")?;
-    let mut words = rest.splitn(3, ' ');
+    let mut words = rest.splitn(4, ' ');
     let until = words.next()?.parse().ok()?;
-    let owner = words.next().and_then(|o| {
-        let (pid, since) = o.split_once(':')?;
-        Some(Owner {
-            pid: pid.parse().ok()?,
-            since: since.parse().ok()?,
-        })
-    });
-    let on = match owner {
-        Some(_) => words.next().unwrap_or_default().to_string(),
-        None => String::new(),
+    let owner = match words.next()? {
+        "-" => None,
+        o => {
+            let (pid, since) = o.split_once(':')?;
+            Some(Owner {
+                pid: pid.parse().ok()?,
+                since: since.parse().ok()?,
+            })
+        }
     };
-    Some(Mark { until, owner, on })
+    let child = Child::of(words.next()?)?;
+    let on = words.next()?.to_string();
+    Some(Mark {
+        until,
+        owner,
+        child,
+        on,
+    })
 }
 
 /// Whether Sheepy `owner` runs: this one, or another process (a pid used
@@ -340,8 +415,9 @@ fn runs(owner: Option<Owner>) -> bool {
 /// The machine an update runs on now (`""`: this computer) that holds an
 /// action on `machine`, as the journal's `actions` say (`updating_step`):
 /// by a Sheepy that runs, within its limit. One a Sheepy left when it
-/// stopped holds nothing: its calls aren't held any more, and the next
-/// Sheepy clears it (`left_update`).
+/// stopped holds nothing itself: the Sheepy that finds it holds its own
+/// calls while its update's process runs (`wait_out`), and its own step
+/// says so.
 pub fn updating_now(
     actions: &[crate::sessions::record::Action],
     machine: &str,
@@ -357,18 +433,68 @@ pub fn updating_now(
     })
 }
 
+/// The terminals an update's action notes as live before it on `machine`
+/// (its `detail`, `Around::before`).
+pub fn noted_before(detail: &Value, machine: &str) -> Option<Vec<Identity>> {
+    let b = &detail["before"];
+    if b["machine"] != machine {
+        return None;
+    }
+    b["terminals"]
+        .as_array()?
+        .iter()
+        .map(|t| {
+            Some(Identity {
+                address: t["address"].as_str()?.to_string(),
+                created_ms: t["created_ms"].as_u64()?,
+            })
+        })
+        .collect()
+}
+
+/// `detail` with `before` noted as the terminals live on `machine`.
+pub fn with_before(detail: &Value, machine: &str, before: &[Identity]) -> Value {
+    let mut d = match detail {
+        Value::Object(_) => detail.clone(),
+        _ => serde_json::json!({}),
+    };
+    let terminals: Vec<Value> = before
+        .iter()
+        .map(|t| serde_json::json!({"address": t.address, "created_ms": t.created_ms}))
+        .collect();
+    d["before"] = serde_json::json!({"machine": machine, "terminals": terminals});
+    d
+}
+
 /// What a rollout about to start does with its action's journal `step`.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Left {
-    /// Nothing noted: it starts.
+    /// Nothing noted (or nothing readable): it starts.
     Nothing,
     /// Another Sheepy's update, within its limit: none starts until it's
-    /// past, as that update may still run (the herdr-core it ran
-    /// outlives a Sheepy that stopped).
+    /// past. That Sheepy runs, or its update may have begun though which
+    /// process runs it isn't known.
     Waits,
-    /// Left past its limit, or by this Sheepy's own rollout that ended:
-    /// it's cleared, then it starts.
+    /// An update a Sheepy that stopped began, within its limit, run by
+    /// herdr-core's process `Orphan::process`: this Sheepy holds its calls
+    /// there while that runs (`wait_out`).
+    Orphan(Orphan),
+    /// Left past its limit, by this Sheepy's own rollout that ended, or
+    /// by one that stopped before its update began: it's cleared, then it
+    /// starts.
     Clear,
+}
+
+/// An update left running by a Sheepy that stopped: where, its process,
+/// and its limit (`until`, as the journal's time).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Orphan {
+    pub on: String,
+    pub process: Process,
+    pub until: i64,
+    /// The terminals live there before it, as the stopped Sheepy noted
+    /// them (`Around::before`), if it did.
+    pub before: Option<Vec<Identity>>,
 }
 
 /// `Left` for `step` at `now`, for a rollout of this Sheepy's that isn't
@@ -377,10 +503,21 @@ pub fn left_update(step: Option<&str>, now: i64) -> Left {
     let Some(m) = step.and_then(mark) else {
         return Left::Nothing;
     };
-    if now < m.until && m.owner != Some(Owner::me()) {
-        Left::Waits
-    } else {
-        Left::Clear
+    if now >= m.until || m.owner == Some(Owner::me()) {
+        return Left::Clear;
+    }
+    if runs(m.owner) {
+        return Left::Waits;
+    }
+    match m.child {
+        Child::NotYet => Left::Clear,
+        Child::Starting => Left::Waits,
+        Child::Runs(process) => Left::Orphan(Orphan {
+            on: m.on,
+            process,
+            until: m.until,
+            before: None,
+        }),
     }
 }
 
@@ -403,7 +540,7 @@ pub struct Step {
 impl Step {
     /// It stopped the rollout: it lost terminals, or they couldn't be
     /// checked after it, whatever the update itself said.
-    fn stops(&self) -> bool {
+    pub fn stops(&self) -> bool {
         !self.lost.is_empty() || self.unchecked
     }
 }
@@ -435,6 +572,83 @@ async fn run_for(args: &[&str], limit: Duration) -> Result<hc::Out, String> {
                 limit.as_secs() / 60
             )
         })?
+}
+
+/// `run_for` for an update's own process (`update`, `machine update` on
+/// `machine`), noted in its journal step as it begins (`Around::process`):
+/// a Sheepy that stops while it runs leaves it running, and the next one
+/// holds its calls until it ends (`wait_out`). What it prints goes to a
+/// file, not a pipe: with no Sheepy left to read a pipe, its next write
+/// would end it part way.
+async fn run_noted(
+    args: &[&str],
+    limit: Duration,
+    around: &dyn Around,
+    machine: &str,
+) -> Result<hc::Out, String> {
+    let look = |pid: u32| -> std::pin::Pin<Box<dyn std::future::Future<Output = Seen> + Send>> {
+        Box::pin(process::seen(pid))
+    };
+    run_noted_by(args, limit, around, machine, &look).await
+}
+
+/// `run_noted`, its process's start looked up by `look`.
+async fn run_noted_by(
+    args: &[&str],
+    limit: Duration,
+    around: &dyn Around,
+    machine: &str,
+    look: Look<'_>,
+) -> Result<hc::Out, String> {
+    around.process(machine, &Child::Starting);
+    let run = async {
+        let dir =
+            hc::PrivateDir::new("update").map_err(|e| format!("can't run herdr-core: {e}"))?;
+        let file = |name: &str| std::fs::File::create(dir.join(name));
+        let (out, err) = (file("out"), file("err"));
+        let (out, err) = (
+            out.map_err(|e| e.to_string())?,
+            err.map_err(|e| e.to_string())?,
+        );
+        let mut child = hc::core_command()
+            .args(hc::all_in_dir(args).iter().map(|a| a.as_ref()))
+            .stdin(std::process::Stdio::null())
+            .stdout(out)
+            .stderr(err)
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|e| format!("can't run herdr-core: {e}"))?;
+        // Noted as it runs, its start looked up meanwhile: the look (a
+        // `ps` on macOS, slow on a loaded computer) never makes the update
+        // take longer; one that ended first needn't be noted.
+        let pid = child.id();
+        let noting = async {
+            if let Some(pid) = pid
+                && let Seen::Runs(start) = look(pid).await
+            {
+                around.process(machine, &Child::Runs(Process { pid, start }));
+            }
+        };
+        let wait = child.wait();
+        tokio::pin!(wait, noting);
+        let status = tokio::select! {
+            status = &mut wait => status,
+            () = &mut noting => wait.await,
+        }
+        .map_err(|e| e.to_string())?;
+        let read = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap_or_default();
+        Ok(hc::Out {
+            code: status.code().unwrap_or(-1),
+            stdout: read("out"),
+            stderr: read("err"),
+        })
+    };
+    tokio::time::timeout(limit, run).await.map_err(|_| {
+        format!(
+            "herdr-core took longer than {} minutes",
+            limit.as_secs() / 60
+        )
+    })?
 }
 
 /// This computer's herdr-core release, if it runs.
@@ -480,6 +694,7 @@ pub async fn bring_up(wanted: &str, queue: &mut Queue, around: &dyn Around) -> V
             queue.here = true;
             return steps;
         }
+        around.before("", &before);
         // Sheepy's own calls: none under way as herdr-core restarts, and the
         // ones that come meanwhile wait (decision 28).
         let Some(closed) = hc::hold::gate()
@@ -490,7 +705,7 @@ pub async fn bring_up(wanted: &str, queue: &mut Queue, around: &dyn Around) -> V
             queue.here = true;
             return steps;
         };
-        let mut step = update_here(&here, wanted).await;
+        let mut step = update_here(&here, wanted, around).await;
         // herdr-core's update ends once its new core answers; the machines'
         // lines come back after (they're "connecting"): the held calls go
         // once they have, or once they've been waited for.
@@ -511,6 +726,113 @@ pub async fn bring_up(wanted: &str, queue: &mut Queue, around: &dyn Around) -> V
     }
     let older = older_machines(wanted, Duration::ZERO).await;
     update_machines(wanted, queue, around, steps, older).await
+}
+
+/// How often a Sheepy holding its calls for an update a stopped Sheepy
+/// left running (`wait_out`) looks whether that update's process still
+/// runs: as often as the rollout looks whether herdr-core answers again
+/// after its own (`back_every`), so the held calls go within one look of
+/// its end. A look is one ps, or a /proc file read.
+fn process_every() -> Duration {
+    back_every()
+}
+
+/// What tells this computer's processes apart, for `wait_out`: `process::
+/// seen` (a test's own stand-in in a test).
+pub type Look<'a> =
+    &'a (dyn Fn(u32) -> std::pin::Pin<Box<dyn std::future::Future<Output = Seen> + Send>> + Sync);
+
+/// The update `o` a Sheepy that stopped left running: while its process
+/// still runs (the same pid with the same start), for at most its limit,
+/// this Sheepy holds its own calls there, exactly as if it ran it (the
+/// gate closed, `Updating`, its journal step its own, with that process),
+/// then as after its own: the machines' lines back, and the terminals
+/// live there before compared (the ones Sheepy's picture had, if it had
+/// settled: one that just started has none to compare). It fails open:
+/// the process gone or with another start, or one that can't be told
+/// (ps or /proc unreadable), or the limit past, and the calls go as
+/// usual. It's held already (`hold`): from the moment the Sheepy found
+/// it, before it looks again.
+pub async fn wait_out(o: &Orphan, around: &dyn Around, held: Held) -> Vec<Step> {
+    wait_out_by(o, around, &|pid| Box::pin(process::seen(pid)), held).await
+}
+
+/// An update a stopped Sheepy left, held (`hold`): the gate closed, and
+/// the terminals live there before.
+pub struct Held {
+    closed: hc::hold::Closed,
+    before: Vec<Identity>,
+}
+
+/// Holds `o` from now, until its limit at most, as if this Sheepy ran
+/// it: the terminals live there before it, as the stopped Sheepy noted
+/// them (else as this one's picture has them, if it has settled), then
+/// `Updating` and its journal step its own (with `o`'s process), then the
+/// gate closed.
+pub fn hold(o: &Orphan, around: &dyn Around) -> Held {
+    let left = (o.until - crate::sessions::record::now_ms()).max(0) as u64;
+    let before = o
+        .before
+        .clone()
+        .or_else(|| around.live(&o.on))
+        .unwrap_or_default();
+    around.updating(&o.on, Updating::Begins);
+    around.process(&o.on, &Child::Runs(o.process.clone()));
+    around.before(&o.on, &before);
+    Held {
+        closed: hc::hold::gate().hold(&o.on, Duration::from_millis(left)),
+        before,
+    }
+}
+
+/// `wait_out`, its processes told apart by `look`.
+pub async fn wait_out_by(o: &Orphan, around: &dyn Around, look: Look<'_>, held: Held) -> Vec<Step> {
+    let Held { closed, before } = held;
+    let left = (o.until - crate::sessions::record::now_ms()).max(0);
+    let until = Instant::now() + Duration::from_millis(left as u64);
+    while Instant::now() < until && process::still(&look(o.process.pid).await, &o.process) {
+        tokio::time::sleep(process_every().min(until.saturating_duration_since(Instant::now())))
+            .await;
+    }
+    // As after its own (`bring_up`): the held calls go once the machines'
+    // lines are back, here; on a machine, once it answers again.
+    let back = async {
+        match o.on.as_str() {
+            "" => {
+                older_machines(&wanted(), reconnect_limit()).await;
+            }
+            m => back_up(m).await,
+        }
+    };
+    let _ = tokio::time::timeout(until.saturating_duration_since(Instant::now()), back).await;
+    drop(closed);
+    around.updating(&o.on, Updating::Ran);
+    let to = match o.on.as_str() {
+        "" => version_here().await,
+        m => machine_version(m).await,
+    };
+    let mut step = Step {
+        on: (!o.on.is_empty()).then(|| o.on.clone()),
+        from: "unknown (begun by a Sheepy that stopped)".into(),
+        to,
+        ..Default::default()
+    };
+    compare(&mut step, &before).await;
+    vec![step]
+}
+
+/// Machine `name`'s herdr-core release, as herdr-core lists it.
+async fn machine_version(name: &str) -> Option<String> {
+    let out = run_for(&["machine", "ls", "--json"], LIST_LIMIT)
+        .await
+        .ok()?;
+    let listed: Value = serde_json::from_str(out.stdout.trim()).ok()?;
+    listed["machines"]
+        .as_array()?
+        .iter()
+        .find(|m| m["name"] == name)?["version"]
+        .as_str()
+        .map(plain)
 }
 
 /// `bring_up`'s machines: each of `older` that's reachable and due, one
@@ -544,6 +866,7 @@ async fn update_machines(
             around.updating(&m.name, Updating::CalledOff);
             continue;
         }
+        around.before(&m.name, &before);
         let Some(closed) = hc::hold::gate()
             .close(&m.name, drain_limit(), update_limit(&m.name))
             .await
@@ -551,7 +874,7 @@ async fn update_machines(
             around.updating(&m.name, Updating::CalledOff);
             continue;
         };
-        let mut step = machine_update(&m.name, &m.version, wanted).await;
+        let mut step = machine_update(&m.name, &m.version, wanted, around).await;
         back_up(&m.name).await;
         drop(closed);
         around.updating(&m.name, Updating::Ran);
@@ -608,7 +931,7 @@ async fn back_up(name: &str) {
 
 /// Updates this computer's herdr-core (on `here`) to `wanted`: what came
 /// of it.
-async fn update_here(here: &str, wanted: &str) -> Step {
+async fn update_here(here: &str, wanted: &str, around: &dyn Around) -> Step {
     let step = |to: Option<String>, error: Option<String>| Step {
         on: None,
         from: here.to_string(),
@@ -616,7 +939,8 @@ async fn update_here(here: &str, wanted: &str) -> Step {
         error,
         ..Default::default()
     };
-    match run_for(&["update", "--version", wanted, "--json"], UPDATE_LIMIT).await {
+    let update = ["update", "--version", wanted, "--json"];
+    match run_noted(&update, UPDATE_LIMIT, around, "").await {
         Ok(out) if out.ok() => match version_here().await {
             Some(now) if !older(&now, wanted) => step(Some(now), None),
             now => step(
@@ -701,7 +1025,7 @@ async fn kept(t: &Identity) -> Result<bool, String> {
 }
 
 /// Updates `name` (on `from`) to `wanted`: what came of it.
-async fn machine_update(name: &str, from: &str, wanted: &str) -> Step {
+async fn machine_update(name: &str, from: &str, wanted: &str, around: &dyn Around) -> Step {
     let step = |to: Option<String>, error: Option<String>| Step {
         on: Some(name.to_string()),
         from: from.to_string(),
@@ -709,7 +1033,14 @@ async fn machine_update(name: &str, from: &str, wanted: &str) -> Step {
         error,
         ..Default::default()
     };
-    match run_for(&["machine", "update", name, "--json"], machine_limit()).await {
+    match run_noted(
+        &["machine", "update", name, "--json"],
+        machine_limit(),
+        around,
+        name,
+    )
+    .await
+    {
         Ok(out) if out.ok() => {
             let now = serde_json::from_str::<Value>(out.stdout.trim())
                 .ok()
@@ -958,11 +1289,15 @@ esac"#
         live: std::collections::HashMap<&'static str, Vec<Identity>>,
         unsettled: Vec<&'static str>,
         updating: std::sync::Mutex<Vec<(String, Updating)>>,
+        processes: std::sync::Mutex<Vec<(String, Child)>>,
     }
 
     impl Sheepy {
         fn updating(&self) -> Vec<(String, Updating)> {
             self.updating.lock().unwrap().clone()
+        }
+        fn processes(&self) -> Vec<(String, Child)> {
+            self.processes.lock().unwrap().clone()
         }
     }
 
@@ -983,6 +1318,59 @@ esac"#
         fn updating(&self, machine: &str, now: Updating) {
             self.updating.lock().unwrap().push((machine.into(), now));
         }
+        fn process(&self, machine: &str, child: &Child) {
+            self.processes
+                .lock()
+                .unwrap()
+                .push((machine.into(), child.clone()));
+        }
+    }
+
+    /// herdr-core's update process is noted as soon as it's spawned, then
+    /// with its pid and start while it runs (what a later Sheepy looks
+    /// for). Looking up its start never makes the update take longer: on
+    /// a loaded computer `ps` can take seconds, longer than a test's
+    /// machine limit; one that ended first isn't noted.
+    #[tokio::test]
+    async fn an_updates_process_is_noted_as_it_runs_and_the_look_never_slows_it() {
+        let _home = Home::new();
+        let _herdr = Herdr::new(
+            r#"case "$1" in update) sleep 0.5; echo '{}' ;; machine) echo '{}' ;; esac"#,
+        );
+        let args = ["update", "--version", "0.1.23", "--json"];
+        let sheepy = Sheepy::default();
+        let out = run_noted(&args, Duration::from_secs(30), &sheepy, "")
+            .await
+            .unwrap();
+        assert!(out.ok(), "{out:?}");
+        let noted = sheepy.processes();
+        assert_eq!(noted.len(), 2, "{noted:?}");
+        assert_eq!(noted[0], ("".to_string(), Child::Starting));
+        let Child::Runs(p) = &noted[1].1 else {
+            panic!("{noted:?}")
+        };
+        assert!(p.pid > 0 && !p.start.is_empty(), "{p:?}");
+        assert!(!still_runs(p).await, "it ended: not seen to run");
+        // A look that takes longer than the update's limit.
+        let slow = |_: u32| -> std::pin::Pin<Box<dyn std::future::Future<Output = Seen> + Send>> {
+            Box::pin(async {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                Seen::Runs("1".into())
+            })
+        };
+        let sheepy = Sheepy::default();
+        let started = Instant::now();
+        let out = run_noted_by(
+            &["machine", "update", "vps", "--json"],
+            Duration::from_secs(2),
+            &sheepy,
+            "vps",
+            &slow,
+        )
+        .await;
+        assert!(matches!(&out, Ok(o) if o.ok()), "{out:?}");
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_eq!(sheepy.processes(), [("vps".to_string(), Child::Starting)]);
     }
 
     fn at(address: &str, created_ms: u64) -> Identity {
@@ -1225,32 +1613,200 @@ esac"#,
             None,
             "past"
         );
-        assert_eq!(
-            held("updating 9999999 vps".into(), "vps"),
-            None,
-            "whose unsaid"
-        );
-        assert_eq!(held(String::new(), "vps"), None);
-        assert_eq!(held("updating soon".into(), ""), None);
+        // Unreadable steps hold nothing (the format before this one, a
+        // word missing, an odd process).
+        for odd in [
+            "updating 9999999 vps",
+            "updating 9999999 1:2 vps",
+            "updating 9999999 1:2 12 vps",
+            "updating 9999999 x:2 - vps",
+            "updating soon 1:2 - vps",
+            "",
+        ] {
+            assert_eq!(held(odd.into(), "vps"), None, "{odd}");
+            assert_eq!(left_update(Some(odd), now), Left::Nothing, "{odd}");
+        }
         // A rollout about to start.
         let left = |step: String| left_update(Some(&step), now);
+        let with = |step: String, child: Child| with_child(&step, &child).unwrap();
+        let p = Process {
+            pid: 4242,
+            start: "Sat_Dec_27_01:22:33_2026".into(),
+        };
+        let gone_here = updating_step_of(gone, "", now);
         assert_eq!(left_update(None, now), Left::Nothing);
-        assert_eq!(left(String::new()), Left::Nothing);
-        assert_eq!(left(updating_step_of(gone, "", now)), Left::Waits);
-        assert_eq!(left(updating_step_of(other, "vps", now)), Left::Waits);
-        assert_eq!(left("updating 9999999 vps".into()), Left::Waits);
+        assert_eq!(left(gone_here.clone()), Left::Clear, "it never began");
         assert_eq!(
-            left(updating_step_of(
-                gone,
-                "",
-                now - 1 - update_limit("").as_millis() as i64
+            left(with(gone_here.clone(), Child::Starting)),
+            Left::Waits,
+            "which process, unknown"
+        );
+        assert_eq!(
+            left(with(gone_here.clone(), Child::Runs(p.clone()))),
+            Left::Orphan(Orphan {
+                on: String::new(),
+                process: p.clone(),
+                until: now + update_limit("").as_millis() as i64,
+                before: None,
+            })
+        );
+        let gone_vps = with(updating_step_of(gone, "vps", now), Child::Runs(p.clone()));
+        assert!(matches!(left(gone_vps.clone()), Left::Orphan(o) if o.on == "vps"));
+        assert_eq!(
+            held(gone_vps, "vps"),
+            None,
+            "its own Sheepy's gone: this one holds"
+        );
+        assert_eq!(left(updating_step_of(other, "vps", now)), Left::Waits);
+        assert_eq!(
+            left(with(
+                updating_step_of(other, "vps", now),
+                Child::Runs(p.clone())
             )),
-            Left::Clear
+            Left::Waits,
+            "its Sheepy runs it"
+        );
+        assert_eq!(
+            left(with(
+                updating_step_of(gone, "", now - 1 - update_limit("").as_millis() as i64),
+                Child::Runs(p.clone())
+            )),
+            Left::Clear,
+            "past its limit"
         );
         assert_eq!(
             left(updating_step_of(me, "vps", now)),
             Left::Clear,
             "its own, ended"
+        );
+        // The process noted keeps the rest.
+        let noted = with(updating_step_of(me, "vps", now), Child::Runs(p.clone()));
+        assert_eq!(held(noted.clone(), "vps"), Some("vps".into()));
+        assert_eq!(with(noted, Child::NotYet), updating_step_of(me, "vps", now));
+        assert_eq!(with_child("not one", &Child::NotYet), None);
+    }
+
+    /// A stopped Sheepy's update, held while its process runs: let go as
+    /// soon as it doesn't, whatever the reason (fail open): it ended, its
+    /// pid is another process's, or it can't be told; or its limit passed
+    /// while it still ran.
+    #[tokio::test]
+    async fn a_left_update_is_held_only_while_its_process_is_seen_to_run() {
+        use std::sync::{Arc, Mutex};
+        let _home = Home::new();
+        let _herdr = Herdr::new(
+            r#"case "$1" in --version) echo "hc 0.1.23" ;; machine) echo '{"machines":[{"name":"vps","state":"connected","version":"0.1.23"}]}' ;; esac"#,
+        );
+        let p = Process {
+            pid: 4242,
+            start: "100".into(),
+        };
+        let now = crate::sessions::record::now_ms;
+        for (why, then) in [
+            ("it ended", Seen::Gone),
+            ("its pid another's", Seen::Runs("101".into())),
+            (
+                "ps can't tell",
+                Seen::Unknown("ps can't list processes".into()),
+            ),
+        ] {
+            let seen = Arc::new(Mutex::new(Seen::Runs("100".into())));
+            let look = {
+                let seen = seen.clone();
+                move |_: u32| -> std::pin::Pin<Box<dyn std::future::Future<Output = Seen> + Send>> {
+                    let s = seen.lock().unwrap().clone();
+                    Box::pin(async move { s })
+                }
+            };
+            let o = Orphan {
+                on: "vps".into(),
+                process: p.clone(),
+                until: now() + 600_000,
+                before: None,
+            };
+            let sheepy = Sheepy::default();
+            let held = hold(&o, &sheepy);
+            assert!(hc::hold::gate().holds("vps"), "{why}");
+            let waiting = wait_out_by(&o, &sheepy, &look, held);
+            let meanwhile = async {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                assert!(hc::hold::gate().holds("vps"), "{why}: held while it runs");
+                *seen.lock().unwrap() = then.clone();
+                let after = Instant::now();
+                while hc::hold::gate().holds("vps") {
+                    assert!(
+                        after.elapsed() < Duration::from_secs(5),
+                        "{why}: still held"
+                    );
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            };
+            let (steps, ()) = tokio::join!(waiting, meanwhile);
+            assert_eq!(steps.len(), 1, "{why}");
+            assert_eq!(
+                sheepy.updating(),
+                [
+                    ("vps".to_string(), Updating::Begins),
+                    ("vps".to_string(), Updating::Ran)
+                ],
+                "{why}"
+            );
+        }
+        // The terminals the stopped Sheepy noted before it: one gone after
+        // it is lost, and the rollout stops (decision 14).
+        let _herdr = Herdr::new(
+            r#"case "$1" in --version) echo "hc 0.1.23" ;; machine) echo '{"machines":[{"name":"vps","state":"connected","version":"0.1.23"}]}' ;; get) echo '{"error":{"kind":"not_found","message":"no terminal vps/t1","hint":""}}' >&2; exit 3 ;; esac"#,
+        );
+        let noted = with_before(
+            &serde_json::json!({"to": "0.1.23"}),
+            "vps",
+            &[at("vps/t1", 100)],
+        );
+        assert_eq!(noted["to"], "0.1.23", "the rest kept");
+        assert_eq!(noted_before(&noted, "vps"), Some(vec![at("vps/t1", 100)]));
+        assert_eq!(noted_before(&noted, ""), None, "another place's");
+        assert_eq!(noted_before(&serde_json::json!({}), "vps"), None);
+        let o = Orphan {
+            on: "vps".into(),
+            process: p.clone(),
+            until: now() + 600_000,
+            before: noted_before(&noted, "vps"),
+        };
+        let sheepy = Sheepy::default();
+        let held = hold(&o, &sheepy);
+        let ended = |_: u32| -> std::pin::Pin<Box<dyn std::future::Future<Output = Seen> + Send>> {
+            Box::pin(async { Seen::Gone })
+        };
+        let steps = wait_out_by(&o, &sheepy, &ended, held).await;
+        assert_eq!(steps.len(), 1);
+        assert_eq!(steps[0].lost, ["vps/t1"]);
+        assert!(steps[0].stops());
+        // Its limit passes while it still runs: let go then.
+        let o = Orphan {
+            on: "vps".into(),
+            process: p.clone(),
+            until: now() + 400,
+            before: None,
+        };
+        let sheepy = Sheepy::default();
+        let started = Instant::now();
+        let held = hold(&o, &sheepy);
+        let runs = |_: u32| -> std::pin::Pin<Box<dyn std::future::Future<Output = Seen> + Send>> {
+            Box::pin(async { Seen::Runs("100".into()) })
+        };
+        // Bounded: one that waited past its limit would wait for ever.
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            wait_out_by(&o, &sheepy, &runs, held),
+        )
+        .await
+        .expect("let go at its limit");
+        assert!(!hc::hold::gate().holds("vps"));
+        assert!(started.elapsed() >= Duration::from_millis(350));
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
         );
     }
 

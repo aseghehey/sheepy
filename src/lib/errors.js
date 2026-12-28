@@ -22,7 +22,16 @@ export function withoutIds(text) {
 
 /** An error's words, without ids: herdr-core's message (and hint), or the text as it is. */
 export function plainError(e) {
-  return withoutIds(wordsOf(e));
+  return withoutIds(wordsOf(String(e ?? "").replace(/^\s*unsure: /, "")));
+}
+
+/**
+ * Whether `e` says a write may or may not have gone through (Sheepy's
+ * `unsure: `, hc.rs `MAYBE_NOT`: herdr-core restarted as it was sent). Not
+ * a failure: the person looks before sending it again.
+ */
+export function unsure(e) {
+  return /^\s*unsure: /.test(String(e ?? ""));
 }
 
 function wordsOf(e) {

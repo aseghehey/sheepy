@@ -297,6 +297,19 @@ impl Gate {
         }
     }
 
+    /// Closes the gate for an update of `scope` that runs already (one a
+    /// Sheepy that stopped left running, core_update.rs `wait_out`): new
+    /// calls there wait from now, until it's dropped or `limit` has
+    /// passed; the ones under way aren't waited for (the update doesn't
+    /// wait for them either).
+    pub fn hold(&'static self, scope: &str, limit: Duration) -> Closed {
+        let mut st = self.state();
+        let number = st.number();
+        st.closed
+            .insert(number, (scope.to_string(), Instant::now() + limit));
+        Closed { gate: self, number }
+    }
+
     /// Whether calls to `target` wait now (for an update there).
     pub fn holds(&self, target: &str) -> bool {
         self.state().holds(target, Instant::now())
@@ -541,6 +554,23 @@ mod tests {
         assert!(!g.holds("vps"), "nothing stays held");
         let (_next, waited) = g.enter("vps").await;
         assert_eq!(waited, Duration::ZERO);
+    }
+
+    /// An update already running (a stopped Sheepy's) holds the calls at
+    /// once, whatever is under way, for at most its limit.
+    #[tokio::test]
+    async fn an_update_already_running_holds_at_once_for_its_limit() {
+        let g = gate();
+        let (under_way, _) = g.enter("vps").await;
+        let held = g.hold("vps", Duration::from_millis(300));
+        assert!(g.holds("vps") && !g.holds("devdesk"));
+        let before = Instant::now();
+        let (_way, waited) = g.enter("vps").await;
+        assert!(waited > Duration::ZERO && before.elapsed() >= Duration::from_millis(300));
+        drop(under_way);
+        drop(held);
+        let _again = g.hold("", LONG);
+        assert!(g.holds("devdesk"));
     }
 
     #[tokio::test]

@@ -104,7 +104,7 @@ pub fn in_dir(text: &str) -> std::borrow::Cow<'_, str> {
 }
 
 /// Each of `args` `in_dir`.
-fn all_in_dir<'a>(args: &'a [&'a str]) -> Vec<std::borrow::Cow<'a, str>> {
+pub(crate) fn all_in_dir<'a>(args: &'a [&'a str]) -> Vec<std::borrow::Cow<'a, str>> {
     args.iter().map(|a| in_dir(a)).collect()
 }
 
@@ -529,8 +529,20 @@ pub async fn run_to(args: &[&str], created_ms: Option<i64>) -> Result<Out, Strin
             None => return Err(format!("herdr-core exited with {}", got.code)),
         }
     }
-    asked(args).await
+    let out = asked(args).await?;
+    // Cut off as herdr-core restarted (one under way as a Sheepy started
+    // while another's update ran, say): it may have been typed, or not.
+    // Never sent again on a guess: it could arrive twice.
+    if restarted(&out) {
+        return Err(MAYBE_NOT.into());
+    }
+    Ok(out)
 }
+
+/// What a write herdr-core cut off as it restarted is said as: not a
+/// failure (it may have gone through), and never sent again by itself.
+/// `unsure: ` tells the window so (errors.js `plainError` drops it).
+pub const MAYBE_NOT: &str = "unsure: It may not have gone through: herdr-core restarted as it was sent (it was being updated). Look before sending it again.";
 
 /// Runs herdr-core with `args`, past the gate: a read herdr-core cut off
 /// as it restarted is asked again (`reread`).
@@ -1048,6 +1060,42 @@ mod tests {
             .filter(|c| c[0] == "send")
             .collect();
         assert_eq!(sent.len(), 2);
+    }
+
+    /// A write herdr-core cut off as it restarted is said as maybe not
+    /// gone through, and isn't sent again; a read is asked again.
+    #[tokio::test]
+    async fn a_write_cut_off_by_a_restart_may_not_have_gone_through() {
+        let cut = Answer::error(
+            Kind::Unavailable,
+            "the core restarted while this ran (an update?)",
+            "",
+        );
+        for args in [
+            &["send", "t1", "hello"][..],
+            &["keys", "vps/t1", "enter"],
+            &["interrupt", "t1"],
+        ] {
+            let herdr = fake::Herdr::answering(&cut);
+            let e = run_to(args, Some(100)).await.unwrap_err();
+            assert_eq!(e, MAYBE_NOT, "{args:?}");
+            assert_eq!(herdr.calls().len(), 1, "{args:?}: sent once");
+        }
+        // Lost on a machine's line, the same.
+        let herdr = fake::Herdr::answering(&Answer::error(
+            Kind::Unavailable,
+            "lost the line to vps during the call",
+            "",
+        ));
+        assert_eq!(
+            run_to(&["send", "vps/t1", "hi"], None).await.unwrap_err(),
+            MAYBE_NOT
+        );
+        assert_eq!(herdr.calls().len(), 1);
+        // Another error is as herdr-core said it.
+        let _herdr = fake::Herdr::answering(&Answer::error(Kind::NotFound, "no terminal t9", ""));
+        let out = run_to(&["send", "t9", "hi"], None).await.unwrap();
+        assert!(!out.ok());
     }
 
     #[tokio::test]

@@ -702,6 +702,8 @@ struct Updates {
         Option<tokio::task::JoinHandle<(Vec<crate::core_update::Step>, crate::core_update::Queue)>>,
     next: tokio::time::Instant,
     action: Option<i64>,
+    /// What runs is an update a stopped Sheepy left (`left`).
+    after_left: bool,
     /// The record, for the rollout's own connection to it, as this Sheepy.
     path: PathBuf,
     app: String,
@@ -754,6 +756,43 @@ impl crate::core_update::Around for Rollout {
                 })
                 .collect(),
         )
+    }
+
+    fn before(&self, machine: &str, before: &[crate::core_update::Identity]) {
+        let Some(id) = self.action else { return };
+        let mut record = self
+            .record
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let detail = record
+            .actions()
+            .ok()
+            .and_then(|all| all.into_iter().find(|a| a.id == id))
+            .map(|a| crate::core_update::with_before(&a.detail, machine, before));
+        if let Some(d) = detail
+            && let Err(e) = record.action_detail(id, &d)
+        {
+            log::warn!("the session record, for herdr-core's update: {e}");
+        }
+    }
+
+    fn process(&self, _machine: &str, child: &crate::core_update::Child) {
+        let Some(id) = self.action else { return };
+        let mut record = self
+            .record
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let step = record
+            .actions()
+            .ok()
+            .and_then(|all| all.into_iter().find(|a| a.id == id))
+            .and_then(|a| a.step)
+            .and_then(|s| crate::core_update::with_child(&s, child));
+        if let Some(step) = step
+            && let Err(e) = record.action_step(id, &step)
+        {
+            log::warn!("the session record, for herdr-core's update: {e}");
+        }
     }
 
     fn updating(&self, machine: &str, now: crate::core_update::Updating) {
@@ -849,9 +888,78 @@ impl Updates {
             running: None,
             next: tokio::time::Instant::now(),
             action: None,
+            after_left: false,
             path,
             app,
         }
+    }
+
+    /// An update another Sheepy noted (decision 28), as this one's rollout
+    /// isn't running: one that stopped part way left its update running
+    /// (herdr-core's own process outlives it), and this one holds its
+    /// calls while it runs (`core_update::wait_out`); one that still runs
+    /// (or whose update may have begun, its process not known) is waited
+    /// for: none starts here until its limit has passed. Then, or when it
+    /// never began, its step is cleared. Whether this one waits (and starts
+    /// nothing now).
+    async fn left(&mut self, record: &mut Record, known: Shared) -> bool {
+        use crate::core_update::Left;
+        if self.running.is_some() {
+            return true;
+        }
+        let now = super::record::now_ms();
+        let Some(a) = record
+            .actions()
+            .ok()
+            .and_then(|all| all.into_iter().find(|a| a.kind == act::CORE_UPDATE))
+        else {
+            return false;
+        };
+        let orphan = match crate::core_update::left_update(a.step.as_deref(), now) {
+            Left::Nothing => return false,
+            Left::Waits => return true,
+            Left::Orphan(o) if crate::core_update::still_runs(&o.process).await => {
+                crate::core_update::Orphan {
+                    before: crate::core_update::noted_before(&a.detail, &o.on),
+                    ..o
+                }
+            }
+            Left::Orphan(_) | Left::Clear => {
+                if let Err(e) = record.action_step(a.id, "") {
+                    log::warn!("the session record, for herdr-core's update: {e}");
+                }
+                return false;
+            }
+        };
+        let rollout = match Record::open(&self.path, &self.app) {
+            Ok(r) => Rollout {
+                known,
+                record: Mutex::new(r),
+                action: Some(a.id),
+            },
+            Err(e) => {
+                log::warn!("the session record, for herdr-core's update: {e}");
+                return false;
+            }
+        };
+        log::info!(
+            "herdr-core's update on {} that a Sheepy that stopped began still runs: held until it's done",
+            decide::place(&orphan.on)
+        );
+        // Held from now: before this returns, so no call of this Sheepy's
+        // goes there unheld.
+        let held = crate::core_update::hold(&orphan, &rollout);
+        self.action = Some(a.id);
+        self.after_left = true;
+        let mut queue = self.queue.take().unwrap_or_default();
+        self.running = Some(tokio::spawn(async move {
+            let steps = crate::core_update::wait_out(&orphan, &rollout, held).await;
+            if steps.iter().any(|s| s.stops()) {
+                queue.halt();
+            }
+            (steps, queue)
+        }));
+        true
     }
 
     /// Starts an update when one is due, or takes in one that finished.
@@ -918,7 +1026,11 @@ impl Updates {
                 }
             }
             self.next = tokio::time::Instant::now()
-                + if pending {
+                + if std::mem::take(&mut self.after_left) {
+                    // The rest of the rollout the stopped Sheepy didn't
+                    // get to (its other machines): at the next look.
+                    Duration::ZERO
+                } else if pending {
                     crate::core_update::LOOK_AGAIN
                 } else {
                     UPDATE_EVERY
@@ -928,6 +1040,10 @@ impl Updates {
         }
         // Stopped on a loss (decision 14): until Sheepy starts again.
         if self.queue.as_ref().is_some_and(|q| q.halted()) {
+            return;
+        }
+        // An update another Sheepy noted first, due or not.
+        if self.left(record, known).await {
             return;
         }
         let asked = dir.join(UPDATE_ASKED);
@@ -940,25 +1056,6 @@ impl Updates {
         };
         if !due {
             return;
-        }
-        // An update another Sheepy noted: one that stopped part way (its
-        // herdr-core update may still run), or runs. None starts here
-        // until that update's own limit has passed; then its step is
-        // cleared.
-        if let Some(a) = record
-            .actions()
-            .ok()
-            .and_then(|all| all.into_iter().find(|a| a.kind == act::CORE_UPDATE))
-        {
-            match crate::core_update::left_update(a.step.as_deref(), now) {
-                crate::core_update::Left::Waits => return,
-                crate::core_update::Left::Clear => {
-                    if let Err(e) = record.action_step(a.id, "") {
-                        log::warn!("the session record, for herdr-core's update: {e}");
-                    }
-                }
-                crate::core_update::Left::Nothing => {}
-            }
         }
         // Its own connection to the record: to look for actions running
         // where it's about to update (decision 14), between machines.
@@ -1137,6 +1234,11 @@ pub(crate) async fn watch(
         path.clone(),
         app.clone(),
     );
+    // Before anything else: an update a Sheepy that stopped left running
+    // holds this one's calls from the start (decision 28).
+    if updates.runs {
+        updates.left(&mut record, known).await;
+    }
     let mut loops: HashMap<String, tokio::task::JoinHandle<()>> = HashMap::new();
     loop {
         let now = super::record::now_ms();
@@ -2303,18 +2405,21 @@ esac"#,
         assert_eq!(k.machines["vps"].since, Some(since), "still settled");
     }
 
-    /// A Sheepy that stopped mid-update leaves its journal step, and its
-    /// herdr-core update may still run (its child outlives it). The next
-    /// Sheepy starts none of its own until that update's limit has passed,
-    /// then clears the step: it holds the person's actions no more.
-    #[tokio::test]
-    async fn an_update_a_sheepy_left_is_waited_out_then_cleared() {
-        let _home = crate::hc::fake::Home::new();
+    /// The journal of a test's own, with the rollout's action in it, and a
+    /// Sheepy that ran with this pid once, since gone.
+    fn left_journal() -> (
+        crate::hc::fake::Home,
+        PathBuf,
+        PathBuf,
+        Record,
+        i64,
+        act::Owner,
+    ) {
+        let home = crate::hc::fake::Home::new();
         let dir = crate::hc::sheepy_dir().unwrap();
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("sessions.db");
         let mut record = Record::open(&path, "test").unwrap();
-        let now = super::super::record::now_ms();
         let id = record
             .action_begin(
                 None,
@@ -2322,50 +2427,210 @@ esac"#,
                 act::CORE_UPDATE,
                 &json!({"to": "0.1.23"}),
                 By::Reconciler,
-                now,
+                super::super::record::now_ms(),
             )
             .unwrap()
             .unwrap();
-        // This pid before: a Sheepy that ran with it once, since gone.
         let gone = act::Owner {
             pid: std::process::id(),
             since: act::Owner::me().since - 1,
         };
-        let step = |r: &mut Record| {
-            r.actions()
-                .unwrap()
-                .into_iter()
-                .find(|a| a.id == id)
-                .unwrap()
-                .step
-        };
-        let left = crate::core_update::updating_step_of(gone, "", now);
-        record.action_step(id, &left).unwrap();
-        // Its person's actions aren't held by it: its Sheepy is gone.
+        (home, dir, path, record, id, gone)
+    }
+
+    fn step_of(r: &Record, id: i64) -> Option<String> {
+        r.actions()
+            .unwrap()
+            .into_iter()
+            .find(|a| a.id == id)
+            .and_then(|a| a.step)
+    }
+
+    /// A Sheepy that stopped mid-update leaves its journal step. The next
+    /// one: when that update never began, clears it and goes on; when it
+    /// was being begun (its process not known), starts none of its own
+    /// until its limit has passed, then clears it. Neither holds the
+    /// person's actions: their Sheepy is gone.
+    #[tokio::test]
+    async fn an_update_a_sheepy_left_is_waited_out_then_cleared() {
+        use crate::core_update::{Child, updating_step_of, with_child};
+        let (_home, dir, path, mut record, id, gone) = left_journal();
+        let now = super::super::record::now_ms();
+        let known = own();
+        let mut updates = Updates::new(true, false, path.clone(), "test".into());
+        // Never begun: cleared at once, and this Sheepy's own goes.
+        record
+            .action_step(id, &updating_step_of(gone, "", now))
+            .unwrap();
+        updates.step(&dir, &mut record, known, &mut |_| {}).await;
+        assert_eq!(step_of(&record, id).as_deref(), Some(""));
+        assert!(updates.running.is_some());
+        if let Some(t) = updates.running.take() {
+            let _ = t.await;
+        }
+        // Being begun: waited for.
+        let starting = with_child(&updating_step_of(gone, "", now), &Child::Starting).unwrap();
+        let (_, dir, path, mut record, id, gone) = left_journal();
+        record.action_step(id, &starting).unwrap();
         assert_eq!(
             crate::person::updating(&record, "vps", now),
             None,
             "held by a gone Sheepy's step"
         );
-        let known = own();
         let mut updates = Updates::new(true, false, path.clone(), "test".into());
         updates.step(&dir, &mut record, known, &mut |_| {}).await;
         assert!(updates.running.is_none(), "an update started meanwhile");
-        assert_eq!(step(&mut record), Some(left), "its step waits");
+        assert_eq!(step_of(&record, id), Some(starting), "its step waits");
         // Past its limit: cleared, and this Sheepy's own goes.
         let long_ago = now - crate::core_update::update_limit("").as_millis() as i64 - 1;
-        record
-            .action_step(
-                id,
-                &crate::core_update::updating_step_of(gone, "", long_ago),
-            )
-            .unwrap();
+        let old = with_child(&updating_step_of(gone, "", long_ago), &Child::Starting).unwrap();
+        record.action_step(id, &old).unwrap();
         updates.step(&dir, &mut record, known, &mut |_| {}).await;
-        assert_eq!(step(&mut record).as_deref(), Some(""));
+        assert_eq!(step_of(&record, id).as_deref(), Some(""));
         assert!(updates.running.is_some());
         if let Some(t) = updates.running.take() {
             let _ = t.await;
         }
+    }
+
+    /// The update a Sheepy that stopped left running (herdr-core's own
+    /// process outlives it): the next Sheepy, as it starts, holds its own
+    /// calls there while that process runs, exactly as if it ran it (the
+    /// gate closed, "updating…", the person's actions held by its own
+    /// step), and lets them go once it has ended; then the rest of the
+    /// rollout goes on at the next look.
+    #[tokio::test]
+    async fn the_next_sheepy_holds_its_calls_while_a_stopped_ones_update_runs() {
+        use crate::core_update::{Child, Process, Seen, updating_step_of, with_child};
+        let (_home, dir, path, mut record, id, gone) = left_journal();
+        let herdr = crate::hc::fake::Herdr::new(
+            r#"case "$1" in
+  --version) echo "hc 0.1.23" ;;
+  machine) echo '{"machines":[]}' ;;
+  *) echo '{}' ;;
+esac"#,
+        );
+        // The update's process: one of this computer's, until it's ended.
+        let mut update = crate::hc::fake::command("/bin/sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        let pid = update.id();
+        let Seen::Runs(start) = crate::core_update::process::seen(pid).await else {
+            panic!("its start")
+        };
+        let now = super::super::record::now_ms();
+        let left = with_child(
+            &updating_step_of(gone, "", now),
+            &Child::Runs(Process { pid, start }),
+        )
+        .unwrap();
+        record.action_step(id, &left).unwrap();
+        let known = own();
+        let mut updates = Updates::new(true, true, path.clone(), "test".into());
+        // As the reconciler starts, before anything else (`watch`).
+        assert!(updates.left(&mut record, known).await);
+        let gate = crate::hc::hold::gate();
+        assert!(gate.holds("") && gate.holds("vps"), "held as if it ran it");
+        assert_eq!(reach(&lock(known), "vps"), Reach::Updating);
+        let mine = step_of(&record, id).unwrap();
+        assert!(
+            mine.contains(&format!(" {pid}@")),
+            "its own step, with the process: {mine}"
+        );
+        assert_eq!(
+            crate::person::updating(&record, "vps", now),
+            Some(String::new())
+        );
+        // A send meanwhile waits; another look at the journal starts
+        // nothing else.
+        let send = tokio::spawn(async { crate::hc::run(&["send", "t1", "hi"]).await });
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        updates.step(&dir, &mut record, known, &mut |_| {}).await;
+        assert!(!send.is_finished(), "sent while the update ran");
+        assert!(herdr.calls().iter().all(|c| c[0] != "send"));
+        // The update ends: the send goes, at once.
+        let ended = std::time::Instant::now();
+        update.kill().unwrap();
+        update.wait().unwrap();
+        assert!(send.await.unwrap().unwrap().ok());
+        assert!(
+            ended.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            ended.elapsed()
+        );
+        while !updates.running.as_ref().unwrap().is_finished() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        updates.step(&dir, &mut record, known, &mut |_| {}).await;
+        assert!(!gate.holds(""));
+        assert_eq!(step_of(&record, id), None, "done: {:?}", record.actions());
+        assert!(lock(known).updated.contains_key(""), "read again first");
+        assert!(
+            tokio::time::Instant::now() >= updates.next,
+            "the rest at the next look"
+        );
+    }
+
+    /// It fails open: an update whose process is gone, whose pid another
+    /// process has now, or that can't be told, holds nothing; nor one past
+    /// its limit, nor a step that can't be read. Their step is cleared.
+    #[tokio::test]
+    async fn a_stopped_sheepys_update_that_doesnt_run_holds_nothing() {
+        use crate::core_update::{Child, Process, Seen, updating_step_of, with_child};
+        let me = std::process::id();
+        let Seen::Runs(my_start) = crate::core_update::process::seen(me).await else {
+            panic!("this process")
+        };
+        let mut ended = crate::hc::fake::command("/bin/sh")
+            .args(["-c", "exit 0"])
+            .spawn()
+            .unwrap();
+        let ended_pid = ended.id();
+        ended.wait().unwrap();
+        let now = super::super::record::now_ms();
+        let long_ago = now - crate::core_update::update_limit("").as_millis() as i64 - 1;
+        for (why, child, at) in [
+            (
+                "its process gone",
+                Process {
+                    pid: ended_pid,
+                    start: my_start.clone(),
+                },
+                now,
+            ),
+            (
+                "its pid another's",
+                Process {
+                    pid: me,
+                    start: "another".into(),
+                },
+                now,
+            ),
+            (
+                "past its limit",
+                Process {
+                    pid: me,
+                    start: my_start.clone(),
+                },
+                long_ago,
+            ),
+        ] {
+            let (_home, dir, path, mut record, id, gone) = left_journal();
+            let left = with_child(&updating_step_of(gone, "", at), &Child::Runs(child)).unwrap();
+            record.action_step(id, &left).unwrap();
+            let mut updates = Updates::new(true, true, path.clone(), "test".into());
+            assert!(!updates.left(&mut record, own()).await, "{why}");
+            assert!(!crate::hc::hold::gate().holds(""), "{why}");
+            assert_eq!(step_of(&record, id).as_deref(), Some(""), "{why}");
+            let _ = dir;
+        }
+        // A step that can't be read: nothing waits for it, nothing holds.
+        let (_home, _dir, path, mut record, id, _) = left_journal();
+        record.action_step(id, "updating soon 1:2 3@4 vps").unwrap();
+        let mut updates = Updates::new(true, true, path.clone(), "test".into());
+        assert!(!updates.left(&mut record, own()).await);
+        assert!(!crate::hc::hold::gate().holds("vps"));
     }
 
     /// Which terminal a person's write means: the one at its address in

@@ -5,7 +5,7 @@ import { annotationMessage } from "../lib/anno.js";
 import { parsePrompt, freeTextOption, toFreeText } from "../lib/prompt.js";
 import type { Anno } from "./Annotations";
 import { slashMatches, unfinishedSlash } from "../lib/slash.js";
-import { plainError } from "../lib/errors.js";
+import { plainError, unsure } from "../lib/errors.js";
 import { continueList, indentList, toggleMark, pasteLink, applyEdit } from "../lib/editing.js";
 import { imageFiles, readImage, withImagePaths } from "../lib/images.js";
 
@@ -44,6 +44,8 @@ export function Composer({ agent = "claude", agentName = "Claude", address, work
   const key = `draft:${address}`;
   const [text, setText] = useState(() => localStorage.getItem(key) ?? "");
   const [error, setError] = useState<string | null>(null);
+  // The error is a send that may not have gone through: a note, not a failure.
+  const [maybe, setMaybe] = useState(false);
   const [sending, setSending] = useState(false);
   const box = useRef<HTMLTextAreaElement>(null);
   const [pick, setPick] = useState(0);
@@ -133,6 +135,8 @@ export function Composer({ agent = "claude", agentName = "Claude", address, work
       onSent?.(message, working);
       if (annos.length) onSentAnnos?.();
     } catch (e) {
+      // Kept in the box: it's for the person to send again, once they've looked.
+      setMaybe(unsure(e));
       setError(plainError(String(e).replace(/^blocked: /, "")));
     } finally {
       setSending(false);
@@ -179,7 +183,7 @@ export function Composer({ agent = "claude", agentName = "Claude", address, work
         addImages(files);
         box.current?.focus();
       }}>
-      {error && <div className="banner">{error}</div>}
+      {error && <div className={maybe ? "banner info" : "banner"} role={maybe ? "status" : undefined}>{error}</div>}
       {note && (
         <div className="banner info terminal-note" role="status">
           <span>{note}</span>

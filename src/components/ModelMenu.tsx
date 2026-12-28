@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { core, machineOf } from "../lib/core";
 import { agentOf } from "../lib/sessions.js";
 import { EFFORTS, MODEL_CHOICES, shownModel } from "../lib/models.js";
+import { plainError } from "../lib/errors.js";
 
 export type ModelLog = { model: string | null; effort: string | null; at: string | null };
 export type ModelChange = { model?: string; effort?: string; at: number };
@@ -78,7 +79,7 @@ export function ModelMenu({ address, machine = null, agent = "claude", status, s
     try {
       if (apply) await apply(change); else await core.send(address, command);
       onChanged(change);
-    } catch (e) { setError(String(e).replace(/^blocked: /, "")); }
+    } catch (e) { setError(plainError(String(e).replace(/^blocked: /, ""))); }
   };
   const busyNote = ready ? undefined : `${agent === "codex" ? "Codex" : "Claude"} is ${status === "blocked" ? "waiting on a question" : "working"}: change these once it's ready`;
 
