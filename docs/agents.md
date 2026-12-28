@@ -62,7 +62,14 @@ The look for what runs a conversation (`RESUMERS` in `lib.rs`) is one shell
 script for all of them, since it has to read a machine's processes once. An
 agent whose processes don't name their conversation on the command line adds
 its evidence there: Claude Code its session records, Codex its locks, Kiro
-its leases.
+its leases. On macOS every program the look starts costs 10 ms or more, so
+there it reads one `ps` listing with a few programs for all of it, and never
+starts one for each process: an agent's evidence is read by the look's own
+awk and the shell's builtins (Kiro's: `kiro_chains` and `kiro_chain`). Its
+program's names go in the look's `agentish` too, as `agent_of` knows them.
+And an agent whose own processes include a script a JavaScript runtime runs
+(Kiro's engine) names it (`own_scripts`): ending it, Sheepy waits for those
+as for the agent, and never ends them outright.
 
 ## Kiro
 

@@ -14,7 +14,8 @@
 # to do meanwhile. A Claude Code started on vps outside herdr-core (as
 # over plain ssh, in a test folder) is found there and moved to Sheepy's
 # chat on its conversation (Move to chat), left running at each failure
-# before its end. It measures a start too: the window's first look, then
+# before its end; and one that, asked to quit, waits for a tool of its own
+# that ignores SIGTERM. It measures a start too: the window's first look, then
 # each machine live. Nothing of the computer's own herdr-core is touched:
 # each core has only its home, its own socket and none of the caller's HC_
 # variables.
@@ -40,12 +41,19 @@ stop() {
   in_home "$a" "$a/.local/bin/herdr-core" server stop >/dev/null 2>&1 || true
   in_home "$b" "$b/.local/bin/herdr-core" server stop >/dev/null 2>&1 || true
 }
-# The session started outside herdr-core, if it still runs: by its noted
-# pid, and only while that's still the stand-in.
+# The sessions started outside herdr-core, if they still run: by their
+# noted pids, and only while each is still the stand-in; and the tool of
+# the second, which ignores SIGTERM, while it's still that.
 outside_stop() {
-  [ -s "$b/outside.pid" ] || return 0
-  p=$(cat "$b/outside.pid")
-  ps -o args= -p "$p" 2>/dev/null | grep -q '^claude -c sleep 600' && kill "$p" 2>/dev/null
+  for f in "$b/outside.pid" "$b/outside-waits.pid"; do
+    [ -s "$f" ] || continue
+    p=$(cat "$f")
+    ps -o args= -p "$p" 2>/dev/null | grep -q '^claude -c ' && kill "$p" 2>/dev/null
+  done
+  if [ -s "$b/outside-tool.pid" ]; then
+    p=$(cat "$b/outside-tool.pid")
+    ps -o args= -p "$p" 2>/dev/null | grep -q '^sleep 600' && kill -KILL "$p" 2>/dev/null
+  fi
   return 0
 }
 trap 'stop; outside_stop; rm -rf "$top"' EXIT
@@ -163,6 +171,33 @@ done
 SHEEPY_REAL_MACHINE_HOME="$b" SHEEPY_REAL_OUTSIDE_PID="$(cat "$b/outside.pid")" \
   SHEEPY_REAL_OUTSIDE_ID="$outside_id" SHEEPY_REAL_OUTSIDE_CWD="$b/outside" \
   cargo test --locked real_outside_session_moves_to_chat -- --ignored --test-threads=1 --nocapture
+# Another, which on SIGTERM waits for a tool of its own that ignores it (as
+# Claude Code waits on what it ends as it quits): it's moved all the same.
+waits_id=66666666-7777-4888-9999-000000000001
+printf '%s\n' '{"type":"user","message":{"role":"user","content":"Add rate limits"}}' \
+  > "$b/.claude/projects/-outside/$waits_id.jsonl"
+cat > "$top/outside-waits" <<'EOF'
+#!/bin/bash
+# As outside-claude, its tool's pid noted too.
+cd "$2" || exit 1
+printf '{"pid":%s,"sessionId":"%s","cwd":"%s","kind":"interactive","status":"idle"}' $$ "$1" "$2" \
+  > "$HOME/.claude/sessions/$$.json"
+echo $$ > "$HOME/outside-waits.pid"
+exec -a claude /bin/sh -c '(trap "" TERM; exec sleep 600) & k=$!; echo $k > "$HOME/outside-tool.pid"
+trap "wait $k; exit 0" TERM; while :; do sleep 1 & wait $!; done' claude --resume "$1"
+EOF
+chmod +x "$top/outside-waits"
+in_home "$b" "$top/outside-waits" "$waits_id" "$b/outside" </dev/null >/dev/null 2>&1 &
+waited=0
+until [ -s "$b/outside-waits.pid" ] && [ -s "$b/outside-tool.pid" ]; do
+  [ "$waited" -lt 10 ] || { echo "the second session outside herdr-core didn't start on vps" >&2; exit 1; }
+  sleep 1
+  waited=$((waited + 1))
+done
+SHEEPY_REAL_MACHINE_HOME="$b" SHEEPY_REAL_OUTSIDE_PID="$(cat "$b/outside-waits.pid")" \
+  SHEEPY_REAL_OUTSIDE_TOOL="$(cat "$b/outside-tool.pid")" \
+  SHEEPY_REAL_OUTSIDE_ID="$waits_id" SHEEPY_REAL_OUTSIDE_CWD="$b/outside" \
+  cargo test --locked real_outside_session_waiting_on_its_tool_moves_to_chat -- --ignored --test-threads=1 --nocapture
 # Someone who uses Sheepy today upgrades: the loops, watching only as a
 # release runs them, see an idle chat on an older helper and a failed one,
 # and leave both, every terminal and today's session file as they were.

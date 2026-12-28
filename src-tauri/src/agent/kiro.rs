@@ -46,12 +46,19 @@ grep -o -E '"payload":\{"type":"(turn_start|turn_end|pending_interaction|interac
 /// where they end. With no `kiro-cli` there, another program runs the engine
 /// itself (an editor): `E <engine's pid> <id>`.
 ///
-/// It asks the look's own `still_under`, which passes on the lines `<id>
-/// <pid> <parent>` whose process runs under that parent, `parent_of <pid>`,
-/// and `words_of <pid>`, its command line's words with \037 after each, as
-/// each system tells them. The leases are read by one grep, which goes on
-/// past one let go of meanwhile (/dev/null: it names each line's file, were
-/// there one lease only).
+/// On Linux it asks the look's own `still_under`, which passes on the lines
+/// `<id> <pid> <parent>` whose process runs under that parent, `parent_of
+/// <pid>`, and `words_of <pid>`, its command line's words with \037 after
+/// each, as /proc tells them. The leases are read by one grep, which goes
+/// on past one let go of meanwhile (/dev/null: it names each line's file,
+/// were there one lease only).
+///
+/// On macOS, where each program started costs 10 ms or more, the look reads
+/// one `ps` listing with a few programs for all of it, never programs for
+/// each process (lib.rs `RESUMERS`): the leases are read, and the processes
+/// above each engine listed, by the awk that reads that listing
+/// (`kiro_chains`), and `kiro_chain` tells the same lines from those with
+/// the shell's builtins alone, one line at a time.
 macro_rules! kiro_leases {
     () => {
         r#"kiro_leases() {
@@ -75,14 +82,92 @@ macro_rules! kiro_leases {
     [ -n "$ours" ] || printf 'E %s %s\n' "$engine" "$id"
   done
 }
+# macOS: line $1 of those `kiro_chains` printed, `k <id> <engine>` for a
+# lease, `a <pid> <uid> <acp> <how>` for each process above its engine;
+# none once all are read. Adds its `K` and `E` lines, as `kiro_leases`
+# tells them, to $leases. True for a Kiro process of this conversation
+# ($sid), to be read too: `$kp`, of account `$ku`, its program `$prog`, as
+# the look's `prog_of` finds it from `<how>`.
+kiro_chain() {
+  case ${1-} in
+  'a '*)
+    [ -z "$k_past" ] || return 1
+    l=${1#a }; kp=${l%% *}; l=${l#* }; ku=${l%% *}; l=${l#* }; acp=${l%% *}
+    prog_of "${l#* }"
+    case ${prog##*/} in
+    node) [ "$acp" = 0 ] || k_past=1; return 1 ;;
+    kiro-cli|kiro-cli-chat)
+      k_ours=1; leases="${leases}K $kp $k_id
+"
+      [ "$k_id" = "$sid" ] ;;
+    *) return 1 ;;
+    esac ;;
+  *)
+    [ -z "${k_id-}" ] || [ -n "$k_ours" ] || leases="${leases}E $k_engine $k_id
+"
+    k_id= k_engine= k_ours= k_past=
+    case ${1-} in 'k '*) l=${1#k }; k_id=${l%% *}; k_engine=${l#* } ;; esac
+    return 1 ;;
+  esac
+}
 "#
     };
 }
 pub(crate) use kiro_leases;
 
+/// For the awk of the look on macOS that reads its one `ps` listing (lib.rs
+/// `RESUMERS`), with `line[<pid>]` each process's line of it, `up[<pid>]`
+/// its parent, `args(<line>)` its command line and `how(<args>)` how to
+/// find its program: an awk function that reads Kiro's leases (the files
+/// named in $LEASES, a line each), as `kiro_leases` does, with no program
+/// started for them. For each that counts (its engine runs under the parent
+/// it names), `k <id> <engine>`, then `a <pid> <uid> <acp> <how>` for each
+/// process above the engine, the parent first, at most 32: `<acp>` 1 for
+/// Kiro's engine (node running acp-server.js), where the chain ends, else
+/// 0. Which of them are kiro-cli is the shell's to tell (`kiro_chain`): a
+/// program's path may hold spaces, and only a file's test says where it
+/// ends.
+macro_rules! kiro_chains {
+    () => {
+        r#"
+    function kiro_chains(   n, lf, i, f, id, l, engine, parent, p, steps, a, m, w, j, acp, fl) {
+      n = split(ENVIRON["LEASES"], lf, "\n")
+      for (i = 1; i <= n; i++) {
+        f = lf[i]; id = f; sub(/.*\//, "", id); sub(/\.lease$/, "", id)
+        if (f == "" || id !~ /^[0-9A-Za-z_-]+$/) continue
+        while ((getline l < f) > 0) {
+          if (!index(l, "\"pid\"")) continue
+          engine = parent = ""
+          if (match(l, /"pid": *[0-9]+/)) { engine = substr(l, RSTART, RLENGTH); sub(/.*[: ]/, "", engine) }
+          if (match(l, /"parentPid": *[0-9]+/)) { parent = substr(l, RSTART, RLENGTH); sub(/.*[: ]/, "", parent) }
+          if (engine == "" || parent == "" || !(engine in up) || up[engine] != parent) continue
+          print "k", id, engine
+          steps = 0
+          for (p = parent; p + 0 > 1 && steps < 32 && (p in line); p = up[p]) {
+            a = args(line[p]); m = split(a, w, " "); acp = 0
+            for (j = 1; j <= m; j++) if (w[j] ~ /\/acp-server\.js$/) acp = 1
+            split(line[p], fl, " ")
+            print "a", p, fl[3], acp, how(a)
+            steps++
+          }
+        }
+        close(f)
+      }
+    }
+"#
+    };
+}
+pub(crate) use kiro_chains;
+
 impl Behaviour for Kiro {
     fn start_flags(&self) -> Vec<String> {
         vec![CHAT.into()]
+    }
+
+    /// Its engine, which holds the session's lease and writes its log: node
+    /// running acp-server.js below kiro-cli-chat (`kiro_leases`).
+    fn own_scripts(&self) -> &'static [&'static str] {
+        &["acp-server.js"]
     }
 
     fn settings_flags(
