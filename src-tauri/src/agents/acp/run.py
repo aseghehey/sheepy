@@ -36,6 +36,17 @@ def acp_error(error):
     return ": ".join(part for part in (error.get("message"), more) if part and isinstance(part, str)) or None
 
 
+def acp_values(option):
+    """The values a select config option offers, in order, its groups' too."""
+    out = []
+    for o in option.get("options") or []:
+        if isinstance(o, dict) and isinstance(o.get("options"), list):
+            out += acp_values(o)
+        elif isinstance(o, dict) and isinstance(o.get("value"), str):
+            out.append(o["value"])
+    return out
+
+
 class AcpRunner(RpcRunner):
     """An ACP agent. It takes one prompt at a time: what's sent while one
     runs waits here, and goes when it ends. What the person does before its
@@ -59,6 +70,9 @@ class AcpRunner(RpcRunner):
         # writing to the agent, nor with asks_lock.
         self.queue_lock = threading.Lock()
         self.settings = {}  # what it runs with: config option's id by category, once it says
+        # The efforts its model takes now, once it says: [] for a model with
+        # no effort setting (not every model has one); None until it says.
+        self.efforts = None
         self.wanted = {"model": plan.model, "effort": plan.effort}
         self.tools = {}     # this turn's tool calls, by id: what they are, for a question about one
         self.speaking = False  # its latest words go on (no tool call since)
@@ -167,10 +181,15 @@ class AcpRunner(RpcRunner):
 
     def settle(self):
         """Asks for the model and effort wanted, before anything the person
-        sent: the effort once the model's answer says which it has. Then
-        it's ready."""
+        sent: the effort once the model's answer says which it has, and none
+        for a model without one (it's dropped, quietly: the effort chosen
+        for a new session can be one its model doesn't have). Then it's
+        ready."""
         for setting in ("model", "effort"):
             value = self.wanted.pop(setting, None)
+            if value and setting == "effort" and not self.has_effort():
+                self.no_effort(value)
+                continue
             # One a fork takes from its parent may not be there to set.
             asked = getattr(self.plan, setting) or setting in self.settings
             if value and asked and self.choose(setting, value, "wanted"):
@@ -204,15 +223,34 @@ class AcpRunner(RpcRunner):
 
     def set_options(self, options):
         """The session's options, all of them, as it says them: the model and
-        effort it runs with. Not every model has an effort."""
+        effort it runs with, and the efforts that model takes. Not every
+        model has an effort: one without has no effort option."""
         if options is None:
             return
-        said = {{"model": "model", "thought_level": "effort"}.get(o.get("category") or o.get("id")): o for o in options}
+        said = {{"model": "model", "thought_level": "effort"}.get(o.get("category") or o.get("id")): o
+                for o in options if isinstance(o, dict)}
         self.settings = {setting: said[setting].get("id") for setting in ("model", "effort") if setting in said}
-        self.h.set(**{setting: said.get(setting, {}).get("currentValue") for setting in ("model", "effort")})
+        # A model with an effort option that doesn't list its values may take any.
+        self.efforts = (acp_values(said["effort"]) or None) if "effort" in said else []
+        self.h.set(efforts=self.efforts, **{setting: said.get(setting, {}).get("currentValue") for setting in ("model", "effort")})
+
+    def has_effort(self):
+        """Whether its model has an effort setting now (when it hasn't said, it may)."""
+        return "effort" in self.settings and self.efforts != []
+
+    def no_effort(self, value):
+        """An effort asked for of a model without one: nothing to set, and
+        nothing wrong. The window doesn't offer one then; one sent anyway
+        (typed, or chosen for a new session) is dropped, said only in the
+        helper's events."""
+        self.h.set(effort=None)
+        self.h.emit("notice", text="%s's model has no effort setting: effort %s isn't used" % (self.NAME, value))
 
     def choose(self, setting, value, what="option"):
         """Asks for `value`: whether it could."""
+        if setting == "effort" and not self.has_effort():
+            self.no_effort(value)
+            return False
         option = self.settings.get(setting)
         if option is None:
             self.h.emit("error", text="%s doesn't let its %s be changed here" % (self.NAME, setting))

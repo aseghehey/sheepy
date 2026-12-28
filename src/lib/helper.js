@@ -53,6 +53,10 @@ export function withHelperStates(terminals, states) {
         // The Claude Code agent it runs as (`claude --agent`), null for none
         // (and for a helper too old to say).
         agentName: typeof s?.agent_name === "string" && s.agent_name ? s.agent_name : null,
+        // The efforts its model takes now, as its agent says: [] for a model
+        // with no effort setting; null where it doesn't say (and which the
+        // agent's list of models says, ModelMenu useOffers).
+        efforts: Array.isArray(s?.efforts) ? s.efforts.filter((x) => typeof x === "string") : null,
         turns: Number.isFinite(s?.turns) ? s.turns : null,
         // For notifications (helper 7 on; older ones say none of it): when its
         // state last changed, the questions it's waiting on, work still running,

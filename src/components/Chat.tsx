@@ -365,7 +365,7 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
 
   // A session Sheepy's helper runs (lib/helper.js): its agent through its own
   // protocol. Its log and what it asks come from the helper.
-  const helper: { key: string; agent: AgentId; session: string | null; log: string | null; model: string | null; effort: string | null; agentName?: string | null } | null =
+  const helper: { key: string; agent: AgentId; session: string | null; log: string | null; model: string | null; effort: string | null; agentName?: string | null; efforts?: string[] | null } | null =
     !isSub && !ext ? (terminal as any)?.helper ?? null : null;
   // The Claude Code agent it runs as (`claude --agent`), if any.
   const runsAs = can(helper?.agent, "hasAgents") ? helper!.agentName ?? null : null;
@@ -815,7 +815,10 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
     else await tell({ c: "effort", effort: c.effort });
     onModelChanged(c);
   };
-  const shownNow = helper && !model.model ? { model: helper.model, effort: helper.effort } : { model: model.id ?? model.model, effort: model.effort };
+  // Its model has no effort setting, as its session says: none is shown or offered.
+  const noEffort = Array.isArray(helper?.efforts) && helper!.efforts!.length === 0;
+  const shown = helper && !model.model ? { model: helper.model, effort: helper.effort } : { model: model.id ?? model.model, effort: model.effort };
+  const shownNow = noEffort ? { ...shown, effort: null } : shown;
   const localCommand = (text: string) => {
     const t = text.trim();
     if (t === "/status") { setSwitchOpen(false); setStatusOpen(true); return true; }
@@ -833,7 +836,8 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
     const m = /^\/(model|effort)(?:\s+(\S+))?$/.exec(t);
     if (m) {
       const what = m[1] as "model" | "effort";
-      if (m[2]) applyModel(what === "model" ? { model: m[2] } : { effort: m[2] }).catch((e) => setRenameError(plainError(e)));
+      // An effort for a model without one: the card, which says why there's none.
+      if (m[2] && !(what === "effort" && noEffort)) applyModel(what === "model" ? { model: m[2] } : { effort: m[2] }).catch((e) => setRenameError(plainError(e)));
       else setPicking(what);
       return true;
     }
@@ -1138,10 +1142,10 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
             machine={machine} session={can(agent, "filesAsks") ? thisSession : null}
             watch={status !== "blocked"} onGone={() => setMenuOpen(false)} />}
           {helper && helped.error && <div className="banner" role="alert">{helped.error}</div>}
-          {helper && picking && <PickCard what={picking} agent={agent} machine={machine} current={shownNow}
-            onPick={applyModel} onClose={() => setPicking(null)} />}
+          {helper && picking && <PickCard what={picking} agent={agent} machine={machine} current={shownNow} efforts={helper?.efforts ?? null}
+            onPick={applyModel} onEffort={() => setPicking("effort")} onClose={() => setPicking(null)} />}
           {helper && statusOpen && <StatusCard onClose={() => setStatusOpen(false)} rows={[
-            ["Session", title], ["Session ID", helper.session ?? helped.session], ["Model", model.model ?? helper.model], ["Effort", model.effort ?? helper.effort],
+            ["Session", title], ["Session ID", helper.session ?? helped.session], ["Model", model.model ?? helper.model], ["Effort", noEffort ? null : model.effort ?? helper.effort],
             ["Runs as", runsAs],
             ["Permissions", transcript?.mode ?? null], ["Folder", cwdHere], ["Machine", machine ?? "This computer"],
             ["Context", contextText(transcript?.context)], ["Agent", agentLabel],

@@ -44,7 +44,8 @@ prompt = [None]
 def out(o): print(json.dumps(dict({"jsonrpc": "2.0"}, **o)), flush=True)
 def options():
     return [{"id": "model", "category": "model", "currentValue": chosen["model"]},
-            *([{"id": "effort", "category": "thought_level", "currentValue": chosen["effort"]}] if plan.get("effortOf") in (None, chosen["model"]) else []),
+            *([{"id": "effort", "category": "thought_level", "currentValue": chosen["effort"], "options": [{"value": x, "name": x} for x in ("low", "medium", "high")]}]
+              if plan.get("effortOf") in (None, chosen["model"]) else []),
             {"id": "mode", "category": "mode", "currentValue": "vibe"}]
 def at(m, path):
     for key in path.split("."):
@@ -525,15 +526,17 @@ test("changed in the chat: its model, effort and name; its commands and MCP serv
   assert.deepEqual(s.events("mcp").map((e) => e.servers), [server("starting", 0), server("connected", 2), server("connected", 2)]);
 });
 
-test("a setting this Kiro hasn't says so; one it won't take says why", async (t) => {
+test("an effort where its model has none is no error, and isn't asked for; a model it won't take says why", async (t) => {
   const s = chat(t, "kiro", { answers: { "session/new": { result: { sessionId: SESSION, configOptions: [{ id: "model", currentValue: "auto" }] } }, "session/set_config_option": { error: { message: "No such model" } } } });
   await ready(s);
   await s.command({ c: "effort", effort: "high" });
   await s.command({ c: "model", model: "m-0" });
   await s.event("why not", (e) => e.t === "error" && e.text === "No such model");
   assert.equal(await s.stop(), 0);
-  assert.deepEqual(s.events("error").map((e) => e.text), ["Kiro doesn't let its effort be changed here", "No such model"]);
-  assert.equal(s.state().model, "auto");
+  assert.deepEqual(s.events("error").map((e) => e.text), ["No such model"]);
+  assert.deepEqual(s.events("notice").map((e) => e.text), ["Kiro's model has no effort setting: effort high isn't used"]);
+  assert.deepEqual(asks(s, "session/set_config_option").map((p) => p.configId), ["model"], "no effort asked for");
+  assert.deepEqual(pick(s.state(), ["model", "effort", "efforts"]), { model: "auto", effort: null, efforts: [] });
 });
 
 for (const [what, whoami, whoamiExit, signin, ends] of [
@@ -598,11 +601,43 @@ test("a model it won't start on: it says why, and the session goes on with its o
   assert.deepEqual(pick(s.state(), ["model", "reply"]), { model: "auto", reply: "Fine." });
 });
 
-test("an effort asked for where the model has none: it says it can't be changed", async (t) => {
+test("an effort chosen for a new session whose model has none: dropped quietly as it opens, and none is shown", async (t) => {
   const s = chat(t, "kiro", { effortOf: "m-2" }, { args: ["--effort", "low"] });
   await ready(s);
   assert.equal(await s.stop(), 0);
-  assert.deepEqual(s.events("error").map((e) => e.text), ["Kiro doesn't let its effort be changed here"]);
+  assert.deepEqual(s.events("error"), [], "no error");
+  assert.deepEqual(asks(s, "session/set_config_option"), [], "nothing asked of Kiro");
+  assert.deepEqual(pick(s.state(), ["model", "effort", "efforts", "error"]), { model: "auto", effort: null, efforts: [], error: undefined });
+});
+
+test("the same with a model chosen too that has none: the model is set, the effort dropped", async (t) => {
+  const s = chat(t, "kiro", { effortOf: "m-2" }, { args: ["--model", "m-5", "--effort", "high"] });
+  await ready(s);
+  assert.equal(await s.stop(), 0);
+  assert.deepEqual(s.events("error"), []);
+  assert.deepEqual(asks(s, "session/set_config_option").map((p) => [p.configId, p.value]), [["model", "m-5"]]);
+  assert.deepEqual(pick(s.state(), ["model", "effort", "efforts"]), { model: "m-5", effort: null, efforts: [] });
+});
+
+test("mid-conversation: the efforts its model takes are said; changed on a model with one, none on a model without, and back", async (t) => {
+  const s = chat(t, "kiro", { effortOf: "m-2", reactions: [{ ...PROMPT, say: [says("Done."), { end: "end_turn" }] }] });
+  await ready(s);
+  assert.deepEqual(pick(s.state(), ["model", "effort", "efforts"]), { model: "auto", effort: null, efforts: [] }, "its first model has none");
+  await s.command({ c: "send", text: "go" });
+  await turns(s, 1);
+  await s.command({ c: "model", model: "m-2" });
+  await until("its efforts", () => s.state()?.efforts?.length === 3);
+  assert.deepEqual(pick(s.state(), ["model", "effort", "efforts"]), { model: "m-2", effort: "medium", efforts: ["low", "medium", "high"] });
+  await s.command({ c: "effort", effort: "high" });
+  await until("its effort", () => s.state()?.effort === "high");
+  await s.command({ c: "model", model: "auto" });
+  await until("no efforts", () => s.state()?.efforts?.length === 0);
+  await s.command({ c: "effort", effort: "low" });
+  await s.event("dropped", (e) => e.t === "notice" && /no effort setting/.test(e.text));
+  assert.equal(await s.stop(), 0);
+  assert.deepEqual(asks(s, "session/set_config_option").map((p) => [p.configId, p.value]), [["model", "m-2"], ["effort", "high"], ["model", "auto"]]);
+  assert.deepEqual(s.events("error"), []);
+  assert.deepEqual(pick(s.state(), ["model", "effort", "efforts"]), { model: "auto", effort: null, efforts: [] });
 });
 
 test("a fork of a session whose effort its model no longer has: nothing to say of it", async (t) => {
@@ -790,12 +825,17 @@ models = plan.get("models", ["auto", "m-2"])
 levels = ["low", "medium", "high"]
 chosen = {"model": "auto", "effort": "medium"}
 prompt = [None]
+later = []  # said after the answer
 def out(o): print(json.dumps(dict({"jsonrpc": "2.0"}, **o)), flush=True)
 def at(m, path):
     for key in path.split("."):
         m = m.get(key) if isinstance(m, dict) else None
     return m
 def metadata(sid):
+    # As kiro-cli 2.36 says it: a model without an effort is "unavailable", with none to choose from.
+    if chosen["model"] in plan.get("noEffort", []):
+        return {"method": "_kiro.dev/metadata", "params": {"sessionId": sid, "contextUsagePercentage": 3.5,
+                "reasoning": {"support": "unavailable", "effortLevels": []}}}
     return {"method": "_kiro.dev/metadata", "params": {"sessionId": sid, "contextUsagePercentage": 3.5,
             "reasoning": {"support": True, "effort": chosen["effort"], "effortLevels": levels}}}
 def answer(method, p):
@@ -809,6 +849,8 @@ def answer(method, p):
         if p["modelId"] not in models:
             return {"error": {"code": -32603, "message": "Internal error", "data": "No such model: " + p["modelId"]}}
         chosen["model"] = p["modelId"]
+        if plan.get("noEffort") is not None:
+            later.append(metadata(p["sessionId"]))
         return {"result": {}}
     if method == "_kiro.dev/commands/execute":
         c = p["command"]
@@ -827,6 +869,8 @@ for line in sys.stdin:
         prompt[0] = m["id"]
     elif "id" in m and "method" in m:
         out(dict(answer(m["method"], m.get("params") or {}), id=m["id"]))
+        while later:
+            out(later.pop(0))
     if reactions and all(at(m, k) == v for k, v in reactions[0]["on"].items()):
         for o in reactions.pop(0)["say"]:
             if "end" in o:
@@ -891,6 +935,27 @@ test("a v2 session as it is: its model and effort as the engine says; named by t
   assert.equal(await s.stop(), 0);
   assert.deepEqual(pick(s.state(), ["effort", "title", "named"]), { effort: "low", title: "Fix the cart", named: false }, "not another session's effort");
   assert.deepEqual([asks(s, "session/set_model"), asks(s, "_kiro.dev/commands/execute")], [[], []], "nothing asked for");
+});
+
+test("a v2 session on a model without an effort: none shown or asked for, a new one's dropped; on one with, its efforts said and set", async (t) => {
+  const { home } = keptV2(t, { title: "Checkout totals" });
+  const s = chat2(t, "kiro", { noEffort: ["auto", "fast-model"], models: ["auto", "m-2", "fast-model"] }, { home, args: ["--resume", V2, "--effort", "high"] });
+  await ready(s);
+  await until("its word on effort", () => Array.isArray(s.state()?.efforts));
+  assert.deepEqual(pick(s.state(), ["model", "effort", "efforts"]), { model: "auto", effort: null, efforts: [] });
+  await s.command({ c: "effort", effort: "low" });
+  await s.event("dropped", (e) => e.t === "notice" && /no effort setting/.test(e.text));
+  await s.command({ c: "model", model: "m-2" });
+  await until("its efforts", () => s.state()?.efforts?.length === 3);
+  await s.command({ c: "effort", effort: "high" });
+  await until("its effort", () => s.state()?.effort === "high");
+  await s.command({ c: "model", model: "fast-model" });
+  await until("none again", () => s.state()?.model === "fast-model" && s.state()?.efforts?.length === 0);
+  assert.equal(await s.stop(), 0);
+  assert.deepEqual(s.events("error"), [], "never an error");
+  assert.deepEqual(asks(s, "_kiro.dev/commands/execute").filter((p) => p.command.command === "effort").map((p) => p.command.args.level), ["high"],
+    "only the one asked for on a model that has an effort");
+  assert.deepEqual(pick(s.state(), ["model", "effort", "efforts"]), { model: "fast-model", effort: null, efforts: [] });
 });
 
 test("a v2 session isn't renamed or forked: each says why, and nothing is asked of Kiro for it", async (t) => {

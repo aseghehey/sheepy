@@ -4,6 +4,9 @@
 
 export const EFFORTS = ["low", "medium", "high", "xhigh", "max"];
 
+/** Why a model's effort can't be chosen or shown: it has none. */
+export const NO_EFFORT = "This model has no effort setting";
+
 // What /model takes: Claude Code's aliases, newest of each family.
 export const MODEL_CHOICES = [
   { id: "default", label: "Default" },
