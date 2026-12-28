@@ -356,7 +356,10 @@ journal for multi-step actions, history, and backups.
     to 0.1.23, two runs, load averages 13–20): A named the process 1–8 ms
     after spawning it; B held its calls 2.2–3.7 s here and 1.6–4.8 s on
     the machine; herdr-core didn't answer for 0.63–1.0 s at most; no call
-    failed (75 and 48). On the code before this, B never
+    failed (75 and 48). In Linux CI (run 52388051496): A named it in
+    under 1 ms; B held its calls 0.83 s here and 0.47 s on the machine;
+    herdr-core didn't answer for 0.14 s at most; 135 calls, none failed.
+    On the code before this, B never
     holds its calls (the test fails there, "B didn't hold its calls for
     the update A left").
 
