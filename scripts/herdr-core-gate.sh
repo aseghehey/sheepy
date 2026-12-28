@@ -4,12 +4,14 @@
 # release $1 (the one the release carries: scripts/herdr-core-pick.mjs),
 # built with it as the release Sheepy wants (src-tauri/herdr-core.json,
 # stamped for the run, put back after); then its update from each of the
-# rest ($2…: the previous supported release, and the oldest). With no
+# rest ($2…: the previous supported release, and the oldest), and from the
+# first of them with the Sheepy that began it killed part way. With no
 # arguments, src-tauri/herdr-core.json's release, from its `previous` and
 # `oldest`.
 #
 #   sh scripts/real-machine.sh <release>
 #   sh scripts/real-update.sh <from>      for each from
+#   sh scripts/real-crash.sh <from>       the first from
 #
 # A release no pinned sha256 is kept for (scripts/herdr-release.sh) is
 # checked against its manifest, fetched from releases.herdr.dev, the one
@@ -85,8 +87,9 @@ check real-machine.sh "$to"
 for from in "$@"; do
   check real-update.sh "$from"
 done
+check real-crash.sh "$1"
 node "$root/scripts/herdr-core-interface.mjs" argv "$SHEEPY_REAL_ARGV_LOG" || {
   echo "::error title=herdr-core $to: untested::a part of herdr-core $to Sheepy relies on wasn't given the real one by any real test (above)"
   exit 1
 }
-echo "herdr-core $to: real-machine.sh, and real-update.sh from $*, passed"
+echo "herdr-core $to: real-machine.sh, real-update.sh from $*, and real-crash.sh from $1, passed"

@@ -571,6 +571,15 @@ runs it: otherwise nobody on a release would get herdr-core's updates
   "updating…", and neither the reconciler nor the window's decider takes
   anything missing there as lost. scripts/real-update.sh checks all of it
   against the real herdr-core, while it's used (decision 28).
+- A Sheepy that stops mid-update leaves herdr-core's update process
+  running, noted in its journal step (pid and start). The next Sheepy
+  holds its own calls there while that process runs, within the step's
+  limit, then checks the release and the terminals as after its own
+  update. If the process is gone or another one, the step or the process
+  can't be read, or the limit passed, nothing is held. A send or keys cut
+  off by a restart anyway isn't sent again: the window says it may not
+  have gone through, and keeps the text. scripts/real-crash.sh checks it
+  against the real herdr-core, the first Sheepy killed (decision 28).
 - A release carries only a herdr-core that passed Sheepy's real tests
   (scripts/herdr-core-gate.sh, decision 29).
 
@@ -759,8 +768,9 @@ the record is kept. `sheepy-sessions migrate` does that last one by hand.
   to chat, start times), run in CI on pull requests and pushes; and
   `scripts/real-update.sh` (an update from 0.1.22 with agents running, a
   move to the chat and a reopen finished on the updated cores, a machine
-  added from scratch). The releases are checked against pinned sha256s
-  (scripts/herdr-release.sh).
+  added from scratch); and `scripts/real-crash.sh` (the Sheepy that began
+  each update killed part way, the next one bridging it). The releases
+  are checked against pinned sha256s (scripts/herdr-release.sh).
 - **By hand**: Sheepy Test, a copy of Sheepy that acts, beside the
   installed one on a Mac (`scripts/sheepy-test.sh`;
   `../testing-sessions.md`).

@@ -2,8 +2,9 @@
 // gives, each JSON field and label it reads, each OSC report its helper
 // writes, each error it tells apart; and, for each, the real tests that
 // exercise it against the real binary (src-tauri/src/sessions/
-// scenarios.rs and real_update.rs, run by scripts/real-machine.sh and
-// scripts/real-update.sh through scripts/herdr-core-gate.sh).
+// scenarios.rs, real_update.rs and real_crash.rs, run by
+// scripts/real-machine.sh, scripts/real-update.sh and
+// scripts/real-crash.sh through scripts/herdr-core-gate.sh).
 //
 // Kept honest two ways (test/herdr-core-interface.test.js):
 // - Sheepy's own code (src-tauri/src, its tests aside) is scanned for
@@ -42,8 +43,8 @@ export const COMMANDS = {
   "exec": { flags: ["--json", "--on", "--timeout", "-i"], where: "hc.rs exec_raw, exec_with_input (agentd.rs commands, states)", tests: ["real_helper_lost_with_its_holder_comes_back_on_its_conversation", "real_update_here_then_the_machine_nothing_noticed"] },
   "machine ls": { flags: ["--json"], where: "watch.rs; core_update.rs older_machines, back_up", tests: ["real_update_here_then_the_machine_nothing_noticed", "real_machine_not_answering"] },
   "machine add": { flags: ["--json", "--install", "--name"], where: "lib.rs add_machine", tests: ["real_a_machine_added_from_scratch_gets_this_computers_herdr_core"] },
-  "machine update": { flags: ["--json"], where: "core_update.rs machine_update", tests: ["real_update_here_then_the_machine_nothing_noticed"] },
-  "update": { flags: ["--version", "--json"], where: "core_update.rs update_here", tests: ["real_update_here_then_the_machine_nothing_noticed"] },
+  "machine update": { flags: ["--json"], where: "core_update.rs machine_update", tests: ["real_update_here_then_the_machine_nothing_noticed", "real_a_sheepy_killed_mid_update_is_bridged_by_the_next"] },
+  "update": { flags: ["--version", "--json"], where: "core_update.rs update_here", tests: ["real_update_here_then_the_machine_nothing_noticed", "real_a_sheepy_killed_mid_update_is_bridged_by_the_next"] },
   "machine login": { flags: [], where: "lib.rs machine_login (in a terminal of its own, through `script`)", tests: ["real_machine_login_connects_it_again"] },
   "server start": { flags: [], where: "setup.rs start_core (after the installer)", tests: ["real_setup_starts_the_core_it_installed"] },
   "server status": { flags: ["--json"], where: "lib.rs herdr_holder (here, and on a machine through exec); setup.rs start_core (without --json, when start failed)", tests: ["real_update_here_then_the_machine_nothing_noticed", "real_helper_lost_with_its_holder_comes_back_on_its_conversation", "real_setup_starts_the_core_it_installed"] },
@@ -147,7 +148,7 @@ export function withoutTests(text) {
 
 /** The production Rust files: src-tauri/src, the test-only ones aside. */
 export function productionFiles(root, dir = "src-tauri/src") {
-  const testOnly = new Set(["src-tauri/src/hc/fake.rs", "src-tauri/src/sessions/scenarios.rs", "src-tauri/src/sessions/real_update.rs"]);
+  const testOnly = new Set(["src-tauri/src/hc/fake.rs", "src-tauri/src/sessions/scenarios.rs", "src-tauri/src/sessions/real_update.rs", "src-tauri/src/sessions/real_crash.rs"]);
   return readdirSync(join(root, dir), { withFileTypes: true }).flatMap((e) => {
     const p = `${dir}/${e.name}`;
     if (e.isDirectory()) return productionFiles(root, p);

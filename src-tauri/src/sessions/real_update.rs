@@ -510,17 +510,14 @@ async fn real_update_here_then_the_machine_nothing_noticed() {
     let trace: Arc<Mutex<Vec<Value>>> = Arc::default();
     let reaches: Arc<Mutex<Vec<(Duration, String, Reach)>>> = Arc::default();
     let unlive: Arc<Mutex<Vec<String>>> = Arc::default();
-    let looking = {
-        let (stop, calls, trace, reaches, unlive) = (
-            stop.clone(),
-            calls.clone(),
-            trace.clone(),
-            reaches.clone(),
-            unlive.clone(),
-        );
+    // What's shown, looked at every 50 ms by a task that makes no call:
+    // the window's reads below wait at the gate while an update runs, so
+    // a look between them could miss an update shown for a few seconds
+    // (it did on a loaded Mac, the code before this too).
+    let watching = {
+        let (stop, reaches, unlive) = (stop.clone(), reaches.clone(), unlive.clone());
         let wanted = all_conversations.clone();
         tokio::spawn(async move {
-            let mut n = 0u64;
             while !stop.load(Ordering::Relaxed) {
                 let k = watch::now_in(known);
                 for m in ["", "vps"] {
@@ -549,6 +546,16 @@ async fn real_update_here_then_the_machine_nothing_noticed() {
                         .unwrap()
                         .push(format!("{:?} shown: {shown:?}", start.elapsed()));
                 }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+    };
+    let looking = {
+        let (stop, calls, trace) = (stop.clone(), calls.clone(), trace.clone());
+        tokio::spawn(async move {
+            let mut n = 0u64;
+            while !stop.load(Ordering::Relaxed) {
+                let k = watch::now_in(known);
                 // The window's own reads, every 2.5 s (helpers) and when a
                 // session is missing (holders): every second, here.
                 if n.is_multiple_of(2) {
@@ -621,6 +628,7 @@ async fn real_update_here_then_the_machine_nothing_noticed() {
         p.await.unwrap();
     }
     looking.await.unwrap();
+    watching.await.unwrap();
     println!(
         "asked at {asked:?}, {:?} at {updated:?}; {used:?} times each",
         done.text

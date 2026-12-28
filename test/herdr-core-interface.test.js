@@ -15,7 +15,7 @@ const read = (p) => readFileSync(new URL(`../${p}`, import.meta.url), "utf8");
 test("every herdr-core command and flag in Sheepy's code is listed, with real tests; every other flag is another program's, said why", () => {
   const files = productionFiles(root);
   assert.ok(files.includes("src-tauri/src/lib.rs") && files.includes("src-tauri/src/core_update.rs"), files.join(" "));
-  assert.ok(!files.some((f) => f.endsWith("fake.rs") || f.endsWith("scenarios.rs") || f.endsWith("real_update.rs")), "the tests' own aside");
+  assert.ok(!files.some((f) => f.endsWith("fake.rs") || f.endsWith("scenarios.rs") || f.endsWith("real_update.rs") || f.endsWith("real_crash.rs")), "the tests' own aside");
   const commands = new Set();
   const flags = new Set();
   for (const f of files) {
@@ -63,12 +63,12 @@ test("the scan: a command line's head and its flags, tests aside", () => {
 });
 
 test("every real test the list names exists, and runs in a script CI runs", () => {
-  const rust = productionFiles(root).concat(["src-tauri/src/sessions/scenarios.rs", "src-tauri/src/sessions/real_update.rs"]).map(read).join("\n");
-  const scripts = read("scripts/real-machine.sh") + read("scripts/real-update.sh");
+  const rust = productionFiles(root).concat(["src-tauri/src/sessions/scenarios.rs", "src-tauri/src/sessions/real_update.rs", "src-tauri/src/sessions/real_crash.rs"]).map(read).join("\n");
+  const scripts = read("scripts/real-machine.sh") + read("scripts/real-update.sh") + read("scripts/real-crash.sh");
   const filters = [...scripts.matchAll(/cargo test --locked (\S+) -- --ignored/g)].map((m) => m[1]);
   for (const t of testsNamed()) {
     assert.match(rust, new RegExp(`#\\[ignore\\]\\s*\\n(?:\\s*#\\[[^\\n]*\\]\\s*\\n)*\\s*(?:async )?fn ${t}\\(`), `${t} is a real test`);
-    assert.ok(filters.some((f) => t.includes(f)), `${t} runs in real-machine.sh or real-update.sh`);
+    assert.ok(filters.some((f) => t.includes(f)), `${t} runs in real-machine.sh, real-update.sh or real-crash.sh`);
   }
   for (const group of ["fields", "labels", "osc", "errors"]) assert.ok(Object.keys(READS[group]).length, group);
 });

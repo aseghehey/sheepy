@@ -130,11 +130,13 @@ jobs:
       # scripts/real-update.sh from each: an update here and on a machine
       # while Sheepy is used there, nothing of it noticed (decision 28), a
       # move to the chat and a reopen finished on the updated cores, and a
-      # machine added from scratch (decision 24), each core in a home of
-      # its own; the new machine is reached through herdr-core's own
-      # stand-in for ssh, so no ssh is used; then that every command and
-      # flag of herdr-core's Sheepy gives was given the real one by those
-      # tests (scripts/herdr-core-interface.mjs).
+      # machine added from scratch (decision 24); then scripts/real-crash.sh
+      # from the first: the Sheepy that began each update killed part way,
+      # the next one bridging it; each core in a home of its own. The new
+      # machine is reached through herdr-core's own stand-in for ssh, so
+      # no ssh is used; then that every command and flag of herdr-core's
+      # Sheepy gives was given the real one by those tests
+      # (scripts/herdr-core-interface.mjs).
       - name: Check against a real herdr-core, and its update
         env:
           HERDR_CORE: ${{ inputs.herdr_core }}
