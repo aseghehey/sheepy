@@ -8,7 +8,7 @@ import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { chatWith, pick } from "./chat.js";
+import { IN_HERDR, chatWith, pick, without } from "./chat.js";
 import { HELPER } from "./python.js";
 import { PATIENT, until } from "./patience.js";
 import { readEvents } from "../src/lib/helper.js";
@@ -718,7 +718,9 @@ def asks(id): runner.heard({"id": id, "method": "session/request_permission", "p
 ${script}
 state = runner.h.state
 print(json.dumps({"sent": [m.get("method") or [m["id"], m["result"]] for m in sent[1:]], "stopped": state["stopped"], "asks": [a["id"] for a in state["asks"]]}))`;
-  const ran = spawnSync("python3", ["-c", py, HELPER, folder], { encoding: "utf8" });
+  // Outside herdr-core's terminals, as the helper Sheepy starts is: in one,
+  // it writes its state to the terminal too, before what this prints.
+  const ran = spawnSync("python3", ["-c", py, HELPER, folder], { encoding: "utf8", env: without(process.env, IN_HERDR) });
   assert.equal(ran.stderr, "");
   return JSON.parse(ran.stdout);
 }
