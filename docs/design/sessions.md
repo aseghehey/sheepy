@@ -355,6 +355,29 @@ is **recovering**: Sheepy leaves it to herdr-core.
 
 ### A helper that fails
 
+A helper's state names its pid, its machine's boot (`boot`: Linux's
+`/proc/sys/kernel/random/boot_id`, a Mac's `kern.bootsessionuuid`) and
+when its process began (`started`). Whether it still runs (agentd.rs
+`helper_runs`, under `RUNNING_WITH`, `STATE_OF` and `CLEAN`): not if its
+state names another boot than the machine's now (a restart ended it,
+whatever has its pid now); else its pid runs and its command line names
+its folder. Where ps can't be asked, a running pid is taken to be the
+helper, and said to be unsure. A state without `boot` (older helpers) is
+told by its pid and command line alone. The helper writes its state whole
+and on disk (a temporary file, fsync, then put in place: 0.5 ms more a
+write, measured), and a state or event it can't write (a full disk) is said
+once on its terminal while the helper and its agent go on; the next change
+writes it in full. How each way a helper can end is seen:
+
+| How it ended | What's left | How it's seen |
+|---|---|---|
+| Its machine restarted | its state, not exited, an old pid | `boot` differs: gone at once; else its pid runs nothing, or another program (command line) |
+| herdr-core restarted | its state, not exited | herdr-core starts it again from its OSC 7577 report (its terminal is `recovering` meanwhile); its old pid runs nothing |
+| Killed (any signal) | its state, not exited | its pid runs nothing: `gone`; a shell in its kept terminal's place is `not_recovered` |
+| No python3 | no state | its terminal ends at once (exit 127): `wait_ready` says so, and the session starts in a terminal |
+| A full disk | the last state, whole | it goes on; the state is written once it can be |
+| A state half written | none: written whole, on disk first | a state that can't be read claims nothing (`RUNNING_WITH` matches its text) and goes with its folder after 25 hours (`CLEAN`) |
+
 A helper has failed when its terminal finished with an error, a non-zero
 exit code, or by a signal; or when herdr-core put a shell in the kept
 helper's place (decide.rs `crashed`). herdr-core does that for a helper
@@ -444,8 +467,28 @@ lib.rs). A journaled one refuses while another action runs on the session:
   remove that fails is left to the reconciler, or to herdr-core within a
   day.
 - **Resume, Reopen** (lib.rs `reopen`, journaled as `reopen`): refused if
-  the conversation runs anywhere on the machine ("It's open in Sheepy
-  already (…)."). It starts in Sheepy's chat (a kept helper), else in a
+  the conversation runs anywhere on the machine. What holds it is said
+  (lib.rs `Holder`, `open_already`):
+  - a live terminal there, which the sidebar shows: "It's open in Sheepy
+    already: “Fix the cart” on vps, in the sidebar.";
+  - a chat's helper whose state says it runs it, its process its own
+    (agentd.rs `RUNNING_WITH`), with no live terminal carrying its key,
+    which nothing shows: "It's open in Sheepy already, but in nothing
+    Sheepy shows: chat helper 6b133875abcd on vps has it, running for 2
+    days, with no terminal of its own. End that helper to go on with it
+    here." The error carries the helper as JSON (`unseen_error`), and the
+    window offers "End that helper and resume" (App.tsx, from wherever the
+    resume came: core.ts `resume`). That resume (`clear`, lib.rs
+    `resume_through`) looks again, and only if that same helper still
+    holds it unseen, asks it to stop (as the chat's stop does, 20 s), ends
+    it if it doesn't (its agent's process group, then the helper, TERM then
+    KILL after 5 s, only when ps confirms the process is that helper), marks
+    its state exited (`"cleared": true`), looks again, and goes on. A holder
+    the sidebar shows is never ended this way.
+
+  A chat readied for a move whose begin never came is begun by the resume;
+  one that can't begin (its helper gone) is removed, and the conversation
+  starts afresh, as a move does when its begin fails. It starts in Sheepy's chat (a kept helper), else in a
   kept terminal of its own (`resume_in_terminal`), in its folder and
   group, with its title and conversation labels and `where=Resumed /
   <name>` (`resumed_name`: its title, else its folder, else its agent).
@@ -576,6 +619,14 @@ for each machine, read only ("Running in tmux on vps. Read-only here.";
 Chat.tsx), named by title, folder or agent, never a pid
 (src/lib/elsewhere.js). They're not stored.
 
+- A session is Sheepy's, not outside, when its process or one above it is
+  a live terminal's program (its `pid`, known from its start) or what's in
+  front there (src/lib/elsewhere.js `underTerminal`). One seen in a
+  terminal of Sheepy's stays Sheepy's for that discovery answer once the
+  terminal ends (`oursIn`: a move to the chat ends it). After a move, a
+  resume or a fork, the machine is looked at again at once, and the copy
+  the move ended is dropped from the last answer (core.ts `moved`). So a
+  session moving between the chat and a terminal never shows here.
 - The reconciler never stops one. Before any start, Sheepy looks at every
   process on the machine (lib.rs `look_for_copies`), so it never starts a
   second copy of a conversation running outside.
@@ -656,6 +707,17 @@ whether this Sheepy acts, and the heartbeat.
 - **No ids**: sessions are shown by name only, in a violation's line too;
   its conversation id and `about` stay in its `violation` event.
 
+A reopen after a restart (the window's, src/lib/revive.js) that fails for
+a reason that can clear on its own (Sheepy can't tell yet, a helper's
+claim found stale later, another action of Sheepy's on it) is tried again
+after 5 s, 15 s, 30 s, then every minute, as a machine that doesn't answer
+is looked at again, for 10 minutes from its first try, the time after
+which an action is stuck (check.rs `GRACE_MS`): `afterFailure`. One that
+runs outside Sheepy isn't tried again; one open where the sidebar shows it
+is back. Those not back yet are listed under the notices, by machine, each
+with why, when it's tried again (or that Sheepy stopped trying), and
+Resume.
+
 When this Sheepy doesn't act, the window decides as `main` does:
 src/lib/revive.js brings back sessions lost to a restart, from `sheepy.db`
 (store.rs), and the window moves idle sessions to a newer helper. When it
@@ -693,8 +755,10 @@ the record is kept. `sheepy-sessions migrate` does that last one by hand.
   whether the conversation runs anywhere on the machine. Facts count only
   from a machine's current connection, once it has settled.
 - **The journal.** One unfinished action per session. An action's owner
-  is the pid and start of the Sheepy doing it; once that process is gone
-  (act.rs `left`), the next pass finishes it from what's so now (act.rs
+  is the pid and start of the Sheepy doing it; once that process is gone,
+  or its pid runs a process that began after that Sheepy acted (act.rs
+  `left`, from ps's `etime`: after the Mac restarted, any program may have
+  the pid), the next pass finishes it from what's so now (act.rs
   `finish`): a close ends what still runs, archives it and removes it; a
   start (a retry, a move, a reopen, a move to the chat) goes on unless the
   conversation runs, a retry of a helper back as a shell ending the shell
