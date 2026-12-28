@@ -712,7 +712,7 @@ mod tests {
         fn helper(home: &hc::fake::Home, key: &str) -> Self {
             Self::helper_as(
                 &home
-                    .join(&format!(".sheepy/agents/{key}"))
+                    .join(format!(".sheepy/agents/{key}"))
                     .display()
                     .to_string(),
             )
@@ -889,7 +889,7 @@ mod tests {
                 &format!(".sheepy/agents/{key}/state"),
                 &format!("{{\"state\": \"idle\", \"session\": \"s-{key}\", \"pid\": {pid}}}"),
             );
-            aged(&home.join(&format!(".sheepy/agents/{key}/state")), 26);
+            aged(&home.join(format!(".sheepy/agents/{key}/state")), 26);
         }
         assert_eq!(
             running_with(None, "s-cccc0001").await.unwrap(),
