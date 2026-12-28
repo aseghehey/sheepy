@@ -5,11 +5,13 @@
 # folder, written and read over herdr-core like any other:
 #
 #   <dir>/inbox/<n>.json   Sheepy's commands, taken in name order, then removed:
-#                          send, answer, interrupt, model, effort, mode, stop;
+#                          send, answer, interrupt, model, effort, mode, stop,
+#                          steer (Codex: the queued messages into the turn that runs);
 #                          and begin, for a held start (see hold)
 #   <dir>/events.jsonl     what happens, one JSON object a line: ready (it takes
 #                          messages), session (its id and log, once known),
-#                          status, ask, asked, commands, queue, notice, error, exit
+#                          status, ask, asked, commands, queue, notice, error, exit;
+#                          doing (what it's doing now: see Doing)
 #   <dir>/state            the latest of it, for the sidebar: agent, state,
 #                          session, log, model, effort, title, turns (finished,
 #                          for unread), pid, updated; and for notifications:
@@ -56,7 +58,7 @@ POLL = 0.15
 TAKEN = 1000
 # This helper's version, in its state: Sheepy restarts an idle session's
 # helper on its own when it's older (src/lib/helper.js HELPER_VERSION).
-VERSION = 9
+VERSION = 10
 # When this helper started: how long its agent took to take messages is
 # kept in its state (ready_ms), for Sheepy's timings.
 STARTED = time.time()
@@ -426,9 +428,203 @@ def ask_text(tool, inp, reason=None):
 AGENT_TASKS = ("local_agent", "local_workflow", "remote_agent", "in_process_teammate")
 
 
+# How Claude Code says a task ended (task_notification's status, or
+# task_updated's patch), as the chat says it.
+TASK_ENDS = {"completed": "done", "failed": "failed", "killed": "stopped", "stopped": "stopped", "cancelled": "stopped"}
+
+
+def task_kind(t):
+    return "agent" if t.get("task_type") in AGENT_TASKS else "command"
+
+
 def background_of(tasks):
     return [{"kind": "agent" if t.get("task_type") in AGENT_TASKS else "command",
              "since": t.get("start_time") or int(time.time() * 1000)} for t in tasks or [] if isinstance(t, dict)]
+
+
+# ------------------------------------------------------------ what it's doing
+
+# How often, at most, the helper says it still hears from its agent when
+# nothing it does has changed (a `doing` event with only `heard` new). Half of
+# Claude Code's heartbeat (a tool_progress line every 30 s while a tool runs,
+# measured with Claude Code 2.1.358), so the chat's "no word for…" is never
+# more than this behind; at most four events a minute.
+BEAT_SECS = 15
+# How many background tasks it lists, the running and the latest finished:
+# the terminal lists a handful; a long session's finished ones would
+# otherwise pile up.
+TASKS_KEPT = 20
+
+
+def beat_secs():
+    """BEAT_SECS, or less when one of Sheepy's tests asks (SHEEPY_BEAT_SECS
+    beside SHEEPY_TEST_PROCESS, as `patience`): a test of the beat needn't
+    wait a quarter of a minute for each."""
+    if os.environ.get("SHEEPY_TEST_PROCESS"):
+        try:
+            asked = float(os.environ.get("SHEEPY_BEAT_SECS") or BEAT_SECS)
+            if math.isfinite(asked) and asked > 0:
+                return asked
+        except ValueError:
+            pass
+    return BEAT_SECS
+
+
+def now_ms():
+    return int(time.time() * 1000)
+
+
+def what_of(tool, inp):
+    """What a tool call is about, in its own words: a command's description
+    (else its first line), a sub-agent's description, the file it reads or
+    changes, what it searches for, the address it fetches. None for none."""
+    inp = inp if isinstance(inp, dict) else {}
+    for key in ("description", "file_path", "notebook_path", "pattern", "query", "url", "path", "skill", "command", "prompt"):
+        v = inp.get(key)
+        if isinstance(v, list):
+            v = " ".join(str(x) for x in v)
+        if isinstance(v, str) and v.strip():
+            return clip(v.strip().splitlines()[0], 120)
+    return None
+
+
+class Doing:
+    """What the agent is doing, for the chat: the steps of its turn that run
+    now (tool calls: what each is about, since when), its background tasks
+    (commands and sub-agents: running, done, failed or stopped), how full its
+    context is, and when it last said anything (`heard`). Said whole, as a
+    `doing` event, whenever any of it changes, and every BEAT_SECS while the
+    agent says anything else. Used from the reader's thread and the
+    commands' (Codex's steer), so under its own lock; never while holding
+    the helper's other locks."""
+
+    def __init__(self, h):
+        self.h = h
+        self.lock = threading.Lock()
+        self.steps = {}   # id -> {"id", "tool", "what", "since", "now"}: in the order they started
+        self.tasks = {}   # id -> {"id", "kind", "what", "state", "since", "ended", "now"}
+        self.context = None
+        self.heard = None
+        self.told = 0
+        self.last = None
+        self.beat = beat_secs()
+
+    def snapshot(self):
+        return {"steps": [dict(x) for x in self.steps.values()], "tasks": [dict(x) for x in self.tasks.values()],
+                "context": dict(self.context) if self.context else None}
+
+    def tell(self):
+        """The doing event, if anything changed or a beat is due. Under self.lock."""
+        now = now_ms()
+        snap = self.snapshot()
+        if snap == self.last and now - self.told < self.beat * 1000:
+            return
+        self.last, self.told = snap, now
+        self.h.emit("doing", heard=self.heard, **snap)
+
+    def heard_now(self):
+        """The agent said something."""
+        with self.lock:
+            self.heard = now_ms()
+            self.tell()
+
+    def step(self, sid, tool, what):
+        with self.lock:
+            if sid and sid not in self.steps:
+                self.steps[sid] = {"id": sid, "tool": tool, "what": what, "since": now_ms(), "now": None}
+                self.tell()
+
+    def step_now(self, sid, now):
+        """What a step's own work is doing (a sub-agent's latest step)."""
+        with self.lock:
+            if sid in self.steps and self.steps[sid].get("now") != now:
+                self.steps[sid]["now"] = now
+                self.tell()
+
+    def done(self, sid):
+        with self.lock:
+            if self.steps.pop(sid, None) is not None:
+                self.tell()
+
+    def turn_over(self):
+        """The turn ended: none of its steps runs any more."""
+        with self.lock:
+            if self.steps:
+                self.steps.clear()
+                self.tell()
+
+    def task(self, tid, kind, what, since=None):
+        with self.lock:
+            t = self.tasks.get(tid)
+            if t is None:
+                self.tasks[tid] = {"id": tid, "kind": kind, "what": what, "state": "running", "since": since or now_ms(),
+                                   "ended": None, "now": None}
+                self.prune()
+                self.tell()
+            elif what and not t.get("what"):
+                t["what"] = what
+                self.tell()
+
+    def task_now(self, tid, now):
+        with self.lock:
+            t = self.tasks.get(tid)
+            if t is not None and t["state"] == "running" and t.get("now") != now:
+                t["now"] = now
+                self.tell()
+
+    def task_end(self, tid, state, ended=None):
+        """A task is over: done, failed or stopped. A task never listed
+        running (a foreground one's end) isn't one of these."""
+        with self.lock:
+            t = self.tasks.get(tid)
+            if t is not None and t["state"] == "running":
+                t.update(state=state, ended=ended or now_ms(), now=None)
+                self.tell()
+
+    def running(self, listed):
+        """The tasks the agent says still run (`listed`: id -> (kind, what,
+        since)): one not known yet is added, and a running one it no longer
+        lists has ended, done."""
+        with self.lock:
+            changed = False
+            for tid, (kind, what, since) in listed.items():
+                if tid not in self.tasks:
+                    self.tasks[tid] = {"id": tid, "kind": kind, "what": what, "state": "running", "since": since or now_ms(),
+                                       "ended": None, "now": None}
+                    changed = True
+            for tid, t in self.tasks.items():
+                if t["state"] == "running" and tid not in listed:
+                    t.update(state="done", ended=now_ms(), now=None)
+                    changed = True
+            if changed:
+                self.prune()
+                self.tell()
+
+    def forget_finished(self):
+        """The person went on: the tasks that have ended go from the list."""
+        with self.lock:
+            kept = {tid: t for tid, t in self.tasks.items() if t["state"] == "running"}
+            if len(kept) != len(self.tasks):
+                self.tasks = kept
+                self.tell()
+
+    def prune(self):
+        """At most TASKS_KEPT: the oldest finished go first. Under self.lock."""
+        while len(self.tasks) > TASKS_KEPT:
+            gone = next((tid for tid, t in self.tasks.items() if t["state"] != "running"), None)
+            if gone is None:
+                break
+            del self.tasks[gone]
+
+    def set_context(self, **fields):
+        """How full its context is: `used` tokens, of `max`, compacting at
+        `threshold` (None: it doesn't compact on its own), as the agent says."""
+        with self.lock:
+            ctx = dict(self.context or {})
+            ctx.update({k: v for k, v in fields.items()})
+            if ctx != self.context:
+                self.context = ctx
+                self.tell()
 
 
 def say(text):
@@ -738,6 +934,24 @@ def run_claude(h, cwd, program, resume, model, effort, name=None, fork=False, fo
             rechecks[0] = 0
         control("mcp_status", track=("status", None))
 
+    # What it's doing, for the chat (Doing). How full its context is comes
+    # from Claude Code itself (get_context_usage, the numbers its /context
+    # shows: tokens used, its window, where it compacts), asked when it's
+    # ready, as each turn ends and after a compaction: it takes a few seconds
+    # (about 4 s, measured with Claude Code 2.1.358), so not at every step.
+    # Between those, each reply's usage says how much it has used.
+    doing = Doing(h)
+    context_asked = [False]  # one ask at a time: a turn's end and a compaction come together
+    context_seq = [0]  # its own numbers, so the person's requests' ids don't depend on when it asked
+
+    def ask_context():
+        if not context_asked[0]:
+            context_asked[0] = True
+            context_seq[0] += 1
+            rid = "sheepy-context-%d" % context_seq[0]
+            mcp_asked[rid] = ("context", None)
+            send({"type": "control_request", "request_id": rid, "request": {"subtype": "get_context_usage"}})
+
     # An agent already gone takes nothing (to_agent): the loop below sees it
     # ended, and its last words are why.
     init = control("initialize", hooks=None)
@@ -786,6 +1000,7 @@ def run_claude(h, cwd, program, resume, model, effort, name=None, fork=False, fo
                 m = json.loads(line)
             except ValueError:
                 continue
+            doing.heard_now()
             t = m.get("type")
             if t == "system" and m.get("subtype") == "init":
                 # Each turn's answer is its own: none until it says one.
@@ -810,7 +1025,15 @@ def run_claude(h, cwd, program, resume, model, effort, name=None, fork=False, fo
                 asked = mcp_asked.pop(r.get("request_id"), None)
                 if asked:
                     what, server = asked
-                    if what == "model":
+                    if what == "context":
+                        context_asked[0] = False
+                        # Older Claude Code has no get_context_usage: then only
+                        # the replies' usage says how full it is.
+                        c = r.get("response") or {}
+                        if r.get("subtype") == "success" and isinstance(c.get("totalTokens"), int):
+                            doing.set_context(used=c["totalTokens"], max=c.get("maxTokens") or c.get("rawMaxTokens"),
+                                              threshold=c.get("autoCompactThreshold") if c.get("isAutoCompactEnabled") else None)
+                    elif what == "model":
                         # The session's model once Claude Code has taken it; a refused one isn't.
                         if r.get("subtype") == "success":
                             h.set(model=server)
@@ -836,6 +1059,7 @@ def run_claude(h, cwd, program, resume, model, effort, name=None, fork=False, fo
                     cmds = (r.get("response") or {}).get("commands") or []
                     h.emit("commands", commands=[{"name": c.get("name"), "help": c.get("description"), "args": c.get("argumentHint")} for c in cmds])
                     ask_mcp()
+                    ask_context()
                 elif r.get("subtype") == "error":
                     h.emit("error", text=r.get("error") or "the agent refused a command")
             elif t == "system" and m.get("subtype") == "session_state_changed":
@@ -853,6 +1077,36 @@ def run_claude(h, cwd, program, resume, model, effort, name=None, fork=False, fo
                 # is the person's to answer here.
             elif t == "system" and m.get("subtype") == "background_tasks_changed":
                 h.set(background=background_of(m.get("tasks")))
+                doing.running({x.get("task_id"): (task_kind(x), x.get("description"), x.get("start_time"))
+                               for x in m.get("tasks") or [] if isinstance(x, dict) and x.get("task_id")})
+            elif t == "system" and m.get("subtype") == "task_started":
+                # A task of the session's own sent to the background (a
+                # sub-agent's own tasks and the turn's foreground ones are its steps').
+                if m.get("is_backgrounded") and not m.get("owned_by_subagent") and m.get("task_id"):
+                    doing.task(m["task_id"], task_kind(m), m.get("description"))
+            elif t == "system" and m.get("subtype") == "task_progress":
+                # What a sub-agent is doing now: its task's, or the step that runs it.
+                doing.task_now(m.get("task_id"), m.get("description"))
+                doing.step_now(m.get("tool_use_id"), m.get("description"))
+            elif t == "system" and m.get("subtype") in ("task_updated", "task_notification"):
+                status = m.get("status") or (m.get("patch") or {}).get("status")
+                if status in TASK_ENDS:
+                    doing.task_end(m.get("task_id"), TASK_ENDS[status], (m.get("patch") or {}).get("end_time"))
+            elif t == "system" and m.get("subtype") == "status":
+                # Compacting (/compact, or on its own as its context fills): a
+                # step of its own while it lasts.
+                if m.get("status") == "compacting":
+                    doing.step("compacting", "Compact", None)
+                else:
+                    doing.done("compacting")
+            elif t == "system" and m.get("subtype") == "compact_boundary":
+                # Compacted: as full as what it kept (post_tokens, as
+                # recorded), at once; then Claude Code's own count.
+                doing.done("compacting")
+                kept = (m.get("compact_metadata") or {}).get("post_tokens")
+                if isinstance(kept, int):
+                    doing.set_context(used=kept)
+                ask_context()
             elif t == "control_request":
                 r = m.get("request") or {}
                 if r.get("subtype") == "can_use_tool":
@@ -872,14 +1126,28 @@ def run_claude(h, cwd, program, resume, model, effort, name=None, fork=False, fo
                         h.emit("asked", id=rid, cancelled=True)
                         asking()
             elif t in ("assistant", "user", "stream_event"):
+                blocks = [b for b in ((m.get("message") or {}).get("content") or []) if isinstance(b, dict)] \
+                    if isinstance((m.get("message") or {}).get("content"), list) else []
                 if t == "assistant" and not m.get("parent_tool_use_id"):
-                    words = [b.get("text") for b in (m.get("message") or {}).get("content") or []
-                             if isinstance(b, dict) and b.get("type") == "text" and b.get("text")]
+                    words = [b.get("text") for b in blocks if b.get("type") == "text" and b.get("text")]
                     if words:
                         said_last[0] = words[-1]
+                    for b in blocks:
+                        if b.get("type") == "tool_use":
+                            doing.step(b.get("id"), b.get("name"), what_of(b.get("name"), b.get("input")))
+                    # How much of its context it has used: what this reply was sent.
+                    u = (m.get("message") or {}).get("usage")
+                    if isinstance(u, dict):
+                        doing.set_context(used=sum(u.get(k) or 0 for k in ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")))
+                elif t == "user" and not m.get("parent_tool_use_id"):
+                    for b in blocks:
+                        if b.get("type") == "tool_result":
+                            doing.done(b.get("tool_use_id"))
                 if h.state["state"] not in ("working", "waiting"):
                     h.set(state="working")
             elif t == "result":
+                doing.turn_over()
+                ask_context()
                 stop_asked = interrupting[0] and m.get("subtype") == "error_during_execution"
                 interrupting[0] = False
                 in_turn[0] = False
@@ -936,6 +1204,7 @@ def run_claude(h, cwd, program, resume, model, effort, name=None, fork=False, fo
                     # is over once the person goes on.
                     interrupting[0] = False
                     in_turn[0] = True
+                    doing.forget_finished()
                     with asks_lock:
                         h.set(state="waiting" if asks else "working", input_at=int(time.time() * 1000), stopped=False, failed=None)
                     send({"type": "user", "message": {"role": "user", "content": content}})
@@ -1123,6 +1392,30 @@ def save_images(folder, images):
     return paths
 
 
+def codex_step(item):
+    """A Codex item that's a step of its turn, as (tool, what): a command,
+    a change to files, an MCP tool, a web search, a sub-agent, a wait, a
+    compaction. None for one that isn't (its words, its reasoning)."""
+    kind = item.get("type")
+    if kind == "commandExecution":
+        cmd = item.get("command")
+        return ("Bash", clip(" ".join(cmd) if isinstance(cmd, list) else cmd or "", 120) or None)
+    if kind == "fileChange":
+        paths = [c.get("path") for c in item.get("changes") or [] if isinstance(c, dict) and c.get("path")]
+        return ("Edit", ", ".join(paths[:3]) or None)
+    if kind == "mcpToolCall":
+        return ("mcp__%s__%s" % (item.get("server") or "", item.get("tool") or ""), None)
+    if kind == "webSearch":
+        return ("WebSearch", item.get("query") or None)
+    if kind == "collabAgentToolCall":
+        return ("Agent", clip(item.get("prompt") or "", 120) or None)
+    if kind == "sleep":
+        return ("Sleep", None)
+    if kind == "contextCompaction":
+        return ("Compact", None)
+    return None
+
+
 def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, fork_at=None):
     p = subprocess.Popen([program, "app-server"], cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                          stderr=subprocess.PIPE, universal_newlines=True, bufsize=1)
@@ -1218,6 +1511,8 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
     first = [True]
     refused = [None]  # why Codex wouldn't start or resume the thread
     others = {}    # other threads' turns in progress (its sub-agents) -> since
+    doing = Doing(h)  # what it's doing, for the chat
+    agent_names = {}  # a sub-agent's thread -> what it was asked (collabAgentToolCall's prompt)
     texts = {}     # Codex's request id -> what it's asking and when, for the state (the ones it waits on)
     said_last = [None]  # its latest answer in this thread
     # asks and texts are used by the reader and by the person's answers, on
@@ -1384,6 +1679,36 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
         queued()
         start(rid, text, images)
 
+    def steer():
+        """The person's Send now: the queued messages (not /compact) go into
+        the turn that runs (turn/steer, which Codex takes at its next step,
+        as a message typed in its terminal during a turn), oldest first.
+        Each that Codex refuses goes back to the head of the queue
+        (steered). None when no turn runs that a message can go into: the
+        queue then waits for the turn's end, as before. Takes queue_lock."""
+        with queue_lock:
+            turn_id = running[-1] if running and not starts and not unstarted else None
+            if turn_id is None:
+                return None
+            going = [q for q in queue if q[0] != COMPACT]
+            queue[:] = [q for q in queue if q[0] == COMPACT]
+        queued()
+        for text, images in going:
+            inputs = [{"type": "text", "text": text}] if text else []
+            request("turn/steer", {"threadId": thread[0], "expectedTurnId": turn_id,
+                                   "input": inputs + [{"type": "localImage", "path": i} for i in images]}, ("steer", (text, images)))
+        return len(going)
+
+    def steered(sent, m):
+        """Codex's answer to a steer: taken, or refused (the turn ended, or
+        can't take input), when the message goes back to wait for its turn."""
+        if "error" not in m:
+            return
+        with queue_lock:
+            queue.insert(0, sent)
+        queued()
+        next_turn()
+
     def interrupt(turn_id, what=None):
         request("turn/interrupt", {"threadId": thread[0], "turnId": turn_id}, what)
 
@@ -1504,6 +1829,7 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
                 m = json.loads(line)
             except ValueError:
                 continue
+            doing.heard_now()
             method = m.get("method")
             if "id" in m and method:  # Codex asks us
                 if method in CODEX_ASKS:
@@ -1531,6 +1857,9 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
                     continue
                 if what == "probe":
                     probed(m["id"], m)
+                    continue
+                if isinstance(what, tuple) and what[0] == "steer":
+                    steered(what[1], m)
                     continue
                 if what == UNNAMED_INTERRUPT:
                     continue
@@ -1605,12 +1934,35 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
             if method == "item/started" and ((par.get("item") or {}).get("type") == "fileChange"):
                 it = par["item"]
                 changes[it.get("id")] = [c.get("path") for c in it.get("changes") or [] if c.get("path")]
+            if method in ("item/started", "item/completed") and par.get("threadId") in (None, thread[0]):
+                it = par.get("item") or {}
+                if it.get("type") == "collabAgentToolCall":
+                    for tid in it.get("receiverThreadIds") or []:
+                        agent_names.setdefault(tid, clip(it.get("prompt") or "", 120) or None)
+                step = codex_step(it)
+                if step and method == "item/started":
+                    doing.step(it.get("id"), *step)
+                elif method == "item/completed":
+                    doing.done(it.get("id"))
+            if method == "thread/tokenUsage/updated" and par.get("threadId") in (None, thread[0]):
+                # How full its context is: what its latest request held, of
+                # the window it can use (Codex's own numbers). Where it
+                # compacts isn't said: the window works that out (lib/doing.js).
+                # After a compaction Codex counts what it kept and says so
+                # here too (recompute_token_usage, codex-rs/core/src/session).
+                usage = par.get("tokenUsage") or {}
+                last = usage.get("last") or {}
+                if isinstance(last.get("totalTokens"), int):
+                    doing.set_context(used=last["totalTokens"], max=usage.get("modelContextWindow"))
             # Another thread's turn: one of its sub-agents at work, not this one.
             if method in ("turn/started", "turn/completed") and par.get("threadId") and thread[0] and par["threadId"] != thread[0]:
                 if method == "turn/started":
                     others[par["threadId"]] = int(time.time() * 1000)
+                    doing.task(par["threadId"], "agent", agent_names.get(par["threadId"]))
                 else:
                     others.pop(par["threadId"], None)
+                    status = (par.get("turn") or {}).get("status")
+                    doing.task_end(par["threadId"], "failed" if status == "failed" else "stopped" if status == "interrupted" else "done")
                 with asks_lock:
                     fields = {}
                     # Its questions go with its turn, as the main turn's do.
@@ -1655,6 +2007,7 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
                     named(turn_id, rid)
                 busy()
             elif method == "turn/completed":
+                doing.turn_over()
                 t = par.get("turn") or {}
                 # A turn is over, even one Codex never named (the one that
                 # refused a message), and a /compact's start, or a probe's,
@@ -1781,6 +2134,7 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
                     if first[0] and not h.state.get("title") and text:
                         h.set(title=short(text))
                     first[0] = False
+                    doing.forget_finished()
                     h.set(input_at=int(time.time() * 1000), stopped=False, failed=None)
                 with queue_lock:
                     start_now = thread[0] is not None and not queue and not own_turn()
@@ -1836,6 +2190,9 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
                     interrupt(turn_id)
                 if unnamed:
                     interrupt_unnamed()
+            elif c == "steer":
+                if steer() is None:
+                    h.emit("notice", text="Codex isn't running a turn your messages can go into: they go when it's ready", **{"from": "helper"})
             elif c == "model":
                 settings["model"] = cmd.get("model")
                 h.set(model=cmd.get("model"))
