@@ -1,18 +1,39 @@
 # Kiro, in Sheepy's chat (part of the helper: sheepy_agent.py): `kiro-cli
 # acp`, which speaks ACP (agents/acp/run.py) with additions of its own, its
 # `_kiro/…` methods and `_meta.kiro`.
+#
+# It runs either of Kiro's engines. A new session, and a fork, are its v3
+# engine's; a session goes on with the engine that keeps it (kiro_v2). The
+# v2 engine (kiro-cli 2's own) speaks ACP too, as kiro-cli 2.36 does: its
+# model and effort aren't config options but `session/set_model` and its
+# `/effort` command (`_kiro.dev/commands/execute`); it says its effort and
+# its MCP servers in `_kiro.dev/…` notifications; and it can't fork or
+# rename a session.
 
-# Its v3 engine: the one whose sessions Sheepy reads (agents/kiro/find.py).
+# The engine of a new session: v3.
 KIRO_ENGINE = "v3"
 KIRO_SESSIONS = "~/.kiro/sessions/*/"
 KIRO_LOG = "messages.jsonl"
 KIRO_ABOUT = "session.json"
+# Where the v2 engine keeps a session: <id>.json, and <id>.jsonl, its log,
+# empty until its first message.
+KIRO_V2_SESSIONS = "~/.kiro/sessions/cli"
+KIRO_V2_FORKS = "Kiro's v2 engine can't fork a session: only a session of its v3 engine (kiro-cli chat --v3) can be forked."
+KIRO_V2_RENAMES = "Kiro's v2 engine can't rename a session: it names one itself."
+# Its states of an MCP server that aren't the ones Sheepy says (MCP_STATES).
+KIRO_V2_MCP_STATES = {"loading": "starting", "running": "connected"}
 # The title it gives a session until its first message names it.
 KIRO_UNTITLED = "New Session"
 # Kiro's own terminal turns thinking on in each session it starts, and keeps
 # that with it: Kiro's saved sessions are told from other programs' by it.
 KIRO_SETTINGS = {"thinking": {"enabled": True}}
 KIRO_QUESTION = "_kiro/userInput"
+
+
+def kiro_v2(sid):
+    """Whether `sid` is a session of Kiro's v2 engine: a UUID, where a v3 one's
+    has `sess_` before it."""
+    return bool(re.fullmatch(r"[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", sid or ""))
 
 
 class KiroRunner(AcpRunner):
@@ -22,6 +43,7 @@ class KiroRunner(AcpRunner):
     def __init__(self, h, plan):
         super().__init__(h, plan)
         self.servers = []  # its MCP servers, as it last said
+        self.v2 = kiro_v2(plan.resume)  # its engine is the v2 one
 
     @classmethod
     def signed_in(cls, program, cwd):
@@ -35,7 +57,14 @@ class KiroRunner(AcpRunner):
             return "unknown"
 
     def argv(self):
-        return [self.plan.program, "acp", "--agent-engine", KIRO_ENGINE]
+        return [self.plan.program, "acp", "--agent-engine", "v2" if self.v2 else KIRO_ENGINE]
+
+    def open(self):
+        if self.v2 and self.plan.fork:
+            self.h.emit("error", text=KIRO_V2_FORKS)
+            self.refused = KIRO_V2_FORKS
+            return
+        super().open()
 
     def client_capabilities(self):
         return dict(super().client_capabilities(), _meta={"kiro": {"userInput": True}})
@@ -71,10 +100,30 @@ class KiroRunner(AcpRunner):
         found = glob.glob(os.path.join(os.path.expanduser(KIRO_SESSIONS), glob.escape(session or ""), name))
         return found[0] if found else None
 
+    def kept2(self, session, ext):
+        """The path of a v2 session's file `<id><ext>`, once it's there with
+        something in it; else None."""
+        path = os.path.join(os.path.expanduser(KIRO_V2_SESSIONS), (session or "") + ext)
+        try:
+            return path if kiro_v2(session) and os.path.getsize(path) else None
+        except OSError:
+            return None
+
+    def about2(self):
+        """What the v2 engine keeps of this session, by its own file; {} until that's there."""
+        try:
+            with open(self.kept2(self.session or self.opening, ".json") or "") as f:
+                about = json.load(f)
+        except (OSError, ValueError):
+            return {}
+        return about if isinstance(about, dict) else {}
+
     def log_of(self, session):
-        return self.kept(session, KIRO_LOG)
+        return self.kept2(session, ".jsonl") if self.v2 else self.kept(session, KIRO_LOG)
 
     def title_of(self, result):
+        if self.v2:
+            return self.about2().get("title")
         return (result.get("_meta") or {}).get("title")
 
     def titled(self, title):
@@ -85,14 +134,64 @@ class KiroRunner(AcpRunner):
 
     def do_rename(self, cmd):
         name = (cmd.get("name") or "").strip()
-        if name:
+        if name and self.v2:
+            self.h.emit("error", text=KIRO_V2_RENAMES)
+        elif name:
             self.h.set(title=name, named=True)
             self.rename(name)
+
+    # ---- its v2 engine's settings: its model by session/set_model, its
+    # effort by its /effort command, each said as it changes
+
+    def opened(self, result):
+        if self.v2:
+            models = result.get("models") or {}
+            self.settings = {"model": "model", "effort": "effort"}
+            self.h.set(model=models.get("currentModelId") or self.h.state.get("model"))
+        super().opened(result)
+
+    def choose(self, setting, value, what="option"):
+        if not self.v2:
+            return super().choose(setting, value, what)
+        if setting == "model":
+            self.request("session/set_model", {"sessionId": self.session, "modelId": value}, ("v2", setting, value, what))
+        else:
+            command = {"command": "effort", "args": {"level": value}}
+            self.request("_kiro.dev/commands/execute", {"sessionId": self.session, "command": command}, ("v2", setting, value, what))
+        return True
+
+    def answered(self, what, message):
+        if what == "mcp":
+            return self.answered_mcp(message.get("result") or {})
+        if not (isinstance(what, tuple) and what[0] == "v2"):
+            return super().answered(what, message)
+        _, setting, value, why = what
+        result = message.get("result")
+        if "error" in message or (isinstance(result, dict) and result.get("success") is False):
+            said = acp_error(message.get("error")) or (result or {}).get("message")
+            self.h.emit("error", text=said or "%s refused that %s: %s" % (self.NAME, setting, value))
+        else:
+            self.h.set(**{setting: value})
+        if why == "wanted":
+            self.settle()
+
+    def turn_over(self, result, error):
+        super().turn_over(result, error)
+        # It names a session itself, in its own file, as its first turn ends.
+        if self.v2 and not self.h.state.get("named"):
+            self.titled(self.about2().get("title"))
 
     # ---- its MCP servers, which it says by itself
 
     def told(self, method, params):
-        if method == "_kiro/mcp/status":
+        if method == "_kiro.dev/metadata":
+            effort = (params.get("reasoning") or {}).get("effort")
+            if effort and params.get("sessionId") in (None, self.session, self.opening):
+                self.h.set(effort=effort)
+        elif method in ("_kiro.dev/mcp/server_initialized", "_kiro.dev/mcp/server_init_failure"):
+            # Each server as it starts, or doesn't: the whole list is asked for.
+            self.ask_mcp()
+        elif method == "_kiro/mcp/status":
             servers = [{"name": s["name"], "status": MCP_STATES.get(s.get("status"), s.get("status") or "unknown"),
                         "scope": None, "tools": len(s.get("tools") or []), "error": s.get("error") or None}
                        for s in params.get("servers") or [] if s.get("name")]
@@ -104,7 +203,19 @@ class KiroRunner(AcpRunner):
             super().told(method, params)
 
     def ask_mcp(self):
-        self.h.emit("mcp", servers=self.servers)
+        if self.v2 and self.session:
+            command = {"command": "mcp", "args": {}}
+            self.request("_kiro.dev/commands/execute", {"sessionId": self.session, "command": command}, "mcp")
+        else:
+            self.h.emit("mcp", servers=self.servers)
+
+    def answered_mcp(self, result):
+        """The v2 engine's /mcp: its servers, each with its state and how many tools it has."""
+        servers = [{"name": s["name"], "status": KIRO_V2_MCP_STATES.get(s.get("status")) or MCP_STATES.get(s.get("status"), s.get("status") or "unknown"),
+                    "scope": None, "tools": s.get("toolCount") or 0, "error": s.get("error") or None}
+                   for s in ((result.get("data") or {}).get("servers") or []) if isinstance(s, dict) and s.get("name")]
+        self.servers = servers
+        self.h.emit("mcp", servers=servers)
 
     # ---- its own questions
 
