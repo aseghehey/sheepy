@@ -8,6 +8,8 @@ ACP_VERSION = 1
 # The tool each kind of ACP tool call is shown as: the names the window's
 # cards know. Any other is shown by its title.
 ACP_TOOLS = {"execute": "Bash", "edit": "Edit", "read": "Read", "fetch": "WebFetch"}
+# What a card of each of those shows: without it, the call is shown by its title.
+ACP_SHOWN = {"Bash": "command", "Edit": "file_path", "Read": "file_path", "WebFetch": "url"}
 # A choice of a permission request, by what the person pressed: the kinds
 # that fit, the best first. An answer for this once never picks one for good.
 # "trusted": told beforehand to run anything (--trust).
@@ -94,12 +96,17 @@ class AcpRunner(RpcRunner):
         return None
 
     def tool_of(self, call):
-        """A tool call as the window shows it: (tool, input)."""
+        """A tool call as the window shows it: (tool, input). By its kind where
+        its input has what that card shows (the command, the file); else by
+        its title, so a question about it never shows a card with nothing on it."""
         inp = call.get("rawInput")
         inp = dict(inp) if isinstance(inp, dict) else {}
         if inp.get("path") and "file_path" not in inp:
             inp["file_path"] = inp.pop("path")
-        return ACP_TOOLS.get(call.get("kind")) or call.get("title") or "a tool", inp
+        tool, title = ACP_TOOLS.get(call.get("kind")), call.get("title")
+        if tool and title and not inp.get(ACP_SHOWN[tool]):
+            tool = None
+        return tool or title or "a tool", inp
 
     def rename(self, name):
         """Gives the session `name`, where the agent keeps one."""

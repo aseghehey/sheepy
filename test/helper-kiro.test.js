@@ -643,14 +643,16 @@ test("a question about a tool call it hasn't told of says what it is itself; wha
   const about = (id, toolCall) => ({ id, method: "session/request_permission", params: { sessionId: SESSION, toolCall, options: CHOICES } });
   const s = chat(t, "kiro", { reactions: [
     { ...PROMPT, say: [about(1, { toolCallId: "new", kind: "execute", rawInput: { command: "make" } }),
-      calls("c1", { kind: "edit", rawInput: { path: "/srv/a.js" } }), calls("c1", { kind: null, rawInput: null }), about(2, { toolCallId: "c1", kind: null, rawInput: null }), about(3, { toolCallId: "other", title: "Deploy" }), { end: "end_turn" }] },
+      calls("c1", { kind: "edit", rawInput: { path: "/srv/a.js" } }), calls("c1", { kind: null, rawInput: null }), about(2, { toolCallId: "c1", kind: null, rawInput: null }), about(3, { toolCallId: "other", title: "Deploy" }),
+      about(4, { toolCallId: "bare", kind: "execute", title: "rm -rf build" }), about(5, { toolCallId: "none", kind: "execute" }), { end: "end_turn" }] },
   ] });
   await ready(s);
   await s.command({ c: "send", text: "go" });
   await turns(s, 1);
   assert.equal(await s.stop(), 0);
-  assert.deepEqual(s.events("ask").map(({ tool, input }) => [tool, input]), [["Bash", { command: "make" }], ["Edit", { file_path: "/srv/a.js" }], ["Deploy", {}]]);
-  assert.deepEqual(s.events("asked").map(({ id, cancelled }) => [id, cancelled]), [[1, true], [2, true], [3, true]], "left open by the turn: off the screen with it");
+  assert.deepEqual(s.events("ask").map(({ tool, input }) => [tool, input]), [["Bash", { command: "make" }], ["Edit", { file_path: "/srv/a.js" }], ["Deploy", {}],
+    ["rm -rf build", {}], ["Bash", {}]], "a command it doesn't give is shown by its title, not as a blank card");
+  assert.deepEqual(s.events("asked").map(({ id, cancelled }) => [id, cancelled]), [[1, true], [2, true], [3, true], [4, true], [5, true]], "left open by the turn: off the screen with it");
 });
 
 test("Kiro's own question answered with nothing picked is dismissed", async (t) => {
