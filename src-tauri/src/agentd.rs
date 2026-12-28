@@ -298,23 +298,34 @@ pub async fn stop(machine: Option<&str>, key: &str) -> Result<Option<Value>, Str
     Err("the session didn't stop in 20 s".into())
 }
 
-// `helper_runs PID KEY`: whether process PID is still helper KEY's. A
-// helper's state names its pid, and a pid is used again once its process
-// is gone (after a restart of the machine, by any program, even a thread
-// of one, which `kill -0` finds too). So the process must also be the
-// helper: its command line names its folder (`helper_argv`:
-// `~/.sheepy/agents/<key>`, or the whole path, as older helpers were
-// started). When ps can't be asked at all, it's taken to run: a helper
-// wrongly taken as gone loses its folder (CLEAN) or gets a second copy of
-// its conversation (RUNNING_WITH), both worse than a wait.
+// `helper_runs PID KEY BOOT`: whether process PID is still helper KEY's,
+// started in boot BOOT of its machine (its state's `boot`; none from a
+// helper older than that). A helper's state names its pid, and a pid is
+// used again once its process is gone (after a restart of the machine, by
+// any program, even a thread of one, which `kill -0` finds too). So:
+// - a helper of another boot than this one is gone, whatever has its pid
+//   now (Linux's boot id, a Mac's boot session from /usr/sbin/sysctl, where
+//   it always is; where neither can be read, this says nothing);
+// - the process must be the helper: its command line names its folder
+//   (`helper_argv`: `~/.sheepy/agents/<key>`, or the whole path, as older
+//   helpers were started).
+// When ps can't be asked at all, it's taken to run, and `unsure` says so
+// (1; else empty): a helper wrongly taken as gone loses its folder (CLEAN)
+// or gets a second copy of its conversation (RUNNING_WITH), both worse
+// than a wait.
 macro_rules! helper_runs {
     () => {
-        r#"helper_runs() {
+        r#"boot_now() { [ -n "${booted+x}" ] || booted=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || /usr/sbin/sysctl -n kern.bootsessionuuid 2>/dev/null); }
+boot_of() { printf '%s' "$1" | sed -n 's/.*"boot": *"\([^"]*\)".*/\1/p'; }
+helper_runs() {
+  unsure=
+  if [ -n "$3" ]; then boot_now; [ -n "$booted" ] && [ "$booted" != "$3" ] && return 1; fi
   kill -0 "$1" 2>/dev/null || return 1
   a=$(ps -ww -o args= -p "$1" 2>/dev/null)
   case $a in *"/.sheepy/agents/$2"*) return 0 ;; esac
   [ -n "$a" ] && return 1
   ps -o pid= -p $$ >/dev/null 2>&1 && return 1
+  unsure=1
   return 0
 }
 "#
@@ -338,7 +349,7 @@ for d in "$HOME"/.sheepy/agents/*/; do
   if [ -f "$s" ]; then
     if ! grep -q '"state": "exited"' "$s"; then
       pid=$(sed -n 's/.*"pid": *\([0-9][0-9]*\).*/\1/p' "$s")
-      [ -n "$pid" ] && helper_runs "$pid" "$k" && continue
+      [ -n "$pid" ] && helper_runs "$pid" "$k" "$(boot_of "$(cat "$s")")" && continue
       [ "$(age "$s")" -gt 90000 ] || continue
     fi
   else
@@ -373,7 +384,7 @@ pub(crate) const STATE_OF: &str = concat!(
     r#"s=$(cat "$HOME/.sheepy/agents/$1/state" 2>/dev/null) || exit 0
 printf '%s\n' "$s"
 pid=$(printf '%s' "$s" | sed -n 's/.*"pid": *\([0-9][0-9]*\).*/\1/p')
-[ -n "$pid" ] && ! helper_runs "$pid" "$1" && echo gone
+[ -n "$pid" ] && ! helper_runs "$pid" "$1" "$(boot_of "$s")" && echo gone
 exit 0"#
 );
 
@@ -516,17 +527,61 @@ async fn ended(address: &str) -> Option<String> {
     Some(format!("the chat's helper ended before it started{how}"))
 }
 
-// The keys of the helpers still running conversation $1: their state says
-// so (not exited) and their process is there, and is still theirs
-// (`helper_runs`).
+// The helpers still running conversation $1, one a line: their key, pid,
+// whether that's unsure (1: ps can't be asked there, `helper_runs`; else
+// 0), and since when they run (their state's `started`, else its last
+// change, `updated`; ms, 0 when it says neither). Their state says so (not
+// exited), and their process is there, and is still theirs (`helper_runs`).
 pub(crate) const RUNNING_WITH: &str = concat!(
     helper_runs!(),
-    r#"for f in "$HOME"/.sheepy/agents/*/state; do [ -f "$f" ] || continue; s=$(tr -d '\n' < "$f"); case "$s" in *"\"session\": \"$1\""*) ;; *) continue ;; esac; case "$s" in *'"state": "exited"'*) continue ;; esac; pid=$(printf '%s' "$s" | sed -n 's/.*"pid": *\([0-9][0-9]*\).*/\1/p'); k=${f%/state}; k=${k##*/}; [ -n "$pid" ] && helper_runs "$pid" "$k" || continue; echo "$k"; done"#
+    r#"for f in "$HOME"/.sheepy/agents/*/state; do
+  [ -f "$f" ] || continue; s=$(tr -d '\n' < "$f")
+  case "$s" in *"\"session\": \"$1\""*) ;; *) continue ;; esac
+  case "$s" in *'"state": "exited"'*) continue ;; esac
+  pid=$(printf '%s' "$s" | sed -n 's/.*"pid": *\([0-9][0-9]*\).*/\1/p'); k=${f%/state}; k=${k##*/}
+  [ -n "$pid" ] && helper_runs "$pid" "$k" "$(boot_of "$s")" || continue
+  since=$(printf '%s' "$s" | sed -n 's/.*"started": *\([0-9][0-9]*\).*/\1/p')
+  [ -n "$since" ] || since=$(printf '%s' "$s" | sed -n 's/.*"updated": *\([0-9][0-9]*\).*/\1/p')
+  echo "$k $pid ${unsure:-0} ${since:-0}"
+done"#
 );
 
-/// The key of a helper on `machine` still running conversation `session`,
-/// if one is.
-pub async fn running_with(machine: Option<&str>, session: &str) -> Result<Option<String>, String> {
+/// A helper whose state says it runs a conversation, its process there and
+/// its own (`RUNNING_WITH`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Claim {
+    /// Its key, which names its folder.
+    pub key: String,
+    pub pid: u64,
+    /// Whether its process could be told to be the helper's (false where ps
+    /// can't be asked: then it's only taken to be).
+    pub sure: bool,
+    /// Since when it runs (ms), when its state says.
+    pub since: Option<i64>,
+}
+
+/// What RUNNING_WITH says: the helpers running the conversation.
+pub fn claims_in(out: &str) -> Vec<Claim> {
+    out.lines()
+        .filter_map(|l| {
+            let mut w = l.split_whitespace();
+            let key = w.next().filter(|k| valid_key(k))?.to_string();
+            let pid = w.next()?.parse().ok()?;
+            let sure = w.next() != Some("1");
+            let since = w.next().and_then(|s| s.parse().ok()).filter(|&s| s > 0);
+            Some(Claim {
+                key,
+                pid,
+                sure,
+                since,
+            })
+        })
+        .collect()
+}
+
+/// The helpers on `machine` still running conversation `session`
+/// (`RUNNING_WITH`), if any: the first is the one taken to run it.
+pub async fn running_with(machine: Option<&str>, session: &str) -> Result<Vec<Claim>, String> {
     if session.is_empty()
         || !session
             .chars()
@@ -535,12 +590,7 @@ pub async fn running_with(machine: Option<&str>, session: &str) -> Result<Option
         return Err("not a session id".into());
     }
     let out = hc::sh(machine, RUNNING_WITH, &[session], 20).await?;
-    Ok(out
-        .stdout
-        .lines()
-        .map(str::trim)
-        .find(|k| valid_key(k))
-        .map(String::from))
+    Ok(claims_in(&out.stdout))
 }
 
 /// What a helper's state says of its start: taking messages (with how long
@@ -712,7 +762,7 @@ mod tests {
         fn helper(home: &hc::fake::Home, key: &str) -> Self {
             Self::helper_as(
                 &home
-                    .join(&format!(".sheepy/agents/{key}"))
+                    .join(format!(".sheepy/agents/{key}"))
                     .display()
                     .to_string(),
             )
@@ -742,6 +792,24 @@ mod tests {
             let _ = self.0.kill();
             let _ = self.0.wait();
         }
+    }
+
+    /// The keys of `claims`.
+    fn keys_of(claims: Vec<Claim>) -> Vec<String> {
+        claims.into_iter().map(|c| c.key).collect()
+    }
+
+    /// This machine's boot, as `helper_runs` reads it (and the helper
+    /// writes it: sheepy_agent.py `boot_id`).
+    fn this_boot() -> String {
+        let out = local("sh")
+            .args([
+                "-c",
+                "cat /proc/sys/kernel/random/boot_id 2>/dev/null || /usr/sbin/sysctl -n kern.bootsessionuuid",
+            ])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
     }
 
     /// `file` last changed `hours` ago.
@@ -859,10 +927,10 @@ mod tests {
                 &format!("{{\"state\": \"{state}\", \"session\": \"{session}\", \"pid\": {pid}}}"),
             );
         }
-        assert_eq!(running_with(None, "s-1").await.unwrap(), None);
+        assert_eq!(running_with(None, "s-1").await.unwrap(), []);
         assert_eq!(
-            running_with(None, "s-2").await.unwrap().as_deref(),
-            Some("aaaa0003")
+            keys_of(running_with(None, "s-2").await.unwrap()),
+            ["aaaa0003"]
         );
         assert!(running_with(None, "s-1\"*").await.is_err(), "not an id");
         helpers.iter_mut().for_each(StandIn::end);
@@ -889,20 +957,20 @@ mod tests {
                 &format!(".sheepy/agents/{key}/state"),
                 &format!("{{\"state\": \"idle\", \"session\": \"s-{key}\", \"pid\": {pid}}}"),
             );
-            aged(&home.join(&format!(".sheepy/agents/{key}/state")), 26);
+            aged(&home.join(format!(".sheepy/agents/{key}/state")), 26);
         }
         assert_eq!(
             running_with(None, "s-cccc0001").await.unwrap(),
-            None,
+            [],
             "another program's"
         );
         assert_eq!(
-            running_with(None, "s-cccc0002").await.unwrap().as_deref(),
-            Some("cccc0002")
+            keys_of(running_with(None, "s-cccc0002").await.unwrap()),
+            ["cccc0002"]
         );
         assert_eq!(
-            running_with(None, "s-cccc0003").await.unwrap().as_deref(),
-            Some("cccc0003")
+            keys_of(running_with(None, "s-cccc0003").await.unwrap()),
+            ["cccc0003"]
         );
         let state_of =
             |k: &'static str| async move { hc::sh(None, STATE_OF, &[k], 5).await.unwrap().stdout };
@@ -954,11 +1022,116 @@ mod tests {
                 .unwrap();
             String::from_utf8_lossy(&out.stdout).into_owned()
         };
-        assert_eq!(script(RUNNING_WITH, &["s-d"]).trim(), "dddd0001");
+        let claims = claims_in(&script(RUNNING_WITH, &["s-d"]));
+        assert_eq!(keys_of(claims.clone()), ["dddd0001"]);
+        assert!(!claims[0].sure, "taken to run, not known to");
         assert!(!script(STATE_OF, &["dddd0001"]).contains("gone"));
         assert_eq!(script(CLEAN, &[]).trim(), "");
         assert!(home.join(".sheepy/agents/dddd0001").exists());
         other.end();
+    }
+
+    /// A helper of an earlier boot of its machine (its state's `boot`) is
+    /// gone, whatever runs with its pid now, even a process whose command
+    /// line names its folder (herdr-core starting it again after the
+    /// restart is a new process, with a state of its own): its
+    /// conversation isn't open, its state says gone, its folder goes once
+    /// past its day. Where ps can't be asked, the boot still tells. One of
+    /// this boot runs; one with no boot (older helpers) is told as before,
+    /// by its command line.
+    #[tokio::test]
+    async fn a_helper_of_an_earlier_boot_is_gone_whatever_has_its_pid() {
+        let home = hc::fake::Home::new();
+        let boot = this_boot();
+        assert!(!boot.is_empty(), "this machine's boot can be read");
+        let mut helpers: Vec<_> = ["eeee0001", "eeee0002", "eeee0003"]
+            .iter()
+            .map(|k| StandIn::helper(&home, k))
+            .collect();
+        for (i, (key, b)) in [
+            ("eeee0001", Some("an-earlier-boot")),
+            ("eeee0002", Some(boot.as_str())),
+            ("eeee0003", None),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let boot = b.map_or(String::new(), |b| format!(", \"boot\": \"{b}\""));
+            home.write(
+                &format!(".sheepy/agents/{key}/state"),
+                &format!(
+                    "{{\"state\": \"idle\", \"session\": \"s-{key}\", \"pid\": {}, \"started\": 1700000000000{boot}}}",
+                    helpers[i].pid()
+                ),
+            );
+            aged(&home.join(format!(".sheepy/agents/{key}/state")), 26);
+        }
+        assert_eq!(running_with(None, "s-eeee0001").await.unwrap(), []);
+        let this = running_with(None, "s-eeee0002").await.unwrap();
+        assert_eq!(
+            this,
+            [Claim {
+                key: "eeee0002".into(),
+                pid: helpers[1].pid().into(),
+                sure: true,
+                since: Some(1_700_000_000_000),
+            }]
+        );
+        assert_eq!(
+            keys_of(running_with(None, "s-eeee0003").await.unwrap()),
+            ["eeee0003"]
+        );
+        let state_of =
+            |k: &'static str| async move { hc::sh(None, STATE_OF, &[k], 5).await.unwrap().stdout };
+        assert!(state_of("eeee0001").await.trim_end().ends_with("gone"));
+        assert!(!state_of("eeee0002").await.contains("gone"));
+        assert!(!state_of("eeee0003").await.contains("gone"));
+        let out = local("sh").args(["-c", CLEAN, "sh"]).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "eeee0001");
+        // No ps to ask: the boot alone says the earlier one is gone.
+        let bin = home.join("no-ps");
+        std::fs::create_dir_all(&bin).unwrap();
+        home.write("no-ps/ps", "#!/bin/sh\nexit 1\n");
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(bin.join("ps"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        home.write(
+            ".sheepy/agents/eeee0004/state",
+            &format!(
+                "{{\"state\": \"idle\", \"session\": \"s-e4\", \"pid\": {}, \"boot\": \"an-earlier-boot\"}}",
+                helpers[0].pid()
+            ),
+        );
+        let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+        let out = local("sh")
+            .env("PATH", &path)
+            .args(["-c", RUNNING_WITH, "sh", "s-e4"])
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "");
+        helpers.iter_mut().for_each(StandIn::end);
+    }
+
+    /// RUNNING_WITH's lines read as claims: a key that isn't one, or a
+    /// line cut short, is passed over; no `since` (0) is none.
+    #[test]
+    fn running_with_says_each_helper_and_since_when() {
+        assert_eq!(
+            claims_in("abcd1234 42 0 1700000000000\n../x 1 0 0\nabcd5678\nabcd9999 7 1 0\n"),
+            [
+                Claim {
+                    key: "abcd1234".into(),
+                    pid: 42,
+                    sure: true,
+                    since: Some(1_700_000_000_000)
+                },
+                Claim {
+                    key: "abcd9999".into(),
+                    pid: 7,
+                    sure: false,
+                    since: None
+                },
+            ]
+        );
     }
 
     #[test]

@@ -3108,7 +3108,11 @@ async fn open_in(machine: Option<&str>, session: &str, except: &[u64]) -> Result
             Holds::Open | Holds::Nothing => {}
         }
     }
-    let helper = helper.map_err(NotKnown::Unanswered)?;
+    let helper = helper
+        .map_err(NotKnown::Unanswered)?
+        .into_iter()
+        .next()
+        .map(|c| c.key);
     let copies = elsewhere?;
     leftovers.sort_unstable();
     // The first listed, whichever answered first. A chat started held runs
