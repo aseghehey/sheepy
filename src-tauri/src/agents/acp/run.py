@@ -13,8 +13,7 @@ ACP_SHOWN = {"Bash": "command", "Edit": "file_path", "Read": "file_path", "WebFe
 # A choice of a permission request, by what the person pressed: the kinds
 # that fit, the best first. An answer for this once never picks one for good.
 # "trusted": told beforehand to run anything (--trust).
-ACP_CHOICES = {"allow": ("allow_once",), "always": ("allow_always", "allow_once"), "deny": ("reject_once",),
-               "trusted": ("allow_once", "allow_always")}
+ACP_CHOICES = {"allow": ("allow_once",), "deny": ("reject_once",), "trusted": ("allow_once", "allow_always")}
 # Why a turn ended (its stopReason), where it isn't done and the person didn't stop it.
 ACP_CUT_SHORT = {"refusal": "%s wouldn't answer that",
                  "max_tokens": "%s stopped: its answer reached the longest it can be",
@@ -397,9 +396,11 @@ class AcpRunner(RpcRunner):
         if trusted and not self.stopping():
             self.respond(rid, self.picked(trusted))
             return True
-        # The choice that stops it asking again, as the window's "always".
+        # The choice that stops it asking again, as the window's "always": only
+        # where there's one. Of several ("Always allow ls", "Trust every
+        # command"), the card can't say which it would be, so it offers none.
         always = [{"option": o.get("optionId"), "name": o.get("name")} for o in options if o.get("kind") == "allow_always"]
-        self.ask(rid, tool, inp, about=AcpAsk(options, tool), suggestions=always)
+        self.ask(rid, tool, inp, about=AcpAsk(options, tool), suggestions=always if len(always) == 1 else [])
         return True
 
     def ask(self, rid, tool, inp, about, **more):
@@ -423,11 +424,18 @@ class AcpRunner(RpcRunner):
             self.respond(rid, self.cancelled(about))
 
     def reply(self, rid, ask, cmd):
-        choice = "deny" if cmd.get("behavior") != "allow" else "always" if cmd.get("updatedPermissions") else "allow"
+        if cmd.get("behavior") == "allow" and cmd.get("updatedPermissions"):
+            # The one it was offered, by its id: never another of that kind.
+            named = {p.get("option") for p in cmd["updatedPermissions"] if isinstance(p, dict)}
+            always = [o for o in ask.about.options if o.get("kind") == "allow_always"]
+            if len(always) == 1 and always[0].get("optionId") in named:
+                self.respond(rid, self.picked(always[0]))
+                return
+        choice = "allow" if cmd.get("behavior") == "allow" else "deny"
         self.respond(rid, self.chosen(choice, ask.about))
 
     def chosen(self, choice, about):
-        """The answer that picks the option for `choice` ("allow", "always" or "deny")."""
+        """The answer that picks the option for `choice` ("allow" or "deny")."""
         option = self.option_for(choice, about.options)
         return self.picked(option) if option else self.cancelled(about)
 

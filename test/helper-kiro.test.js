@@ -212,6 +212,30 @@ test("a tool call it asks about: allowed, always allowed or not, by the choice o
   assert.deepEqual(answersTo(s), [[1, picked("y")], [2, picked("a")], [3, off], [4, off]]);
 });
 
+test("don't ask again only where there's one way not to: of several, none is offered or picked; the one offered is picked by its id", async (t) => {
+  const several = [CHOICES[0], { optionId: "all", name: "Trust every command", kind: "allow_always" }, { optionId: "ls", name: "Always allow ls", kind: "allow_always" }];
+  const s = chat(t, "kiro", { reactions: [
+    { ...PROMPT, say: [permission(1, "c1", several)] },
+    { on: { id: 1 }, say: [permission(2, "c1")] },
+    { on: { id: 2 }, say: [permission(3, "c1")] },
+    { on: { id: 3 }, say: [{ end: "end_turn" }] },
+  ] });
+  await ready(s);
+  await s.command({ c: "send", text: "go" });
+  const ask = (id) => s.event(`ask ${id}`, (e) => e.t === "ask" && e.id === id);
+  await ask(1);
+  await s.command({ c: "answer", id: 1, behavior: "allow", updatedPermissions: [{ option: "ls" }] });
+  await ask(2);
+  await s.command({ c: "answer", id: 2, behavior: "allow", updatedPermissions: [{ option: "other" }] });
+  await ask(3);
+  await s.command({ c: "answer", id: 3, behavior: "allow", updatedPermissions: [{ option: "a" }] });
+  await turns(s, 1);
+  assert.equal(await s.stop(), 0);
+  assert.deepEqual(s.events("ask").map((e) => e.suggestions), [[], [{ option: "a", name: "Always allow ls" }], [{ option: "a", name: "Always allow ls" }]]);
+  const picked = (optionId) => ({ outcome: { outcome: "selected", optionId } });
+  assert.deepEqual(answersTo(s), [[1, picked("y")], [2, picked("y")], [3, picked("a")]], "once, unless it names the one offered");
+});
+
 test("told to run anything without asking (--trust): it's never asked, each time allowed once, and started again it still is", async (t) => {
   const s = chat(t, "kiro", { reactions: [{ ...PROMPT, say: [permission(1, "c1")] }, { on: { id: 1 }, say: [{ end: "end_turn" }] }] },
     { args: ["--trust", "1"], env: { HC_TERMINAL_ID: "t1", OSC7577_TOKEN: "secret" } });
