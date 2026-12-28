@@ -430,6 +430,12 @@ mod tests {
             ("kiro-cli chat", false),
             ("kiro-cli chat why does ls -a fail", false),
             ("kiro-cli chat --model -a", false),
+            ("kiro-cli chat -- -a is what I typed", false),
+            ("kiro-cli chat --unknown -a", false),
+            ("kiro-cli chat --unknown=1 -a", false),
+            ("kiro-cli chat -x -a", false),
+            ("kiro-cli chat --model=m-1 -a", true),
+            ("kiro-cli chat --no-interactive --resume -a", true),
         ] {
             let words: Vec<&str> = line.split(' ').collect();
             assert_eq!(Agent::Kiro.trusts_all(&words), trusts, "{line}");

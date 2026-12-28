@@ -23,6 +23,12 @@ const TAKES_VALUE: [&str; 6] = [
     "--trust-tools",
 ];
 
+/// Its options that take no value (`kiro-cli --help`, `kiro-cli chat
+/// --help`), besides `--trust-all-tools`; and its short ones, besides `-a`
+/// (`--trust-all-tools`): `-r` (`--resume`).
+const FLAGS: [&str; 3] = ["--v3", "--resume", "--no-interactive"];
+const SHORT_FLAGS: &str = "r";
+
 /// What conversation $1 is doing, by the last of the lines of its log that
 /// say: a turn started, one ended, a question asked or answered. A line's
 /// own type is the first key of its payload, which text inside a message
@@ -204,8 +210,10 @@ impl Behaviour for Kiro {
     }
 
     /// By its options alone, which end where the message it was started
-    /// with begins: that may say `-a` too. An option it isn't known to take
-    /// a value for ends them as well: then its chat asks, the safe side.
+    /// with begins: that may say `-a` too. They end as well at `--` (what
+    /// follows is the message), and at an option it isn't known to take,
+    /// which may take a value that looks like one: then its chat asks, the
+    /// safe side.
     fn trusts_all(&self, args: &[&str]) -> bool {
         let mut in_chat = false;
         // Its options come after its own name, which isn't the first word
@@ -213,19 +221,40 @@ impl Behaviour for Kiro {
         let is_its_name = |a: &&&str| matches!(super::file_name(a), "kiro-cli" | "kiro-cli-chat");
         let mut options = args.iter().skip_while(|a| !is_its_name(a)).skip(1);
         while let Some(&option) = options.next() {
-            let short = option.starts_with('-') && !option.starts_with("--");
-            if option == "--trust-all-tools" || (short && option.contains('a')) {
-                return true;
+            if option == "--" {
+                return false;
             }
-            if !option.starts_with('-') {
-                if in_chat || option != CHAT {
+            if let Some(long) = option.strip_prefix("--") {
+                let (name, inline) = match long.split_once('=') {
+                    Some((name, _)) => (name, true),
+                    None => (long, false),
+                };
+                let name = format!("--{name}");
+                if name == "--trust-all-tools" {
+                    return true;
+                }
+                if TAKES_VALUE.contains(&name.as_str()) {
+                    if !inline {
+                        options.next();
+                    }
+                } else if inline || !FLAGS.contains(&name.as_str()) {
                     return false;
                 }
-                in_chat = true;
+                continue;
             }
-            if TAKES_VALUE.contains(&option) {
-                options.next();
+            if let Some(letters) = option.strip_prefix('-') {
+                if letters.contains('a') {
+                    return true;
+                }
+                if letters.is_empty() || !letters.chars().all(|c| SHORT_FLAGS.contains(c)) {
+                    return false;
+                }
+                continue;
             }
+            if in_chat || option != CHAT {
+                return false;
+            }
+            in_chat = true;
         }
         false
     }
