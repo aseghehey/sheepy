@@ -1184,6 +1184,9 @@ async fn fork_timed(
     at: Option<String>,
 ) -> Result<String, String> {
     let (agent, session) = Agent::of_log(&log).ok_or("couldn't tell which conversation this is")?;
+    if let Some(why) = agent.cant_fork(&session) {
+        return Err(why.into());
+    }
     let at = at.filter(|a| !a.is_empty());
     if at.as_deref().is_some_and(|a| !valid_point(a)) {
         return Err("not a point in the conversation".into());
@@ -2926,6 +2929,18 @@ locks() {
 mine() { app_servers | awk -v me="$me" '$2 == me { print $1 }'; }
 # The Kiro processes that run this conversation, of the K lines on stdin.
 runs_it() { awk -v sid="$sid" '$3 == sid { print $2 }'; }
+# When file $1 was last written, in seconds since 1970: GNU stat, else BSD's
+# (macOS).
+modified() { stat -c %Y "$1" 2>/dev/null || stat -f %m "$1" 2>/dev/null; }
+# Whether process $1 started after file $2 was last written, beyond the 2 s
+# a clock in whole seconds can be off by (its `age`, each system's own);
+# false when either can't be told.
+younger() {
+  up=$(age "$1") at=$(modified "$2") now=$(date +%s)
+  case $up in ''|*[!0-9]*) return 1 ;; esac
+  case $at in ''|*[!0-9]*) return 1 ;; esac
+  [ $((now - up)) -gt $((at + 2)) ]
+}
 case $(uname -s) in
 Linux)
   set -- "$proc"/[0-9]*/stat
@@ -2948,6 +2963,15 @@ Linux)
   words_of() { tr '\000\n' '\037 ' 2>/dev/null < "$proc/$1/cmdline"; }
   still_under() {
     while read -r id pid parent; do [ "$(parent_of "$pid")" = "$parent" ] && echo "$id $pid $parent"; done
+  }
+  # Process $1's age in whole seconds, by its start (stat field 22, in
+  # clock ticks since boot) and the time since boot; nothing when either
+  # can't be read.
+  age() {
+    { read -r s < "$proc/$1/stat" && read -r up _ < "$proc/uptime"; } 2>/dev/null || return 0
+    set -- ${s##*) }
+    hz=$(getconf CLK_TCK 2>/dev/null) || hz=100
+    awk -v up="$up" -v t="${20-}" -v hz="${hz:-100}" 'BEGIN { if (t ~ /^[0-9]+$/ && hz > 0) printf "%d\n", up - t / hz }'
   }
   leases=$(kiro_leases)
   [ -z "$leases" ] || printf '%s\n' "$leases"
@@ -2974,17 +2998,19 @@ Linux)
   # process: a pid used again leaves only an older one. Its age is ps's
   # etime, [[dd-]hh:]mm:ss, in whole seconds, and the time is read after
   # it: so a record from before the process started is never younger.
-  own() {
-    f="$HOME/.claude/sessions/$1.json"
-    [ -f "$f" ] || return 1
-    up=$(ps -o etime= -p "$1" 2>/dev/null | awk -F '[-:]' '{
+  age() {
+    ps -o etime= -p "$1" 2>/dev/null | awk -F '[-:]' '{
       s = $NF + 60 * $(NF - 1)
       if (NF > 2) s += 3600 * $(NF - 2)
       if (NF > 3) s += 86400 * $(NF - 3)
-      print s }')
+      print s }'
+  }
+  own() {
+    f="$HOME/.claude/sessions/$1.json"
+    [ -f "$f" ] || return 1
+    up=$(age "$1")
     now=$(date +%s)
-    # GNU stat, else BSD's (macOS).
-    at=$(stat -c %Y "$f" 2>/dev/null || stat -f %m "$f" 2>/dev/null)
+    at=$(modified "$f")
     case $up in ''|*[!0-9]*) return 1 ;; esac
     case $at in ''|*[!0-9]*) return 1 ;; esac
     [ "$up" -gt $((now - at)) ]
