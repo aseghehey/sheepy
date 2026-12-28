@@ -20,10 +20,18 @@ export type ChatView = {
   state: string;
   /** What it's doing, in words, when known (herdr-core's status message). */
   activity?: string | null;
-  /** How much of its context window it has used, when known. */
-  usage?: { used: number; window: number | null } | null;
+  /**
+   * How much of its context window it has used, when known: `used` tokens,
+   * of `max` (or `window`), compacting at `threshold` (null: it doesn't on
+   * its own; absent: not said). See lib/doing.js contextLevel.
+   */
+  usage?: { used: number; window?: number | null; max?: number | null; threshold?: number | null } | null;
   /** Now, in ms since the epoch: for anything that counts time. */
   now?: number;
+  /** The agent's name in words ("Claude", "Codex"). */
+  agentName?: string;
+  /** What it's doing, as its helper says (lib/doing.js readDoing): its steps, background tasks, when it last said anything. */
+  doing?: { steps: any[]; tasks: any[]; heard: number | null } | null;
 };
 
 /**

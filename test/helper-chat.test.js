@@ -1057,6 +1057,32 @@ test("what it's doing, as recorded: its steps, then its background command and s
   assert.ok(Number.isFinite(last.heard), "when it last heard from Claude Code");
 });
 
+// Send now, for Claude Code: a message sent mid-turn waits in Claude Code
+// for the step that runs to end (measured: during a 30 s command, it went in
+// as the command ended). Stopping that step sends it at once: as recorded,
+// the Stop ends the turn, and Claude Code at once starts one of its own with
+// the waiting message (under a second after the Stop).
+test("Send now, for Claude Code, as recorded: the step stops, and the waiting message is its next turn, not a stopped one", async (t) => {
+  const lines = recorded("interrupt");
+  const step = lines.findIndex((m) => m.type === "assistant");
+  const s = chat(t, "claude", { answers: READY, reactions: [
+    { on: { type: "user", "message.content": "count to forty" }, say: lines.slice(0, step + 1) },
+    { on: { "request.subtype": "interrupt" }, say: lines.slice(step + 1) },
+  ] });
+  await s.event("the MCP servers", (e) => e.t === "mcp");
+  await s.command({ c: "send", text: "count to forty" });
+  await until("its step", () => doings(s).some((d) => d.steps.some((x) => x.what === "Forty seconds")));
+  await s.command({ c: "send", text: "say BANANA" });
+  await s.request("the message, sent at once", (r) => r.type === "user" && r.message.content === "say BANANA");
+  await s.command({ c: "interrupt" });
+  await until("its reply to the waiting message", () => s.state()?.reply === "BANANA" && s.state()?.state === "idle");
+  assert.equal(await s.stop(), 0);
+  assert.equal(s.state().stopped, false, "the turn that ran it isn't a stopped one");
+  assert.deepEqual(s.events("error"), [], "the stopped step's turn isn't an error to show");
+  assert.deepEqual(doings(s).at(-1).steps, [], "nothing runs");
+  assert.deepEqual(s.requests().filter((r) => r.type === "user").map((r) => r.message.content), ["count to forty", "say BANANA"], "sent once each");
+});
+
 test("what it's doing: a long step's heartbeats say it's still heard from, though nothing else changes", async (t) => {
   const [running, init0, step, started, ...rest] = recorded("heartbeat");
   const beats = rest.filter((m) => m.type === "tool_progress");
