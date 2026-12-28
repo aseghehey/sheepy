@@ -503,6 +503,29 @@ mod tests {
             ("kiro-cli chat", false),
             ("kiro-cli chat why does ls -a fail", false),
             ("kiro-cli chat --model -a", false),
+            // Where its options end: `--`, and what it isn't known to take
+            // (that may take a value), with v2's command lines among them.
+            ("kiro-cli chat -- -a is what I typed", false),
+            ("kiro-cli chat --v2 -- -a", false),
+            (
+                "kiro-cli chat --v2 --resume-id 0b0e7a52-3f0c-4d0e-9f5e-2f6f0a4f6f10 -- -a",
+                false,
+            ),
+            ("kiro-cli chat --new-thing -a", false),
+            ("kiro-cli chat --v2 --new-thing=1 -a", false),
+            ("kiro-cli chat --v2=yes -a", false),
+            ("kiro-cli chat --trust-all-tools=false", false),
+            ("kiro-cli chat -x -a", false),
+            ("kiro-cli chat -fa", false),
+            ("kiro-cli chat -w -a", false),
+            ("kiro-cli chat -f json -a", true),
+            ("kiro-cli chat -fjson -a", true),
+            ("kiro-cli chat --v2 -a", true),
+            ("kiro-cli chat --v3 -va", true),
+            ("kiro-cli --v2 --resume chat --legacy-ui -a", true),
+            ("kiro-cli chat --agent-engine=v2 --mode spec -a", true),
+            ("kiro-cli chat --trust-tools= -a", true),
+            ("kiro-cli chat - -a", false),
         ] {
             let words: Vec<&str> = line.split(' ').collect();
             assert_eq!(Agent::Kiro.trusts_all(&words), trusts, "{line}");

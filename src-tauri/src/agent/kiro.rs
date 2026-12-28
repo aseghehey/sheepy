@@ -22,8 +22,10 @@ const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 /// The command that opens its terminal screen. `kiro-cli` alone does too,
 /// but takes no model, effort or `-a`.
 const CHAT: &str = "chat";
-/// Its options followed by a value (`kiro-cli --help`, `kiro-cli chat --help`).
-const TAKES_VALUE: [&str; 8] = [
+/// Its long options followed by a value, and those that take none
+/// (`kiro-cli --help`, `kiro-cli chat --help`, kiro-cli 2.36): any other
+/// may take one, so what comes after it can't be told.
+const TAKES_VALUE: [&str; 13] = [
     "--repo",
     "--resume-id",
     "--agent",
@@ -32,7 +34,37 @@ const TAKES_VALUE: [&str; 8] = [
     "--trust-tools",
     "--agent-engine",
     "--mode",
+    "--format",
+    "--output-format",
+    "--delete-session",
+    "--session-source",
+    "--wrap",
 ];
+const TAKES_NONE: [&str; 19] = [
+    "--resume",
+    "--resume-picker",
+    "--sessions",
+    "--trust-all-tools",
+    "--no-interactive",
+    "--trust-workspace",
+    "--list-sessions",
+    "--all-cwds",
+    "--list-models",
+    "--require-mcp-startup",
+    "--tui",
+    "--legacy-ui",
+    "--classic",
+    "--v2",
+    "--v3",
+    "--cloud",
+    "--verbose",
+    "--help",
+    "--version",
+];
+/// Its short options: those followed by a value, which is the rest of the
+/// word when there's any (`-fjson`), and those that take none.
+const SHORT_VALUE: [char; 3] = ['f', 'd', 'w'];
+const SHORT_NONE: [char; 6] = ['a', 'r', 'l', 'v', 'h', 'V'];
 
 /// Whether `id` is a session of Kiro's v2 engine: a UUID, where a v3 one's
 /// has `sess_` before it.
@@ -360,8 +392,10 @@ impl Behaviour for Kiro {
     }
 
     /// By its options alone, which end where the message it was started
-    /// with begins: that may say `-a` too. An option it isn't known to take
-    /// a value for ends them as well: then its chat asks, the safe side.
+    /// with begins (its first word after `chat`, or after `--`): that may
+    /// say `-a` too. An option it isn't known to take, or a value of it,
+    /// ends them as well: what follows may be either, and then its chat
+    /// asks, the safe side.
     fn trusts_all(&self, args: &[&str]) -> bool {
         let mut in_chat = false;
         // Its options come after its own name, which isn't the first word
@@ -369,18 +403,43 @@ impl Behaviour for Kiro {
         let is_its_name = |a: &&&str| matches!(super::file_name(a), "kiro-cli" | "kiro-cli-chat");
         let mut options = args.iter().skip_while(|a| !is_its_name(a)).skip(1);
         while let Some(&option) = options.next() {
-            let short = option.starts_with('-') && !option.starts_with("--");
-            if option == "--trust-all-tools" || (short && option.contains('a')) {
-                return true;
-            }
-            if !option.starts_with('-') {
-                if in_chat || option != CHAT {
+            if let Some(long) = option.strip_prefix("--") {
+                if long.is_empty() {
                     return false;
                 }
+                let (name, value) = match option.split_once('=') {
+                    Some((name, _)) => (name, true),
+                    None => (option, false),
+                };
+                if name == "--trust-all-tools" && !value {
+                    return true;
+                }
+                if TAKES_VALUE.contains(&name) {
+                    if !value {
+                        options.next();
+                    }
+                } else if value || !TAKES_NONE.contains(&name) {
+                    return false;
+                }
+            } else if let Some(short) = option.strip_prefix('-').filter(|s| !s.is_empty()) {
+                for (at, c) in short.char_indices() {
+                    if c == 'a' {
+                        return true;
+                    }
+                    if SHORT_VALUE.contains(&c) {
+                        if at + 1 == short.len() {
+                            options.next();
+                        }
+                        break;
+                    }
+                    if !SHORT_NONE.contains(&c) {
+                        return false;
+                    }
+                }
+            } else if in_chat || option != CHAT {
+                return false;
+            } else {
                 in_chat = true;
-            }
-            if TAKES_VALUE.contains(&option) {
-                options.next();
             }
         }
         false
