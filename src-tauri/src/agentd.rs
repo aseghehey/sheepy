@@ -593,6 +593,97 @@ pub async fn running_with(machine: Option<&str>, session: &str) -> Result<Vec<Cl
     Ok(claims_in(&out.stdout))
 }
 
+// Ends helper $1 (pid $2), which holds a conversation though no terminal
+// shows it, once it didn't stop when asked (`retire`), and marks its state
+// exited. Only while its state still names that pid and isn't exited
+// already. The process is signalled only when it's known to be the
+// helper (`helper_runs`, sure): its agent first (each child of the helper,
+// in the process group of its own the helper starts it in, else the child
+// alone), then the helper, with TERM, which the helper doesn't handle, so
+// it ends at once; KILL after RETIRE_WAIT tenths of a second if it's still
+// there. Says `cleared`, or `runs` if the helper outlived KILL. An ended
+// process its parent hasn't reaped yet (a zombie: `kill -0` still finds
+// it, ps says Z) has ended.
+pub(crate) const RETIRE: &str = concat!(
+    helper_runs!(),
+    r#"s="$HOME/.sheepy/agents/$1/state"
+[ -f "$s" ] || { echo cleared; exit 0; }
+st=$(tr -d '\n' < "$s")
+case "$st" in *'"state": "exited"'*) echo cleared; exit 0 ;; esac
+pid=$(printf '%s' "$st" | sed -n 's/.*"pid": *\([0-9][0-9]*\).*/\1/p')
+lives() { kill -0 "$1" 2>/dev/null || return 1; case $(ps -o stat= -p "$1" 2>/dev/null) in Z*) return 1 ;; esac; }
+if [ "$pid" = "$2" ] && helper_runs "$pid" "$1" "$(boot_of "$st")" && [ -z "$unsure" ]; then
+  for c in $(ps -A -o pid= -o ppid= | awk -v p="$pid" '$2 == p { print $1 }'); do
+    kill -TERM "-$c" 2>/dev/null || kill -TERM "$c" 2>/dev/null
+  done
+  kill -TERM "$pid" 2>/dev/null
+  n=0; while lives "$pid" && [ $n -lt "$3" ]; do sleep 0.1; n=$((n + 1)); done
+  lives "$pid" && kill -KILL "$pid" 2>/dev/null && sleep 0.1
+  lives "$pid" && { echo runs; exit 0; }
+fi
+printf '%s\n' "$st" | sed 's/"state": "[a-z]*"/"state": "exited", "cleared": true/' > "$s.cleared.$$" && mv -f "$s.cleared.$$" "$s" && echo cleared"#
+);
+
+/// How long a helper asked to stop (`retire`) has to say it has: a running
+/// helper takes its commands every POLL (0.15 s, sheepy_agent.py) and
+/// stops within the 20 s `stop` gives it; one that hasn't by then isn't
+/// taking any.
+const RETIRE_ASK: std::time::Duration =
+    std::time::Duration::from_secs(if cfg!(test) { 2 } else { 20 });
+
+/// How long a helper given TERM has to end before KILL, in tenths of a
+/// second (RETIRE's $3): the helper has no TERM handler, so it ends as
+/// soon as the signal comes; 5 s leaves room for a loaded machine.
+const RETIRE_WAIT: &str = "50";
+
+/// Ends helper claim `c` on `machine`, which holds a conversation though
+/// no terminal there carries its key (lib.rs `Holder::Unseen`), at the
+/// person's word. Asked to stop first, as the chat's own stop does (it
+/// stops its agent, and says "exited"); one that doesn't answer in
+/// RETIRE_ASK is ended (RETIRE) when its process is known to be the
+/// helper, and its state marked exited either way: a process that may not
+/// be the helper (ps can't be asked) is never signalled.
+pub async fn retire(machine: Option<&str>, c: &Claim) -> Result<(), String> {
+    if !valid_key(&c.key) {
+        return Err("not a helper's key".into());
+    }
+    let place = machine.unwrap_or("this computer");
+    if command(machine, &c.key, &serde_json::json!({ "c": "stop" }))
+        .await
+        .is_ok()
+    {
+        let until = std::time::Instant::now() + RETIRE_ASK;
+        while std::time::Instant::now() < until {
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            let Ok(out) = hc::sh(machine, STATE_OF, &[&c.key], 10).await else {
+                continue;
+            };
+            let mut lines = out.stdout.lines();
+            let state = lines.next().unwrap_or("");
+            if state.trim().is_empty()
+                || state.contains("\"state\": \"exited\"")
+                || lines.any(|l| l.trim() == "gone")
+            {
+                break;
+            }
+        }
+    }
+    let pid = c.pid.to_string();
+    let out = hc::sh(machine, RETIRE, &[&c.key, &pid, RETIRE_WAIT], 30).await?;
+    match out.stdout.trim() {
+        "cleared" => Ok(()),
+        "runs" => Err(format!(
+            "Chat helper {} on {place} still runs after Sheepy ended it: nothing was started.",
+            c.key
+        )),
+        _ => Err(format!(
+            "Sheepy couldn't end chat helper {} on {place} ({}): nothing was started.",
+            c.key,
+            out.stderr.trim()
+        )),
+    }
+}
+
 /// What a helper's state says of its start: taking messages (with how long
 /// its agent took, when it says), stopped, or not yet (None).
 pub fn ready_of(state: &str) -> Said {
@@ -769,11 +860,13 @@ mod tests {
         }
 
         /// A helper whose command line names its folder as `folder`. The
-        /// `; :` keeps sh from running sleep in its place.
+        /// `; :` keeps sh from running sleep in its place. It sleeps 300 s,
+        /// longer than a test that uses it takes on a loaded computer (one
+        /// took over 30 s); each test ends it.
         fn helper_as(folder: &str) -> Self {
             Self(
                 local("sh")
-                    .args(["-c", "sleep 30; :", "sh", folder])
+                    .args(["-c", "sleep 300; :", "sh", folder])
                     .spawn()
                     .unwrap(),
             )
@@ -781,7 +874,7 @@ mod tests {
 
         /// Another program, that names no helper.
         fn other() -> Self {
-            Self(local("sh").args(["-c", "sleep 30; :"]).spawn().unwrap())
+            Self(local("sh").args(["-c", "sleep 300; :"]).spawn().unwrap())
         }
 
         fn pid(&self) -> u32 {
