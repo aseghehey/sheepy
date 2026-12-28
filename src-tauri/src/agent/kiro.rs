@@ -53,13 +53,19 @@ pub(super) fn v2(id: &str) -> bool {
 /// paths has two folders here.
 ///
 /// A v2 session's log has messages only: the person's (`Prompt`), its own
-/// (`AssistantMessage`) and its tools' results (`ToolResults`), a line's
-/// kind its second key. A last one of the person's, of results, or its own
-/// with a tool call in it is a turn that goes on, unless one ended since:
-/// Kiro writes the session's own file as each turn ends (stopped, refused,
-/// failed: those write no reply), and while none runs it has no
-/// `user_turn_start_request`. Whether it waits for the person to answer a
-/// question can't be told from its files: it's working then.
+/// (`AssistantMessage`), its tools' results (`ToolResults`) and others
+/// (`Compaction`), a line's kind its second key, read where the line
+/// begins: what's inside a message, a tool call's arguments or a result,
+/// is never taken for the line's own. Its own last, with no tool call, is a
+/// turn over; any other last line, none yet, or one cut short is a turn that
+/// goes on, unless one ended since: Kiro writes the session's own file as
+/// each turn ends (stopped, refused, failed: those write no reply), and
+/// while none runs it has no `user_turn_start_request` (its
+/// `session_state.conversation_metadata`'s, at that indent in the pretty
+/// JSON Kiro writes: not one in a value deeper in it). What it can't tell
+/// counts as working: Move to chat ends only an idle copy. Whether it
+/// waits for the person to answer a question can't be told from its files:
+/// it's working then. With neither file, it fails: nothing tells.
 const DOING: &str = r#"case $1 in
 sess_*)
   f=$(ls -t "$HOME"/.kiro/sessions/*/"$1"/messages.jsonl 2>/dev/null | sed -n 1p)
@@ -69,17 +75,22 @@ sess_*)
 *)
   f=$HOME/.kiro/sessions/cli/$1.jsonl
   j=$HOME/.kiro/sessions/cli/$1.json
-  [ -s "$f" ] || exit 0
-  last=$(tail -n 1 "$f")
-  case $last in
-  '{"version":"'*'","kind":"AssistantMessage",'*'"kind":"toolUse"'*) ;;
-  '{"version":"'*'","kind":"Prompt",'* | '{"version":"'*'","kind":"ToolResults",'*) ;;
-  *) exit 0 ;;
-  esac
-  if [ -n "$(find "$j" -newer "$f" 2>/dev/null)" ] && grep -q '"user_turn_start_request": *null' "$j"; then
-    exit 0
+  if [ ! -e "$f" ] && [ ! -e "$j" ]; then
+    echo "Kiro keeps no file for session $1" >&2
+    exit 1
   fi
-  echo busy ;;
+  if [ -s "$f" ]; then
+    last=$(tail -n 1 "$f")
+    kind=$(printf '%s\n' "$last" | sed -n '1s/^{"version":"[^"]*","kind":"\([A-Za-z]*\)",.*/\1/p')
+    if [ "$kind" = AssistantMessage ]; then
+      case $last in *'"kind":"toolUse"'*) ;; *) exit 0 ;; esac
+    fi
+    [ -n "$(find "$j" -newer "$f" 2>/dev/null)" ] || { echo busy; exit 0; }
+  fi
+  awk '/^    "conversation_metadata": \{/ { m = 1; next }
+    m && /^    \}/ { m = 0 }
+    m && /^      "user_turn_start_request": null,?$/ { idle = 1 }
+    END { exit !idle }' "$j" 2>/dev/null || echo busy ;;
 esac"#;
 
 /// For the look for what runs a conversation (lib.rs `RESUMERS`): a shell
