@@ -8,8 +8,8 @@ import { writeFileSync, readFileSync, chmodSync } from "node:fs";
 import { join } from "node:path";
 import { PATIENCE_ENV, PATIENT } from "./patience.js";
 import { scratch } from "./scratch.js";
+import { HELPER } from "./python.js";
 
-const HELPER = new URL("../src-tauri/src/sheepy_agent.py", import.meta.url).pathname;
 
 // Keeps every request it's sent; answers initialize and the thread requests.
 // After each answer it asks the helper something it refuses (a DRAINED
@@ -38,7 +38,13 @@ for line in sys.stdin:
     if m.get("method") == "initialize":
         result = {}
     elif m.get("method") in ("thread/fork", "thread/resume", "thread/start"):
-        result = {"thread": {"id": "new-thread", "path": "/tmp/rollout.jsonl", "name": "Old name"}, "model": "gpt", "cwd": "/srv"}
+        # As Codex: the thread's model is the one asked for, else its own
+        # (its config's for a new thread, its last turn's for a resumed one).
+        # A new thread has no name yet; one resumed or forked has its own.
+        given = None if os.environ.get("CODEX_IGNORES_MODEL") else (m.get("params") or {}).get("model")
+        name = None if m["method"] == "thread/start" else "Old name"
+        result = {"thread": {"id": "new-thread", "path": "/tmp/rollout.jsonl", "name": name}, "model": given or "codex-own",
+                  "reasoningEffort": "high", "cwd": "/srv"}
     else:
         result = {}
     print(json.dumps({"jsonrpc": "2.0", "id": m["id"], "result": result}), flush=True)
@@ -59,12 +65,12 @@ async function drained(program, done) {
   }
 }
 
-async function run(extra) {
+async function run(extra, env = {}) {
   const dir = scratch("sheepy-codex-");
   const program = join(dir, "codex");
   writeFileSync(program, FAKE);
   chmodSync(program, 0o755);
-  const p = spawn("python3", [HELPER, join(dir, "agent"), "codex", dir, program, ...extra], { stdio: "ignore", env: { ...process.env, SHEEPY_SHELL_ENV: "0", ...PATIENCE_ENV } });
+  const p = spawn("python3", [HELPER, join(dir, "agent"), "codex", dir, program, ...extra], { stdio: "ignore", env: { ...process.env, SHEEPY_SHELL_ENV: "0", ...PATIENCE_ENV, ...env } });
   const exited = new Promise((r) => p.on("exit", r));
   try {
     // The thread answered, and the helper done with it (it names it, and asks for MCP servers).
@@ -74,7 +80,8 @@ async function run(extra) {
     await exited;
   }
   const requests = readFileSync(program + ".requests", "utf8").trim().split("\n").map((l) => JSON.parse(l));
-  return { requests, state: JSON.parse(readFileSync(join(dir, "agent", "state"), "utf8")) };
+  const events = readFileSync(join(dir, "agent", "events.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
+  return { requests, events, state: JSON.parse(readFileSync(join(dir, "agent", "state"), "utf8")) };
 }
 const params = (requests, method) => requests.find((r) => r.method === method)?.params ?? null;
 
@@ -100,4 +107,42 @@ test("a Codex fork of all of it has no turn; a resume isn't a fork", async () =>
   assert.equal(params(resumed.requests, "thread/fork"), null);
   assert.equal(params(resumed.requests, "thread/resume").threadId, "old-thread");
   assert.equal(resumed.state.fork, null);
+});
+
+test("a Codex chat says the model its turns run on: the one chosen, given to the thread too", async () => {
+  // Resumed with a model and effort chosen (a restart carries them): Codex
+  // is told the model as the thread resumes, and the state says it, not
+  // the model Codex would have taken by itself.
+  const resumed = await run(["--resume", "old-thread", "--model", "chosen-model", "--effort", "medium"]);
+  assert.equal(params(resumed.requests, "thread/resume").model, "chosen-model");
+  assert.deepEqual([resumed.state.model, resumed.state.effort], ["chosen-model", "medium"]);
+  const ready = resumed.events.find((e) => e.t === "ready");
+  assert.deepEqual([ready.model, ready.effort], ["chosen-model", "medium"], "its ready event says the same");
+  // A new chat and a fork with a model chosen: the same.
+  const fresh = await run(["--model", "chosen-model"]);
+  assert.equal(params(fresh.requests, "thread/start").model, "chosen-model");
+  assert.equal(fresh.state.model, "chosen-model");
+  const fork = await run(["--resume", "old-thread", "--fork", "1", "--name", "Brie Otter (fork)", "--model", "chosen-model"]);
+  assert.equal(params(fork.requests, "thread/fork").model, "chosen-model");
+  assert.equal(fork.state.model, "chosen-model");
+  // A Codex that answers with its own model all the same (one that takes
+  // no model as a thread resumes): the turns still run on the chosen one
+  // (each turn/start names it), so that's what the state says.
+  const deaf = await run(["--resume", "old-thread", "--model", "chosen-model"], { CODEX_IGNORES_MODEL: "1" });
+  assert.equal(deaf.state.model, "chosen-model");
+  // None chosen: Codex isn't told one, and its own is what runs.
+  const own = await run(["--resume", "old-thread"]);
+  assert.equal("model" in params(own.requests, "thread/resume"), false);
+  assert.deepEqual([own.state.model, own.state.effort], ["codex-own", "high"]);
+});
+
+test("a resumed Codex thread keeps its name as the person's; a new one is named only when given one", async () => {
+  // The name it was given as it began (Sheepy's, or the person's since),
+  // as a restart finds it: still the person's, so the Mac shows it.
+  const resumed = await run(["--resume", "old-thread"]);
+  assert.deepEqual([resumed.state.title, resumed.state.named], ["Old name", true]);
+  assert.equal(params(resumed.requests, "thread/name/set"), null, "not named again");
+  // A new chat without a name has none yet.
+  const fresh = await run([]);
+  assert.deepEqual([fresh.state.title, fresh.state.named], [null, false]);
 });

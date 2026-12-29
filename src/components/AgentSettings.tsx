@@ -1,22 +1,23 @@
 import { useEffect, useState } from "react";
 import { core } from "../lib/core";
-import { COMMON, getSetting, setSetting } from "../lib/agentSettings.js";
+import { DEFAULT_AGENT, agentId, agentNamed, can } from "../lib/agents.js";
+import type { AgentId } from "../lib/agents.js";
+import { useOffers } from "./ModelMenu";
+import { namedModels } from "../lib/modelSource.js";
+import { SETTINGS_AGENTS, getSetting, setSetting, settingsOf } from "../lib/agentSettings.js";
 import { useReturnFocus } from "./focus";
-
-type Agent = "claude" | "codex";
 
 // The agents' own settings on a machine: the common ones as dropdowns, and
 // "Edit file…" for the whole file. Every save is checked (it has to parse),
 // keeps a backup beside the file, and applies to sessions started after it.
 export function AgentSettings({ machines, onClose }: { machines: (string | null)[]; onClose: () => void }) {
   const [machine, setMachine] = useState<string>("");
-  const [agent, setAgent] = useState<Agent>("claude");
+  const [agent, setAgent] = useState<AgentId>(DEFAULT_AGENT);
   const [file, setFile] = useState<{ path: string; text: string; exists: boolean } | null>(null);
   const [draft, setDraft] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [saved, setSaved] = useState<string | null>(null);
-  const [codexModels, setCodexModels] = useState<{ value: string; label: string }[]>([]);
   useReturnFocus(true);
 
   const load = async () => {
@@ -26,10 +27,9 @@ export function AgentSettings({ machines, onClose }: { machines: (string | null)
     try { setFile(await core.agentSettingsRead(machine || null, agent)); } catch (e) { setError(String(e)); }
   };
   useEffect(() => { load(); }, [machine, agent]);
-  useEffect(() => {
-    if (agent !== "codex") return;
-    core.codexModels(machine || null).then((r: any) => setCodexModels((r?.models ?? []).map((m: any) => ({ value: m.slug, label: m.name })))).catch(() => setCodexModels([]));
-  }, [agent, machine]);
+  // The model's choices: the ones its program lists on that machine (lib/offers.ts).
+  const offered = useOffers(agent, machine || null);
+  const models = namedModels(offered.models).map((m) => ({ value: m.id, label: m.label }));
 
   const save = async (text: string, what: string) => {
     setBusy(true);
@@ -48,7 +48,7 @@ export function AgentSettings({ machines, onClose }: { machines: (string | null)
     save(next, label);
   };
 
-  const fields = COMMON[agent].map((f) => (f.key === "model" && agent === "codex" ? { ...f, options: codexModels } : f));
+  const fields = settingsOf(agent).map((f) => (f.key === "model" && can(agent, "asksForModels") ? { ...f, options: models } : f));
   // A file that doesn't parse can only be fixed with Edit file.
   const unreadable = (() => { try { if (file) fields.forEach((f) => getSetting(agent, file.text, f.key)); return false; } catch { return true; } })();
   const current = (key: string) => (file && !unreadable ? getSetting(agent, file.text, key) : "");
@@ -65,9 +65,8 @@ export function AgentSettings({ machines, onClose }: { machines: (string | null)
             </select></span>
           </label>
           <label>Agent
-            <span className="select"><select value={agent} disabled={busy} onChange={(e) => setAgent(e.target.value === "codex" ? "codex" : "claude")}>
-              <option value="claude">Claude Code</option>
-              <option value="codex">Codex</option>
+            <span className="select"><select value={agent} disabled={busy} onChange={(e) => setAgent(agentId(e.target.value))}>
+              {SETTINGS_AGENTS.map((id) => <option key={id} value={id}>{agentNamed(id).label}</option>)}
             </select></span>
           </label>
         </div>

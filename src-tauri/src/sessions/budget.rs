@@ -84,7 +84,7 @@ mod tests {
             let t = t.clone();
             async move {
                 if t.fetch_add(1, Ordering::SeqCst) < 2 {
-                    Err::<Vec<Value>, _>("16 execs are running already on devdesk".to_string())
+                    Err::<Vec<Value>, _>("16 execs are running already on devhost".to_string())
                 } else {
                     Ok(vec![])
                 }
@@ -98,13 +98,13 @@ mod tests {
             let t = t.clone();
             async move {
                 t.fetch_add(1, Ordering::SeqCst);
-                Err::<Vec<Value>, _>("devdesk is unreachable".to_string())
+                Err::<Vec<Value>, _>("devhost is unreachable".to_string())
             }
         })
         .await;
         assert_eq!(
             (out, tries.load(Ordering::SeqCst)),
-            (Err("devdesk is unreachable".into()), 1)
+            (Err("devhost is unreachable".into()), 1)
         );
     }
 }

@@ -6,6 +6,7 @@ import { Reconnect } from "./Reconnect";
 import { NewSessionPalette } from "./NewSessionPalette";
 import { ErrorBoundary } from "./ErrorBoundary";
 import { core, machineOf } from "../lib/core";
+import { agentNames, can, otherAgent } from "../lib/agents.js";
 import { subagentRow, visibleSubagents, orderGroups, moveGroup, sidebarSessions, stepSession } from "../lib/sessions.js";
 import { nestForks } from "../lib/forks.js";
 import { timeOf, violationLines } from "../lib/reconciler.js";
@@ -152,7 +153,7 @@ export function Sidebar({ hosts, target, logs, forked, forkParents, onSelect, on
   const closeSessions = (list: Session[], what: string) => setConfirm({
     title: `Close ${what}?`,
     body: list.length === 1 && list[0].shell ? shellEnds
-      : `${list.length === 1 ? "Its Claude Code session ends" : `${list.length} Claude Code sessions end`} and ${list.length === 1 ? "its terminal is" : "their terminals are"} removed. The conversation stays in its log: you can resume it from Archived${searchKey}.${list.some((s) => s.shell) ? " A shell among them ends with anything still running in it." : ""}`,
+      : `${list.length === 1 ? "Its session ends" : `${list.length} sessions end`} and ${list.length === 1 ? "its terminal is" : "their terminals are"} removed. The conversation stays in its log: you can resume it from Archived${searchKey}.${list.some((s) => s.shell) ? " A shell among them ends with anything still running in it." : ""}`,
     action: list.length === 1 ? (list[0].shell ? "Close terminal" : "Close session") : `Close ${list.length} sessions`,
     run: async () => {
       const addresses = list.map((s) => s.address);
@@ -309,7 +310,7 @@ export function Sidebar({ hosts, target, logs, forked, forkParents, onSelect, on
                 <span className="row-x" title="Close this session…" aria-label={`Close ${s.title}`}
                   {...pressable(() => closeSessions([s], `“${s.title}”`))}><CloseIcon size={11} /></span>
               </button>
-              {on && logs[s.address] && s.agent !== "codex" && feature("sidebarSubagents") && <SubAgents session={s} file={logs[s.address]} target={target} onSelect={onSelect} />}
+              {on && logs[s.address] && can(s.agent, "subAgentLogs") && feature("sidebarSubagents") && <SubAgents session={s} file={logs[s.address]} target={target} onSelect={onSelect} />}
             </div>
           );
         })}</div>}
@@ -399,7 +400,7 @@ export function Sidebar({ hosts, target, logs, forked, forkParents, onSelect, on
                   <div className="window elsewhere">
                     <div className="window-head">
                       <button className="window-toggle" aria-expanded={shown} onClick={() => toggle(`elsewhere:${h.id}`)}
-                        title="Claude Code and Codex sessions running outside Sheepy (a terminal app, an editor, tmux)">
+                        title={`${agentNames()} sessions running outside Sheepy (a terminal app, an editor, tmux)`}>
                         <span className={`chev ${shown ? "open" : ""}`}><ChevronIcon /></span>
                         <span className="label">Sessions outside Sheepy</span>
                         <span className="count">{busy ? `${busy} busy · ${list.length}` : list.length}</span>
@@ -410,7 +411,7 @@ export function Sidebar({ hosts, target, logs, forked, forkParents, onSelect, on
                         onClick={() => onSelect(elsewhereTarget(x) as Target)}>
                         <span className={`dot ${x.busy ? "dot-working" : "dot-idle"}`} />
                         <span className="label">{x.label}</span>
-                        <span className={`row-model ${x.duplicate ? "warn" : ""}`}>{x.duplicate ? "Also open in Sheepy" : [x.agent === "codex" ? "Codex" : null, x.app].filter(Boolean).join(" · ")}</span>
+                        <span className={`row-model ${x.duplicate ? "warn" : ""}`}>{x.duplicate ? "Also open in Sheepy" : [otherAgent(x.agent), x.app].filter(Boolean).join(" · ")}</span>
                       </button>
                     ))}</div>}
                   </div>

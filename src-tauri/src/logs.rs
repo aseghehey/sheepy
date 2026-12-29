@@ -3,7 +3,7 @@
 //! on the agent's machine, with a plain `tail` when that isn't installed), its
 //! sub-agents' logs, and searching every session.
 
-use crate::hc;
+use crate::{agent::Agent, hc};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -92,7 +92,7 @@ pub async fn locate(address: &str, pid: u64) -> Result<Option<String>, String> {
     Ok(first_line(&out))
 }
 
-/// Every Claude Code and Codex session running on `on`, wherever it was
+/// Every agent's session running on `on`, wherever it was
 /// started: { sessions: [{ agent, pid, ancestors, cwd, session, log, title,
 /// status, app }] } (agents.py discover). Nothing without python3.
 pub async fn discover(on: Option<&str>) -> Result<Value, String> {
@@ -103,27 +103,34 @@ pub async fn discover(on: Option<&str>) -> Result<Value, String> {
     agents_answer("discover", on, &out, "couldn't look for sessions")
 }
 
-/// Codex's own list of its tasks on `on` (src/agents.py codex_tasks), as
+/// The conversations `agent` keeps on `on` (its finder's `saved`), as
 /// encontra lists sessions: { sessions: [{ session, name, project, last_ts,
-/// file, live, agent: "codex" }] }. No Codex there: none.
-pub async fn codex_tasks(on: Option<&str>) -> Result<Value, String> {
-    let out = hc::sh(on, PYTHON, &[AGENTS_PY, "codex-tasks"], 30).await?;
+/// file, live, agent }] }. Without that agent there: none.
+pub async fn saved_sessions(on: Option<&str>, agent: Agent) -> Result<Value, String> {
+    let out = hc::sh(on, PYTHON, &[AGENTS_PY, "saved", agent.id()], 30).await?;
     if out.code == PYTHON_MISSING {
         return Ok(serde_json::json!({ "sessions": [] }));
     }
-    agents_answer("codex-tasks", on, &out, "couldn't read Codex's tasks")
+    let otherwise = format!("couldn't read {}'s sessions", agent.name());
+    agents_answer(&format!("saved {}", agent.id()), on, &out, &otherwise)
 }
 
-/// The models Codex offers on `on` (its program at `codex`), with their
-/// reasoning efforts: { models: [{ slug, name, efforts, effort }] }.
-pub async fn codex_models(on: Option<&str>, codex: &str) -> Result<Value, String> {
-    let out = hc::sh(on, PYTHON, &[AGENTS_PY, "codex-models", codex], 60).await?;
-    agents_answer(
-        "codex-models",
-        on,
-        &out,
-        "couldn't ask Codex for its models",
-    )
+/// The models `agent` offers on `on` (its program at `program`), with their
+/// reasoning efforts and its version's stamp: { models: [{ slug, name,
+/// efforts, effort }], default, stamp }. Given the stamp the window has a
+/// list for, only { stamp, same: true } while that's still its version's
+/// (agents.py `offers`). A stamp that isn't one is left out.
+pub async fn agent_models(
+    on: Option<&str>,
+    agent: Agent,
+    program: &str,
+    stamp: Option<&str>,
+) -> Result<Value, String> {
+    let mut args = vec![AGENTS_PY, "offers", agent.id(), program];
+    args.extend(stamp.filter(|s| is_stamp(s)));
+    let out = hc::sh(on, PYTHON, &args, 60).await?;
+    let otherwise = format!("couldn't ask {} for its models", agent.name());
+    agents_answer(&format!("offers {}", agent.id()), on, &out, &otherwise)
 }
 
 /// Claude Code's agents on `on` for a session in `folder` (src/agents.py
@@ -167,6 +174,13 @@ pub async fn handoff(
     agents_answer("handoff", on, &out, "couldn't read the conversation")
 }
 
+/// Whether `s` is a stamp agents.py gives a version: 16 lowercase hex digits.
+fn is_stamp(s: &str) -> bool {
+    s.len() == 16
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
 /// What was last logged of each agents.py call that failed ("agents.py
 /// discover on vps"), until it answers again. Sessions are looked for every
 /// few seconds, and the log is kept to 2 MB.
@@ -202,14 +216,22 @@ fn agents_answer(
     Ok(answer)
 }
 
-/// src/agents.py: finding a running Codex's log and its model, and
-/// discovering sessions Sheepy didn't start. Run with python3 on the
+/// src/agents.py: finding a running agent's log and its model, and
+/// discovering sessions Sheepy didn't start; then each agent's part of it
+/// (agents/<agent>/find.py), and agents/find.py, which starts it. Run with python3 on the
 /// agent's machine (isolated, `-I`: nothing imported from the folder it's
 /// run in); without one that runs Python, exit 127 as a shell's for a
 /// program it can't find, told from agents.py failing (1). A python3 that
 /// can't run a line of Python (macOS's stand-in without the Command Line
 /// Tools, which asks for them and fails) counts as none.
-const AGENTS_PY: &str = include_str!("agents.py");
+pub(crate) const AGENTS_PY: &str = concat!(
+    include_str!("agents.py"),
+    include_str!("agents/claude/find.py"),
+    include_str!("agents/claude/agents.py"),
+    include_str!("agents/codex/find.py"),
+    include_str!("agents/kiro/find.py"),
+    include_str!("agents/find.py"),
+);
 const PYTHON_MISSING: i32 = 127;
 const PYTHON: &str = r#"command -v python3 >/dev/null 2>&1 || exit 127
 python3 -I -c pass >/dev/null 2>&1 || exit 127
@@ -767,7 +789,7 @@ con.commit()
             .unwrap();
         assert!(made.success());
         let out = command("python3")
-            .args(["-c", AGENTS_PY, "codex-tasks"])
+            .args(["-c", AGENTS_PY, "saved", "codex"])
             .output()
             .unwrap();
         assert!(
@@ -844,7 +866,7 @@ con.commit()
         )
         .unwrap();
         let out = crate::hc::fake::command("python3")
-            .args(["-c", AGENTS_PY, "codex-tasks"])
+            .args(["-c", AGENTS_PY, "saved", "codex"])
             .output()
             .unwrap();
         assert!(
@@ -895,7 +917,7 @@ con.commit()
     fn a_home_without_codex_has_no_tasks() {
         let _home = crate::hc::fake::Home::new();
         let out = crate::hc::fake::command("python3")
-            .args(["-c", AGENTS_PY, "codex-tasks"])
+            .args(["-c", AGENTS_PY, "saved", "codex"])
             .output()
             .unwrap();
         assert_eq!(
@@ -1018,8 +1040,8 @@ con.commit()
         let home = crate::hc::fake::Home::new();
         let session = Running::start();
         let me = session.pid();
-        let kept = "0412402d-2239-43de-b2a4-2e360538da01";
-        let lost = "0412402d-2239-43de-b2a4-2e360538da02";
+        let kept = "00000000-0000-4000-8000-000000000011";
+        let lost = "00000000-0000-4000-8000-000000000012";
         let record = |sid: &str, pid: u32| {
             format!(r#"{{"pid":{pid},"sessionId":"{sid}","cwd":"/w","kind":"interactive"}}"#)
         };
@@ -1030,7 +1052,7 @@ con.commit()
         let ended = ended_pid();
         home.write(
             &format!(".claude/sessions/{ended}.json"),
-            &record("0412402d-2239-43de-b2a4-2e360538da03", ended),
+            &record("00000000-0000-4000-8000-000000000013", ended),
         );
         let log = home.write(&format!(".claude/projects/-w/{kept}.jsonl"), "{}\n");
         std::os::unix::fs::symlink(
@@ -1065,7 +1087,7 @@ con.commit()
         let herdr = crate::hc::fake::Herdr::machine("");
         let session = Running::start();
         let me = session.pid();
-        let sid = "0412402d-2239-43de-b2a4-2e360538da04";
+        let sid = "00000000-0000-4000-8000-000000000014";
         let record = herdr.home().join(format!(".claude/sessions/{me}.json"));
         std::fs::create_dir_all(record.parent().unwrap()).unwrap();
         std::fs::write(
@@ -1130,7 +1152,7 @@ con.commit()
     #[tokio::test]
     async fn codex_logs_gone_or_odd_are_passed_over() {
         let home = crate::hc::fake::Home::new();
-        let tid = "01a23391-ddb5-7183-a25d-c6052d8c7d86";
+        let tid = "01a20000-0000-7000-8000-000000000010";
         let day = ".codex/sessions/2026/12/18";
         let log = home.write(
             &format!("{day}/rollout-2026-12-18T10-00-00-{tid}.jsonl"),
@@ -1147,7 +1169,7 @@ con.commit()
 
         home.write(
             &format!(
-                "{day}/rollout-2026-12-18T11-00-00-01a23391-ddb5-7183-a25d-c6052d8c7d87.jsonl"
+                "{day}/rollout-2026-12-18T11-00-00-01a20000-0000-7000-8000-000000000011.jsonl"
             ),
             "{\"type\":\"session_meta\",\"payload\":\"not a record\"}\n",
         );
@@ -1927,9 +1949,16 @@ cat "$f"; cat "$f.err" >&2; exit "$(cat "$f.code")""#
         let _herdr = fake::Herdr::answering(&Exec::exited(1, "", TRACEBACK).answer());
         let last = "PermissionError: [Errno 13] Permission denied: '/proc/1/environ'";
         assert_eq!(discover(Some("crashbox-1")).await.unwrap_err(), last);
-        assert_eq!(codex_tasks(Some("crashbox-2")).await.unwrap_err(), last);
         assert_eq!(
-            codex_models(Some("crashbox-3"), "codex").await.unwrap_err(),
+            saved_sessions(Some("crashbox-2"), Agent::Codex)
+                .await
+                .unwrap_err(),
+            last
+        );
+        assert_eq!(
+            agent_models(Some("crashbox-3"), Agent::Codex, "codex", None)
+                .await
+                .unwrap_err(),
             last
         );
         let traceback = TRACEBACK.trim();
@@ -1937,8 +1966,8 @@ cat "$f"; cat "$f.err" >&2; exit "$(cat "$f.code")""#
             warnings_about("crashbox"),
             [
                 format!("agents.py discover on crashbox-1: {traceback}"),
-                format!("agents.py codex-tasks on crashbox-2: {traceback}"),
-                format!("agents.py codex-models on crashbox-3: {traceback}"),
+                format!("agents.py saved codex on crashbox-2: {traceback}"),
+                format!("agents.py offers codex on crashbox-3: {traceback}"),
             ]
         );
     }
@@ -1966,10 +1995,16 @@ cat "$f"; cat "$f.err" >&2; exit "$(cat "$f.code")""#
         }
         assert_eq!(answered, [false, false, true, false, false, false]);
         // The same words from another call there are its own.
-        assert!(codex_tasks(Some("flakybox-1")).await.is_err());
+        assert!(
+            saved_sessions(Some("flakybox-1"), Agent::Codex)
+                .await
+                .is_err()
+        );
         // Nothing said: the fallback's words are logged and given.
         assert_eq!(
-            codex_models(Some("flakybox-2"), "codex").await.unwrap_err(),
+            agent_models(Some("flakybox-2"), Agent::Codex, "codex", None)
+                .await
+                .unwrap_err(),
             "couldn't ask Codex for its models"
         );
         let traceback = TRACEBACK.trim();
@@ -1979,8 +2014,8 @@ cat "$f"; cat "$f.err" >&2; exit "$(cat "$f.code")""#
                 format!("agents.py discover on flakybox-1: {traceback}"),
                 format!("agents.py discover on flakybox-1: {traceback}"),
                 format!("agents.py discover on flakybox-1: {other}"),
-                format!("agents.py codex-tasks on flakybox-1: {traceback}"),
-                "agents.py codex-models on flakybox-2: couldn't ask Codex for its models"
+                format!("agents.py saved codex on flakybox-1: {traceback}"),
+                "agents.py offers codex on flakybox-2: couldn't ask Codex for its models"
                     .to_string(),
             ]
         );
@@ -2034,50 +2069,92 @@ cat "$f"; cat "$f.err" >&2; exit "$(cat "$f.code")""#
         let tasks = r#"{"sessions": [{"session": "t-new", "name": "Run Rust tests", "project": "/srv/b", "last_ts": 300500, "file": "/r/new.jsonl", "live": null, "agent": "codex"}]}"#;
         let herdr = fake::Herdr::answering(&Exec::exited(0, tasks, "").answer());
         assert_eq!(
-            codex_tasks(Some("vps")).await.unwrap(),
+            saved_sessions(Some("vps"), Agent::Codex).await.unwrap(),
             serde_json::from_str::<Value>(tasks).unwrap()
         );
-        assert_eq!(herdr.calls(), [agents_call(&["codex-tasks"], 30)]);
+        assert_eq!(herdr.calls(), [agents_call(&["saved", "codex"], 30)]);
         drop(herdr);
         let _herdr = fake::Herdr::answering(&Exec::exited(127, "", "").answer());
         assert_eq!(
-            codex_tasks(Some("vps")).await.unwrap(),
+            saved_sessions(Some("vps"), Agent::Codex).await.unwrap(),
             json!({ "sessions": [] })
         );
         for printed in ["[", ""] {
             let _herdr = fake::Herdr::answering(&Exec::exited(1, printed, TRACEBACK).answer());
             assert_eq!(
-                codex_tasks(Some("vps")).await.unwrap_err(),
+                saved_sessions(Some("vps"), Agent::Codex).await.unwrap_err(),
                 "PermissionError: [Errno 13] Permission denied: '/proc/1/environ'"
             );
         }
         let _herdr = fake::Herdr::answering(&Exec::exited(0, "", "").answer());
         assert_eq!(
-            codex_tasks(Some("vps")).await.unwrap_err(),
-            "couldn't read Codex's tasks"
+            saved_sessions(Some("vps"), Agent::Codex).await.unwrap_err(),
+            "couldn't read Codex's sessions"
         );
 
         let offered = r#"{"models": [{"slug": "gpt-5.6", "name": "GPT-5.6", "efforts": ["low", "high"], "effort": "high"}]}"#;
         let herdr = fake::Herdr::answering(&Exec::exited(0, offered, "").answer());
         assert_eq!(
-            codex_models(Some("vps"), "/opt/bin/codex").await.unwrap(),
+            agent_models(Some("vps"), Agent::Codex, "/opt/bin/codex", None)
+                .await
+                .unwrap(),
             serde_json::from_str::<Value>(offered).unwrap()
         );
         assert_eq!(
             herdr.calls(),
-            [agents_call(&["codex-models", "/opt/bin/codex"], 60)]
+            [agents_call(&["offers", "codex", "/opt/bin/codex"], 60)]
         );
         drop(herdr);
         let _herdr =
             fake::Herdr::answering(&Exec::exited(1, "", "codex: not signed in\n").answer());
         assert_eq!(
-            codex_models(Some("vps"), "codex").await.unwrap_err(),
+            agent_models(Some("vps"), Agent::Codex, "codex", None)
+                .await
+                .unwrap_err(),
             "codex: not signed in"
         );
         let _herdr = fake::Herdr::answering(&Exec::exited(1, "", "").answer());
         assert_eq!(
-            codex_models(Some("vps"), "codex").await.unwrap_err(),
+            agent_models(Some("vps"), Agent::Codex, "codex", None)
+                .await
+                .unwrap_err(),
             "couldn't ask Codex for its models"
+        );
+    }
+
+    /// The window's stamp goes to agents.py, so it answers "the same" while
+    /// the agent's version is; anything but a stamp is left out, never passed on.
+    #[tokio::test]
+    async fn agent_models_passes_on_only_a_stamp() {
+        let same = r#"{"stamp": "0123456789abcdef", "same": true}"#;
+        let herdr = fake::Herdr::answering(&Exec::exited(0, same, "").answer());
+        let stamp = "0123456789abcdef";
+        assert_eq!(
+            agent_models(Some("vps"), Agent::Claude, "claude", Some(stamp))
+                .await
+                .unwrap(),
+            serde_json::from_str::<Value>(same).unwrap()
+        );
+        for not_one in [
+            "0123456789ABCDEF",
+            "0123",
+            "0123456789abcdef0",
+            "; rm -rf ~ #12345",
+            "",
+        ] {
+            agent_models(Some("vps"), Agent::Claude, "claude", Some(not_one))
+                .await
+                .unwrap();
+        }
+        let offers = |more: &[&str]| {
+            agents_call(
+                &[["offers", "claude", "claude"].as_slice(), more].concat(),
+                60,
+            )
+        };
+        assert_eq!(
+            herdr.calls(),
+            [vec![offers(&[stamp])], vec![offers(&[]); 5]].concat()
         );
     }
 }

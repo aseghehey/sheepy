@@ -9,9 +9,9 @@ import { HELPER_VERSION } from "../src/lib/helper.js";
 
 const KEY = "6b133875abcd";
 function serve(state: string) {
-  handlers.terminals = () => ({ terminals: [{ address: "devdesk/t7", state: "live", agent: null, title: "", status: null,
+  handlers.terminals = () => ({ terminals: [{ address: "devhost/t7", state: "live", agent: null, title: "", status: null,
     labels: { "sheepy.helper": KEY, "sheepy.agent": "claude", "sheepy.title": "Fix checkout" }, foreground: { name: "Python", pid: 70, cwd: "/srv/shop" } }] });
-  handlers.machines = () => ({ machines: [{ name: "devdesk", state: "connected" }] });
+  handlers.machines = () => ({ machines: [{ name: "devhost", state: "connected" }] });
   handlers.ssh_hosts = () => [];
   handlers.models = () => [];
   handlers.discover = () => ({ sessions: [] });
@@ -38,14 +38,14 @@ describe("a narrow chat", () => {
     await waitFor(() => expect(document.querySelector(".chat.narrow")).toBeTruthy());
     const btn = await screen.findByRole("button", { name: "Open in terminal" });
     expect(btn.querySelector("svg")).toBeTruthy();
-    expect(await screen.findByPlaceholderText("Queued until Claude is ready")).toBeTruthy();
+    expect(await screen.findByPlaceholderText("…")).toBeTruthy();
   });
 
-  it("isn't narrow when wide: the long words", async () => {
+  it("isn't narrow when wide", async () => {
     chatWidth(900);
     serve("working");
     await open();
-    expect(await screen.findByPlaceholderText("Message Claude (it's queued until Claude is ready)")).toBeTruthy();
+    expect(await screen.findByPlaceholderText("…")).toBeTruthy();
     expect(document.querySelector(".chat.narrow")).toBeNull();
   });
 });

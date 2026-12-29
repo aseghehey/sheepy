@@ -1,47 +1,51 @@
-import { useEffect, useState } from "react";
-import { EFFORTS, MODEL_CHOICES } from "../lib/models.js";
-import { codexModelsOf } from "./ModelMenu";
+import { useRef, useState } from "react";
+import type { AgentId } from "../lib/agents.js";
+import { useOffers } from "./ModelMenu";
+import { modelIn } from "../lib/modelSource.js";
+import { useCapHeight } from "./badges/BadgePopover";
 
 type Pick = "model" | "effort";
+
+// Fail open: any model's id still goes, typed after /model.
+const TYPE_ONE = "Type /model and a model's id to use another.";
 type Choice = { id: string; label: string; note?: string };
 
-// /model and /effort in Sheepy's chat: the choices as a card (Claude Code's
-// aliases, Codex's own models on that machine; the efforts each takes), the
-// current one marked. Picking one applies it; Esc or Close leaves it.
+// /model and /effort in Sheepy's chat: the choices as a card (the models its
+// agent lists on that machine, lib/offers.ts, with the session's own; the
+// efforts each takes), the current one marked. Picking one applies it; Esc or Close leaves it. It's
+// held to the same height as a badge's popover (useCapHeight: 40% of the
+// chat, 24rem at most), and only its list scrolls: its heading and Close stay.
 export function PickCard({ what, agent, machine, current, onPick, onClose }: {
-  what: Pick; agent: "claude" | "codex"; machine: string | null; current: { model: string | null; effort: string | null };
+  what: Pick; agent: AgentId; machine: string | null; current: { model: string | null; effort: string | null };
   onPick: (change: { model?: string; effort?: string }) => Promise<void>; onClose: () => void;
 }) {
-  const [codex, setCodex] = useState<{ slug: string; name: string; efforts: string[] }[]>([]);
+  const { models, effortsOf, asking, error: unasked } = useOffers(agent, machine, current.model);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  useEffect(() => {
-    if (agent !== "codex") return;
-    let alive = true;
-    codexModelsOf(machine).then((m) => { if (alive) setCodex(m); }).catch(() => {});
-    return () => { alive = false; };
-  }, [agent, machine]);
-  const choices: Choice[] = what === "model"
-    ? agent === "codex" ? codex.map((m) => ({ id: m.slug, label: m.name })) : MODEL_CHOICES.filter((m) => m.id !== "default").map((m) => ({ id: m.id, label: m.label }))
-    : (agent === "codex" ? (codex.find((m) => m.slug === current.model)?.efforts ?? [...new Set(codex.flatMap((m) => m.efforts))]) : EFFORTS).map((e) => ({ id: e, label: e }));
-  const on = what === "model" ? current.model : current.effort;
+  const choices: Choice[] = what === "model" ? models : effortsOf(current.model).map((e) => ({ id: e, label: e }));
+  // The session's model as the list names it: a log says what an alias
+  // stands for ("claude-sonnet-5-6" for "sonnet").
+  const on = what === "model" ? modelIn(models, current.model)?.id ?? current.model : current.effort;
+  const card = useRef<HTMLDivElement>(null);
+  const max = useCapHeight(card);
   const pick = async (id: string) => {
     setBusy(true);
     setError(null);
     try { await onPick(what === "model" ? { model: id } : { effort: id }); onClose(); } catch (e) { setError(String(e)); setBusy(false); }
   };
   return (
-    <div className="question pick-card" role="dialog" aria-label={what === "model" ? "Choose the model" : "Choose the effort"}
+    <div ref={card} className="question pick-card" style={max != null ? { maxHeight: max } : undefined} role="dialog" aria-label={what === "model" ? "Choose the model" : "Choose the effort"}
       onKeyDown={(e) => { if (e.key === "Escape") { e.preventDefault(); onClose(); } }}>
       <div className="question-head"><span>{what === "model" ? "Model" : "Effort"}</span></div>
-      <div className="choices">
+      <div className="choices popover-scroll">
         {choices.map((c, n) => (
-          <button key={c.id} className={`choice ${c.id === on || c.label === on ? "on" : ""}`} disabled={busy} autoFocus={n === 0} onClick={() => pick(c.id)}>
+          <button key={c.id} className={`choice ${c.id === on ? "on" : ""}`} disabled={busy} autoFocus={n === 0} onClick={() => pick(c.id)}>
             <span className="choice-n">{n + 1}</span>
             <span className="choice-body"><span className="choice-label">{c.label}</span>{c.id !== c.label && <span className="choice-desc">{c.id}</span>}</span>
           </button>
         ))}
-        {!choices.length && <div className="hint">Reading the models…</div>}
+        {!choices.length && <div className="hint">{asking ? "Reading the models…" : what === "model" ? `Its models couldn't be read. ${TYPE_ONE}` : "This model has no efforts to choose from."}</div>}
+        {what === "model" && unasked && choices.length > 0 && <div className="hint">{`Its models couldn't be read just now: these are the ones it listed last. ${TYPE_ONE}`}</div>}
       </div>
       {error && <div className="banner">{error}</div>}
       <div className="question-keys"><button onClick={onClose}>Close</button></div>

@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { isClaude, isLeftShell, statusOf, activityOf, sessionTitle, whereOf, windows, subagentRow } from "../src/lib/sessions.js";
+import { isLeftShell, statusOf, activityOf, sessionTitle, whereOf, windows, subagentRow } from "../src/lib/sessions.js";
 
 const term = (address, extra = {}) => ({
   address, state: "live", agent: "claude-code", title: "", cwd: "/home/me",
@@ -11,10 +11,10 @@ const term = (address, extra = {}) => ({
 });
 
 test("Claude Code terminals, live only", () => {
-  assert.ok(isClaude(term("t1")));
-  assert.ok(isClaude(term("t1", { agent: null, foreground: { name: "node", argv: ["/usr/bin/claude"] } })));
-  assert.ok(!isClaude(term("t1", { state: "exited" })));
-  assert.ok(!isClaude({ address: "t2", state: "live", foreground: { name: "zsh" }, status: null }));
+  assert.equal(agentOf(term("t1")), "claude");
+  assert.equal(agentOf(term("t1", { agent: null, foreground: { name: "node", argv: ["/usr/bin/claude"] } })), "claude");
+  assert.equal(agentOf(term("t1", { state: "exited" })), null);
+  assert.equal(agentOf({ address: "t2", state: "live", foreground: { name: "zsh" }, status: null }), null);
 });
 
 test("status words", () => {
@@ -84,7 +84,7 @@ test("group names are kept as one tidy line", () => {
 });
 
 
-import { agentOf, hosts, AGENTS } from "../src/lib/sessions.js";
+import { agentOf, hosts } from "../src/lib/sessions.js";
 
 test("Claude Code, Codex and Kiro terminals are all agents", () => {
   assert.equal(agentOf(term("t", { foreground: { name: "codex", argv: ["codex"] }, agent: null, status: null })), "codex");
@@ -92,7 +92,6 @@ test("Claude Code, Codex and Kiro terminals are all agents", () => {
   assert.equal(agentOf(term("t")), "claude");
   assert.equal(agentOf({ state: "live", foreground: { name: "zsh" } }), null);
   assert.equal(agentOf(term("t", { state: "exited" })), null);
-  assert.deepEqual(AGENTS.claude.argv, ["claude", "--dangerously-skip-permissions"]);
 });
 
 test("groups under their host, this computer first, hosts without sessions listed", () => {
@@ -136,7 +135,7 @@ test("a move shows at once and is dropped once herdr-core has it", () => {
 });
 
 test("a session that has just started (status still null) doesn't break the sidebar", () => {
-  const fresh = { address: "devdesk/t20", agent: "claude", status: null, labels: {}, foreground: { cwd: "/w" } };
+  const fresh = { address: "devhost/t20", agent: "claude", status: null, labels: {}, foreground: { cwd: "/w" } };
   assert.equal(activityOf(fresh), null);
   assert.equal(activityOf({ status: { msg: "Reading files" } }), "Reading files");
   assert.equal(activityOf({}), null);
@@ -181,7 +180,7 @@ test("Codex sessions are listed with Claude Code's; other programs aren't", () =
 
 test("a shell Sheepy left is listed as one, in its group; nothing else without an agent is", () => {
   const live = (address, extra) => ({ address, state: "live", labels: {}, ...extra });
-  const left = { "sheepy.left": "0412402d-2239-43de-b2a4-2e360538da88", "sheepy.title": "API work" };
+  const left = { "sheepy.left": "00000000-0000-4000-8000-000000000019", "sheepy.title": "API work" };
   const ws = windows([
     live("t1", { foreground: { name: "claude", cwd: "/w" } }),
     live("t2", { foreground: { name: "sh", cwd: "/w" }, labels: left }),
@@ -201,7 +200,8 @@ test("a shell Sheepy left is listed as one, in its group; nothing else without a
   assert.ok(!isLeftShell(null));
 });
 
-import { lockedElsewhere, sessionOfLog } from "../src/lib/sessions.js";
+import { lockedElsewhere } from "../src/lib/sessions.js";
+import { sessionOfLog } from "../src/lib/logs.js";
 test("a conversation locked to another copy is recognized on the screen", () => {
   assert.equal(lockedElsewhere("  🔒  This conversation is open in another app        r to retry\n      Close it there and press R to continue here."), true);
   assert.equal(lockedElsewhere("› Ask Codex to do anything"), false);
@@ -210,7 +210,7 @@ test("a conversation locked to another copy is recognized on the screen", () => 
 
 test("a conversation's id from its log's name", () => {
   assert.equal(sessionOfLog("/h/.codex/sessions/2026/12/02/rollout-2026-12-02T06-10-41-01a2355f-9596-7920-932d-3f9cfaed69bd.jsonl"), "01a2355f-9596-7920-932d-3f9cfaed69bd");
-  assert.equal(sessionOfLog("/h/.claude/projects/-w/0412402d-2239-43de-b2a4-2e360538da88.jsonl"), "0412402d-2239-43de-b2a4-2e360538da88");
+  assert.equal(sessionOfLog("/h/.claude/projects/-w/00000000-0000-4000-8000-000000000019.jsonl"), "00000000-0000-4000-8000-000000000019");
   assert.equal(sessionOfLog("/tmp/notes.txt"), null);
   assert.equal(sessionOfLog(null), null);
 });
@@ -319,4 +319,11 @@ test("the next and previous session, going round, past folded ones; or the next 
   assert.equal(step("a", 1, { ok: () => false }), null);
   assert.equal(stepSession([], "a", 1), null);
   assert.equal(stepSession([{ session: { address: "a" }, hidden: false }], "a", 1), null, "only the open one");
+});
+
+test("a session named as another agent is keeps its name; one titled only by its own agent's has none", () => {
+  const titled = (title, name) => sessionTitle({ state: "live", title, cwd: "/srv/shop", foreground: { name, argv: [name], cwd: "/srv/shop" } });
+  assert.equal(titled("Kiro", "claude"), "Kiro");
+  assert.equal(titled("Kiro", "kiro-cli"), "shop");
+  assert.equal(titled("Claude Code", "claude"), "shop");
 });

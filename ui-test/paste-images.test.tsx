@@ -68,7 +68,7 @@ describe("images in the message box", () => {
       foreground: { name: "claude", pid: 101, cwd: "/home/me/shop" }, labels: {}, status: { app: "claude-code", state: "idle" } }] });
     handlers.machines = () => ({ machines: [] });
     handlers.ssh_hosts = () => [];
-    handlers.locate = () => "/h/.claude/projects/-shop/0412402d-2239-43de-b2a4-2e360538da88.jsonl";
+    handlers.locate = () => "/h/.claude/projects/-shop/00000000-0000-4000-8000-000000000019.jsonl";
     handlers.read_file = ({ path, binary }) => ({ path, size: 5, mtime: 1, text: null, data: binary ? "aGVsbG8=" : null });
     render(<App />);
     fireEvent.click(await screen.findByText("Fix checkout"));

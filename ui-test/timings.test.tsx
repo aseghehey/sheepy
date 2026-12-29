@@ -8,7 +8,7 @@ describe("how long things take", () => {
   it("shows each kind on each machine: typical, slow, slowest, failures, and its steps", async () => {
     handlers.store_timings = () => [
       { kind: "new", machine: null, count: 4, failed: 1, p50: 3000, p90: 14279, max: 14279, last: 1, steps: [["look", 30], ["start", 150], ["ready", 2790], ["agent", 2400]] },
-      { kind: "open", machine: "devdesk", count: 9, failed: 0, p50: 820, p90: 1300, max: 2100, last: 2, steps: [["read", 810]] },
+      { kind: "open", machine: "devhost", count: 9, failed: 0, p50: 820, p90: 1300, max: 2100, last: 2, steps: [["read", 810]] },
     ];
     render(<Timings onClose={() => {}} />);
     const rows = await screen.findAllByRole("row");
@@ -22,7 +22,7 @@ describe("how long things take", () => {
     expect(first.getByText("look 30 ms · start 150 ms · ready 2.8 s (agent 2.4 s)")).toBeTruthy();
     const second = within(rows[2]);
     expect(second.getByText("Open a chat")).toBeTruthy();
-    expect(second.getByText("devdesk")).toBeTruthy();
+    expect(second.getByText("devhost")).toBeTruthy();
     expect(second.queryByText(/failed/)).toBeNull();
   });
 

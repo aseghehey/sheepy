@@ -2,6 +2,7 @@
 // ?scene= picks what's shown (see SCENES), ?theme=light|dark its colours.
 // Nothing here reaches a real machine: every command answers from below.
 import { handlers, emit } from "./mock-tauri";
+import { HELPER_VERSION } from "../../src/lib/helper.js";
 
 const params = new URLSearchParams(location.search);
 (globalThis as any).DEBUG_SHOTS = params.has("debug");
@@ -142,7 +143,7 @@ Object.assign(handlers, {
   newer_installed: () => false,
   machine_stats: () => STATS,
   models: ({ pids }: any) => pids.map((pid: number) => ({ pid, model: "claude-opus-5-5", effort: "high", at: "2026-12-17T15:00:00Z" })),
-  codex_models: () => ({ models: [{ slug: "gpt-5.5-codex", name: "GPT-5.5 Codex", efforts: ["low", "medium", "high"], effort: "medium" }], default: "gpt-5.5-codex" }),
+  agent_models: () => ({ models: [{ slug: "gpt-5.5-codex", name: "GPT-5.5 Codex", efforts: ["low", "medium", "high"], effort: "medium" }], default: "gpt-5.5-codex" }),
   discover: () => ({ sessions: [] }),
   agent_states: () => [],
   store_sessions: () => [],
@@ -168,6 +169,37 @@ Object.assign(handlers, {
   },
 });
 
+// The background tasks' popover (?scene=tasks&tasks=N): the first session
+// is a chat Sheepy runs, whose helper lists N background tasks, one failed
+// and some done; the scene presses their badge.
+const TASKS = Number(params.get("tasks") ?? 3);
+if (scene === "tasks") {
+  const KEY = "5d0c9e21aa07";
+  const T0 = Date.now();
+  const WHAT = ["Run the checkout tests", "Typecheck the storefront", "Review the retry policy", "Build the receipts email", "Lint src/checkout",
+    "Benchmark the rate limiter", "Seed the orders fixtures", "Watch the payment webhook logs", "Rebuild the search index", "Check the migration plan"];
+  const tasks = Array.from({ length: TASKS }, (_, i) => {
+    const state = i === 2 ? "failed" : i % 4 === 3 ? "done" : "running";
+    return { id: `b${i}`, kind: i % 3 === 2 ? "agent" : "command", what: `${WHAT[i % WHAT.length]}${i >= WHAT.length ? ` (${Math.floor(i / WHAT.length) + 1})` : ""}`,
+      state, since: T0 - 8000 - i * 23_000, ended: state === "running" ? null : T0 - 3000 - i * 4000, now: null };
+  });
+  Object.assign(TERMINALS[0], { foreground: { name: "Python", pid: 101, cwd: `${HOME}/code/storefront` }, status: null,
+    labels: { "sheepy.group": "Checkout", "sheepy.helper": KEY, "sheepy.agent": "claude", "sheepy.title": "Retry failed payments" } });
+  const follow = handlers.follow;
+  Object.assign(handlers, {
+    agent_states: () => [{ key: KEY, state: "idle", session: "s1", log: LOG, model: "claude-opus-5-5", effort: "high", version: HELPER_VERSION }],
+    agent_events: () => `${HOME}/.sheepy/agents/${KEY}/events.jsonl`,
+    agent_command: () => null,
+    follow: (args: any) => {
+      if (args.id === `agent::${KEY}`) {
+        const doing = { t: "doing", heard: Date.now(), steps: [], tasks, context: { used: 61_000, max: 200_000, threshold: 167_000 } };
+        setTimeout(() => emit("log", { id: args.id, first: true, from: 0, to: 1, lines: [{ at: 0, line: JSON.stringify(doing) }] }), 50);
+      }
+      return follow(args);
+    },
+  });
+}
+
 localStorage.clear();
 localStorage.setItem("view", JSON.stringify({ theme }));
 localStorage.setItem("target", JSON.stringify({ kind: "session", address: "t1" }));
@@ -183,6 +215,7 @@ const SCENES: Record<string, () => void> = {
   palette: () => key("k", { metaKey: true }),
   // The plan the agent named, opened from its link in the conversation.
   viewer: () => ([...document.querySelectorAll<HTMLElement>(".chat a, .chat button, .chat code")].find((el) => el.textContent?.includes("checkout-retries.md")))?.click(),
+  tasks: () => (document.querySelector('.badge-fit [data-badge-id="background"]') as HTMLElement | null)?.click(),
 };
 
 await import("../../src/main.tsx");

@@ -858,7 +858,7 @@ mod tests {
 
     #[test]
     fn a_machines_answer_is_read() {
-        let on = Some("devdesk");
+        let on = Some("devhost");
         let r = from_read(
             "/srv/shop/PLAN.md\n7 1700000000\nbytes\nIyBQbGFu\nCg==\n",
             on,
@@ -879,15 +879,15 @@ mod tests {
         assert_eq!((same.text, same.mtime), (None, 1_700_000_000_000));
         assert_eq!(
             from_read("/srv/shop/GONE.md\nmissing\n", on, false).unwrap_err(),
-            "There's no file at /srv/shop/GONE.md on devdesk"
+            "There's no file at /srv/shop/GONE.md on devhost"
         );
         assert_eq!(
             from_read("/srv/shop\nnotfile\n", on, false).unwrap_err(),
-            "/srv/shop on devdesk isn't a file"
+            "/srv/shop on devhost isn't a file"
         );
         assert_eq!(
             from_read("/root/x.md\nunreadable\n", on, false).unwrap_err(),
-            "Sheepy can't read /root/x.md on devdesk"
+            "Sheepy can't read /root/x.md on devhost"
         );
         assert_eq!(
             from_read("/srv/huge.log\n9000000 1700000000\nbig\n", on, false).unwrap_err(),
@@ -911,8 +911,8 @@ mod tests {
         assert_eq!(big(52_400), format!("a.log is 52 KB: {limit}"));
         assert_eq!(big(5_300_000), format!("a.log is 5.3 MB: {limit}"));
         assert_eq!(
-            from_read("/srv/a.log\n7 1\nsomething else\n", Some("devdesk"), false).unwrap_err(),
-            "couldn't read /srv/a.log on devdesk: an unexpected answer"
+            from_read("/srv/a.log\n7 1\nsomething else\n", Some("devhost"), false).unwrap_err(),
+            "couldn't read /srv/a.log on devhost: an unexpected answer"
         );
     }
 

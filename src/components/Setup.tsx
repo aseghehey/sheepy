@@ -1,3 +1,4 @@
+import { AGENT_IDS, DEFAULT_AGENT, agentNamed } from "../lib/agents.js";
 import { useEffect, useState } from "react";
 import { core } from "../lib/core";
 import { openUrl } from "@tauri-apps/plugin-opener";
@@ -31,7 +32,7 @@ export function Setup({ onReady, onClose }: { onReady: () => void; onClose?: () 
   };
 
   const row = (ok: boolean, name: string, what: string, detail: string | null, extra?: React.ReactNode) => (
-    <div className={`setup-row ${ok ? "ok" : ""}`}>
+    <div key={name} className={`setup-row ${ok ? "ok" : ""}`}>
       <span className="setup-mark" aria-hidden="true">{ok ? "✓" : "○"}</span>
       <div className="setup-text">
         <div className="setup-name">{name} <span className="setup-what">{what}</span></div>
@@ -53,18 +54,18 @@ export function Setup({ onReady, onClose }: { onReady: () => void; onClose?: () 
           <div className="setup-list">
             {row(status.herdr_core.installed, "herdr-core", "runs your agents' terminals", status.herdr_core.version ?? "Installed from herdr's official installer")}
             {row(status.encontra.installed, "encontra", "search and long conversations", status.encontra.path ?? "Installed from its GitHub release, checksum-checked")}
-            {row(Boolean(status.claude), "Claude Code", "an agent", status.claude ?? null, !status.claude && (
-              <div className="setup-detail">
-                Install it with <code>npm install -g @anthropic-ai/claude-code</code>, then run <code>claude</code> once to sign in.{" "}
-                <button className="link" onClick={() => openUrl("https://docs.claude.com/en/docs/claude-code/setup")}>How</button>
-              </div>
-            ))}
-            {row(Boolean(status.codex), "Codex", "an agent, optional", status.codex ?? null, !status.codex && (
-              <div className="setup-detail">
-                Optional: <code>npm install -g @openai/codex</code>, then run <code>codex</code> once to sign in.{" "}
-                <button className="link" onClick={() => openUrl("https://github.com/openai/codex")}>How</button>
-              </div>
-            ))}
+            {AGENT_IDS.map((id) => {
+              const { label, install } = agentNamed(id);
+              const path = status.agents[id] ?? null;
+              // One agent is enough: the usual one is suggested, the rest are optional.
+              const optional = id !== DEFAULT_AGENT;
+              return row(Boolean(path), label, optional ? "an agent, optional" : "an agent", path, !path && (
+                <div className="setup-detail">
+                  {optional ? "Optional:" : "Install it with"} <code>{install.command}</code>, then run <code>{install.signIn}</code> once to sign in.{" "}
+                  <button className="link" onClick={() => openUrl(install.docs)}>How</button>
+                </div>
+              ));
+            })}
           </div>
         )}
         {needs.unsupported && <div className="banner">Sheepy's helpers are built for Apple silicon Macs; this one is {status?.arch}.</div>}

@@ -15,7 +15,8 @@
 // with it. A session open under one holder and missing under the same one
 // was ended; missing under another, it was lost.
 
-import { agentOf, sessionOfLog } from "./sessions.js";
+import { sessionOfLog } from "./logs.js";
+import { agentOf } from "./sessions.js";
 import { terminalOfLive } from "./palette.js";
 
 /** How long a session is remembered after it was last seen running. */
@@ -34,7 +35,7 @@ export function openSessions(terms, logs = {}, found = {}, now = Date.now()) {
   for (const t of terms ?? []) {
     if (t?.state !== "live") continue;
     const agent = agentOf(t);
-    if (agent !== "claude" && agent !== "codex") continue;
+    if (!agent) continue;
     const machine = machineOf(t.address);
     // A fork before its first message shows the conversation it came from,
     // but isn't that session: kept out until it has its own id.
@@ -213,3 +214,96 @@ export function applied(records, changes, now = Date.now()) {
 
 /** The record of the session last in a terminal (by its address). */
 export const recordAt = (records, address) => Object.values(records ?? {}).find((r) => r.address === address) ?? null;
+
+// A reopen after a restart that fails for a reason that can clear on its
+// own (Sheepy can't tell yet whether it runs, its machine is still
+// settling, a helper's claim on it is found stale later, another action
+// on it finishes) is tried again: after 5 s, 15 s, 30 s, then every
+// minute, as Sheepy looks again at a machine that doesn't answer
+// (docs/design/sessions.md, "One loop per machine"), for 10 minutes from
+// its first try: an action of Sheepy's unfinished that long is stuck
+// (sessions/check.rs GRACE_MS), so what's left by then waits for the
+// person, with why, and Resume.
+export const REOPEN_AGAIN_MS = [5000, 15000, 30000, 60000];
+export const REOPEN_FOR_MS = 10 * 60 * 1000;
+
+/**
+ * Whether a reopen that failed with `error` may come right on its own:
+ * not one open already where the person sees it (it's back), one running
+ * outside Sheepy (the person's to quit), or one that isn't a conversation.
+ */
+export function mayClear(error) {
+  const text = String(error ?? "");
+  return !(/^It's open in Sheepy already: /.test(text) || /outside Sheepy|another program's Codex/.test(text)
+    || /^not a session/.test(text));
+}
+
+/** Whether a reopen that failed with `error` found it open where the sidebar shows it: it's back. */
+export const backAlready = (error) => /^It's open in Sheepy already: /.test(String(error ?? ""));
+
+/**
+ * The reopen tries ({ [session]: { first, attempts, next, why } }) after
+ * `session`'s failed with `error` at `now`: tried again at `next`, or not
+ * (null) when that can't help or its time is up.
+ */
+export function afterFailure(tries, session, error, now = Date.now()) {
+  const t = tries?.[session] ?? { first: now, attempts: 0 };
+  const attempts = t.attempts + 1;
+  const wait = REOPEN_AGAIN_MS[Math.min(attempts, REOPEN_AGAIN_MS.length) - 1];
+  const next = mayClear(error) && now + wait - t.first <= REOPEN_FOR_MS ? now + wait : null;
+  return { ...(tries ?? {}), [session]: { first: t.first, attempts, next, why: String(error ?? "") } };
+}
+
+/** The tries once `session` is back: nothing more to try. */
+export function afterSuccess(tries, session) {
+  const out = { ...(tries ?? {}) };
+  delete out[session];
+  return { ...out, [session]: { first: tries?.[session]?.first ?? 0, attempts: 0, next: null, why: null, back: true } };
+}
+
+/**
+ * The tries without those of the sessions open now (`open`: their ids):
+ * once one runs again it has nothing more to wait for, and if it's lost
+ * again (a second restart while Sheepy is open), it's reopened afresh.
+ * The same tries when none of them is open.
+ */
+export function forgetOpen(tries, open) {
+  const now = new Set(open ?? []);
+  const gone = Object.keys(tries ?? {}).filter((s) => now.has(s));
+  if (!gone.length) return tries;
+  const out = { ...tries };
+  for (const s of gone) delete out[s];
+  return out;
+}
+
+/**
+ * The tries once the person dismissed `session`'s: not tried again on its
+ * own, and not listed (`notBack`), until it runs again (`forgetOpen`).
+ */
+export function dismissed(tries, session) {
+  const t = tries?.[session] ?? { first: 0, attempts: 0, why: null };
+  return { ...(tries ?? {}), [session]: { ...t, next: null, dismissed: true } };
+}
+
+/** The sessions not to reopen at `now`: tried, and not due again yet (or never). */
+export function notDue(tries, now = Date.now()) {
+  return Object.entries(tries ?? {}).filter(([, t]) => t.next == null || t.next > now).map(([s]) => s);
+}
+
+/** When the next reopen is due (ms), or null. */
+export function nextDue(tries) {
+  const at = Object.values(tries ?? {}).map((t) => t.next).filter((n) => Number.isFinite(n));
+  return at.length ? Math.min(...at) : null;
+}
+
+/**
+ * The sessions of `machine` that couldn't come back yet, oldest try first:
+ * each its record, why (the last error), and when it's tried again (null:
+ * it isn't; it waits for the person). Only those still lost.
+ */
+export function notBack(records, tries, machine) {
+  return Object.entries(tries ?? {})
+    .filter(([s, t]) => !t.back && !t.dismissed && t.why != null && records?.[s]?.state === "lost" && key(records[s].machine) === key(machine))
+    .sort(([, a], [, b]) => a.first - b.first)
+    .map(([s, t]) => ({ record: records[s], why: t.why, next: t.next }));
+}

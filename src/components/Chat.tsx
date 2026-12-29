@@ -7,13 +7,16 @@ import { Virtuoso, type VirtuosoHandle } from "react-virtuoso";
 import { Outline } from "./Outline";
 import { outlineOf, readingOf, jumpKind } from "../lib/outline.js";
 import { core, machineOf, type Terminal, type SubAgent } from "../lib/core";
-import { Transcript } from "../lib/parse.js";
-import { statusOf, activityOf, subagentRow, agentOf, lockedElsewhere, sessionOfLog, isLeftShell } from "../lib/sessions.js";
+import { logReader, sessionOfLog } from "../lib/logs.js";
+import { DEFAULT_AGENT, agentId, agentNamed, can } from "../lib/agents.js";
+import type { AgentId } from "../lib/agents.js";
+import { hasModelMenu, validModel } from "../lib/models.js";
+import { statusOf, activityOf, subagentRow, agentOf, lockedElsewhere, isLeftShell } from "../lib/sessions.js";
 import { Markdown, copyToClipboard, FilePlace, filesMayHaveChanged } from "./Markdown";
 import { Composer } from "./Composer";
 import { QuestionCard } from "./QuestionCard";
-import { isSlash, CODEX_IN_CHAT, withMcp } from "../lib/slash.js";
-import { handoffStart, agentCommand, withAgent, switchBody, agentLabel } from "../lib/handoff.js";
+import { commandNamed, commandsFor, isSlash, onlyInTerminal, parseSlash } from "../lib/slash.js";
+import { handoffStart, agentCommand, switchBody, agentLabel as runsAsLabel } from "../lib/handoff.js";
 import { McpCard } from "./McpCard";
 import { type Shown } from "./ModelMenu";
 import { PickCard } from "./PickCard";
@@ -37,6 +40,11 @@ import { AgentList } from "./AgentPicker";
 import { TerminalView } from "./TerminalView";
 import { useDraftMirror } from "./draftMirror";
 import { notYet } from "../lib/elsewhere.js";
+import { type ChatView } from "../lib/badges";
+import { ChatBadges, BackgroundTasks, WaitingWhy } from "./Busy";
+import { BadgePopover, badgeAnchor } from "./badges/BadgePopover";
+import { AT_END, keepEnd } from "../lib/keepEnd";
+import type { BadgeSpec } from "../lib/badges";
 
 type Entry = any;
 
@@ -69,7 +77,7 @@ function useHelperEvents(machine: string | null, key: string | null) {
   return state;
 }
 
-function useTranscript(id: string, machine: string | null, file: string | null, sidechain: boolean, kind: "claude" | "codex" = "claude", parent: string | null = null) {
+function useTranscript(id: string, machine: string | null, file: string | null, sidechain: boolean, kind: AgentId = DEFAULT_AGENT, parent: string | null = null) {
   const t = useRef<any>(null);
   // Every line read so far, oldest first: rebuilding the transcript with
   // earlier history in front needs them.
@@ -89,7 +97,7 @@ function useTranscript(id: string, machine: string | null, file: string | null, 
   const earlierNow = useRef<(() => Promise<void>) | null>(null);
   const findJoin = async () => {
     const p = parentNow.current, file = fileNow.current;
-    const handed = kind === "claude" && !sidechain && file && !p && fromRef.current === 0 ? handoffStart(raw.current) : null;
+    const handed = can(kind, "hasAgents") && !sidechain && file && !p && fromRef.current === 0 ? handoffStart(raw.current) : null;
     const took = handed && file ? parentLog(file, handed.from) : null;
     if (handed && took) {
       if (joinAsked.current === `${file}:${took}`) return;
@@ -99,7 +107,7 @@ function useTranscript(id: string, machine: string | null, file: string | null, 
       setTimeout(() => earlierNow.current?.(), 0);
       return;
     }
-    const log = kind === "claude" && !sidechain && file && p ? parentLog(file, p) : null;
+    const log = can(kind, "forkSharesLog") && !sidechain && file && p ? parentLog(file, p) : null;
     if (!log || fromRef.current !== 0 || joinAsked.current === `${file}:${log}`) return;
     joinAsked.current = `${file}:${log}`;
     const boundary = forkBoundary(raw.current);
@@ -118,7 +126,7 @@ function useTranscript(id: string, machine: string | null, file: string | null, 
   useEffect(() => { if (parent && raw.current.length && fromRef.current === 0) findJoin(); }, [parent, file]);
   useEffect(() => {
     if (!file) return;
-    t.current = new Transcript(kind, { sidechain });
+    t.current = logReader(kind, { sidechain });
     raw.current = [];
     join.current = null;
     joinAsked.current = null;
@@ -127,7 +135,7 @@ function useTranscript(id: string, machine: string | null, file: string | null, 
     const off = core.onLog((e) => {
       if (!alive || e.id !== id) return;
       if (e.error) return setState((s) => ({ ...s, loading: false, error: plainError(e.error) }));
-      if (e.reset || e.first) { t.current = new Transcript(kind, { sidechain }); raw.current = []; }
+      if (e.reset || e.first) { t.current = logReader(kind, { sidechain }); raw.current = []; }
       for (const l of e.lines ?? []) { t.current.feed(l.line, l.at); raw.current.push(l); }
       // New lines (not a log read anew): the agent may have written a file
       // a link drawn as missing names.
@@ -168,7 +176,7 @@ function useTranscript(id: string, machine: string | null, file: string | null, 
       }
       if (file !== fileNow.current) return;
       raw.current = [...(j ? asEarlier(got, shift) : got), ...raw.current];
-      const tr: any = new Transcript(kind, { sidechain });
+      const tr: any = logReader(kind, { sidechain });
       for (const l of raw.current) tr.feed(l.line, l.at);
       t.current = tr;
       fromRef.current = to - shift;
@@ -340,7 +348,7 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
   // The sessions running outside Sheepy on its machine, as the latest look
   // found them; null until that machine has been looked at.
   outside?: any[] | null;
-  ended?: { session: string; machine: string | null; agent: "claude" | "codex"; cwd: string | null; title: string | null; group: string | null; state?: string; why?: string | null } | null;
+  ended?: { session: string; machine: string | null; agent: AgentId; cwd: string | null; title: string | null; group: string | null; state?: string; why?: string | null } | null;
   model: Shown; onModelChanged: (c: { model?: string; effort?: string }) => void;
   onLog: (address: string, file: string) => void; onOpenSubagent: (t: Target) => void;
   view: View; setView: (c: Partial<View>) => void;
@@ -363,10 +371,10 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
 
   // A session Sheepy's helper runs (lib/helper.js): its agent through its own
   // protocol. Its log and what it asks come from the helper.
-  const helper: { key: string; agent: "claude" | "codex"; session: string | null; log: string | null; model: string | null; effort: string | null; agentName?: string | null } | null =
+  const helper: { key: string; agent: AgentId; session: string | null; log: string | null; model: string | null; effort: string | null; agentName?: string | null } | null =
     !isSub && !ext ? (terminal as any)?.helper ?? null : null;
   // The Claude Code agent it runs as (`claude --agent`), if any.
-  const runsAs = helper?.agent === "claude" ? helper.agentName ?? null : null;
+  const runsAs = can(helper?.agent, "hasAgents") ? helper!.agentName ?? null : null;
   const helped = useHelperEvents(machine, helper?.key ?? null);
   const helperLog = helper ? helper.log ?? helped.log : null;
   const tell = (command: Record<string, unknown>) => core.agentCommand(machine, helper!.key, command);
@@ -403,17 +411,20 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
   }, [target.address, pid, isSub, Boolean(helper), helperLog]);
 
   const followId = isSub ? `sub:${target.address}:${target.id}` : ext ? `ext:${target.address}` : `session:${target.address}`;
-  // Which agent this is: Claude Code (sub-agents are Claude's) or Codex.
-  const agent: "claude" | "codex" = ext ? (ext.agent === "codex" ? "codex" : "claude") : !isSub && agentOf(terminal) === "codex" ? "codex" : "claude";
-  // Who you're talking to: the Claude Code agent it runs as, else Claude or Codex.
-  const agentName = runsAs ?? (agent === "codex" ? "Codex" : "Claude");
+  // Which agent this is (a sub-agent's conversation is its session's agent's).
+  const agent: AgentId = agentId(ext ? ext.agent : agentOf(terminal));
+  const { short, label: agentLabel } = agentNamed(agent);
+  // Who you're talking to: the agent of its own it runs as, else the agent's short name.
+  const agentName = runsAs ?? short;
+  // Named from its header: with the agent's /rename, or (in Sheepy's chat) through its protocol.
+  const renamable = !isSub && !ext && (can(agent, "renameByCommand") || (Boolean(helper) && can(agent, "renamesInChat")));
   const { transcript, version, loading, error, truncated, from: loadedFrom, earlier, loadEarlier } = useTranscript(followId, machine, file, isSub, agent, forkOf?.parent ?? null);
   const entries: Entry[] = useMemo(() => (transcript?.entries ?? []).slice(), [transcript, version]);
 
   // The session's sub-agents, to link each Task call to its own transcript.
   const [subagents, setSubagents] = useState<SubAgent[]>([]);
   useEffect(() => {
-    if (isSub || !file || agent !== "claude") return;
+    if (isSub || !file || !can(agent, "subAgentLogs")) return;
     core.subagents(machine, file).then(setSubagents).catch(() => {});
   }, [file, isSub, machine, agent, Math.floor(version / 20)]);
   const openSub = useCallback((s: SubAgent) => {
@@ -497,6 +508,19 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
     }, 140);
   }, [scroller, stopSettling]);
   const status = terminal ? statusOf(terminal) : "idle";
+  // The badges above the message box (lib/badges.ts): one row, from every
+  // provider. What it's doing and how full its context is come from its
+  // helper (lib/doing.js); a terminal's session has its log's context only.
+  const doing = helper ? helped.doing : null;
+  const usage = doing?.context ?? transcript?.context ?? null;
+  const badgeView: ChatView = useMemo(() => ({ agent, agentName, model: model.model, effort: model.effort, state: status, activity: activityOf(terminal), doing, usage }),
+    [agent, agentName, model.model, model.effort, status, activityOf(terminal), doing, usage?.used, usage?.max, usage?.window, usage?.threshold, usage?.percent]);
+  // The background tasks' popover: which badge opened it, and the element
+  // it's anchored to (the badge, or the "+N" button it's folded into).
+  const [tasksAt, setTasksAt] = useState<{ id: string; el: HTMLElement } | null>(null);
+  const tasksWas = useRef<HTMLElement | null>(null);
+  if (tasksAt) tasksWas.current = tasksAt.el;
+  useEffect(() => { setTasksAt(null); }, [target.address]);
   const title = isSub ? target.title : (transcript?.title ?? target.title);
 
   // Find in the conversation (⌘F): every entry with all the words; Enter goes
@@ -554,6 +578,7 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
   // says, and what was sent from here) until they're in the conversation.
   const [pending, setPending] = useState<{ id: string; text: string; at: number; working: boolean }[]>([]);
   const busy = status === "working" || status === "blocked";
+  const queued = queuedView(pending, entries, transcript?.queue ?? [], busy, helper ? helped.queue : []);
   useEffect(() => { setPending((p) => { const keep = stillPending(p, transcript?.entries ?? [], Date.now(), busy); return keep.length === p.length ? p : keep; }); }, [version, busy]);
   // Comments published in the viewer are messages to this session too: shown
   // as queued here, like the message box's (App's tellSession sends them).
@@ -595,7 +620,7 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
   // no conversation to fork. Claude Code writes no log before it; Codex's
   // log can be there already, with nothing in it once it's read.
   const [forking, setForking] = useState(false);
-  const forkable = !isSub && !ext && Boolean(terminal) && (agent === "claude" || agent === "codex");
+  const forkable = !isSub && !ext && Boolean(terminal);
   const begun = Boolean(file) && (loading || entries.length > 0);
   const canFork = forkable && begun;
   // Why Fork is dimmed: no first message yet, or its log couldn't be read
@@ -651,7 +676,7 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
   const [locked, setLocked] = useState(false);
   const resumed = target.kind === "session" && target.resumed === true;
   useEffect(() => {
-    if (agent !== "codex" || isSub || ext || !terminal) { setLocked(false); return; }
+    if (!can(agent, "locksConversation") || isSub || ext || !terminal) { setLocked(false); return; }
     if (!(pending.length > 0 || locked || resumed)) return;
     let alive = true;
     const look = () => core.screen(target.address, 0).then((scr) => { if (alive) setLocked(lockedElsewhere(scr)); }).catch(() => {});
@@ -678,7 +703,7 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
   useEffect(() => {
     const run = (e: Event) => {
       const text = (e as CustomEvent<string>).detail;
-      if (isSub || ext || agent !== "claude" || typeof text !== "string") return;
+      if (isSub || ext || !can(agent, "outputStyles") || typeof text !== "string") return;
       (helper ? tell({ c: "send", text }) : core.send(target.address, text)).catch((err) => setRenameError(plainError(String(err).replace(/^blocked: /, ""))));
     };
     window.addEventListener("sheepy:session-command", run);
@@ -724,13 +749,31 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
   const [renaming, setRenaming] = useState(false);
   const [newName, setNewName] = useState("");
   const [renameError, setRenameError] = useState<string | null>(null);
+  // Stop the agent, as the message box's stop button does: from a badge saying it may be stuck.
+  const stopAgent = () => { (helper ? tell({ c: "interrupt" }) : core.interrupt(target.address)).catch((e) => setRenameError(plainError(e))); };
+  // What a badge's button does, by its `action` (lib/badges.ts BadgeSpec):
+  // the background tasks' list, and Stop for an agent that may be stuck.
+  const badgeActions: Record<string, (spec: BadgeSpec, el: HTMLElement) => void> = {
+    tasks: (spec, el) => setTasksAt((was) => (was ? null : { id: spec.id, el })), stop: stopAgent,
+    "pick-model": () => openPicker("model") };
+  // As the row refits (a badge folds into "+N" or comes back out), the
+  // popover follows it to where it is now; it closes once the badge is gone.
+  useLayoutEffect(() => {
+    if (!tasksAt) return;
+    const el = badgeAnchor(dock.current, tasksAt.id);
+    if (el !== tasksAt.el) setTasksAt(el ? { id: tasksAt.id, el } : null);
+  });
+  // Send what waits at once (lib/doing.js waitingWhy): Claude Code takes it as
+  // the step that runs is stopped; Codex's helper steers it into the turn.
+  const sendNow = helper ? () => { tell(can(agent, "steersTurn") ? { c: "steer" } : { c: "interrupt" }).catch((e) => setRenameError(plainError(e))); } : undefined;
   const rename = async () => {
     const name = newName.replace(/\s+/g, " ").trim();
     setRenaming(false);
     if (!name || name === title) return;
     if (status === "blocked") return setRenameError("The agent is waiting for an answer; rename the session once it has one.");
     try {
-      if (helper) await tell({ c: "send", text: `/rename ${name}` });
+      if (helper && can(agent, "renamesInChat")) await tell({ c: "rename", name });
+      else if (helper) await tell({ c: "send", text: `/rename ${name}` });
       else await core.send(target.address, `/rename ${name}`);
       setRenameError(null);
       if (transcript) { transcript.title = name; transcript.named = true; }
@@ -772,9 +815,13 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
   }, []);
   const dock = useRef<HTMLDivElement>(null);
   const docked = !isSub && Boolean(terminal) && !showTerminal;
+  // A conversation at its end stays there as the dock grows (a longer
+  // message, a card): its last message stays clear above the dock.
+  const scrollerNow = useRef<HTMLElement | null>(null);
+  scrollerNow.current = scroller;
   useLayoutEffect(() => {
     const el = dock.current;
-    const set = (h: number) => chatEl.current?.style.setProperty("--dock-h", `${h}px`);
+    const set = (h: number) => keepEnd(scrollerNow.current, () => chatEl.current?.style.setProperty("--dock-h", `${h}px`));
     if (!el) { set(0); return; }
     set(el.offsetHeight);
     const ro = new ResizeObserver(() => set(el.offsetHeight));
@@ -800,33 +847,50 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
   // The model and effort, changed through the helper (both live).
   const applyModel = async (c: { model?: string; effort?: string }) => {
     if (c.model) await tell({ c: "model", model: c.model });
-    else if (agent === "codex") await tell({ c: "effort", effort: c.effort });
-    else await tell({ c: "send", text: `/effort ${c.effort}` });
+    else if (can(agent, "effortByCommand")) await tell({ c: "send", text: `/effort ${c.effort}` });
+    else await tell({ c: "effort", effort: c.effort });
     onModelChanged(c);
   };
   const shownNow = helper && !model.model ? { model: helper.model, effort: helper.effort } : { model: model.id ?? model.model, effort: model.effort };
-  const localCommand = (text: string) => {
-    const t = text.trim();
-    if (t === "/status") { setSwitchOpen(false); setStatusOpen(true); return true; }
+  // The model and effort picker: /model and /effort without a value, and the model's badge (pick-model).
+  const openPicker = (what: "model" | "effort") => { setStatusOpen(false); setPicking(what); };
+  // The slash commands this session offers (lib/slash.js): in Sheepy's chat,
+  // Sheepy's own and those the helper says the agent takes there.
+  const said = helper ? helped.commands : null;
+  const slashCommands = useMemo(() => commandsFor(agent, { chat: Boolean(helper), said }), [agent, Boolean(helper), said]);
+  // How each command Sheepy runs in its chat runs (its registry's `chat`):
+  // true when done, what to say when it can't be, false to send it as typed.
+  const runs: Record<string, (arg: string, name: string, pick?: "model" | "effort") => boolean | string> = {
+    pick: (arg, _name, what = "model") => {
+      if (!hasModelMenu(agent)) return false;
+      if (!arg) { openPicker(what); return true; }
+      if (what === "model" && !validModel(arg)) return `“${arg}” isn't a model's id.`;
+      applyModel(what === "model" ? { model: arg } : { effort: arg }).catch((e) => setRenameError(plainError(e)));
+      return true;
+    },
+    status: () => { setSwitchOpen(false); setStatusOpen(true); return true; },
     // /agent: the list to switch from; /agent <name> or none, that one.
-    const switchTo = canSwitch ? agentCommand(t) : null;
-    if (switchTo) {
-      if ("error" in switchTo) setRenameError(switchTo.error ?? null);
-      else if ("open" in switchTo) openSwitch();
-      else askSwitch(switchTo.to ?? null);
+    switch: (arg, name) => {
+      const to = canSwitch ? agentCommand(arg ? `/${name} ${arg}` : `/${name}`) : null;
+      if (!to) return false;
+      if ("error" in to) setRenameError(to.error ?? null);
+      else if ("open" in to) openSwitch();
+      else askSwitch(to.to ?? null);
       return true;
-    }
-    if (t === "/mcp") { setMcpOpen(true); askMcp(); return true; }
-    if (t === "/config") { window.dispatchEvent(new Event("sheepy:agent-settings")); return true; }
-    // /model and /effort: their choices as a card; with a name, that one.
-    const m = /^\/(model|effort)(?:\s+(\S+))?$/.exec(t);
-    if (m) {
-      const what = m[1] as "model" | "effort";
-      if (m[2]) applyModel(what === "model" ? { model: m[2] } : { effort: m[2] }).catch((e) => setRenameError(plainError(e)));
-      else setPicking(what);
+    },
+    mcp: () => { setMcpOpen(true); askMcp(); return true; },
+    settings: (arg) => {
+      if (arg || !can(agent, "settingsFile")) return false;
+      window.dispatchEvent(new Event("sheepy:agent-settings"));
       return true;
-    }
-    return false;
+    },
+    terminal: (_arg, name) => onlyInTerminal(agent, name),
+  };
+  const localCommand = (text: string) => {
+    const typed = parseSlash(text);
+    const cmd = typed && commandNamed(agent, typed.name, said);
+    const run = cmd && runs[cmd.chat ?? "agent"];
+    return run ? run(typed.arg, cmd.name, cmd.pick) : false;
   };
   const group = (terminal as any)?.labels?.["sheepy.group"] || null;
   const cwdHere = terminal?.foreground?.cwd ?? (terminal as any)?.cwd ?? "";
@@ -836,7 +900,7 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
   // one's system prompt. From the header (its pill, or Choose an agent…)
   // and /agent. Only while it's idle; asked while it's busy, it switches
   // once it's finished, if the person says so.
-  const canSwitch = Boolean(helper) && agent === "claude";
+  const canSwitch = Boolean(helper) && can(agent, "hasAgents");
   const [switchOpen, setSwitchOpen] = useState(false);
   const [switching, setSwitching] = useState<{ to: string | null } | null>(null);
   const [switchLater, setSwitchLater] = useState<{ to: string | null } | null>(null);
@@ -859,7 +923,7 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
     setSwitchOpen(false);
     if (!canSwitch || switching) return;
     if (to === runsAs) { setRenameError(to ? `It runs as ${to} already.` : "It runs as Claude Code on its own already."); return; }
-    const name = agentLabel(to);
+    const name = runsAsLabel(to);
     if (busyToSwitch) {
       const why = status === "blocked" || (helper as any)?.asks?.length
         ? "It's waiting on your answer, so it can't switch now."
@@ -930,8 +994,8 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
             onBlur={() => setRenaming(false)}
             onKeyDown={(e) => { if (e.key === "Enter") rename(); else if (e.key === "Escape") setRenaming(false); }} />
         ) : (
-          <div className={`chat-title ${isSub || ext || agent !== "claude" ? "" : "editable"}`} title={isSub || ext || agent !== "claude" ? undefined : "Double-click to rename the session"}
-            onDoubleClick={() => { if (!isSub && !ext && agent === "claude") { setNewName(title); setRenaming(true); } }}>{title}</div>
+          <div className={`chat-title ${renamable ? "editable" : ""}`} title={renamable ? "Double-click to rename the session" : undefined}
+            onDoubleClick={() => { if (renamable) { setNewName(title); setRenaming(true); } }}>{title}</div>
         )}
         {runsAs && (
           <button ref={switchAnchor} type="button" className="agent-pill" title={`Runs as Claude Code's ${runsAs} agent: switch to another`} aria-label={`Runs as ${runsAs}: switch to another agent`}
@@ -964,7 +1028,7 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
         </button>
         {helper && (helper.session ?? helped.session) && (
           <button className="head-btn text" disabled={moving !== null} onClick={() => moveToTerminal()} aria-label={moving ?? "Open in terminal"}
-            title="Carry this conversation on in a terminal of its own (Claude Code's or Codex's own screen); Sheepy's chat stops running it">
+            title={`Carry this conversation on in a terminal of its own (${agentLabel}'s own screen); Sheepy's chat stops running it`}>
             <TerminalIcon size={13} /><span className="label">{moving ?? "Open in terminal"}</span>
           </button>
         )}
@@ -984,7 +1048,7 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
         )}
         {forking && <span className="chat-sub" role="status">Forking…</span>}
         {!isSub && !ext && file && !helper && (
-          <button className="head-btn" title={`Restart this session (${agent === "codex" ? "Codex" : "Claude Code"} again, same conversation)`} disabled={restarting} onClick={askRestart}>
+          <button className="head-btn" title={`Restart this session (${agentLabel} again, same conversation)`} disabled={restarting} onClick={askRestart}>
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round"><path d="M21 12a9 9 0 1 1-3-6.7L21 8" /><path d="M21 3v5h-5" /></svg>
           </button>
         )}
@@ -1016,7 +1080,7 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
       )}
       {locked && (
         <div className="banner" role="alert">
-          Codex has this conversation locked to another copy that's still running{otherCopy?.app ? ` (in ${otherCopy.app})` : ""}. What's sent from here waits until that copy ends.{" "}
+          {agentLabel} has this conversation locked to another copy that's still running{otherCopy?.app ? ` (in ${otherCopy.app})` : ""}. What's sent from here waits until that copy ends.{" "}
           {otherCopy && <button className="link" disabled={Boolean(unlocking)} onClick={() => unlock(true)}>End the other copy</button>}{" "}
           <button className="link" disabled={Boolean(unlocking)} onClick={() => unlock(false)}>{unlocking ?? "Retry"}</button>
         </div>
@@ -1039,10 +1103,10 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
       {showTerminal ? <TerminalView address={target.address} onStarted={mirror.onTerminalStarted} onTyped={mirror.onTyped} /> : (<div className={`conversation ${fading ? "fading" : ""}`} ref={conv}>
         {!isSub && !ext && <QuoteLayer root={conv} onAdd={notes.add} />}
         {(locateError || error || renameError) && <div className="banner">{error ?? locateError ?? renameError}</div>}
-        {switching && <div className="banner switch-note" role="status">Switching to {agentLabel(switching.to)}…</div>}
+        {switching && <div className="banner switch-note" role="status">Switching to {runsAsLabel(switching.to)}…</div>}
         {switchLater && !switching && (
           <div className="banner switch-note" role="status">
-            Switches to {agentLabel(switchLater.to)} once it's finished. <button type="button" className="link" onClick={() => setSwitchLater(null)}>Don't switch</button>
+            Switches to {runsAsLabel(switchLater.to)} once it's finished. <button type="button" className="link" onClick={() => setSwitchLater(null)}>Don't switch</button>
           </div>
         )}
         {loading && file && <div className="hint center">Loading…</div>}
@@ -1051,7 +1115,7 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
             {waitingForLog || !pid ? (
               <>
                 <div className="new-chat-title">New conversation</div>
-                <div className="hint center">Send a message to start. It shows here as soon as {agent === "codex" ? "Codex" : "Claude Code"} writes it.</div>
+                <div className="hint center">Send a message to start. It shows here as soon as {agentLabel} writes it.</div>
               </>
             ) : <div className="hint center">Finding this session…</div>}
           </div>
@@ -1065,7 +1129,7 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
           followOutput={(bottom) => (bottom ? "smooth" : false)}
           atBottomStateChange={setAtBottom}
           scrollerRef={scrollerRef}
-          atBottomThreshold={80}
+          atBottomThreshold={AT_END}
           // Drawn well ahead, above most: a fast scroll up (WebKit scrolls
           // ahead of what's drawn) doesn't come to blank space.
           increaseViewportBy={{ top: 3000, bottom: 800 }}
@@ -1086,7 +1150,7 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
             footer: (
               <div className="queued-list">
                 {forkedAt != null && forkedAt > 0 && forkedAt >= entries.length && forkedFrom}
-                {queuedView(pending, entries, transcript?.queue ?? [], busy, helper ? helped.queue : []).map((m: any) => (
+                {queued.map((m: any) => (
                   <div key={m.id} className="entry">
                     <div className="msg-row mine">
                       <div className={`bubble queued ${m.state}`}>
@@ -1101,6 +1165,9 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
                     </div>
                   </div>
                 ))}
+                {status === "working" && queued.some((m: any) => m.state === "queued") && (
+                  <div className="entry"><WaitingWhy doing={doing} agent={agent} agentName={agentName} onSendNow={sendNow} onStop={stopAgent} notice={helper ? helped.notice?.text : null} /></div>
+                )}
                 <div className="dock-space" />
               </div>
             ),
@@ -1120,11 +1187,17 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
       </div>)}
       {docked && terminal && (
         <div className="dock" ref={dock}>
-          {status === "working" && <div className="activity" role="status" aria-live="polite"><span className="spinner" aria-hidden="true" /> {activityOf(terminal) ?? "Working…"}</div>}
+          <ChatBadges view={badgeView} onAction={(action, spec, el) => badgeActions[action]?.(spec, el)} />
+          {tasksWas.current && (
+            <BadgePopover open={tasksAt != null} anchor={tasksAt?.el ?? tasksWas.current} label="Background tasks" className="tasks-pop"
+              onClose={() => setTasksAt(null)}>
+              <BackgroundTasks tasks={doing?.tasks ?? []} agentName={agentName} />
+            </BadgePopover>
+          )}
           {helper ? (helped.asks[0] && <AskCard key={String(helped.asks[0].id)} ask={helped.asks[0]} agentName={agentName}
             onAnswer={(a) => tell({ c: "answer", ...a })} />)
             : (status === "blocked" || menuOpen) && <QuestionCard address={target.address} transcript={transcript} version={version}
-            machine={machine} session={agent === "claude" ? thisSession : null}
+            machine={machine} session={can(agent, "filesAsks") ? thisSession : null}
             watch={status !== "blocked"} onGone={() => setMenuOpen(false)} />}
           {helper && helped.error && <div className="banner" role="alert">{helped.error}</div>}
           {helper && picking && <PickCard what={picking} agent={agent} machine={machine} current={shownNow}
@@ -1133,17 +1206,17 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
             ["Session", title], ["Session ID", helper.session ?? helped.session], ["Model", model.model ?? helper.model], ["Effort", model.effort ?? helper.effort],
             ["Runs as", runsAs],
             ["Permissions", transcript?.mode ?? null], ["Folder", cwdHere], ["Machine", machine ?? "This computer"],
-            ["Context", contextText(transcript?.context)], ["Agent", agent === "codex" ? "Codex" : "Claude Code"],
+            ["Context", contextText(usage && { used: usage.used, window: (usage as any).max ?? (usage as any).window, percent: (usage as any).percent })], ["Agent", agentLabel],
           ]} />}
           {helper && mcpOpen && <McpCard agent={agent} servers={helped.mcp?.servers ?? null} error={mcpError} refreshing={mcpAsking}
             onRefresh={askMcp}
             onReconnect={(name) => tell({ c: "mcp_reconnect", name }).catch((e) => setRenameError(plainError(e)))}
             onClose={() => setMcpOpen(false)} />}
           <AnnotationTray {...notes} />
-          <Composer agent={agent} agentName={agentName} runsAs={runsAs} address={target.address} narrow={narrow} note={mirror.note} onDismissNote={mirror.dismiss}
+          <Composer agent={agent} agentName={agentName} runsAs={runsAs} address={target.address} note={mirror.note} onDismissNote={mirror.dismiss}
             sendVia={helper ? (text, images) => tell(images.length ? { c: "send", text, images } : { c: "send", text }) : undefined}
             stopVia={helper ? () => tell({ c: "interrupt" }) : undefined}
-            commands={helper ? (helped.commands ? withAgent(withMcp(helped.commands), agent) : agent === "codex" ? CODEX_IN_CHAT : null) : null}
+            commands={slashCommands}
             local={helper ? localCommand : undefined} working={status === "working"} blocked={status === "blocked"} annos={notes.annos} onSentAnnos={notes.clear}
             onSent={(text, busy) => {
               // Sent through the terminal's input, with whatever was unsent there.

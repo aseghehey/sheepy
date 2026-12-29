@@ -1,5 +1,5 @@
 // Claude Code's agents (`claude --agent <name>`), as agents.py lists them for
-// the new-session palette (src-tauri/src/agents.py `claude-agents`), run as
+// the new-session palette (src-tauri/src/agents/claude/agents.py `claude-agents`), run as
 // Sheepy runs it, against homes and folders made here: yours, the folder's
 // and those above it, enabled plugins'; each name once, as Claude Code
 // would choose between two; odd frontmatter read as Claude Code reads it;
@@ -10,11 +10,10 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { mkdirSync, writeFileSync, chmodSync, symlinkSync, readdirSync, lstatSync, realpathSync } from "node:fs";
 import { join, dirname } from "node:path";
-import { pythonArgs } from "./python.js";
+import { AGENTS, pythonArgs } from "./python.js";
 import { PATIENCE_ENV, PATIENT } from "./patience.js";
 import { scratch } from "./scratch.js";
 
-const AGENTS = new URL("../src-tauri/src/agents.py", import.meta.url).pathname;
 
 /** `files` ({ relative path: text }) written under `root`. */
 function write(root, files) {

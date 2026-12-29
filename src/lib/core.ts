@@ -1,7 +1,10 @@
 // The window's side of Sheepy's Rust commands (src-tauri/src/lib.rs).
+import { DEFAULT_AGENT } from "./agents.js";
+import type { AgentId } from "./agents.js";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { loopsOf } from "./reconciler.js";
+import { holderOf } from "./errors.js";
 
 export interface Foreground { argv?: string[]; cwd?: string; name?: string; pid?: number }
 export interface Terminal {
@@ -39,6 +42,21 @@ export interface FileRead { path: string; size: number; mtime: number; text: str
 
 export const machineOf = (address: string): string | null => (address.includes("/") ? address.split("/")[0] : null);
 
+/**
+ * A session moved, resumed or forked on `machine` (null: this computer):
+ * the window is told ("sheepy:moved"), so what discovery found there is
+ * looked at again at once, and `ended`, the process of the copy the move
+ * ended, if any, is no session outside Sheepy meanwhile (App.tsx). Its
+ * new address, as the command gave it.
+ */
+function moved(machine: string | null, ended: number | null, address: string) {
+  if (typeof window !== "undefined") window.dispatchEvent(new CustomEvent("sheepy:moved", { detail: { machine, ended } }));
+  return address;
+}
+
+/** A model an agent offers: its efforts, and the one it starts with. */
+export interface AgentModel { slug: string; name: string; efforts: string[]; effort: string | null; resolved?: string | null }
+
 export const core = {
   terminals: () => invoke<Facts>("terminals"),
   terminal: (address: string) => invoke<Terminal>("terminal", { address }),
@@ -58,7 +76,7 @@ export const core = {
   machines: () => invoke<{ machines: Machine[] }>("machines"),
   setupStatus: () => invoke<any>("setup_status"),
   setupInstall: (item: "herdr-core" | "encontra", machine: string | null) => invoke<string>("setup_install", { item, machine }),
-  agentSettingsRead: (machine: string | null, agent: "claude" | "codex") =>
+  agentSettingsRead: (machine: string | null, agent: AgentId) =>
     invoke<{ path: string; text: string; exists: boolean }>("agent_settings_read", { machine, agent }),
   readFile: (machine: string | null, path: string, known: { size: number; mtime: number } | null = null, binary = false) =>
     invoke<FileRead>("read_file", { machine, path, known, binary }),
@@ -76,34 +94,53 @@ export const core = {
   commentsAppend: (machine: string | null, name: string, records: Record<string, unknown>[]) =>
     invoke<string>("comments_append", { machine, name, records }),
   userName: () => invoke<string | null>("user_name"),
-  agentSettingsWrite: (machine: string | null, agent: "claude" | "codex", text: string) =>
+  agentSettingsWrite: (machine: string | null, agent: AgentId, text: string) =>
     invoke<string>("agent_settings_write", { machine, agent, text }),
   updateCheck: () => invoke<{ current: string; latest: string | null; newer: boolean; notes?: string | null }>("update_check"),
   updateInstall: () => invoke<void>("update_install"),
   prewarm: (machine: string | null) => invoke<string[]>("prewarm", { machine }),
   ensureEncontra: (machine: string | null) => invoke<string | null>("ensure_encontra", { machine }),
-  codexModels: (machine: string | null) =>
-    invoke<{ models: { slug: string; name: string; efforts: string[]; effort: string | null }[]; default?: string | null }>("codex_models", { machine }),
+  // The models an agent offers there, asked of its program (feature "asksForModels"),
+  // with its version's stamp; given the stamp of the list kept, only `same` while
+  // that's still its version's. Asked through lib/offers.ts modelsFor, never directly.
+  agentModels: (machine: string | null, agent: AgentId, stamp: string | null = null) =>
+    invoke<{ models?: AgentModel[]; default?: string | null; stamp?: string | null; same?: boolean }>("agent_models", { machine, agent, stamp }),
   // Claude Code's agents for a session in `folder` there: src-tauri/src/agents.py claude-agents.
   claudeAgents: (machine: string | null, folder: string) =>
     invoke<{ agents: { name: string; description: string; source: string; plugin: string | null; path: string }[]; skipped: { path: string; why: string }[]; partial: boolean }>("claude_agents", { machine, folder }),
   discover: (machine: string | null) => invoke<{ sessions: any[]; note?: string }>("discover", { machine }),
-  takeOver: (machine: string | null, pid: number, agent: string, session: string, cwd: string, title: string | null) =>
-    invoke<string>("take_over", { machine, pid, agent, session, cwd, title }),
+  // `clear`, and a refusal by a helper nothing shows, as for `resume`: the
+  // window offers to end that helper and move it (`take`: what to move).
+  takeOver: (machine: string | null, pid: number, agent: string, session: string, cwd: string, title: string | null, clear?: string) =>
+    invoke<string>("take_over", { machine, pid, agent, session, cwd, title, ...(clear ? { clear } : {}) })
+      .then((a) => moved(machine, pid, a), (e) => {
+        if (holderOf(e)) window.dispatchEvent(new CustomEvent("sheepy:held", { detail: { machine, project: cwd, session, title, agent, error: String(e), take: { pid } } }));
+        throw e;
+      }),
   endOutside: (machine: string | null, pid: number, agent: string, session: string) =>
     invoke<string>("end_outside", { machine, pid, agent, session }),
   machineLogin: (machine: string) => invoke<string>("machine_login", { machine }),
   machineAdd: (target: string, name?: string) => invoke<unknown>("machine_add", { target, name: name ?? null }),
-  codexTasks: (machine: string | null) => invoke<{ sessions: any[] }>("codex_tasks", { machine }),
-  // `agent`: the conversation's ("claude", "codex"); Sheepy says it can't for any other.
-  resume: (machine: string | null, project: string, session: string, title?: string, agent?: string) =>
-    invoke<string>("resume", { machine, project, session, title: title ?? null, agent: agent ?? null }),
+  // The conversations an agent keeps a list of itself (feature "keepsSavedList"); the rest are encontra's to find.
+  savedSessions: (machine: string | null, agent: AgentId) => invoke<{ sessions: any[] }>("saved_sessions", { machine, agent }),
+  // `agent`: the conversation's (an id in agents.json); Sheepy says it can't for any other.
+  // `clear`: the key of a helper that holds the conversation though nothing
+  // shows it (errors.js `holderOf`), to end before resuming.
+  // Refused because a helper nothing shows holds it, wherever the resume
+  // came from: the window is told ("sheepy:held"), and offers to end that
+  // helper and go on (App.tsx).
+  resume: (machine: string | null, project: string, session: string, title?: string, agent?: string, clear?: string) =>
+    invoke<string>("resume", { machine, project, session, title: title ?? null, agent: agent ?? null, ...(clear ? { clear } : {}) })
+      .then((a) => moved(machine, null, a), (e) => {
+        if (holderOf(e)) window.dispatchEvent(new CustomEvent("sheepy:held", { detail: { machine, project, session, title, agent, error: String(e) } }));
+        throw e;
+      }),
   models: (machine: string | null, pids: number[]) =>
     invoke<{ pid: number; model: string | null; effort: string | null; at: string | null }[]>("models", { machine, pids }),
   machineStats: (machine: string | null) => invoke<string>("machine_stats", { machine }),
   setGroup: (address: string, group: string) => invoke<void>("set_group", { address, group }),
-  // `agentName`: a Claude Code agent to run as (`claude --agent <name>`), none for its default.
-  newSession: (machine: string | null, folder: string | null, group: string | null, model: string | null = null, effort: string | null = null, create = false, agent: "claude" | "codex" = "claude", structured: boolean | null = null, title: string | null = null, agentName: string | null = null) =>
+  // `agentName`: an agent of its own to run as (Claude Code's `claude --agent <name>`), none for its default.
+  newSession: (machine: string | null, folder: string | null, group: string | null, model: string | null = null, effort: string | null = null, create = false, agent: AgentId = DEFAULT_AGENT, structured: boolean | null = null, title: string | null = null, agentName: string | null = null) =>
     invoke<string>("new_session", { machine, folder, group, model, effort, create, agent, structured, title, agentName }),
   // Sessions run through the agent's own protocol (src-tauri/src/agentd.rs).
   agentCommand: (machine: string | null, key: string, command: Record<string, unknown>) => invoke<void>("agent_command", { machine, key, command }),
@@ -114,9 +151,9 @@ export const core = {
   agentRestart: (address: string, key: string, agent: string, session: string, cwd: string, title: string | null, group: string | null) =>
     invoke<string>("agent_restart", { address, key, agent, session, cwd, title, group }),
   agentToTerminal: (address: string, key: string, agent: string, session: string, cwd: string, title: string | null, group: string | null) =>
-    invoke<string>("agent_to_terminal", { address, key, agent, session, cwd, title, group }),
+    invoke<string>("agent_to_terminal", { address, key, agent, session, cwd, title, group }).then((a) => moved(machineOf(address), null, a)),
   agentFromTerminal: (address: string, pid: number, agent: string, session: string, cwd: string, title: string | null, group: string | null) =>
-    invoke<string>("agent_from_terminal", { address, pid, agent, session, cwd, title, group }),
+    invoke<string>("agent_from_terminal", { address, pid, agent, session, cwd, title, group }).then((a) => moved(machineOf(address), pid, a)),
   listDirs: (machine: string | null, folder: string) =>
     invoke<{ state: "dir" | "missing" | "file" | "denied"; path: string; dirs: string[] }>("list_dirs", { machine, folder }),
   sshHosts: () => invoke<string[]>("ssh_hosts"),
@@ -137,10 +174,12 @@ export const core = {
     invoke<string>("restart_session", { address, log, model, effort }),
   // A new session with this one's conversation so far (src-tauri/src/lib.rs: fork_session).
   // `at`: from a point in the conversation (Transcript.forkPoint), else all of it.
-  forkSession: (address: string, log: string, title: string, at: string | null = null) => invoke<string>("fork_session", { address, log, title, at }),
+  forkSession: (address: string, log: string, title: string, at: string | null = null) =>
+    invoke<string>("fork_session", { address, log, title, at }).then((a) => moved(machineOf(address), null, a)),
   // A fresh session as another Claude Code agent (null: none), given this one's
   // conversation so far; this one is archived (src-tauri/src/lib.rs: switch_to). The new address.
-  switchAgent: (address: string, key: string, agentName: string | null) => invoke<string>("switch_agent", { address, key, agentName }),
+  switchAgent: (address: string, key: string, agentName: string | null) =>
+    invoke<string>("switch_agent", { address, key, agentName }).then((a) => moved(machineOf(address), null, a)),
   // Which sessions are forks of which (src-tauri/src/store.rs).
   storeForks: () => invoke<any[]>("store_forks"),
   storeTimings: () => invoke<{ kind: string; machine: string | null; count: number; failed: number; p50: number; p90: number; max: number; last: number; steps: [string, number][] }[]>("store_timings"),
@@ -161,5 +200,7 @@ export const core = {
   terminalClose: (id: string) => invoke<void>("terminal_close", { id }),
   // A shell in the bottom panel: here (machine null) or ssh to a machine.
   shellOpen: (id: string, machine: string | null, cwd: string | null, cols: number, rows: number) => invoke<void>("shell_open", { id, machine, cwd, cols, rows }),
-  onPty: (fn: (e: { id: string; data?: string; exit?: boolean }) => void): Promise<UnlistenFn> => listen<any>("pty", (e) => fn(e.payload)),
+  // An end comes with its exit code, the signal that ended it, herdr-core's last note (never the agent's screen), and whether Sheepy ended it.
+  onPty: (fn: (e: { id: string; data?: string; exit?: boolean; code?: number | null; signal?: string | null; said?: string; closed?: boolean }) => void): Promise<UnlistenFn> =>
+    listen<any>("pty", (e) => fn(e.payload)),
 };

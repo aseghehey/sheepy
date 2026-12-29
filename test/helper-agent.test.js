@@ -1,4 +1,4 @@
-// The helper (src-tauri/src/sheepy_agent.py) and Claude Code's agents
+// The helper (src-tauri/src/sheepy_agent.py, agents/claude/run.py) and Claude Code's agents
 // (`claude --agent <name>`), against a stand-in for Claude Code: the agent a
 // session runs as goes to Claude Code, into the helper's state and into how
 // herdr-core starts it again (OSC 7577); a resumed or forked conversation
@@ -11,11 +11,10 @@ import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdirSync, writeFileSync, readFileSync, renameSync, chmodSync, existsSync, realpathSync } from "node:fs";
 import { join } from "node:path";
-import { helperArgs } from "./python.js";
+import { HELPER, helperArgs } from "./python.js";
 import { PATIENCE_ENV, PATIENT, jsonLines, until } from "./patience.js";
 import { scratch } from "./scratch.js";
 
-const HELPER = new URL("../src-tauri/src/sheepy_agent.py", import.meta.url).pathname;
 const test = (name, fn) => nodeTest(name, { timeout: 5 * PATIENT }, fn);
 
 // Claude Code in stream-json mode, just what these tests need: it keeps its
@@ -47,8 +46,8 @@ for line in sys.stdin:
     print(json.dumps({"type": "control_response", "response": {"subtype": "success", "request_id": m["request_id"], "response": body}}), flush=True)
 `;
 
-const SESSION = "0412402d-2239-43de-b2a4-2e360538da88";
-const PARENT = "5b0a4e1c-9d1e-4f6a-8c2b-3e7f9a1d2c4b";
+const SESSION = "00000000-0000-4000-8000-000000000019";
+const PARENT = "00000000-0000-4000-8000-000000000031";
 // herdr-core's terminal: the helper reports how to start it again only there.
 const TOKEN = "a-terminal-token";
 const HERDR = { HC_TERMINAL_ID: "t7", OSC7577_TOKEN: TOKEN };

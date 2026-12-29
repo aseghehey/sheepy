@@ -6,7 +6,7 @@ import { render, screen, fireEvent, waitFor, within } from "@testing-library/rea
 import App from "../src/App";
 import { handlers, callsOf, emit } from "./tauri";
 
-const LOG = "/h/.claude/projects/-srv-api/0412402d-2239-43de-b2a4-2e360538da88.jsonl";
+const LOG = "/h/.claude/projects/-srv-api/00000000-0000-4000-8000-000000000019.jsonl";
 function serve() {
   handlers.terminals = () => ({ terminals: [{ address: "t1", state: "live", agent: "claude", title: "Tune cache", labels: {},
     foreground: { name: "claude", pid: 7, cwd: "/srv/api" }, status: { state: "idle" } }] });

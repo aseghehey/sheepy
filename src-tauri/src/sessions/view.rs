@@ -14,6 +14,7 @@
 //! its agent's own conversation id: (machine, agent, agent_session_id).
 
 use super::record::{Archived, Fork};
+use crate::agent::Agent;
 use serde::Serialize;
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, HashMap};
@@ -180,7 +181,7 @@ fn merge(t: &mut Map<String, Value>, data: &Value) {
     }
 }
 
-/// The machine of an address (`devdesk/t3`: devdesk; `t3`: `""`).
+/// The machine of an address (`devhost/t3`: devhost; `t3`: `""`).
 pub fn machine_of(address: &str) -> &str {
     address.rsplit_once('/').map_or("", |(m, _)| m)
 }
@@ -281,19 +282,25 @@ pub fn name_of(title: Option<&str>, cwd: &str) -> Option<String> {
 }
 
 /// The conversation `words` (a command line) resume: `claude --resume <id>`
-/// (`-r`, `--resume=<id>`), `codex resume <id>`. Not a fork of it.
+/// (`-r`, `--resume=<id>`), `codex resume <id>`, `kiro-cli chat --resume-id
+/// <id>`. Not a fork of it.
 pub fn resumed(words: &[&str]) -> Option<String> {
     if words.iter().any(|w| w.starts_with("--fork")) {
         return None;
     }
-    let looks = |s: &str| s.len() >= 8 && s.chars().all(|c| c.is_ascii_hexdigit() || c == '-');
+    let looks = |s: &str| {
+        let s = s.strip_prefix("sess_").unwrap_or(s); // Kiro's
+        s.len() >= 8 && s.chars().all(|c| c.is_ascii_hexdigit() || c == '-')
+    };
     for (i, w) in words.iter().enumerate() {
-        if let Some(id) = w.strip_prefix("--resume=")
+        if let Some(id) = w
+            .strip_prefix("--resume=")
+            .or_else(|| w.strip_prefix("--resume-id="))
             && looks(id)
         {
             return Some(id.to_string());
         }
-        if matches!(*w, "--resume" | "-r" | "resume")
+        if matches!(*w, "--resume" | "-r" | "resume" | "--resume-id")
             && let Some(next) = words.get(i + 1)
             && looks(next)
         {
@@ -309,15 +316,15 @@ fn words(v: &Value) -> Vec<&str> {
         .unwrap_or_default()
 }
 
+/// The agent program `p` is, by its name: its own, one of its builds'
+/// (`claude-2.1.351`), or the agent's as herdr-core reports it.
 pub fn agent_of_program(p: &str) -> Option<&'static str> {
     let base = p.rsplit('/').next().unwrap_or(p);
-    if base == "claude" || base.starts_with("claude-") || base == "claude-code" {
-        Some("claude")
-    } else if base == "codex" || base.starts_with("codex-") {
-        Some("codex")
-    } else {
-        None
-    }
+    let build_of = base.split_once('-').map_or(base, |(name, _)| name);
+    Agent::of_program(base)
+        .or_else(|| Agent::of_program(build_of))
+        .or_else(|| Agent::ALL.into_iter().find(|a| a.id() == base))
+        .map(Agent::id)
 }
 
 /// The helpers' last states, by (machine, key).
@@ -773,8 +780,8 @@ pub(crate) mod tests {
         };
         p.apply(&ev(
             "created",
-            "devdesk/t2",
-            terminal("devdesk/t2", json!({}), "live"),
+            "devhost/t2",
+            terminal("devhost/t2", json!({}), "live"),
         ));
         p.apply(&ev(
             "labels",
@@ -782,14 +789,14 @@ pub(crate) mod tests {
             json!({"labels": {"sheepy.title": "A"}}),
         ));
         p.apply(&ev("status", "t1", json!({"status": {"state": "working"}})));
-        p.apply(&ev("lost", "devdesk/t2", json!({"reason": "holder_lost"})));
+        p.apply(&ev("lost", "devhost/t2", json!({"reason": "holder_lost"})));
         assert_eq!(p.terminals["t1"]["labels"]["sheepy.title"], "A");
         assert_eq!(p.terminals["t1"]["status"]["state"], "working");
         assert_eq!(
-            p.terminals["devdesk/t2"]["state"], "live",
+            p.terminals["devhost/t2"]["state"], "live",
             "lost isn't finished"
         );
-        assert_eq!(p.terminals["devdesk/t2"]["pid"], Value::Null);
+        assert_eq!(p.terminals["devhost/t2"]["pid"], Value::Null);
         p.apply(&ev(
             "finished",
             "t1",
@@ -804,21 +811,21 @@ pub(crate) mod tests {
         );
         // A change older than what's applied (a snapshot taken since had it).
         assert_eq!(
-            p.apply(&ev("removed", "devdesk/t2", json!({}))),
+            p.apply(&ev("removed", "devhost/t2", json!({}))),
             Change::Nothing,
             "seq 8, after 30"
         );
-        assert!(p.terminals.contains_key("devdesk/t2"));
+        assert!(p.terminals.contains_key("devhost/t2"));
         p.apply(&json!({"seq": 50, "terminals": [terminal("t7", json!({}), "live")]}));
         let old = json!({"jsonrpc": "2.0", "method": "event", "params": {"type": "removed", "terminal": "t7", "seq": 50, "data": {}}});
         assert_eq!(p.apply(&old), Change::Nothing);
         assert!(p.terminals.contains_key("t7"));
-        p.apply(&json!({"seq": 9, "terminals": [terminal("devdesk/t1", json!({}), "live")]}));
+        p.apply(&json!({"seq": 9, "terminals": [terminal("devhost/t1", json!({}), "live")]}));
         assert_eq!(
             p.apply(&json!({"jsonrpc": "2.0", "method": "heartbeat"})),
             Change::Nothing
         );
-        assert_eq!(p.on("devdesk").count(), 1);
+        assert_eq!(p.on("devhost").count(), 1);
         assert_eq!(p.on("").count(), 0);
         // A subscriber that fell behind gets everything again.
         p.apply(
@@ -878,9 +885,9 @@ pub(crate) mod tests {
 
     #[test]
     fn a_helpers_terminal_is_its_session_its_conversation_from_the_helper() {
-        let p = picture(vec![terminal("devdesk/t3", helper_labels("k1"), "live")]);
+        let p = picture(vec![terminal("devhost/t3", helper_labels("k1"), "live")]);
         let h = helpers(
-            "devdesk",
+            "devhost",
             "k1",
             json!({"agent": "claude", "session": "c-1", "state": "idle", "version": 8}),
         );
@@ -889,7 +896,7 @@ pub(crate) mod tests {
         assert_eq!(s.labelled, None, "not labelled yet");
         assert_eq!(
             (s.machine.as_str(), s.helper_version, s.keep),
-            ("devdesk", Some(8), true)
+            ("devhost", Some(8), true)
         );
         assert_eq!(
             s.now,
@@ -1078,14 +1085,14 @@ pub(crate) mod tests {
             .iter()
             .map(|s| (s.address.as_deref(), s.machine.as_str(), s.live()))
             .collect();
-        // This computer's c-1 is its live terminal; devdesk's c-1 and c-9
+        // This computer's c-1 is its live terminal; devhost's c-1 and c-9
         // are archived (a conversation is its machine's).
         assert_eq!(
             got,
             [
                 (Some("t5"), "", true),
-                (None, "devdesk", false),
-                (None, "devdesk", false)
+                (None, "devhost", false),
+                (None, "devhost", false)
             ]
         );
         // Only the finished one: it's the session, not the archive row.
@@ -1162,7 +1169,7 @@ pub(crate) mod tests {
         b["address"] = json!("t2");
         b["created_ms"] = json!(50);
         let other = terminal(
-            "devdesk/t1",
+            "devhost/t1",
             json!({"sheepy.agent_session_id": "c-1", "sheepy.agent": "claude"}),
             "live",
         );
@@ -1191,6 +1198,36 @@ pub(crate) mod tests {
             None
         );
         assert_eq!(resumed(&["claude", "-r", "short"]), None);
+        assert_eq!(
+            resumed(&["kiro-cli", "chat", "--resume-id=sess_abcdef12-3"]),
+            Some("sess_abcdef12-3".into())
+        );
+        assert_eq!(
+            resumed(&["kiro-cli", "chat", "--resume-id", "sess_abcdef12-3"]),
+            Some("sess_abcdef12-3".into())
+        );
+    }
+
+    /// Every agent is known by its program, wherever it is, and by the name
+    /// Sheepy gives it; Claude Code and Codex by their builds' too.
+    #[test]
+    fn a_terminals_agent_is_told_by_its_programs_name() {
+        for agent in Agent::ALL {
+            let program = format!("/opt/{}", agent.program());
+            assert_eq!(agent_of_program(&program), Some(agent.id()));
+            assert_eq!(agent_of_program(agent.id()), Some(agent.id()));
+        }
+        for (name, agent) in [
+            ("claude-2.1.351", Some("claude")),
+            ("claude-code", Some("claude")),
+            ("codex-x86_64-apple-darwin", Some("codex")),
+            ("kiro-cli-chat", Some("kiro")),
+            ("claudette", None),
+            ("zsh", None),
+            ("", None),
+        ] {
+            assert_eq!(agent_of_program(name), agent, "{name}");
+        }
         let p = picture(vec![terminal(
             "t1",
             json!({"sheepy.session": "c-old", "sheepy.title": "x"}),

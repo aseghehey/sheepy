@@ -6,35 +6,26 @@
 // Nothing here depends on timing: each step waits for what it causes to be
 // written (the stand-in's record of what it got, the helper's events or
 // state), and everything is checked once the helper has stopped and exited.
-import { test as nodeTest, after } from "node:test";
+import { test as nodeTest } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdtempSync, realpathSync, mkdirSync, writeFileSync, readFileSync, renameSync, chmodSync, existsSync, readdirSync, rmSync, statSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, chmodSync, existsSync, readdirSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { helperArgs } from "./python.js";
-import { PATIENCE_ENV, PATIENT, jsonLines, until } from "./patience.js";
+import { EXIT_LIMIT, IN_HERDR, asked, chatWith, pick, running, within, without } from "./chat.js";
+import { AGENT_IDS } from "../src/lib/agents.js";
+import { HELPER, HELPER_SOURCE, helperArgs } from "./python.js";
+import { PATIENCE_ENV, PATIENT, until } from "./patience.js";
 
-const HELPER = new URL("../src-tauri/src/sheepy_agent.py", import.meta.url).pathname;
 
 // Time limits, so a helper that hangs fails its test, saying so, instead of
 // hanging the run: a helper run to its end, and each test, which waits for
 // several things. Long enough that only a helper that won't do it runs one
 // out (test/patience.js).
 const RUN_LIMIT = PATIENT;
-// The helper's exit once it's told to stop, from when Sheepy tells it: Sheepy
-// gives up on it after 20 s (agentd.rs), so it has to be over by then.
-const EXIT_LIMIT = 20_000;
 const TEST_LIMIT = 5 * PATIENT;
 const test = (name, fn) => nodeTest(name, { timeout: TEST_LIMIT }, fn);
-
-/** `promise`, or a failure saying what didn't happen within `ms`. */
-function within(promise, ms, what) {
-  let timer;
-  const late = new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(`${what} didn't happen within ${ms / 1000} s`)), ms); });
-  return Promise.race([promise, late]).finally(() => clearTimeout(timer));
-}
 
 // Claude Code in stream-json mode, as its Agent SDK drives it (`claude -p
 // --input-format stream-json --output-format stream-json`). It keeps every
@@ -77,7 +68,7 @@ asked = set()
 def out(o): print(json.dumps(o), flush=True)
 def state(s):
     if says_state:
-        out({"type": "system", "subtype": "session_state_changed", "state": s, "sdk_host_only": True, "session_id": "0412402d-2239-43de-b2a4-2e360538da88"})
+        out({"type": "system", "subtype": "session_state_changed", "state": s, "sdk_host_only": True, "session_id": "00000000-0000-4000-8000-000000000019"})
 def say(messages):
     questions = [o for o in messages if o.get("type") == "control_request" and o["request"]["subtype"] == "can_use_tool"]
     for o in messages:
@@ -151,87 +142,11 @@ for line in sys.stdin:
             out(o)
 `;
 
-// The helpers these tests started that are still running (a test that
-// failed before stopping its own): ended when the tests are done.
-const running = new Set();
-after(() => {
-  for (const p of running) p.kill();
-});
-
-const readLines = (file) => (existsSync(file) ? jsonLines(readFileSync(file, "utf8")) : []);
-
-/**
- * The helper started on a stand-in `agent` that follows `plan`, in a
- * temporary home (`home`, or a new one) with the shell's environment off,
- * run as Sheepy runs it, with `env` besides; its folder is removed when
- * test `t` is done. `terminal()`: what it wrote on its terminal so far.
- */
-function chat(t, agent, plan, { args = [], home, cwd, env = {}, folder: inFolder } = {}) {
-  // Resolved: on macOS the temporary folder is a link (/var to /private/var),
-  // and what the helper reports is where it really runs.
-  const root = realpathSync(mkdtempSync(join(tmpdir(), `sheepy-chat-${agent}-`)));
-  t.after(() => rmSync(root, { recursive: true, force: true }));
-  const program = join(root, agent);
-  writeFileSync(program, agent === "claude" ? CLAUDE : CODEX);
-  chmodSync(program, 0o755);
-  writeFileSync(program + ".plan", JSON.stringify(plan));
-  if (!home) {
-    home = join(root, "home");
-    mkdirSync(home);
-  }
-  const folder = inFolder ?? join(root, "agent");
-  const p = spawn("python3", helperArgs(HELPER, [folder, agent, cwd ?? root, program, ...args]), {
-    stdio: ["ignore", "pipe", "ignore"],
-    env: { ...without(process.env, IN_HERDR), HOME: home, SHEEPY_SHELL_ENV: "0", PYTHONDONTWRITEBYTECODE: "1", ...PATIENCE_ENV, ...env },
-  });
-  const written = [];
-  p.stdout.on("data", (d) => written.push(d));
-  const terminal = () => Buffer.concat(written).toString("utf8");
-  running.add(p);
-  const exited = new Promise((resolve) => p.on("exit", (code) => {
-    running.delete(p);
-    resolve(code);
-  }));
-  // Its events without their times.
-  const events = (...types) => readLines(join(folder, "events.jsonl")).map(({ at, ...e }) => e).filter((e) => !types.length || types.includes(e.t));
-  const state = () => {
-    try { return JSON.parse(readFileSync(join(folder, "state"), "utf8")); } catch { return null; }
-  };
-  const requests = () => readLines(program + ".requests");
-  let sent = 0;
-  /** Puts a command in the inbox (whole, as Sheepy writes it) and waits until the helper has taken it. */
-  const command = async (cmd, name = `${String(++sent).padStart(4, "0")}.json`) => {
-    const file = join(folder, "inbox", name);
-    await until("the inbox", () => existsSync(join(folder, "inbox")));
-    writeFileSync(file + ".part", typeof cmd === "string" ? cmd : JSON.stringify(cmd));
-    renameSync(file + ".part", file);
-    await until(`the helper to take ${name}`, () => !existsSync(file));
-  };
-  const event = (what, match) => until(what, () => events().find(match));
-  const request = (what, match) => until(what, () => requests().find(match));
-  /** Stops it as Sheepy does, and its exit code once it has ended, within EXIT_LIMIT of the stop. */
-  const stop = async () => {
-    const exit = within(exited, EXIT_LIMIT, "the helper's exit after stop");
-    await command({ c: "stop" });
-    return exit;
-  };
-  return { root, home, folder, program, events, state, requests, command, event, request, stop, exited, terminal, pid: p.pid };
-}
-
-// What herdr-core gives each of its terminals: the helper reports to it
-// only there. A test's own run (in a herdr-core terminal, say) gives none.
-const IN_HERDR = ["HC_TERMINAL_ID", "OSC7577_TOKEN"];
-const without = (env, keys) => Object.fromEntries(Object.entries(env).filter(([k]) => !keys.includes(k)));
-
-// What the tests compare of a state: the fields a test is about; its
-// questions without when each was asked (asked below), which varies.
-const pick = (state, keys) => Object.fromEntries(keys.map((k) => [k, k === "asks" ? state.asks.map(({ at, ...q }) => q) : state[k]]));
-/** Whether each question in the state says when it was asked, from `from` (ms) on, oldest first. */
-const asked = (state, from) => state.asks.every((q, i) => Number.isFinite(q.at) && q.at >= from && (i === 0 || q.at >= state.asks[i - 1].at));
+const chat = chatWith({ claude: CLAUDE, codex: CODEX });
 
 // ---------------------------------------------------------------- Claude Code
 
-const SESSION = "0412402d-2239-43de-b2a4-2e360538da88";
+const SESSION = "00000000-0000-4000-8000-000000000019";
 // The initialize answer and an empty /mcp list, as Claude Code gives them.
 const READY = {
   initialize: [{ response: { commands: [{ name: "review", description: "Review a pull request", argumentHint: "<pr>" }], output_style: "default" } }],
@@ -292,6 +207,76 @@ test("Claude Code: a new session's id and log come from its init, and a quick mo
     "a model's title: not a name the person gave");
 });
 
+// This machine's boot, as the helper and Sheepy's liveness checks read it
+// (sheepy_agent.py `boot_id`, agentd.rs `helper_runs`).
+const thisBoot = () => {
+  try { return readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim(); } catch { /* not Linux */ }
+  return execFileSync("/usr/sbin/sysctl", ["-n", "kern.bootsessionuuid"], { encoding: "utf8" }).trim();
+};
+
+test("the helper's state says which boot of its machine it runs in, and when its process began", async (t) => {
+  const before = Date.now();
+  const s = chat(t, "claude", { answers: READY });
+  await s.event("the MCP servers", (e) => e.t === "mcp");
+  const state = s.state();
+  assert.equal(state.boot, thisBoot(), "so a helper of an earlier boot is known gone, whatever has its pid now");
+  assert.ok(state.started >= before - 1000 && state.started <= Date.now(), `started ${state.started}, the test began at ${before}`);
+  assert.equal(state.pid, s.pid);
+  assert.equal(await s.stop(), 0);
+  assert.equal(s.state().started, state.started, "the same process: the same start");
+});
+
+test("a state that can't be written (a full disk) leaves the last one whole; the helper and its agent go on, and write it once they can", async (t) => {
+  const s = chat(t, "claude", { answers: READY, reactions: [{ on: { type: "user" }, say: [init(), reply("Found it."), result()] }] });
+  await s.event("the MCP servers", (e) => e.t === "mcp");
+  const last = readFileSync(join(s.folder, "state"), "utf8");
+  // Where the state is written first, something that can't be written to:
+  // every write fails, as on a full disk; and so do the events.
+  mkdirSync(join(s.folder, "state.tmp"));
+  rmSync(join(s.folder, "events.jsonl"));
+  mkdirSync(join(s.folder, "events.jsonl"));
+  await s.command({ c: "send", text: "Find the timeout" });
+  await s.request("the message, at its agent", (r) => r.type === "user");
+  await until("the helper to say it couldn't write", () => s.terminal().includes("couldn't write its state"));
+  assert.equal(readFileSync(join(s.folder, "state"), "utf8"), last, "the last state, whole");
+  assert.equal(s.terminal().split("couldn't write its state").length, 2, "said once");
+  rmSync(join(s.folder, "state.tmp"), { recursive: true });
+  rmSync(join(s.folder, "events.jsonl"), { recursive: true });
+  assert.equal(await s.stop(), 0, "it went on, and stops as asked");
+  assert.equal(s.state().state, "exited", "written again once it can be");
+  assert.equal(s.state().session, SESSION, "with what happened meanwhile");
+});
+
+// An event written after one that couldn't be (a full disk, which may
+// leave half a line) starts on a line of its own, so it can be read: by
+// calling the helper's emit.
+test("an event after a write that failed is on a line of its own, past what that write left", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "sheepy-events-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const py = `import json, os, sys, threading
+sys.path.insert(0, sys.argv[1])
+import sheepy_agent as a
+a.to_terminal = lambda text: None
+h = a.Helper.__new__(a.Helper)
+h.lock, h.dir, h.unsent = threading.Lock(), sys.argv[2], 0
+events = os.path.join(h.dir, "events.jsonl")
+os.mkdir(events)
+a.Helper.emit(h, "status", state="working")
+os.rmdir(events)
+with open(events, "w") as f:
+    f.write('{"t": "status", "sta')
+a.Helper.emit(h, "status", state="idle")
+a.Helper.emit(h, "status", state="waiting")
+print(json.dumps(open(events).read()))
+`;
+  const out = spawnSync("python3", ["-c", py, HELPER.replace(/\/[^/]+$/, ""), dir], { encoding: "utf8", timeout: 30000, env: { ...process.env, PYTHONDONTWRITEBYTECODE: "1" } });
+  assert.equal(out.status, 0, out.stderr);
+  const lines = JSON.parse(out.stdout).split("\n");
+  const read = lines.map((l) => { try { return JSON.parse(l); } catch { return null; } });
+  assert.equal(read[0], null, "the half line, alone");
+  assert.deepEqual(read.filter(Boolean).map((e) => e.state), ["idle", "waiting"], "each event after it, whole");
+});
+
 test("Claude Code: a title still being made when the session stops ends with the helper, so nothing it started runs on or is saved after", async (t) => {
   const { home } = homeWith(t, firstMessages);
   const s = chat(t, "claude", { answers: READY, reactions: [{ on: { type: "user" }, say: [init(), reply("Found it."), result()] }] }, { home });
@@ -314,9 +299,15 @@ test("Claude Code: a title being made when the helper fails ends with it too", a
   await s.command({ c: "send", text: FIRST });
   const pid = Number(await until("the title run's pid", () => existsSync(s.program + ".title-pid") && readFileSync(s.program + ".title-pid", "utf8")));
   t.after(() => { try { process.kill(pid, "SIGKILL"); } catch { /* ended, as it should be */ } });
-  // An image without its data: the helper itself fails, out of its loop.
-  const exit = within(s.exited, EXIT_LIMIT, "the helper's exit after it failed");
+  // A command that fails (an image without its data) is said, and doesn't end it.
   await s.command({ c: "send", text: "Look", images: [{ ext: "png" }] });
+  await s.event("the failed command, said", (e) => e.t === "error" && /^couldn't do send: KeyError\('data'\)/.test(e.text));
+  assert.equal(s.state().state === "exited", false, "still running");
+  // Its inbox gone (a file where the folder was): the helper itself fails,
+  // out of its loop.
+  const exit = within(s.exited, EXIT_LIMIT, "the helper's exit after it failed");
+  rmSync(join(s.folder, "inbox"), { recursive: true, force: true });
+  writeFileSync(join(s.folder, "inbox"), "");
   assert.equal(await exit, 1);
   assert.match(s.state().error, /^the helper stopped: /);
   assert.throws(() => process.kill(pid, 0), { code: "ESRCH" }, "the title run was ended and waited for before the helper exited");
@@ -445,7 +436,8 @@ test("Claude Code: Sheepy's commands become its control requests and messages; o
   await s.event("the last error", (e) => e.t === "error" && e.text.startsWith("unreadable"));
   assert.equal(await s.stop(), 0);
   const control = (n, subtype, more = {}) => ({ type: "control_request", request_id: `sheepy-${n}`, request: { ...more, subtype } });
-  assert.deepEqual(s.requests(), [
+  // Its asks for how full the context is have their own ids and are tested below.
+  assert.deepEqual(s.requests().filter((r) => r.request?.subtype !== "get_context_usage"), [
     control(1, "initialize", { hooks: null }),
     control(2, "mcp_status"),
     control(3, "set_model", { model: "claude-sonnet-9" }),
@@ -821,7 +813,7 @@ test("both agents: an MCP server still starting is asked about again, on its own
   for (const s of [claude, codex]) await until("its second list", () => s.events("mcp").length === 2);
   assert.equal(await claude.stop(), 0);
   assert.equal(await codex.stop(), 0);
-  assert.deepEqual(claude.requests().map((r) => r.request.subtype), ["initialize", "mcp_status", "mcp_status"]);
+  assert.deepEqual(claude.requests().map((r) => r.request.subtype).filter((t) => t !== "get_context_usage"), ["initialize", "mcp_status", "mcp_status"]);
   assert.deepEqual(codex.requests().map((r) => r.method), ["initialize", "initialized", "thread/start", "mcpServerStatus/list", "mcpServerStatus/list"]);
   assert.deepEqual(claude.events("mcp"), [
     { t: "mcp", servers: [{ name: "github", status: "starting", scope: "user", tools: 0, error: null }] },
@@ -842,7 +834,7 @@ test("the helper's usage, when it's started without what it needs", (t) => {
     { encoding: "utf8", timeout: RUN_LIMIT, env: { ...process.env, HOME: root, SHEEPY_SHELL_ENV: "0" } });
   assert.equal(done.status, 2);
   assert.deepEqual(readdirSync(root), [], "nothing made");
-  assert.equal(done.stderr, "usage: sheepy_agent.py <dir> claude|codex <cwd> <program> [--resume id [--fork 1 [--fork-at p]]] [--model m] [--effort e] [--agent a] [--name n] [--hold 1]\n");
+  assert.equal(done.stderr, `usage: sheepy_agent.py <dir> ${AGENT_IDS.join("|")} <cwd> <program> [--resume id [--fork 1 [--fork-at p]]] [--model m] [--effort e] [--agent a] [--name n] [--trust 1] [--hold 1]\n`);
 });
 
 test("a session folder that isn't a folder: exited at once, saying why", async (t) => {
@@ -887,7 +879,7 @@ test("herdr-core: the helper keeps a copy of itself and says how to start it aga
     { args: ["--effort", "high"], env: HERDR });
   await s.event("the MCP servers", (e) => e.t === "mcp");
   const copy = join(s.folder, "helper.py");
-  assert.equal(readFileSync(copy, "utf8"), readFileSync(HELPER, "utf8"), "its own source");
+  assert.equal(readFileSync(copy, "utf8"), HELPER_SOURCE, "its own source");
   assert.equal(statSync(copy).mode & 0o777, 0o600, "the person's alone");
   const start = ["python3", "-I", copy, s.folder, "claude", ".", s.program];
   const [first] = resumeReports(s.terminal());
@@ -1010,4 +1002,264 @@ test("herdr-core: a report herdr-core would refuse isn't sent (it would take bac
   assert.equal(report(["python3"], "/srv/a\tb"), null, "one in its folder");
   assert.equal(report(["python3", "x".repeat(6200)]), null, "over 8192 bytes");
   assert.equal(report([]), null, "no command");
+});
+
+// ------------------------------------------------------ what it's doing
+
+// Claude Code's stream as recorded from Claude Code 2.1.358 (`claude -p
+// --input-format stream-json --output-format stream-json --verbose`, as the
+// helper runs it), its run's own ids, paths and times taken out
+// (test/fixtures/stream/): a turn that starts a background command and a
+// background sub-agent, runs two steps at once and ends while both still run;
+// a 100 s command with its heartbeats; a message sent mid-turn; a Stop.
+const recorded = (name) => JSON.parse(readFileSync(new URL(`./fixtures/stream/claude-${name}.json`, import.meta.url), "utf8"));
+
+test("the recorded streams keep none of their runs' own ids: each one is made up, the session's too", () => {
+  const ids = ["background", "heartbeat", "interrupt", "midturn"]
+    .flatMap((name) => JSON.stringify(recorded(name)).match(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi) ?? []);
+  assert.ok(ids.includes(SESSION));
+  assert.deepEqual(ids.filter((id) => !/^00000000-0000-4000-8000-\d{12}$/.test(id)), []);
+});
+// Claude Code's get_context_usage answers as recorded (2.1.358), the fields the helper reads.
+const CONTEXT = { totalTokens: 19391, maxTokens: 400000, rawMaxTokens: 400000, autoCompactThreshold: 367000, isAutoCompactEnabled: true, percentage: 5, autocompactSource: "experiment", model: "claude-sonnet-5-6" };
+const doings = (s) => s.events("doing");
+const shape = (d) => ({ steps: d.steps.map((x) => [x.tool, x.what]), tasks: d.tasks.map((x) => [x.kind, x.what, x.state]) });
+const inputSide = (u) => u.input_tokens + u.cache_read_input_tokens + u.cache_creation_input_tokens;
+
+test("what it's doing, as recorded: its steps, then its background command and sub-agent until each ends", async (t) => {
+  const lines = recorded("background");
+  const s = chat(t, "claude", { answers: READY, reactions: [{ on: { type: "user" }, say: lines }] });
+  await s.event("the MCP servers", (e) => e.t === "mcp");
+  await s.command({ c: "send", text: "go" });
+  // Its last turn, once the command is done, has ended: its answer is the state's reply.
+  await until("its last turn's end", () => s.state()?.reply?.startsWith("The background `sleep 40` finished"));
+  assert.equal(await s.stop(), 0);
+  const seen = doings(s).map(shape);
+  assert.ok(seen.some((d) => JSON.stringify(d.steps) === JSON.stringify([["Bash", "Background nap"]])), "the command as a step, while it's started");
+  assert.ok(seen.some((d) => JSON.stringify(d.steps) === JSON.stringify([["Bash", "Short wait"], ["Read", "/srv/shop/notes.txt"]])), "two steps at once");
+  const both = doings(s).find((d) => d.tasks.length === 2 && d.tasks.every((x) => x.state === "running"));
+  assert.deepEqual(both.tasks.map(({ since, ...x }) => x), [
+    { id: "b6mhhj92z", kind: "command", what: "Background nap", state: "running", ended: null, now: null },
+    { id: "a5731e28071365fe9", kind: "agent", what: "Count files", state: "running", ended: null, now: null },
+  ], "the background command and sub-agent, by what they were asked");
+  assert.ok(doings(s).some((d) => d.tasks.some((x) => x.what === "Count files" && x.now === "Running Sleep 15 seconds then count entries in /tmp")),
+    "what the sub-agent is doing now");
+  assert.ok(!seen.some((d) => d.tasks.some(([, what]) => what === "Short wait" || what?.startsWith("Sleep 15"))),
+    "a foreground command, and the sub-agent's own, aren't background tasks");
+  assert.ok(!seen.some((d) => d.steps.some(([, what]) => what?.startsWith("Sleep 15"))), "the sub-agent's steps aren't the session's");
+  const last = doings(s).at(-1);
+  assert.deepEqual(shape(last), { steps: [], tasks: [["command", "Background nap", "done"], ["agent", "Count files", "done"]] });
+  assert.ok(last.tasks.every((x) => Number.isFinite(x.ended) && x.ended >= x.since), "each says when it ended");
+  const replies = lines.filter((m) => m.type === "assistant" && !m.parent_tool_use_id);
+  assert.equal(last.context.used, inputSide(replies.at(-1).message.usage), "how full: what its latest reply was sent");
+  assert.ok(Number.isFinite(last.heard), "when it last heard from Claude Code");
+});
+
+// Send now, for Claude Code: a message sent mid-turn waits in Claude Code
+// for the step that runs to end (measured: during a 30 s command, it went in
+// as the command ended). Stopping that step sends it at once: as recorded,
+// the Stop ends the turn, and Claude Code at once starts one of its own with
+// the waiting message (under a second after the Stop).
+test("Send now, for Claude Code, as recorded: the step stops, and the waiting message is its next turn, not a stopped one", async (t) => {
+  const lines = recorded("interrupt");
+  const step = lines.findIndex((m) => m.type === "assistant");
+  const s = chat(t, "claude", { answers: READY, reactions: [
+    { on: { type: "user", "message.content": "count to forty" }, say: lines.slice(0, step + 1) },
+    { on: { "request.subtype": "interrupt" }, say: lines.slice(step + 1) },
+  ] });
+  await s.event("the MCP servers", (e) => e.t === "mcp");
+  await s.command({ c: "send", text: "count to forty" });
+  await until("its step", () => doings(s).some((d) => d.steps.some((x) => x.what === "Forty seconds")));
+  await s.command({ c: "send", text: "say BANANA" });
+  await s.request("the message, sent at once", (r) => r.type === "user" && r.message.content === "say BANANA");
+  await s.command({ c: "interrupt" });
+  await until("its reply to the waiting message", () => s.state()?.reply === "BANANA" && s.state()?.state === "idle");
+  assert.equal(await s.stop(), 0);
+  assert.equal(s.state().stopped, false, "the turn that ran it isn't a stopped one");
+  assert.deepEqual(s.events("error"), [], "the stopped step's turn isn't an error to show");
+  assert.deepEqual(doings(s).at(-1).steps, [], "nothing runs");
+  assert.deepEqual(s.requests().filter((r) => r.type === "user").map((r) => r.message.content), ["count to forty", "say BANANA"], "sent once each");
+});
+
+test("what it's doing: a long step's heartbeats say it's still heard from, though nothing else changes", async (t) => {
+  const [running, init0, step, started, ...rest] = recorded("heartbeat");
+  const beats = rest.filter((m) => m.type === "tool_progress");
+  assert.equal(beats.length, 3, "as recorded: one every 30 s of a 100 s command");
+  const s = chat(t, "claude", { answers: READY, reactions: [
+    { on: { type: "user" }, say: [running, init0, step, started] },
+    ...beats.map((b) => ({ on: { type: "user" }, say: [b] })),
+  ] }, { env: { SHEEPY_BEAT_SECS: "0.05" } });
+  await s.event("the MCP servers", (e) => e.t === "mcp");
+  await s.command({ c: "send", text: "go" });
+  await until("its step", () => doings(s).some((d) => d.steps.length === 1));
+  // Each heartbeat comes after more than a beat.
+  for (let i = 0; i < beats.length; i++) {
+    await new Promise((r) => setTimeout(r, 150));
+    await s.command({ c: "send", text: `beat ${i}` });
+    await s.request(`heartbeat ${i}'s cue`, (r) => r.type === "user" && r.message.content === `beat ${i}`);
+  }
+  await until("the last heartbeat heard", () => doings(s).filter((d) => d.steps.length === 1).length >= 1 + beats.length);
+  assert.equal(await s.stop(), 0);
+  const during = doings(s).filter((d) => d.steps.length === 1);
+  const same = (a, b) => JSON.stringify({ ...a, heard: 0 }) === JSON.stringify({ ...b, heard: 0 });
+  const beaten = during.filter((d, i) => i > 0 && same(d, during[i - 1]));
+  assert.ok(beaten.length >= beats.length, "a doing event with each heartbeat, though nothing else changed");
+  assert.ok(beaten.every((d) => d.heard > during[during.indexOf(d) - 1].heard), "each saying it heard later");
+  assert.deepEqual(shape(during[0]).steps, [["Bash", "Hundred seconds"]]);
+});
+
+test("how full its context is, in Claude Code's own numbers: when ready, from each reply, at each turn's end", async (t) => {
+  const usage = { input_tokens: 2, cache_creation_input_tokens: 92, cache_read_input_tokens: 19389, output_tokens: 4 };
+  const s = chat(t, "claude", { answers: { ...READY, get_context_usage: [{ response: CONTEXT }, { response: { ...CONTEXT, totalTokens: 19483 } }] },
+    reactions: [{ on: { type: "user" }, say: [init(), { ...reply("ok"), message: { role: "assistant", content: [{ type: "text", text: "ok" }], usage } }, result()] }] });
+  await s.event("its context when ready", (e) => e.t === "doing" && e.context?.max);
+  assert.deepEqual(doings(s).at(-1).context, { used: 19391, max: 400000, threshold: 367000 });
+  await s.command({ c: "send", text: "go" });
+  await until("its turn's end", () => s.state()?.turns === 1);
+  await until("its context after the turn", () => doings(s).at(-1).context.used === 19483);
+  assert.equal(await s.stop(), 0);
+  assert.ok(doings(s).some((d) => d.context?.used === 19483 + 0 && d.context.max === 400000), "Claude Code's own count once the turn ended");
+  assert.ok(doings(s).some((d) => d.context?.used === inputSide(usage)), "the reply's own, meanwhile");
+  assert.equal(s.requests().filter((r) => r.request?.subtype === "get_context_usage").length, 2, "asked when ready and at the turn's end");
+});
+
+test("how full its context is: an older Claude Code without get_context_usage, and one that doesn't compact on its own", async (t) => {
+  const usage = { input_tokens: 10, cache_creation_input_tokens: 20, cache_read_input_tokens: 30, output_tokens: 1 };
+  const older = chat(t, "claude", { answers: { ...READY, get_context_usage: [{ error: "Unsupported control request subtype: get_context_usage" }] },
+    reactions: [{ on: { type: "user" }, say: [init(), { ...reply("ok"), message: { role: "assistant", content: [{ type: "text", text: "ok" }], usage } }, result()] }] });
+  const manual = chat(t, "claude", { answers: { ...READY, get_context_usage: [{ response: { ...CONTEXT, isAutoCompactEnabled: false } }] } });
+  await Promise.all([older, manual].map((s) => s.event("the MCP servers", (e) => e.t === "mcp")));
+  await older.command({ c: "send", text: "go" });
+  await until("its turn's end", () => older.state()?.turns === 1);
+  await manual.event("its context", (e) => e.t === "doing" && e.context);
+  assert.deepEqual([await older.stop(), await manual.stop()], [0, 0]);
+  assert.deepEqual(doings(older).at(-1).context, { used: 60 }, "only the replies' usage");
+  assert.deepEqual(older.events("error"), [], "its refusal isn't the person's to see");
+  assert.deepEqual(doings(manual).at(-1).context, { used: 19391, max: 400000, threshold: null }, "no point where it compacts");
+});
+
+test("compacting is a step while it lasts; afterwards its context is what it kept, at once, then asked again (as recorded)", async (t) => {
+  // Claude Code 2.1.358's /compact: status compacting, then its end and the boundary, then the turn's end.
+  const compacting = { type: "system", subtype: "status", status: "compacting", session_id: SESSION };
+  const compacted = { type: "system", subtype: "status", status: null, compact_result: "success", session_id: SESSION };
+  const boundary = { type: "system", subtype: "compact_boundary", compact_metadata: { trigger: "manual", pre_tokens: 19770, post_tokens: 3176 }, session_id: SESSION };
+  const s = chat(t, "claude", { answers: { ...READY, get_context_usage: [{ response: CONTEXT }, { response: { ...CONTEXT, totalTokens: 20700 } }] },
+    reactions: [{ on: { type: "user" }, say: [compacting] }, { on: { type: "user" }, say: [compacted, init(), boundary] }] });
+  await s.event("the MCP servers", (e) => e.t === "mcp");
+  await s.command({ c: "send", text: "/compact" });
+  await until("compacting", () => doings(s).some((d) => d.steps.some((x) => x.tool === "Compact")));
+  await s.command({ c: "send", text: "next" });
+  await until("its context after", () => doings(s).at(-1).context?.used === 20700);
+  assert.equal(await s.stop(), 0);
+  assert.deepEqual(doings(s).at(-1).steps, [], "the compaction's step is over");
+  const kept = doings(s).findIndex((d) => d.context?.used === 3176);
+  assert.ok(kept > 0, "what it kept (post_tokens), as soon as it says it compacted");
+  assert.deepEqual(doings(s)[kept].context, { used: 3176, max: 400000, threshold: 367000 }, "of the window it had");
+  assert.ok(doings(s).findIndex((d) => d.context?.used === 20700) > kept, "then Claude Code's own count");
+  assert.equal(s.requests().filter((r) => r.request?.subtype === "get_context_usage").length, 2, "when ready, and after the compaction");
+});
+
+test("what's done is forgotten once the person goes on; what still runs stays", async (t) => {
+  const task = (id, description, task_type = "local_bash") => ({ type: "system", subtype: "task_started", task_id: id, tool_use_id: `toolu_${id}`, description, is_backgrounded: true, task_type, session_id: SESSION });
+  const ended = (id) => ({ type: "system", subtype: "task_notification", task_id: id, status: "failed", summary: "x", session_id: SESSION });
+  const s = chat(t, "claude", { answers: READY, reactions: [
+    { on: { type: "user" }, say: [init(), task("t1", "Build"), task("t2", "Watch logs"), ended("t1"), result()] },
+    { on: { type: "user" }, say: [result()] },
+  ] });
+  await s.event("the MCP servers", (e) => e.t === "mcp");
+  await s.command({ c: "send", text: "go" });
+  await until("the build failed", () => doings(s).some((d) => d.tasks.some((x) => x.id === "t1" && x.state === "failed")));
+  await s.command({ c: "send", text: "next" });
+  await until("its second turn", () => s.state()?.turns === 2);
+  assert.equal(await s.stop(), 0);
+  assert.deepEqual(shape(doings(s).at(-1)).tasks, [["command", "Watch logs", "running"]]);
+});
+
+test("Claude Code's tasks: a list it gives that the helper didn't see start, one ended without a word, kept to the latest twenty", async (t) => {
+  const listed = (...tasks) => ({ type: "system", subtype: "background_tasks_changed", tasks: tasks.map(([task_id, task_type, description]) => ({ task_id, task_type, description, start_time: 1000 })), session_id: SESSION });
+  const many = Array.from({ length: 22 }, (_, i) => ({ type: "system", subtype: "task_started", task_id: `m${i}`, description: `Job ${i}`, is_backgrounded: true, task_type: "local_bash", session_id: SESSION }));
+  const s = chat(t, "claude", { answers: READY, reactions: [
+    { on: { type: "user" }, say: [init(), listed(["a1", "local_agent", "Review"], ["b1", "local_bash", "Serve"]), listed(["a1", "local_agent", "Review"]), ...many, listed(), result()] },
+  ] });
+  await s.event("the MCP servers", (e) => e.t === "mcp");
+  await s.command({ c: "send", text: "go" });
+  await until("its turn's end", () => s.state()?.turns === 1);
+  await until("all listed as ended", () => doings(s).at(-1).tasks.every((x) => x.state !== "running"));
+  assert.equal(await s.stop(), 0);
+  const first = doings(s).find((d) => d.tasks.length === 2);
+  assert.deepEqual(first.tasks.map(({ id, kind, what, since }) => [id, kind, what, since]), [["a1", "agent", "Review", 1000], ["b1", "command", "Serve", 1000]]);
+  assert.ok(doings(s).some((d) => d.tasks.find((x) => x.id === "b1")?.state === "done"), "no longer listed: done");
+  const most = Math.max(...doings(s).map((d) => d.tasks.length));
+  assert.equal(most, 23, "the twenty-two jobs and the review, all running, all listed (only finished ones are dropped)");
+  assert.equal(doings(s).at(-1).tasks.length, 20, "once they've ended, the latest twenty");
+  assert.deepEqual(doings(s).at(-1).tasks.map((x) => x.id).slice(0, 2), ["m2", "m3"], "the oldest finished went first");
+});
+
+// ---- Codex
+
+const started = (id, threadId = "thread-1") => note("turn/started", { threadId, turn: { id, items: [], status: "inProgress" } });
+const turnDone = (id, threadId = "thread-1", status = "completed") => note("turn/completed", { threadId, turn: { id, items: [], status } });
+const itemOf = (method, it, threadId = "thread-1") => note(method, { threadId, turnId: "T1", item: it });
+
+test("Codex: its steps, its sub-agents by what they were asked, how full its context is", async (t) => {
+  const command = { type: "commandExecution", id: "c1", command: "npm test", cwd: "/srv/shop", status: "inProgress", commandActions: [] };
+  const agent = { type: "collabAgentToolCall", id: "a1", tool: "spawnAgent", prompt: "Check the types", receiverThreadIds: ["sub-1"], senderThreadId: "thread-1", status: "inProgress", agentsStates: {} };
+  const s = chat(t, "codex", { reactions: [
+    { on: { method: "turn/start" }, say: [started("T1"), itemOf("item/started", command), itemOf("item/started", agent), started("S1", "sub-1"),
+      note("thread/tokenUsage/updated", { threadId: "thread-1", turnId: "T1", tokenUsage: { last: { totalTokens: 5000, inputTokens: 4800, cachedInputTokens: 0, outputTokens: 200, reasoningOutputTokens: 0 }, total: { totalTokens: 9000, inputTokens: 8000, cachedInputTokens: 0, outputTokens: 1000, reasoningOutputTokens: 0 }, modelContextWindow: 258400 } }),
+      note("thread/tokenUsage/updated", { threadId: "sub-1", turnId: "S1", tokenUsage: { last: { totalTokens: 1 }, modelContextWindow: 1 } }),
+      itemOf("item/completed", { ...command, status: "completed" }), itemOf("item/completed", { ...agent, status: "completed" }), turnDone("S1", "sub-1"), turnDone("T1")] },
+  ] });
+  await s.event("ready", (e) => e.t === "ready");
+  await s.command({ c: "send", text: "go" });
+  await until("its turn's end", () => s.state()?.turns === 1);
+  assert.equal(await s.stop(), 0);
+  const seen = doings(s).map(shape);
+  assert.ok(seen.some((d) => JSON.stringify(d.steps) === JSON.stringify([["Bash", "npm test"], ["Agent", "Check the types"]])), "its command and its sub-agent's start");
+  assert.ok(seen.some((d) => JSON.stringify(d.tasks) === JSON.stringify([["agent", "Check the types", "running"]])), "the sub-agent, by what it was asked");
+  assert.deepEqual(shape(doings(s).at(-1)), { steps: [], tasks: [["agent", "Check the types", "done"]] });
+  assert.deepEqual(doings(s).at(-1).context, { used: 5000, max: 258400 }, "its own thread's numbers, not a sub-agent's");
+});
+
+test("Codex: Send now puts the queued messages into the turn that runs (turn/steer); one it refuses waits for the turn's end", async (t) => {
+  // The second steer is refused as Codex refuses one for a turn that has ended
+  // (turn_processor.rs, STOP_ELSEWHERE's words); /compact's probe finds no turn.
+  const s = chat(t, "codex", { answers: { "turn/steer": [{ result: { turnId: "T1" } }, { error: { code: -32600, message: "expected active turn id `T1` but found `T2`" } },
+    { error: { code: -32600, message: "no active turn to steer" } }] }, reactions: [
+    { on: { method: "turn/start" }, say: [started("T1")] },
+    { on: { method: "turn/steer" }, say: [] },
+    { on: { method: "turn/steer" }, say: [turnDone("T1")] },
+    { on: { method: "turn/start" }, say: [started("T2"), turnDone("T2")] },
+    { on: { method: "thread/compact/start" }, say: [started("T3"), turnDone("T3")] },
+  ] });
+  await s.event("ready", (e) => e.t === "ready");
+  await s.command({ c: "send", text: "go" });
+  await until("its turn", () => s.state()?.state === "working");
+  await s.command({ c: "send", text: "also this" });
+  await s.command({ c: "send", text: "/compact" });
+  await until("both queued", () => s.state()?.queued === 2);
+  await s.command({ c: "steer" });
+  await s.request("the steer", (r) => r.method === "turn/steer");
+  await until("only /compact still queued", () => s.state()?.queued === 1);
+  await s.command({ c: "send", text: "and that" });
+  await s.command({ c: "steer" });
+  await until("the refused one's turn", () => s.requests().some((r) => r.method === "turn/start" && r.params.input?.[0]?.text === "and that"));
+  await until("its turns' end", () => s.state()?.state === "idle" && s.state()?.queued === 0 && s.state()?.turns === 3);
+  assert.equal(await s.stop(), 0);
+  const steers = s.requests().filter((r) => r.method === "turn/steer" && r.params.expectedTurnId !== "sheepy-no-such-turn");
+  assert.deepEqual(steers.map((r) => [r.params.expectedTurnId, r.params.input]), [["T1", [{ type: "text", text: "also this" }]], ["T1", [{ type: "text", text: "and that" }]]],
+    "into the turn that runs; /compact isn't a message to steer");
+  assert.deepEqual(s.requests().filter((r) => r.method === "turn/start").map((r) => r.params.input[0]?.text), ["go", "and that"],
+    "the steered message has no turn of its own; the refused one gets one");
+  assert.ok(s.requests().some((r) => r.method === "thread/compact/start"), "/compact waited, and ran when it was ready");
+});
+
+test("Codex: Send now with no turn running says the messages go when it's ready, and sends nothing", async (t) => {
+  const s = chat(t, "codex", {});
+  await s.event("ready", (e) => e.t === "ready");
+  await s.command({ c: "steer" });
+  await s.event("the notice", (e) => e.t === "notice");
+  assert.equal(await s.stop(), 0);
+  assert.deepEqual(s.events("notice").map((e) => e.text), ["Codex isn't running a turn your messages can go into: they go when it's ready"]);
+  assert.ok(!s.requests().some((r) => r.method === "turn/steer"));
 });

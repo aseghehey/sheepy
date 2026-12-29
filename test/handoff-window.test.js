@@ -3,11 +3,12 @@
 // switches; a handoff is never one of the person's queued messages.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { handoffOf, handoffStart, isHandoff, switchedText, switchBody, agentLabel, agentCommand, withAgent, AGENT_IN_CHAT } from "../src/lib/handoff.js";
-import { Transcript } from "../src/lib/parse.js";
+import { commandNamed, commandsFor } from "../src/lib/slash.js";
+import { handoffOf, handoffStart, isHandoff, switchedText, switchBody, agentLabel, agentCommand } from "../src/lib/handoff.js";
+import { logReader } from "../src/lib/logs.js";
 import { queuedView } from "../src/lib/queue.js";
 
-const SID = "0412402d-2239-43de-b2a4-2e360538da88";
+const SID = "00000000-0000-4000-8000-000000000019";
 const marked = (was, to, end = 900) => `<sheepy-handoff from="${SID}" was="${was}" to="${to}" end="${end}">\nYou're taking over…\n\nYou:\nFix the build\n</sheepy-handoff>\nThat's the conversation so far.`;
 const line = (d) => ({ line: JSON.stringify(d), at: 0 });
 const you = (content, more = {}) => ({ type: "user", sessionId: "n-1", message: { role: "user", content }, ...more });
@@ -51,7 +52,7 @@ test("the divider and the confirm name both agents, or Claude Code on its own", 
 });
 
 test("in the chat, a handoff is a divider, not a message of the person's; what follows is as usual", () => {
-  const t = new Transcript("claude");
+  const t = logReader("claude");
   for (const d of [you(marked("reviewer", "oncall")), said("I have it."), you("Now the receipts")]) t.feed(JSON.stringify(d), 0);
   assert.deepEqual(t.entries.map((e) => [e.kind, e.text]), [
     ["note", "Switched to oncall · earlier messages were passed on from reviewer"],
@@ -61,12 +62,12 @@ test("in the chat, a handoff is a divider, not a message of the person's; what f
   assert.ok(t.entries[0].handoff);
   assert.deepEqual(t.handoff, { from: SID, was: "reviewer", to: "oncall", end: 900 });
   // Its old conversation's own messages read in front (at offsets below 0) don't change whose it is.
-  const both = new Transcript("claude");
+  const both = logReader("claude");
   both.feed(JSON.stringify(you(`<sheepy-handoff from="${"a".repeat(8)}-0000" was="" to="reviewer" end="3">\n…`)), -900);
   both.feed(JSON.stringify(said("Earlier")), -800);
   both.feed(JSON.stringify(you(marked("reviewer", "oncall"))), 0);
   assert.equal(both.handoff.to, "oncall");
-  assert.equal(new Transcript("claude").handoff, null);
+  assert.equal(logReader("claude").handoff, null);
 });
 
 test("/agent: alone the list, with a name that agent, with none Claude Code on its own", () => {
@@ -80,11 +81,14 @@ test("/agent: alone the list, with a name that agent, with none Claude Code on i
   for (const not of ["/agents", "/agentx", "agent oncall", "/model opus", "", null]) assert.equal(agentCommand(not), null, String(not));
 });
 
-test("/agent is among a Claude Code chat's commands, once; not Codex's", () => {
-  const list = [{ name: "model", help: "" }, { name: "agent", help: "theirs" }];
-  assert.deepEqual(withAgent(list, "claude"), [{ name: "model", help: "" }, AGENT_IN_CHAT]);
-  assert.equal(withAgent(list, "codex"), list);
-  assert.equal(withAgent(null, "claude"), null);
+test("/agent is among a Claude Code chat's commands, once, Sheepy's; not its terminal's, nor Codex's", () => {
+  const agent = (list) => list.filter((c) => c.name === "agent");
+  assert.deepEqual(agent(commandsFor("claude", { chat: true, said: [{ name: "model" }, { name: "agent", help: "theirs" }] })).map((c) => [c.chat, c.help]),
+    [["switch", "Switch to another of Claude Code's agents"]]);
+  assert.equal(agent(commandsFor("claude", { chat: true, said: null })).length, 1, "before the helper has said its commands");
+  assert.deepEqual(agent(commandsFor("claude")), [], "its terminal has /agents, not /agent");
+  assert.deepEqual(agent(commandsFor("codex", { chat: true, said: null })), []);
+  assert.equal(commandNamed("claude", "agent").chat, "switch");
 });
 
 test("a handoff Sheepy sent is never shown as a queued message", () => {

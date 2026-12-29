@@ -319,7 +319,7 @@ mod tests {
             t("open", None, 800, &[("read", 790)], true, 5),
             t(
                 "new",
-                Some("devdesk"),
+                Some("devhost"),
                 1600,
                 &[("start", 100), ("ready", 1500)],
                 true,
@@ -358,7 +358,7 @@ mod tests {
             .collect();
         assert_eq!(
             keys,
-            vec![("new", None), ("new", Some("devdesk")), ("open", None)]
+            vec![("new", None), ("new", Some("devhost")), ("open", None)]
         );
         let local = &s[0];
         assert_eq!((local.count, local.failed), (4, 1));

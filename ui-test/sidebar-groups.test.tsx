@@ -72,13 +72,13 @@ describe("the sidebar's groups", () => {
     handlers.terminals = () => ({ terminals: [
       t("t1", "/w/shop", 100, { "sheepy.group": "Release week" }, "Fix checkout"),
       { address: "t2", state: "live", title: "", status_ms: 50, status: null,
-        labels: { "sheepy.group": "Release week", "sheepy.title": "Cut the release", "sheepy.left": "0412402d-2239-43de-b2a4-2e360538da88" },
+        labels: { "sheepy.group": "Release week", "sheepy.title": "Cut the release", "sheepy.left": "00000000-0000-4000-8000-000000000019" },
         foreground: { name: "sh", argv: ["sh"], pid: 9, cwd: "/w/infra" } },
       // A shell of the person's own: not Sheepy's to list.
       { address: "t3", state: "live", title: "", labels: {}, foreground: { name: "zsh", argv: ["zsh"], pid: 8, cwd: "/w/infra" } },
     ] });
     // What Sheepy remembered of the conversation that ran there: it went on elsewhere.
-    handlers.store_sessions = () => [{ session: "0412402d-2239-43de-b2a4-2e360538da88", machine: null, agent: "claude", address: "t2",
+    handlers.store_sessions = () => [{ session: "00000000-0000-4000-8000-000000000019", machine: null, agent: "claude", address: "t2",
       cwd: "/w/infra", title: "Cut the release", group: "Release week", state: "quit", why: "its agent ended", holder: "L", seen: 1, changed: 1 }];
     handlers.store_apply = () => null;
     handlers.herdr_holder = () => "L";
@@ -105,13 +105,13 @@ describe("the sidebar's groups", () => {
     handlers.terminals = () => ({ terminals: [
       t("t1", "/w/shop", 100, { "sheepy.group": "Release week" }, "Fix checkout"),
       { address: "t2", state: "live", title: "", status_ms: 50, status: null,
-        labels: { "sheepy.group": "Release week", "sheepy.title": "Cut the release", "sheepy.left": "0412402d-2239-43de-b2a4-2e360538da88" },
+        labels: { "sheepy.group": "Release week", "sheepy.title": "Cut the release", "sheepy.left": "00000000-0000-4000-8000-000000000019" },
         foreground: { name: "sh", argv: ["sh"], pid: 9, cwd: "/w/infra" } },
     ] });
     render(<App />);
     await waitFor(() => expect(rows()).toEqual(["Fix checkout", "Cut the release"]));
     fireEvent.click(screen.getByTitle("Close every session in Release week…"));
-    expect(await screen.findByText("2 Claude Code sessions end and their terminals are removed. The conversation stays in its log: you can resume it from Archived (⇧⌘F). A shell among them ends with anything still running in it.")).toBeTruthy();
+    expect(await screen.findByText("2 sessions end and their terminals are removed. The conversation stays in its log: you can resume it from Archived (⇧⌘F). A shell among them ends with anything still running in it.")).toBeTruthy();
   });
 
   it("closing a group of agents alone says nothing of a shell", async () => {
@@ -123,6 +123,6 @@ describe("the sidebar's groups", () => {
     render(<App />);
     await waitFor(() => expect(rows()).toEqual(["Fix checkout", "Ship it"]));
     fireEvent.click(screen.getByTitle("Close every session in Release week…"));
-    expect(await screen.findByText("2 Claude Code sessions end and their terminals are removed. The conversation stays in its log: you can resume it from Archived (⇧⌘F).")).toBeTruthy();
+    expect(await screen.findByText("2 sessions end and their terminals are removed. The conversation stays in its log: you can resume it from Archived (⇧⌘F).")).toBeTruthy();
   });
 });

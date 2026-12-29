@@ -2,20 +2,16 @@
 // (every reply records them), or as just changed from here. Plain functions,
 // tested in test/models.test.js.
 
-export const EFFORTS = ["low", "medium", "high", "xhigh", "max"];
-
-// What /model takes: Claude Code's aliases, newest of each family.
-export const MODEL_CHOICES = [
-  { id: "default", label: "Default" },
-  { id: "opus", label: "Opus" },
-  { id: "opus[1m]", label: "Opus (1M context)" },
-  { id: "fable", label: "Fable" },
-  { id: "sonnet", label: "Sonnet" },
-  { id: "sonnet[1m]", label: "Sonnet (1M context)" },
-  { id: "haiku", label: "Haiku" },
-];
+import { can } from "./agents.js";
 
 export const OUTPUT_STYLES = ["default", "Explanatory", "Learning"];
+
+/**
+ * Whether Sheepy offers a model menu for `agent`: one its program lists
+ * (feature "asksForModels", lib/modelSource.js). An agent without has no
+ * model or effort menu.
+ */
+export const hasModelMenu = (agent) => can(agent, "asksForModels");
 
 const cap = (s) => s.charAt(0).toUpperCase() + s.slice(1);
 

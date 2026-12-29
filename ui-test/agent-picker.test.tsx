@@ -25,14 +25,14 @@ const AGENTS = {
 function serve(answer: any = AGENTS) {
   handlers.list_dirs = ({ folder }: any) => ({ state: "dir", path: folder.replace("~", "/home/me").replace(/\/$/, ""), dirs: [] });
   handlers.claude_agents = () => (typeof answer === "function" ? answer() : answer);
-  handlers.new_session = () => "devdesk/t9";
+  handlers.new_session = () => "devhost/t9";
 }
 
 function open() {
   const onDone = vi.fn();
   const onStarted = vi.fn();
   render(
-    <NewSessionPalette hosts={["devdesk"]} initial={{ machine: "devdesk", folder: "/srv/shop", group: "" }}
+    <NewSessionPalette hosts={["devhost"]} initial={{ machine: "devhost", folder: "/srv/shop", group: "" }}
       folders={() => []} groups={() => []} onDone={onDone} onStarted={onStarted} />,
   );
   return { input: screen.getByLabelText("Folder") as HTMLInputElement, onDone, onStarted };
@@ -60,11 +60,11 @@ describe("the Claude agent picker", () => {
     expect(chosenName()).toBe("none");
     expect(trigger().querySelector(".agent-choice-label")!.textContent).toBe("Claude agent");
     expect(trigger().querySelector("svg")).toBeTruthy();
-    expect(value()).toBe("Looking on devdesk…");
+    expect(value()).toBe("Looking on devhost…");
     // Asked once the folder's settled, for the host and folder.
-    await waitFor(() => expect(callsOf("claude_agents")).toEqual([{ machine: "devdesk", folder: "/srv/shop" }]));
+    await waitFor(() => expect(callsOf("claude_agents")).toEqual([{ machine: "devhost", folder: "/srv/shop" }]));
     answer(AGENTS);
-    await waitFor(() => expect(value()).toBe("None · choose one of 4 agents on devdesk"));
+    await waitFor(() => expect(value()).toBe("None · choose one of 4 agents on devhost"));
     // Under the other choices, not among them; and ⌘J in the palette's foot.
     expect(trigger().closest(".new-session-options")).toBeNull();
     expect(trigger().closest(".new-session-agent")).toBeTruthy();
@@ -84,17 +84,17 @@ describe("the Claude agent picker", () => {
     serve(() => { if (answer instanceof Error) throw answer.message; return answer; });
     open();
     const value = () => trigger().querySelector(".agent-choice-value")!.textContent;
-    await waitFor(() => expect(value()).toBe("None · choose the one agent on devdesk"));
+    await waitFor(() => expect(value()).toBe("None · choose the one agent on devhost"));
     cleanup(); forgetAgents();
     answer = { agents: [], skipped: [], partial: false };
     open();
-    await waitFor(() => expect(value()).toBe("No agents on devdesk"));
+    await waitFor(() => expect(value()).toBe("No agents on devhost"));
     fireEvent.click(trigger());
-    expect(await within(picker()).findByText("No agents on devdesk for this folder")).toBeTruthy();
+    expect(await within(picker()).findByText("No agents on devhost for this folder")).toBeTruthy();
     cleanup(); forgetAgents();
-    answer = new Error("devdesk is unreachable");
+    answer = new Error("devhost is unreachable");
     open();
-    await waitFor(() => expect(value()).toBe("None · couldn't read the agents on devdesk"));
+    await waitFor(() => expect(value()).toBe("None · couldn't read the agents on devhost"));
     fireEvent.click(trigger());
     expect(await within(picker()).findByRole("button", { name: "Try again" })).toBeTruthy();
   });
@@ -129,10 +129,10 @@ describe("the Claude agent picker", () => {
     const { input } = open();
     await waitFor(() => expect(document.activeElement).toBe(input));
     fireEvent.click(trigger());
-    expect(await within(picker()).findByText("Looking on devdesk…")).toBeTruthy();
+    expect(await within(picker()).findByText("Looking on devhost…")).toBeTruthy();
     expect(rows()).toEqual(["None ✓"]);
     expect(picker().querySelector('[role="listbox"]')!.getAttribute("aria-busy")).toBe("true");
-    await waitFor(() => expect(callsOf("claude_agents")).toEqual([{ machine: "devdesk", folder: "/srv/shop" }]));
+    await waitFor(() => expect(callsOf("claude_agents")).toEqual([{ machine: "devhost", folder: "/srv/shop" }]));
     answer(AGENTS);
     await waitFor(() => expect(rows()).toEqual([
       "None ✓",
@@ -140,7 +140,7 @@ describe("the Claude agent picker", () => {
       "# This project", "oncall",
       "# Plugin demo", "demo:lint",
     ]));
-    expect(within(picker()).queryByText("Looking on devdesk…")).toBeNull();
+    expect(within(picker()).queryByText("Looking on devhost…")).toBeNull();
     // Each row: its name and the first line of what it's for.
     expect(within(picker()).getByText("Pages through alerts and says what broke")).toBeTruthy();
     expect(within(picker()).getByText("— Claude Code on its own")).toBeTruthy();
@@ -226,7 +226,7 @@ describe("the Claude agent picker", () => {
     await screen.findByText("Start in /srv/shop");
     key(input, "Enter");
     await waitFor(() => expect(onStarted).toHaveBeenCalled());
-    expect(callsOf("new_session")[0]).toMatchObject({ machine: "devdesk", folder: "/srv/shop", agent: "claude", agentName: "oncall" });
+    expect(callsOf("new_session")[0]).toMatchObject({ machine: "devhost", folder: "/srv/shop", agent: "claude", agentName: "oncall" });
     expect(JSON.parse(localStorage.getItem("new.agents.recent")!)).toEqual(["oncall"]);
   });
 
@@ -302,7 +302,7 @@ describe("the Claude agent picker", () => {
       handlers.claude_agents = () => ({ agents: [AGENTS.agents[1]], skipped: [], partial: false });
       fireEvent.click(trigger());
       expect(rows()).toContain("writer");
-      expect(within(picker()).getByText("Checking devdesk again…")).toBeTruthy();
+      expect(within(picker()).getByText("Checking devhost again…")).toBeTruthy();
       await waitFor(() => expect(rows()).toEqual(["None ✓", "# Yours", "reviewer"]));
       expect(callsOf("claude_agents").length).toBe(2);
       key(search(), "Escape");
@@ -310,7 +310,7 @@ describe("the Claude agent picker", () => {
       fireEvent.change(input, { target: { value: "/srv/blog/" } });
       fireEvent.click(trigger());
       await waitFor(() => expect(callsOf("claude_agents").length).toBe(3));
-      expect(callsOf("claude_agents")[2]).toEqual({ machine: "devdesk", folder: "/srv/blog" });
+      expect(callsOf("claude_agents")[2]).toEqual({ machine: "devhost", folder: "/srv/blog" });
     } finally {
       now.mockRestore();
     }
@@ -320,7 +320,7 @@ describe("the Claude agent picker", () => {
     serve({ agents: [], skipped: [], partial: false });
     open();
     fireEvent.click(trigger());
-    expect(await screen.findByText("No agents on devdesk for this folder")).toBeTruthy();
+    expect(await screen.findByText("No agents on devhost for this folder")).toBeTruthy();
     expect(within(picker()).getByText(/~\/\.claude\/agents, the project's \.claude\/agents and enabled plugins' agents/)).toBeTruthy();
     expect(rows()).toEqual(["None ✓"]);
   });
@@ -330,13 +330,13 @@ describe("the Claude agent picker", () => {
     serve(() => { if (fail) throw "python3 isn't installed there, so Sheepy can't read its agents"; return AGENTS; });
     open();
     fireEvent.click(trigger());
-    expect(await screen.findByText("Couldn't read the agents on devdesk")).toBeTruthy();
+    expect(await screen.findByText("Couldn't read the agents on devhost")).toBeTruthy();
     expect(within(picker()).getByText("python3 isn't installed there, so Sheepy can't read its agents")).toBeTruthy();
     expect(rows(), "Default can still be picked").toEqual(["None ✓"]);
     fail = false;
     fireEvent.click(within(picker()).getByRole("button", { name: "Try again" }));
     await waitFor(() => expect(rows()).toContain("oncall"));
-    expect(screen.queryByText("Couldn't read the agents on devdesk")).toBeNull();
+    expect(screen.queryByText("Couldn't read the agents on devhost")).toBeNull();
   });
 
   it("keeps what it knew when asking again fails", async () => {
@@ -350,7 +350,7 @@ describe("the Claude agent picker", () => {
       await waitFor(() => expect(rows()).toContain("writer"));
       key(search(), "Escape");
       t += AGENTS_FRESH_MS + 1;
-      handlers.claude_agents = () => { throw "devdesk is unreachable"; };
+      handlers.claude_agents = () => { throw "devhost is unreachable"; };
       fireEvent.click(trigger());
       expect(await within(picker()).findByText("Couldn't check again: showing what was there before")).toBeTruthy();
       expect(rows()).toContain("writer");
@@ -370,14 +370,14 @@ describe("the Claude agent picker", () => {
 
   it("shows a start Claude Code refused for a missing agent, and stays open", async () => {
     serve();
-    handlers.new_session = () => { throw "Claude Code has no agent ‘oncall’ on devdesk, so Sheepy didn't start the session without it. Put the agent back (or pick another for a new session) and try again."; };
+    handlers.new_session = () => { throw "Claude Code has no agent ‘oncall’ on devhost, so Sheepy didn't start the session without it. Put the agent back (or pick another for a new session) and try again."; };
     const { input, onDone } = open();
     fireEvent.click(trigger());
     await waitFor(() => expect(rows()).toContain("oncall"));
     fireEvent.click(within(picker()).getByText("oncall"));
     await screen.findByText("Start in /srv/shop");
     key(input, "Enter");
-    expect(await screen.findByText(/Claude Code has no agent ‘oncall’ on devdesk/)).toBeTruthy();
+    expect(await screen.findByText(/Claude Code has no agent ‘oncall’ on devhost/)).toBeTruthy();
     expect(onDone).not.toHaveBeenCalled();
     expect(chosenName()).toBe("oncall");
     expect(localStorage.getItem("new.agents.recent")).toBeNull();
@@ -431,11 +431,11 @@ describe("the Claude agent picker", () => {
 describe("the agent a session runs as", () => {
   const KEY = "6b133875abcd";
   function serveApp(agentName: string | null, agent: "claude" | "codex" = "claude") {
-    const term = { address: "devdesk/t7", state: "live", agent: null, title: "", status: null,
+    const term = { address: "devhost/t7", state: "live", agent: null, title: "", status: null,
       labels: { "sheepy.helper": KEY, "sheepy.agent": agent, "sheepy.title": "Fix checkout" },
       foreground: { name: "Python", pid: 70, cwd: "/srv/shop" } };
     handlers.terminals = () => ({ terminals: [term] });
-    handlers.machines = () => ({ machines: [{ name: "devdesk", state: "connected" }] });
+    handlers.machines = () => ({ machines: [{ name: "devhost", state: "connected" }] });
     handlers.ssh_hosts = () => [];
     handlers.models = () => [];
     handlers.discover = () => ({ sessions: [] });
@@ -454,8 +454,8 @@ describe("the agent a session runs as", () => {
     fireEvent.click(await side().findByText("Fix checkout"));
     const box = await screen.findByPlaceholderText(/^Message /);
     // Its conversation so far: one message.
-    await waitFor(() => expect(callsOf("follow").some((f) => f.id === "session:devdesk/t7")).toBe(true));
-    emit("log", { id: "session:devdesk/t7", first: true, from: 0, to: 1, lines: [{ at: 0, line: JSON.stringify(agent === "codex"
+    await waitFor(() => expect(callsOf("follow").some((f) => f.id === "session:devhost/t7")).toBe(true));
+    emit("log", { id: "session:devhost/t7", first: true, from: 0, to: 1, lines: [{ at: 0, line: JSON.stringify(agent === "codex"
       ? { type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: "Fix checkout" }] } }
       : { type: "user", message: { role: "user", content: "Fix checkout" } }) }] });
     await screen.findByText("Fix checkout", { selector: ".bubble *" });
@@ -474,7 +474,7 @@ describe("the agent a session runs as", () => {
     const list = await screen.findByRole("dialog", { name: "Switch to…" });
     await waitFor(() => expect(within(list).getByText("oncall").closest("button")!.className).toContain("chosen"));
     // Where it runs stays as it was beside it.
-    expect((document.querySelector(".chat-head .chat-sub") as HTMLElement).textContent).toBe("devdesk · shop");
+    expect((document.querySelector(".chat-head .chat-sub") as HTMLElement).textContent).toBe("devhost · shop");
   });
 
   it("is on the message box, which says who you're messaging, and atop the conversation", async () => {

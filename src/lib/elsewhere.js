@@ -3,7 +3,7 @@
 // test/elsewhere.test.js.
 
 import { terminalOfLive } from "./palette.js";
-import { AGENTS } from "./sessions.js";
+import { AGENTS } from "./agents.js";
 
 /**
  * The sessions to list for `machine` (null: this computer) from its
@@ -14,10 +14,10 @@ import { AGENTS } from "./sessions.js";
  * one of Sheepy's terminals (two copies writing one conversation; the
  * agent may lock it to one of them).
  */
-export function elsewhere(found, machine, terminals) {
+export function elsewhere(found, machine, terminals, ours = new Set()) {
   const out = [];
-  const mine = (s) => terminalOfLive({ pid: s.pid, ancestors: s.ancestors ?? [] }, machine, terminals);
-  const inSheepy = new Set((found ?? []).filter((s) => s && s.session && Number.isFinite(s.pid) && mine(s)).map((s) => s.session));
+  const mine = (s) => ours.has(s.pid) || underTerminal(s, machine, terminals);
+  const inSheepy = new Set((found ?? []).filter((s) => s && s.session && Number.isFinite(s.pid) && underTerminal(s, machine, terminals)).map((s) => s.session));
   for (const s of found ?? []) {
     if (!s || !s.log || !Number.isFinite(s.pid)) continue;
     if (mine(s)) continue;
@@ -34,6 +34,40 @@ export function elsewhere(found, machine, terminals) {
 }
 
 const baseOf = (p) => String(p ?? "").split("/").filter(Boolean).pop() ?? "";
+
+/**
+ * Whether discovery's session `s` runs in one of Sheepy's terminals on
+ * `machine`: its process, or one above it, is what's in front there
+ * (palette.js `terminalOfLive`), or is the terminal's own program (its
+ * `pid`). herdr-core knows a terminal's own program from its start, and
+ * what's in front only once it has looked (about twice a second), so a
+ * session just started in a terminal (Open in terminal, a resume) is
+ * Sheepy's from its first moment, never "outside" while the terminal
+ * shows no foreground yet.
+ */
+function underTerminal(s, machine, terminals) {
+  if (terminalOfLive({ pid: s.pid, ancestors: s.ancestors ?? [] }, machine, terminals)) return true;
+  const pids = new Set([s.pid, ...(s.ancestors ?? [])]);
+  return (terminals ?? []).some((t) => {
+    const m = t.address.includes("/") ? t.address.split("/")[0] : null;
+    return m === (machine ?? null) && t.state === "live" && Number.isFinite(t.pid) && pids.has(t.pid);
+  });
+}
+
+/**
+ * The processes of discovery's answer `found` for `machine` that run in
+ * one of Sheepy's terminals now, added to `ours` (those seen so before,
+ * for the same answer). One seen in a terminal of Sheepy's stays Sheepy's
+ * until the next answer: its terminal ending (a move to the chat ends it)
+ * ends it too, and the answer from before it ended still lists it, which
+ * isn't a session outside Sheepy. The next answer says whether it still
+ * runs, and where.
+ */
+export function oursIn(found, machine, terminals, ours = new Set()) {
+  const out = new Set(ours);
+  for (const s of found ?? []) if (s && Number.isFinite(s.pid) && underTerminal(s, machine, terminals)) out.add(s.pid);
+  return out;
+}
 
 /** The target that opens one read-only in the conversation pane. */
 export function elsewhereTarget(s) {

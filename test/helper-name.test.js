@@ -8,8 +8,8 @@ import { writeFileSync, readFileSync, chmodSync, existsSync, mkdirSync, appendFi
 import { join, dirname } from "node:path";
 import { PATIENCE_ENV, PATIENT, jsonLines, until } from "./patience.js";
 import { scratch } from "./scratch.js";
+import { HELPER } from "./python.js";
 
-const HELPER = new URL("../src-tauri/src/sheepy_agent.py", import.meta.url).pathname;
 
 // Writes its arguments to a file, answers initialize, then waits for input.
 // After each answer it asks the helper something it refuses (a DRAINED
@@ -152,7 +152,7 @@ test("a new session's name: given to Claude Code, and its title from the start",
 });
 
 test("a resumed session keeps the name in its log: no --name", async () => {
-  const { args } = await run(["--resume", "0412402d-2239-43de-b2a4-2e360538da88", "--name", "Brie Otter"]);
+  const { args } = await run(["--resume", "00000000-0000-4000-8000-000000000019", "--name", "Brie Otter"]);
   assert.ok(!args.includes("--name"));
   assert.ok(args.includes("--resume"));
 });
@@ -172,7 +172,7 @@ test("no name: none given", async () => {
 });
 
 test("a fork: the conversation resumed as a new session, with Sheepy's name, and no session of its own yet", async () => {
-  const id = "0412402d-2239-43de-b2a4-2e360538da88";
+  const id = "00000000-0000-4000-8000-000000000019";
   const { args, state } = await run(["--resume", id, "--fork", "1", "--name", "Brie Otter (fork)"]);
   assert.deepEqual(args.slice(args.indexOf("--resume"), args.indexOf("--resume") + 3), ["--resume", id, "--fork-session"]);
   assert.equal(args[args.indexOf("--name") + 1], "Brie Otter (fork)", "its own name, so it isn't its parent's");
@@ -182,15 +182,15 @@ test("a fork: the conversation resumed as a new session, with Sheepy's name, and
 });
 
 test("a plain resume isn't a fork", async () => {
-  const { args, state } = await run(["--resume", "0412402d-2239-43de-b2a4-2e360538da88"]);
+  const { args, state } = await run(["--resume", "00000000-0000-4000-8000-000000000019"]);
   assert.ok(!args.includes("--fork-session"));
   assert.equal(state.fork, null);
-  assert.equal(state.session, "0412402d-2239-43de-b2a4-2e360538da88");
+  assert.equal(state.session, "00000000-0000-4000-8000-000000000019");
 });
 
 test("a fork shows the conversation as it was when forked, not the original going on", async () => {
   const home = scratch("sheepy-home-");
-  const id = "0412402d-2239-43de-b2a4-2e360538da88";
+  const id = "00000000-0000-4000-8000-000000000019";
   const project = join(home, ".claude", "projects", "-srv-api");
   mkdirSync(join(project, id, "subagents"), { recursive: true });
   const original = join(project, `${id}.jsonl`);
@@ -206,7 +206,7 @@ test("a fork shows the conversation as it was when forked, not the original goin
 
 test("a plain resume shows the conversation's own log", async () => {
   const home = scratch("sheepy-home-");
-  const id = "0412402d-2239-43de-b2a4-2e360538da88";
+  const id = "00000000-0000-4000-8000-000000000019";
   const project = join(home, ".claude", "projects", "-srv-api");
   mkdirSync(project, { recursive: true });
   writeFileSync(join(project, `${id}.jsonl`), '{"type":"user"}\n');
@@ -216,7 +216,7 @@ test("a plain resume shows the conversation's own log", async () => {
 
 test("a fork from a point: Claude Code resumes through that reply, and the fork shows the conversation up to it", async () => {
   const home = scratch("sheepy-home-");
-  const id = "0412402d-2239-43de-b2a4-2e360538da88";
+  const id = "00000000-0000-4000-8000-000000000019";
   const project = join(home, ".claude", "projects", "-srv-api");
   mkdirSync(project, { recursive: true });
   const lines = [
@@ -240,7 +240,7 @@ test("a fork from a point: Claude Code resumes through that reply, and the fork 
 
 test("a fork from a point that isn't in the log shows all of it; a point without a fork is no fork", async () => {
   const home = scratch("sheepy-home-");
-  const id = "0412402d-2239-43de-b2a4-2e360538da88";
+  const id = "00000000-0000-4000-8000-000000000019";
   const project = join(home, ".claude", "projects", "-srv-api");
   mkdirSync(project, { recursive: true });
   const all = '{"type":"user","uuid":"u1"}\n{"type":"assistant","uuid":"a1"}\n';

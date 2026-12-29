@@ -6,11 +6,11 @@ import { NewSessionPalette } from "../src/components/NewSessionPalette";
 import { handlers, emit, callsOf } from "./tauri";
 import { WAIT } from "./patience";
 
-const LOG = "/home/me/.codex/sessions/2026/12/01/rollout-2026-12-01T15-45-27-01a23391-ddb5-7183-a25d-c6052d8c7d86.jsonl";
+const LOG = "/home/me/.codex/sessions/2026/12/01/rollout-2026-12-01T15-45-27-01a20000-0000-7000-8000-000000000010.jsonl";
 const codexTerm = { address: "t2", state: "live", title: null, labels: {},
   foreground: { name: "launcher", pid: 71, cwd: "/srv/api" }, status: { app: "codex", state: "idle" } };
 const lines = [
-  { type: "session_meta", payload: { id: "01a23391", cwd: "/srv/api" } },
+  { type: "session_meta", payload: { id: "01a20010", cwd: "/srv/api" } },
   { type: "turn_context", payload: { model: "openai.gpt-5.6-sol", effort: "high" } },
   { type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: "<environment_context>x</environment_context>" }] } },
   { type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: "Add a health check" }] } },
@@ -64,7 +64,7 @@ describe("Codex sessions", () => {
   it("start from the palette with one of Codex's own models and efforts", async () => {
     handlers.list_dirs = () => ({ state: "dir", path: "/home/me", dirs: [] });
     handlers.new_session = () => "t9";
-    handlers.codex_models = () => ({ models: [
+    handlers.agent_models = () => ({ models: [
       { slug: "openai.gpt-6-sol", name: "GPT-6 Sol", efforts: ["low", "medium", "high", "ultra"], effort: "medium" },
       { slug: "openai.gpt-5.5", name: "GPT-5.5", efforts: ["low", "medium", "high"], effort: "medium" },
     ] });
@@ -90,7 +90,7 @@ describe("Codex sessions", () => {
   it("start with Codex's defaults when its models can't be listed", async () => {
     handlers.list_dirs = () => ({ state: "dir", path: "/home/me", dirs: [] });
     handlers.new_session = () => "t9";
-    handlers.codex_models = () => { throw "codex isn't installed there"; };
+    handlers.agent_models = () => { throw "codex isn't installed there"; };
     localStorage.setItem("new.codex.model", "openai.gpt-6-sol");
     const onStarted = vi.fn();
     render(<NewSessionPalette hosts={[]} initial={{ machine: null, folder: "", group: "" }}
@@ -125,13 +125,13 @@ describe("Codex sessions", () => {
 describe("a Codex conversation locked to another copy", () => {
   const LOCK = "  🔒  This conversation is open in another app        r to retry\n      Close it there and press R to continue here.";
   it("is said, and ends the other copy and retries from here", async () => {
-    handlers.terminals = () => ({ terminals: [{ ...codexTerm, address: "devdesk/t2d" }] });
-    handlers.machines = () => ({ machines: [{ name: "devdesk", state: "connected" }] });
+    handlers.terminals = () => ({ terminals: [{ ...codexTerm, address: "devhost/t2d" }] });
+    handlers.machines = () => ({ machines: [{ name: "devhost", state: "connected" }] });
     handlers.ssh_hosts = () => [];
     handlers.models = () => [];
     handlers.locate = () => LOG;
-    handlers.discover = ({ machine }: any) => (machine !== "devdesk" ? { sessions: [] } : { sessions: [
-      { agent: "codex", pid: 10872, ancestors: [1], cwd: "/srv/api", session: "01a23391-ddb5-7183-a25d-c6052d8c7d86", log: LOG, title: null, status: null, app: "ssh" },
+    handlers.discover = ({ machine }: any) => (machine !== "devhost" ? { sessions: [] } : { sessions: [
+      { agent: "codex", pid: 10872, ancestors: [1], cwd: "/srv/api", session: "01a20000-0000-7000-8000-000000000010", log: LOG, title: null, status: null, app: "ssh" },
     ] });
     handlers.screen = () => LOCK;
     handlers.end_outside = () => "ended";
@@ -150,8 +150,8 @@ describe("a Codex conversation locked to another copy", () => {
     expect(alert.textContent).toContain("(in ssh)");
     handlers.screen = () => "› Ask Codex to do anything";
     fireEvent.click(screen.getByText("End the other copy"));
-    await waitFor(() => expect(callsOf("end_outside")).toEqual([{ machine: "devdesk", pid: 10872, agent: "codex", session: "01a23391-ddb5-7183-a25d-c6052d8c7d86" }]));
-    await waitFor(() => expect(callsOf("keys").slice(-1)[0]).toEqual({ address: "devdesk/t2d", keys: ["r"] }));
+    await waitFor(() => expect(callsOf("end_outside")).toEqual([{ machine: "devhost", pid: 10872, agent: "codex", session: "01a20000-0000-7000-8000-000000000010" }]));
+    await waitFor(() => expect(callsOf("keys").slice(-1)[0]).toEqual({ address: "devhost/t2d", keys: ["r"] }));
     await waitFor(() => expect(screen.queryByText(/locked to another copy/)).toBeNull(), WAIT);
   });
 });

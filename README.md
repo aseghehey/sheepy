@@ -5,7 +5,7 @@
 <h1 align="center">Sheepy</h1>
 
 <p align="center">
-  A Mac app for chatting with your Claude Code and Codex sessions, on this computer and over ssh.
+  A Mac app for chatting with your Claude Code, Codex and Kiro sessions, on this computer and over ssh.
 </p>
 
 <p align="center">
@@ -34,9 +34,9 @@ On an Apple silicon Mac:
 curl -fsSL https://raw.githubusercontent.com/aseghehey/sheepy/main/install.sh | sh
 ```
 
-You also need [Claude Code](https://docs.claude.com/en/docs/claude-code/setup) or
-[Codex](https://github.com/openai/codex) (or both), signed in once from a
-terminal. When Sheepy first opens, it installs what it needs in one click
+You also need [Claude Code](https://docs.claude.com/en/docs/claude-code/setup),
+[Codex](https://github.com/openai/codex) or [Kiro](https://kiro.dev/docs/cli/)
+(any of them, or all), signed in once from a terminal. When Sheepy first opens, it installs what it needs in one click
 and asks for no password: [herdr-core](https://github.com/herdrdev/herdr-core)
 to run the agents' terminals, and [encontra](https://github.com/aseghehey/encontra)
 for search. Both go in `~/.local/bin`.
@@ -107,7 +107,7 @@ comments, sub-agents and timings.
 
 Sheepy is a [Tauri](https://tauri.app) app. Its Rust side drives herdr-core,
 which runs each agent in a terminal, on this computer or over ssh. The chat
-is drawn in macOS's own WebKit, from the logs Claude Code and Codex already
+is drawn in macOS's own WebKit, from the logs the agents already
 write, so text editing, spelling, dictation and accessibility work as they
 do in any Mac app.
 

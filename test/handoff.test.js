@@ -1,6 +1,6 @@
 // Switching a session's Claude Code agent mid-conversation hands it off: a
 // new conversation as the new agent, whose first message is this one so far
-// (src-tauri/src/agents.py `handoff`). Claude Code can't switch a
+// (src-tauri/src/agents/claude/agents.py `handoff`). Claude Code can't switch a
 // conversation's agent itself: resumed or forked with another --agent, it
 // keeps the first agent's prompt and takes the other's tools.
 import { test } from "node:test";
@@ -8,11 +8,10 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { writeFileSync, statSync } from "node:fs";
 import { join } from "node:path";
-import { pythonArgs } from "./python.js";
+import { AGENTS, pythonArgs } from "./python.js";
 import { PATIENCE_ENV, PATIENT } from "./patience.js";
 import { scratch } from "./scratch.js";
 
-const AGENTS = new URL("../src-tauri/src/agents.py", import.meta.url).pathname;
 const SID = "11111111-2222-4333-8444-555555555555";
 const OTHER = "99999999-2222-4333-8444-555555555555";
 

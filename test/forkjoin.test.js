@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { forkBoundary, parentLog, asEarlier } from "../src/lib/forkjoin.js";
-import { Transcript } from "../src/lib/parse.js";
+import { logReader } from "../src/lib/logs.js";
 
 const L = (d) => ({ line: typeof d === "string" ? d : JSON.stringify(d) });
 const B = "7f9ef299-73c1-4fbf-9953-a99535349db0";
@@ -20,14 +20,14 @@ test("a fork's log begins with its parent's compaction: that record's id", () =>
 });
 
 test("the parent's log is beside the fork's", () => {
-  assert.equal(parentLog("/h/.claude/projects/-srv-shop/1512402d-2239.jsonl", "0412402d-2239-43de-b2a4-2e360538da88"), "/h/.claude/projects/-srv-shop/0412402d-2239-43de-b2a4-2e360538da88.jsonl");
-  assert.equal(parentLog("/h/p/1512402d-2239.jsonl", "../../etc/passwd"), null);
-  assert.equal(parentLog("/h/p/1512402d-2239.jsonl", "a/b"), null);
-  assert.equal(parentLog("/h/p/1512402d-2239.jsonl", "1512402d-2239"), null, "not itself");
-  assert.equal(parentLog("/h/p/x.txt", "0412402d-2239"), null);
-  assert.equal(parentLog("nofolder.jsonl", "0412402d-2239"), null);
-  assert.equal(parentLog(null, "0412402d-2239"), null);
-  assert.equal(parentLog("/h/p/1512402d-2239.jsonl", null), null);
+  assert.equal(parentLog("/h/.claude/projects/-srv-shop/00000000-0021.jsonl", "00000000-0000-4000-8000-000000000019"), "/h/.claude/projects/-srv-shop/00000000-0000-4000-8000-000000000019.jsonl");
+  assert.equal(parentLog("/h/p/00000000-0021.jsonl", "../../etc/passwd"), null);
+  assert.equal(parentLog("/h/p/00000000-0021.jsonl", "a/b"), null);
+  assert.equal(parentLog("/h/p/00000000-0021.jsonl", "00000000-0021"), null, "not itself");
+  assert.equal(parentLog("/h/p/x.txt", "00000000-0019"), null);
+  assert.equal(parentLog("nofolder.jsonl", "00000000-0019"), null);
+  assert.equal(parentLog(null, "00000000-0019"), null);
+  assert.equal(parentLog("/h/p/00000000-0021.jsonl", null), null);
 });
 
 test("the parent's lines go before the fork's, below 0", () => {
@@ -36,7 +36,7 @@ test("the parent's lines go before the fork's, below 0", () => {
 });
 
 test("the parent's earlier conversation is view only, and isn't the fork's spending", () => {
-  const t = new Transcript("claude");
+  const t = logReader("claude");
   const reply = (uuid, id, text, at) => t.feed(JSON.stringify({ type: "assistant", uuid, message: { id, model: "claude-x", content: [{ type: "text", text }], usage: { input_tokens: 10, output_tokens: 5 } } }), at);
   const say = (uuid, text, at) => t.feed(JSON.stringify({ type: "user", uuid, message: { role: "user", content: text } }), at);
   say("p1", "Parent's question", -500);
@@ -55,5 +55,5 @@ test("the parent's earlier conversation is view only, and isn't the fork's spend
   assert.equal(t.ends.p2, undefined);
   assert.equal(t.ownFrom(), 3, "the compaction note starts the fork's own");
   assert.deepEqual(Object.values(t.tokens).map((m) => m.output), [5], "only the fork's reply counted");
-  assert.equal(new Transcript("claude").ownFrom(), 0);
+  assert.equal(logReader("claude").ownFrom(), 0);
 });

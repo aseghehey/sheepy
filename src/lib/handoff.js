@@ -1,6 +1,6 @@
 // A session switched to another Claude Code agent: a fresh conversation as
 // that agent, whose first message is the old one so far (src-tauri/src/
-// lib.rs `switch_to`, src-tauri/src/agents.py `handoff`), marked
+// lib.rs `switch_to`, src-tauri/src/agents/claude/agents.py `handoff`), marked
 // <sheepy-handoff from="<old session>" was="<old agent>" to="<new agent>"
 // end="<the old log's size>">. The chat shows it as a divider, with the old
 // conversation's own messages above it, read from its log (kept: the old
@@ -74,11 +74,3 @@ export function agentCommand(text) {
   return { to: arg };
 }
 
-/** Sheepy's /agent in a Claude Code chat: switches it to another agent. */
-export const AGENT_IN_CHAT = { name: "agent", help: "Switch to another of Claude Code's agents", args: "[name|none]" };
-
-/** A chat's commands, with Sheepy's /agent among them when it's Claude Code's. */
-export function withAgent(list, agent) {
-  if (!list || agent !== "claude") return list;
-  return [...list.filter((c) => c.name !== "agent"), AGENT_IN_CHAT];
-}
