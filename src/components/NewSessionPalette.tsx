@@ -7,7 +7,7 @@ import type { AgentModel } from "../lib/core";
 import { AGENT_IDS, agentId, agentNamed, can } from "../lib/agents.js";
 import type { AgentId } from "../lib/agents.js";
 import { splitPath, intoDir, upDir, baseName, folderItems } from "../lib/paths.js";
-import { EFFORTS, MODEL_CHOICES } from "../lib/models.js";
+import { hasModelMenu, knownModels } from "../lib/models.js";
 
 type Listing = { key: string; state: "dir" | "missing" | "file" | "denied" | "error"; path?: string; dirs: string[]; error?: string };
 type Item =
@@ -30,8 +30,9 @@ function Icon({ kind }: { kind: string }) {
 const folderKey = (machine: string) => `new.folder:${machine || "local"}`;
 const lastFolder = (machine: string | null) => localStorage.getItem(folderKey(machine ?? "")) ?? "";
 
-// Where the last model and effort chosen for an agent are kept.
-const choiceKey = (agent: AgentId, what: "model" | "effort") => (can(agent, "asksForModels") ? `new.${agent}.${what}` : `new.${what}`);
+// Where the last model and effort chosen for an agent are kept: Claude
+// Code's under the names they had before there were other agents.
+const choiceKey = (agent: AgentId, what: "model" | "effort") => (can(agent, "modelAliases") ? `new.${what}` : `new.${agent}.${what}`);
 
 /**
  * A new session, from a palette at the top of the window: type a
@@ -75,9 +76,12 @@ export function NewSessionPalette({ hosts, initial, folders, groups, onDone, onS
   }, [asks, offerKey]);
   const offer = offers[offerKey];
   const offered = offer?.models ?? [];
-  const models = asks ? offered.map((m) => ({ id: m.slug, label: m.name })) : MODEL_CHOICES.filter((m) => m.id !== "default");
+  const known = knownModels(agent);
+  const models = asks ? offered.map((m) => ({ id: m.slug, label: m.name })) : known.models;
   const picked = offered.find((m) => m.slug === chosen.model);
-  const efforts = asks ? picked?.efforts ?? [...new Set(offered.flatMap((m) => m.efforts))] : EFFORTS;
+  const efforts = asks ? picked?.efforts ?? [...new Set(offered.flatMap((m) => m.efforts))] : known.efforts;
+  // An agent with no models known has no model or effort menu.
+  const menu = hasModelMenu(agent);
   // A model or effort only when it's one the agent offers there.
   const model = models.some((m) => m.id === chosen.model) ? chosen.model : "";
   const effort = efforts.includes(chosen.effort) ? chosen.effort : "";
@@ -207,18 +211,18 @@ export function NewSessionPalette({ hosts, initial, folders, groups, onDone, onS
               </select></span>
             )}
           </label>
-          <label>Model
+          {menu && <label>Model
             <span className="select"><select value={model} disabled={busy} onChange={(e) => choose({ model: e.target.value })}>
               <option value="">{asks && !offer ? "Looking…" : `${short}'s default${standard ? ` (${standard})` : ""}`}</option>
               {models.map((m) => <option key={m.id} value={m.id}>{m.label}</option>)}
             </select></span>
-          </label>
-          <label>Effort
+          </label>}
+          {menu && <label>Effort
             <span className="select"><select value={effort} disabled={busy} onChange={(e) => choose({ effort: e.target.value })}>
               <option value="">{picked?.effort ? `Default (${picked.effort})` : `${short}'s default`}</option>
               {efforts.map((x) => <option key={x} value={x}>{x}</option>)}
             </select></span>
-          </label>
+          </label>}
         </div>
         {error && <div className="banner">{error}</div>}
         <div className="palette-list" ref={list} role="listbox" id="folder-list" aria-label="Folders">

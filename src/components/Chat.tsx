@@ -10,6 +10,7 @@ import { core, machineOf, type Terminal, type SubAgent } from "../lib/core";
 import { logReader, sessionOfLog } from "../lib/logs.js";
 import { DEFAULT_AGENT, agentId, agentNamed, can } from "../lib/agents.js";
 import type { AgentId } from "../lib/agents.js";
+import { hasModelMenu } from "../lib/models.js";
 import { statusOf, activityOf, subagentRow, agentOf, lockedElsewhere, isLeftShell } from "../lib/sessions.js";
 import { Markdown, copyToClipboard, FilePlace, filesMayHaveChanged } from "./Markdown";
 import { Composer } from "./Composer";
@@ -795,8 +796,9 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
     if (t === "/mcp") { setMcpOpen(true); askMcp(); return true; }
     if (t === "/config" && can(agent, "settingsFile")) { window.dispatchEvent(new Event("sheepy:agent-settings")); return true; }
     // /model and /effort: their choices as a card; with a name, that one.
+    // An agent with no model menu gets them as typed.
     const m = /^\/(model|effort)(?:\s+(\S+))?$/.exec(t);
-    if (m) {
+    if (m && hasModelMenu(agent)) {
       const what = m[1] as "model" | "effort";
       if (m[2]) applyModel(what === "model" ? { model: m[2] } : { effort: m[2] }).catch((e) => setRenameError(plainError(e)));
       else setPicking(what);
