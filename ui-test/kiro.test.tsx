@@ -193,6 +193,32 @@ describe("a Kiro model without an effort setting", () => {
     await waitFor(() => expect(told().slice(-1)).toEqual([{ c: "effort", effort: "xhigh" }]));
   });
 
+  it("an error from before the chat opened isn't told again as it opens; one while it's open is", async () => {
+    await openWith([]);
+    const id = `agent::${KEY}`;
+    await waitFor(() => expect(callsOf("follow").some((f) => f.id === id)).toBe(true));
+    emit("log", { id, first: true, from: 0, to: 3, lines: [{ t: "ready" }, { t: "error", text: "Kiro doesn't let its effort be changed here" }, { t: "status", state: "idle" }]
+      .map((e, i) => ({ at: i, line: JSON.stringify(e) })) });
+    await screen.findByRole("group", { name: "About this session" });
+    expect(screen.queryByRole("alert")).toBeNull();
+    emit("log", { id, first: false, from: 3, to: 4, lines: [{ at: 3, line: JSON.stringify({ t: "error", text: "Out of credits" }) }] });
+    expect((await screen.findByRole("alert")).textContent).toBe("Out of credits");
+  });
+
+  it("an older helper, which says nothing of efforts: its no-effort error isn't one, and no effort is offered after it", async () => {
+    await openWith(undefined);
+    const id = `agent::${KEY}`;
+    await waitFor(() => expect(callsOf("follow").some((f) => f.id === id)).toBe(true));
+    await run("/effort high");
+    await waitFor(() => expect(told().slice(-1)).toEqual([{ c: "effort", effort: "high" }]));
+    emit("log", { id, first: false, from: 0, to: 1, lines: [{ at: 0, line: JSON.stringify({ t: "error", text: "Kiro doesn't let its effort be changed here" }) }] });
+    await run("/effort");
+    const card = await screen.findByRole("dialog", { name: "Choose the effort" });
+    expect(within(card).getByText(NO_EFFORT)).toBeTruthy();
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.getByRole("button", { name: /^auto/ }).title).toContain(NO_EFFORT);
+  });
+
   it("a helper that doesn't say: the efforts Kiro lists for the model, as before", async () => {
     await openWith(undefined);
     await run("/effort high");

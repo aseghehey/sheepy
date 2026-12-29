@@ -93,6 +93,16 @@ test("events: questions waiting until answered, commands, the queue, the latest 
   assert.deepEqual(readEvents(NO_EVENTS, [null, "x", { t: "nope" }]), NO_EVENTS);
 });
 
+test("events: an error written before the window read them is the past, not told again each time the chat opens", () => {
+  const past = [{ t: "ready", session: "s1" }, { t: "error", text: "Kiro doesn't let its effort be changed here" }, { t: "status", state: "idle" }];
+  const opened = readEvents(NO_EVENTS, past, { replay: true });
+  assert.equal(opened.error, null);
+  assert.equal(opened.session, "s1", "the rest of what it said is read as ever");
+  // One while the window reads them is told.
+  assert.equal(readEvents(opened, [{ t: "error", text: "rate limited" }]).error, "rate limited");
+  assert.equal(readEvents(NO_EVENTS, past).error, "Kiro doesn't let its effort be changed here", "read as they come, it's the latest error");
+});
+
 test("answers as the helper passes them on: Claude Code's and Codex's", () => {
   const bash = { id: "r1", tool: "Bash", kind: null, input: { command: "ls" }, suggestions: [{ type: "addRules", rules: [] }] };
   assert.deepEqual(answerFor(bash, "allow"), { id: "r1", behavior: "allow" });
@@ -124,14 +134,14 @@ test("a session on an older helper is moved to this one only when a restart woul
     t("old, unused", { version: 6, turns: 0 }), t("old, used", { version: 6 }), t("unversioned", { version: null, turns: 0 }),
   ];
   assert.deepEqual(outdatedHelpers(next, 8).map((x) => x.address), ["idle", "old, unused"]);
-  // This version (10: each agent's part of the helper is its own, Kiro is one
+  // This version (11: it says the efforts its model takes; 10: each agent's part of the helper is its own, Kiro is one
   // of them; 9: commands taken are remembered across a restart, its
   // folder is the person's alone): 8's and 7's sessions, as they are when
   // this Sheepy is installed, moved once each is idle with nothing running,
   // and 6's only before their first turn.
-  assert.equal(HELPER_VERSION, 10);
-  assert.deepEqual(outdatedHelpers([t("8, idle", { version: 8 }), t("8, working", { version: 8, state: "working" }), t("7, idle"), t("7, working", { state: "working" }), t("old, unused", { version: 6, turns: 0 }), t("old, used", { version: 6 }), t("9, idle", { version: 9 }), t("this", { version: 10 })]).map((x) => x.address),
-    ["8, idle", "7, idle", "old, unused", "9, idle"]);
+  assert.equal(HELPER_VERSION, 11);
+  assert.deepEqual(outdatedHelpers([t("8, idle", { version: 8 }), t("8, working", { version: 8, state: "working" }), t("7, idle"), t("7, working", { state: "working" }), t("old, unused", { version: 6, turns: 0 }), t("old, used", { version: 6 }), t("9, idle", { version: 9 }), t("10, idle", { version: 10 }), t("10, working", { version: 10, state: "working" }), t("this", { version: 11 })]).map((x) => x.address),
+    ["8, idle", "7, idle", "old, unused", "9, idle", "10, idle"]);
 });
 
 test("Codex's questions are answered by each question's id; an MCP server's request accepted or declined", () => {

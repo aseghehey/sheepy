@@ -46,8 +46,8 @@ test("the agent's name reads on its pill in every theme, and its icon shows", ()
 });
 
 
-// The badges above the message box that say which agent runs a session
-// (lib/badges/agent.ts): each agent's tone, made from its hue in
+// The badges after a session's title that say which agent it is
+// (lib/rowBadges/agent.ts): each agent's tone, made from its hue in
 // agents.json (lib/agentTones.js), in every theme. Its name and its icon
 // are drawn in the same colour (the icon is the text's, currentColor).
 const RGB = (h) => [1, 3, 5].map((i) => parseInt(h.slice(i, i + 2), 16));

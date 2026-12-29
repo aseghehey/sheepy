@@ -1,15 +1,16 @@
 // The badges above the message box that say what a session is (src/lib/badges/
-// agent.ts, model.ts, runs-as.ts): which agent runs it, in its colour and with
-// its icon; the model and its effort, which opens the picker; the agent of
-// its own it runs as. In a chat Sheepy's helper runs, for each agent, light
-// and dark, wide and narrow.
+// model.ts, runs-as.ts): the model and its effort, which opens the picker;
+// the agent of its own it runs as. Not which agent runs it: the sidebar's
+// icon after its title says that (lib/rowBadges/agent.ts), and the box's
+// "Message Kiro". In a chat Sheepy's helper runs, for each agent, light and
+// dark, wide and narrow. And each agent's tone, which the sidebar's icon is
+// drawn in.
 import { afterEach, describe, expect, it } from "vitest";
 import { render, screen, fireEvent, waitFor, within, cleanup } from "@testing-library/react";
 import App from "../src/App";
 import { handlers, callsOf } from "./tauri";
 import { HELPER_VERSION } from "../src/lib/helper.js";
 import { composerBadges, type ChatView } from "../src/lib/badges";
-import agentBadge from "../src/lib/badges/agent";
 import modelBadge from "../src/lib/badges/model";
 import runsAsBadge from "../src/lib/badges/runs-as";
 import { AGENTS, AGENT_IDS } from "../src/lib/agents.js";
@@ -59,63 +60,31 @@ async function open() {
 }
 const badges = (row: HTMLElement) => [...row.querySelectorAll(".badge")] as HTMLElement[];
 const labels = (row: HTMLElement) => badges(row).map((b) => b.querySelector(".badge-label")?.textContent ?? b.getAttribute("aria-label"));
+const iconHtml = (name: string) => render(<>{(Icons as any)[name]({ size: 12 })}</>, { container: document.createElement("div") }).container.querySelector("svg")!.innerHTML;
 const toneOfBadge = (b: HTMLElement) => /--badge-([a-z-]+)-fg/.exec(b.style.getPropertyValue("--b-fg"))?.[1];
 
 afterEach(() => { delete document.documentElement.dataset.theme; delete (globalThis as any).__rowWidth; });
 
-describe("the agent's badge", () => {
-  it("is each agent's own: its name, its tone and its icon, from its data", () => {
+describe("which agent runs it", () => {
+  it("has no badge: the sidebar's icon and the box say it", async () => {
     for (const id of AGENT_IDS) {
-      const [b] = agentBadge({ agent: id, state: "idle" });
-      const about = (AGENTS as any)[id];
-      expect(b).toMatchObject({ id: "agent", tone: `agent-${id}`, icon: about.badge.icon, label: about.label, order: 0 });
-      expect(typeof (Icons as any)[about.badge.icon], `${id}'s icon is one of icons.tsx`).toBe("function");
-    }
-    expect(AGENT_IDS.map((id) => (AGENTS as any)[id].label)).toEqual(["Claude Code", "Codex", "Kiro"]);
-    expect(new Set(AGENT_IDS.map((id) => (AGENTS as any)[id].badge.icon)).size).toBe(AGENT_IDS.length);
-    expect(agentBadge({ agent: "aider", state: "idle" })).toEqual([]);
-    expect(agentBadge({ agent: null, state: "idle" })).toEqual([]);
-  });
-
-  for (const [id, name, state] of [
-    ["kiro", "Kiro", { model: "fast-model", effort: null, efforts: [] }],
-    ["claude", "Claude Code", { model: "claude-opus-5-5", effort: "high" }],
-    ["codex", "Codex", { model: "gpt-5.6-sol", effort: "high" }],
-  ] as const) {
-    it(`in a ${name} chat: first in the row, its colour and its icon, light and dark`, async () => {
-      for (const theme of ["light", "dark"]) {
-        document.documentElement.dataset.theme = theme;
-        serve(id, state);
-        const row = await open();
-        const [agent] = badges(row);
-        expect(agent.querySelector(".badge-label")!.textContent).toBe(name);
-        expect(toneOfBadge(agent), theme).toBe(`agent-${id}`);
-        expect(agent.title).toBe(`${name} runs this session`);
-        expect(agent.tagName).toBe("SPAN");
-        expect(agent.querySelector(".badge-icon")!.getAttribute("aria-hidden")).toBe("true");
-        const { container } = render(<>{(Icons as any)[(AGENTS as any)[id].badge.icon]({ size: 12 })}</>, { container: document.createElement("div") });
-        expect(agent.querySelector(".badge-icon svg")!.innerHTML).toBe(container.querySelector("svg")!.innerHTML);
-        cleanup();
-      }
-    });
-  }
-
-  it("draws each agent with an icon of its own", async () => {
-    const drawn = new Set<string>();
-    for (const id of AGENT_IDS) {
+      expect(composerBadges({ agent: id, state: "idle", model: "fast-model" }).map((b) => b.id), id).toEqual(["model"]);
       serve(id, { model: "fast-model" });
       const row = await open();
-      drawn.add(badges(row)[0].querySelector(".badge-icon svg")!.innerHTML);
+      expect(labels(row), id).toEqual(["fast-model"]);
+      expect(row.querySelector(`[style*="--badge-agent-"]`), id).toBeNull();
+      expect((screen.getByPlaceholderText(/^Message /) as HTMLTextAreaElement).placeholder).toBe(`Message ${(AGENTS as any)[id].short}`);
+      const label = within(document.querySelector("aside.sidebar") as HTMLElement).getByText("Fix checkout", { selector: ".row .label" });
+      expect(within(label.closest(".row") as HTMLElement).getByRole("img", { name: (AGENTS as any)[id].label })).toBeTruthy();
       cleanup();
     }
-    expect(drawn.size).toBe(AGENT_IDS.length);
   });
 });
 
 describe("the model's badge", () => {
   it("gives the model's short name and its effort, and only the model without one", () => {
     const view: ChatView = { agent: "claude", state: "idle", model: "claude-opus-5-5", effort: "high" };
-    expect(modelBadge(view)).toEqual([{ id: "model", tone: "neutral", label: "Opus 5.5 · high", title: "Model: claude-opus-5-5\nEffort: high", order: 1 }]);
+    expect(modelBadge(view)).toEqual([{ id: "model", tone: "neutral", icon: "ModelIcon", label: "Opus 5.5 · high", title: "Model: claude-opus-5-5\nEffort: high", order: 1, priority: 35 }]);
     expect(modelBadge({ ...view, model: "fast-model", effort: null })[0].label).toBe("fast-model");
     expect(modelBadge({ ...view, model: "claude-opus-5.5", effort: null })[0].label).toBe("Opus 5.5");
     expect(modelBadge({ ...view, model: null })).toEqual([]);
@@ -165,21 +134,32 @@ describe("the model's badge", () => {
   });
 });
 
+describe("as the row narrows", () => {
+  it("the model's gives way before the agent it runs as; each with an icon to give way to", () => {
+    const all = composerBadges({ agent: "claude", state: "idle", model: "claude-opus-5-5", effort: "high", runsAs: "oncall" });
+    const of = (id: string) => all.find((b) => b.id === id)!;
+    expect([of("model").priority, of("runs-as").priority]).toEqual([35, 85]);
+    for (const id of ["model", "runs-as"]) expect(typeof (Icons as any)[of(id).icon!], id).toBe("function");
+    // Where they are is their order's, not their priority's.
+    expect(all.map((b) => b.id)).toEqual(["model", "runs-as"]);
+  });
+});
+
 describe("the badge of the agent it runs as", () => {
   it("is Claude Code's agent's name, after the agent and the model; none for none", () => {
-    expect(runsAsBadge({ agent: "claude", state: "idle", runsAs: "oncall" })).toEqual([{ id: "runs-as", tone: "accent", icon: "AgentIcon", label: "oncall", title: "Runs as Claude Code's oncall agent", order: 2 }]);
+    expect(runsAsBadge({ agent: "claude", state: "idle", runsAs: "oncall" })).toEqual([{ id: "runs-as", tone: "accent", icon: "AgentIcon", label: "oncall", title: "Runs as Claude Code's oncall agent", order: 2, priority: 85 }]);
     expect(runsAsBadge({ agent: "claude", state: "idle", runsAs: null })).toEqual([]);
     expect(runsAsBadge({ agent: "claude", state: "idle" })).toEqual([]);
     const all = composerBadges({ agent: "claude", state: "working", model: "claude-opus-5-5", effort: "high", runsAs: "oncall" });
-    expect(all.map((b) => b.id)).toEqual(["agent", "model", "runs-as", "working"]);
+    expect(all.map((b) => b.id)).toEqual(["model", "runs-as", "working"]);
   });
 
-  it("in a Claude Code chat as an agent: the third badge, not on the box's edge; the header pill and the box's words as they were", async () => {
+  it("in a Claude Code chat as an agent: after the model's, not on the box's edge; the header pill and the box's words as they were", async () => {
     serve("claude", { model: "claude-opus-5-5", effort: "high", agent_name: "oncall" });
     const row = await open();
-    expect(labels(row)).toEqual(["Claude Code", "Opus 5.5 · high", "oncall"]);
-    const [, , as] = badges(row);
-    expect(as.title).toBe("Runs as Claude Code's oncall agent");
+    expect(labels(row)).toEqual(["Opus 5.5 · high", "oncall"]);
+    const [, as] = badges(row);
+    expect(as.title).toBe("Runs as Claude Code's oncall agent: switch to another");
     expect(toneOfBadge(as)).toBe("accent");
     expect(as.querySelector(".badge-icon svg")).toBeTruthy();
     expect(document.querySelector(".composer-as"), "not on the box's edge").toBeNull();
@@ -192,9 +172,124 @@ describe("the badge of the agent it runs as", () => {
     for (const [id, more] of [["claude", {}], ["codex", { agent_name: "oncall" }], ["kiro", { agent_name: "oncall" }]] as const) {
       serve(id, { model: "fast-model", ...more });
       const row = await open();
-      expect(labels(row)).toEqual([(AGENTS as any)[id].label, "fast-model"]);
+      expect(labels(row)).toEqual(["fast-model"]);
       cleanup();
     }
+  });
+});
+
+// Pressed, a badge opens a small card above it, anchored to it, floating over
+// the chat: nothing pushed about, on the window always, Escape and a press
+// outside closing it, the keyboard in it.
+describe("a badge's card", () => {
+  const at = (el: HTMLElement, left: number, top: number) => {
+    el.getBoundingClientRect = () => ({ left, top, right: left + 100, bottom: top + 22, width: 100, height: 22, x: left, y: top, toJSON() {} }) as DOMRect;
+  };
+  function wide(pop: number) {
+    const was = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "offsetWidth");
+    Object.defineProperty(HTMLElement.prototype, "offsetWidth", { configurable: true, get() { return this.classList.contains("badge-pop") ? pop : 0; } });
+    return () => Object.defineProperty(HTMLElement.prototype, "offsetWidth", was ?? { configurable: true, value: 0 });
+  }
+
+  it("the model's: above the badge, over the chat; kept on the window; the focus in it, Escape back to the badge", async () => {
+    const restore = wide(280);
+    try {
+      serve("kiro", { model: "deep-model", effort: "low", efforts: ["low", "high"] });
+      const row = await open();
+      const model = within(row).getByRole("button", { name: "deep-model · low" });
+      at(model, 900, 500);
+      // Reached by the keyboard: the focus on it as it's pressed.
+      model.focus();
+      fireEvent.click(model);
+      const card = await screen.findByRole("dialog", { name: "Choose the model" });
+      expect(card.parentElement, "over the chat, not in the dock").toBe(document.body);
+      expect(card.classList.contains("badge-pop")).toBe(true);
+      expect(document.querySelector(".dock .pick-card"), "nothing between the row and the box").toBeNull();
+      // Its bottom 6 px above the badge's top; its left edge moved in to keep it on the window; no taller than the room above.
+      expect(card.style.bottom).toBe(`${innerHeight - 500 + 6}px`);
+      expect(card.style.left).toBe(`${innerWidth - 280 - 8}px`);
+      expect(card.style.maxHeight).toBe("486px");
+      expect(card.contains(document.activeElement), "the focus in it").toBe(true);
+      fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+      expect(screen.queryByRole("dialog", { name: "Choose the model" })).toBeNull();
+      expect(document.activeElement).toBe(model);
+      // Near the window's left edge, it starts at the badge's.
+      at(model, 40, 500);
+      fireEvent.click(model);
+      expect((await screen.findByRole("dialog", { name: "Choose the model" })).style.left).toBe("40px");
+    } finally { restore(); }
+  });
+
+  it("the model's: a press outside closes it, a press inside doesn't; pressed again, the badge closes it", async () => {
+    serve("kiro", { model: "deep-model", effort: "low", efforts: ["low", "high"] });
+    const row = await open();
+    const model = within(row).getByRole("button", { name: "deep-model · low" });
+    fireEvent.click(model);
+    const card = await screen.findByRole("dialog", { name: "Choose the model" });
+    fireEvent.pointerDown(within(card).getByRole("button", { name: "Effort…" }));
+    expect(screen.getByRole("dialog", { name: "Choose the model" })).toBeTruthy();
+    fireEvent.pointerDown(screen.getByPlaceholderText(/^Message /));
+    expect(screen.queryByRole("dialog", { name: "Choose the model" })).toBeNull();
+    fireEvent.click(model);
+    await screen.findByRole("dialog", { name: "Choose the model" });
+    fireEvent.click(model);
+    expect(screen.queryByRole("dialog", { name: "Choose the model" })).toBeNull();
+  });
+
+  it("the model's: its effort opens in its place, above the same badge", async () => {
+    serve("kiro", { model: "deep-model", effort: "low", efforts: ["low", "high"] });
+    const row = await open();
+    const model = within(row).getByRole("button", { name: "deep-model · low" });
+    at(model, 300, 500);
+    fireEvent.click(model);
+    fireEvent.click(within(await screen.findByRole("dialog", { name: "Choose the model" })).getByRole("button", { name: "Effort…" }));
+    const efforts = await screen.findByRole("dialog", { name: "Choose the effort" });
+    expect(efforts.parentElement).toBe(document.body);
+    expect(efforts.style.bottom).toBe(`${innerHeight - 500 + 6}px`);
+    expect(screen.queryByRole("dialog", { name: "Choose the model" })).toBeNull();
+  });
+
+  it("the agent's it runs as: Switch to…, above the badge; Escape back to it", async () => {
+    serve("claude", { model: "claude-opus-5-5", effort: "high", agent_name: "oncall" });
+    handlers.claude_agents = () => ({ agents: [{ name: "oncall", description: "On call", source: "user" }], skipped: [], partial: false });
+    const row = await open();
+    const as = within(row).getByRole("button", { name: "oncall" });
+    at(as, 200, 520);
+    as.focus();
+    fireEvent.click(as);
+    const list = await screen.findByRole("dialog", { name: "Switch to…" });
+    expect(list.parentElement).toBe(document.body);
+    expect(list.classList.contains("above")).toBe(true);
+    expect(list.style.bottom).toBe(`${innerHeight - 520 + 6}px`);
+    expect(list.style.top).toBe("");
+    expect(list.style.maxHeight).toBe("380px");
+    fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+    expect(screen.queryByRole("dialog", { name: "Switch to…" })).toBeNull();
+    expect(document.activeElement).toBe(as);
+  });
+});
+
+// Real models' names, long ones too: the badge's words its short name where
+// it has one, the whole on hover. (How a long one is cut, and when, is the
+// row's: components/badges/.)
+describe("a long model's name", () => {
+  it("is the model's short name where it has one, with its effort, the whole on hover", () => {
+    for (const [model, label] of [["claude-opus-5-5[1m]", "Opus 5.5 (1M)"], ["claude-sonnet-5.6", "Sonnet 5.6"], ["gpt-5.6-terra", "GPT-5.6 Terra"]]) {
+      const [b] = modelBadge({ agent: "kiro", state: "idle", model, effort: "high", efforts: ["low", "high"] });
+      expect(b.label.startsWith(label), `${model}: ${b.label}`).toBe(true);
+      expect(b.title).toBe(`Model: ${model}\nEffort: high`);
+    }
+    const [long] = modelBadge({ agent: "kiro", state: "idle", model: "qwen3-coder-next-preview-long-context", effort: "high" });
+    expect(long.label).toBe("qwen3-coder-next-preview-long-context · high");
+  });
+
+  it("in a chat, the badge's words are the whole short name, with a chip before them", async () => {
+    serve("claude", { model: "claude-opus-5-5[1m]", effort: "high" });
+    const row = await open();
+    const [model] = badges(row);
+    expect(model.querySelector(".badge-label")!.textContent).toMatch(/^Opus 5\.5.* · high$/);
+    expect(model.title).toContain("Model: claude-opus-5-5[1m]");
+    expect(model.querySelector(".badge-icon svg")!.innerHTML).toBe(iconHtml("ModelIcon"));
   });
 });
 
@@ -212,25 +307,28 @@ describe("narrow", () => {
     return () => { Object.defineProperty(proto, "scrollWidth", was[0] ?? { configurable: true, value: 0 }); Object.defineProperty(proto, "clientWidth", was[1] ?? { configurable: true, value: 0 }); };
   }
 
-  it("shows the agent by its icon alone, its name on hover and to assistive tech; the model keeps its words", async () => {
+  it("shows the model and the agent it runs as by their icons alone, their names on hover and to assistive tech", async () => {
     const restore = layOut(200);
     try {
-      serve("kiro", { model: "fast-model", effort: null, efforts: [] });
+      serve("claude", { model: "fast-model", effort: null, agent_name: "oncall" });
       const row = await open();
-      const agent = await within(row).findByRole("img", { name: "Kiro" });
-      expect(agent.title).toBe("Kiro\nKiro runs this session");
-      expect(agent.querySelector(".badge-label")).toBeNull();
-      expect(agent.querySelector(".badge-icon svg")).toBeTruthy();
-      expect(within(row).getByRole("button", { name: "fast-model" }).querySelector(".badge-label")!.textContent).toBe("fast-model");
+      // To its chip: its name to assistive tech and on hover, still pressed to change it.
+      const model = await within(row).findByRole("button", { name: "fast-model" });
+      expect(model.querySelector(".badge-label")).toBeNull();
+      expect(model.querySelector(".badge-icon svg")!.innerHTML).toBe(iconHtml("ModelIcon"));
+      expect(model.title.split("\n")[0]).toBe("fast-model");
+      const as = within(row).getByRole("button", { name: "oncall" });
+      expect(as.querySelector(".badge-label")).toBeNull();
+      expect(as.title.split("\n")[0]).toBe("oncall");
     } finally { restore(); }
   });
 
-  it("with room again, the agent's name comes back", async () => {
+  it("with room again, their words come back", async () => {
     const restore = layOut(600);
     try {
       serve("claude", { model: "claude-opus-5-5", effort: "high", agent_name: "oncall" });
       const row = await open();
-      expect(labels(row)).toEqual(["Claude Code", "Opus 5.5 · high", "oncall"]);
+      expect(labels(row)).toEqual(["Opus 5.5 · high", "oncall"]);
       expect(badges(row).some((b) => b.classList.contains("compact"))).toBe(false);
     } finally { restore(); }
   });
@@ -258,9 +356,11 @@ describe("each agent's tone", () => {
     v = v.trim();
     if (v === "transparent") return [0, 0, 0, 0];
     if (/^#[0-9a-f]{6}$/i.test(v)) return hex(v);
+    const rgba = /^rgba\((\d+), (\d+), (\d+), ([\d.]+)\)$/.exec(v);
+    if (rgba) return rgba.slice(1).map(Number) as Rgba;
     const ref = /^var\((--[\w-]+)\)$/.exec(v);
     if (ref) return colour(theme[ref[1]] ?? all[ref[1]], theme);
-    const mix = /^color-mix\(in srgb, (.+) (\d+)%, (.+)\)$/.exec(v);
+    const mix = /^color-mix\(in srgb, (.+) ([\d.]+)%, (.+)\)$/.exec(v);
     if (!mix) throw new Error(`can't read ${v}`);
     const [a, b, p] = [colour(mix[1], theme), colour(mix[3], theme), Number(mix[2]) / 100];
     const alpha = a[3] * p + b[3] * (1 - p);
@@ -288,6 +388,31 @@ describe("each agent's tone", () => {
         const ratio = contrast(over(fg, bg), bg);
         expect(ratio, `${id}'s name in ${name}`).toBeGreaterThanOrEqual(4.5);
         expect(ratio, `${id}'s icon in ${name}`).toBeGreaterThanOrEqual(3);
+      }
+    }
+  });
+
+  // A row's badges (components/RowBadges.tsx): the agent's in its tone, the
+  // fork's and the shell's neutral, each icon on its tone's tint, over the
+  // sidebar, a row under the pointer, a chosen row, and Archived's card and
+  // its row under the pointer.
+  it("draws a row's badges' icons 3:1 on every row they're on, in every theme", () => {
+    // The look's :root (styles.css), where --hov and --sel are; the shared tones'.
+    const sel = styles.indexOf("--sel:");
+    const look = { ...varsOf(styles.slice(styles.lastIndexOf(":root {", sel), styles.indexOf("}", sel))), ...varsOf(block(styles, ":root, [data-theme-preview]")) };
+    expect(look["--badge-neutral-fg"]).toBeTruthy();
+    expect(look["--sel"]).toBe("color-mix(in srgb, var(--fg) 9%, transparent)");
+    for (const [name, theme] of themes) {
+      const t = { ...look, ...theme };
+      const sidebar = colour(t["--sidebar"], t), card = colour(t["--card"], t);
+      const unders: [string, Rgba][] = [["the sidebar", sidebar], ["a row under the pointer", over(colour(t["--hov"], t), sidebar)],
+        ["a chosen row", over(colour(t["--sel"], t), sidebar)], ["Archived", card], ["Archived under the pointer", over(colour(t["--hover"], t), card)]];
+      for (const tone of [...AGENT_IDS.map((id) => `agent-${id}`), "neutral"]) {
+        for (const [where, under] of unders) {
+          const tint = over(colour(t[`--badge-${tone}-bg`] ?? all[`--badge-${tone}-bg`], t), under);
+          const fg = over(colour(t[`--badge-${tone}-fg`] ?? all[`--badge-${tone}-fg`], t), tint);
+          expect(contrast(fg, tint), `${tone}'s icon on ${where} in ${name}`).toBeGreaterThanOrEqual(3);
+        }
       }
     }
   });

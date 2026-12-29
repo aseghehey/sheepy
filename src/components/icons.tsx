@@ -22,12 +22,14 @@ export const CheckIcon = ({ size = 14 }: P) => svg(size, <path d="m5 12.5 4.5 4.
 export const BellIcon = ({ size = 14 }: P) => svg(size, <><path d="M6 16.5V11a6 6 0 0 1 12 0v5.5l1.5 2h-15z" /><path d="M10 20.5a2.2 2.2 0 0 0 4 0" /></>, 1.8);
 export const BellOffIcon = ({ size = 14 }: P) => svg(size, <><path d="M8.2 6.3A6 6 0 0 1 18 11v4M6 11v5.5l-1.5 2H17" /><path d="M10 20.5a2.2 2.2 0 0 0 4 0M4 4l16 16" /></>, 1.8);
 // A Claude Code agent a session runs as (`claude --agent`): a persona.
+// A model (the composer's model badge): a chip.
+export const ModelIcon = ({ size = 13 }: P) => svg(size, <><rect x="6.5" y="6.5" width="11" height="11" rx="2" /><path d="M9.5 3v3.5M14.5 3v3.5M9.5 17.5V21M14.5 17.5V21M3 9.5h3.5M3 14.5h3.5M17.5 9.5H21M17.5 14.5H21" /></>, 1.9);
 export const AgentIcon = ({ size = 13 }: P) => svg(size, <><circle cx="12" cy="8.5" r="3.5" /><path d="M5 20a7 7 0 0 1 14 0" /><path d="M18.5 3.5v3M17 5h3" /></>, 2);
 export const TerminalIcon = ({ size = 14 }: P) => svg(size, <><rect x="3" y="4.5" width="18" height="15" rx="2.5" /><path d="m7.5 9.5 3 2.5-3 2.5M13 15h3.5" /></>, 2);
-// The agents' own icons, for the badge that says which runs a session
-// (agents.json `badge.icon`): simple marks of Sheepy's, not the programs'
-// logos. Kiro: a kite. Claude Code: code's brackets.
-// Codex: an open book (a codex).
-export const KiroIcon = ({ size = 14 }: P) => svg(size, <><path d="M12 3 18.5 10 12 16.5 5.5 10z" /><path d="M12 16.5 10.5 21M12 3v13.5M5.5 10h13" /></>, 1.8);
-export const ClaudeCodeIcon = ({ size = 14 }: P) => svg(size, <path d="M7.5 7 3 12l4.5 5M16.5 7 21 12l-4.5 5M13.5 5.5l-3 13" />, 1.9);
-export const CodexIcon = ({ size = 14 }: P) => svg(size, <><path d="M12 6.5C10.3 5 7.8 4.5 4 4.8v13.4c3.8-.3 6.3.2 8 1.8 1.7-1.6 4.2-2.1 8-1.8V4.8c-3.8-.3-6.3.2-8 1.7z" /><path d="M12 6.5V20" /></>, 1.8);
+// The agents' own icons, for the badge that says which runs a session and
+// each session's row (agents.json `badge.icon`): Sheepy's own simple
+// drawings that recall each program, not their official logos. Kiro: a
+// ghost. Claude Code: a spark. Codex: a cloud with a prompt in it.
+export const KiroIcon = ({ size = 14 }: P) => svg(size, <><path d="M6 20.5V10a6 6 0 0 1 12 0v10.5l-2-1.6-2 1.6-2-1.6-2 1.6-2-1.6z" /><circle cx="10" cy="10.5" r="1.1" fill="currentColor" stroke="none" /><circle cx="14" cy="10.5" r="1.1" fill="currentColor" stroke="none" /></>, 1.8);
+export const ClaudeCodeIcon = ({ size = 14 }: P) => svg(size, <path d="M12 9.6V2.4M13.4 10.1l2.8-3.9M14.3 11.3l6.8-2.3M14.3 12.7l4.5 1.5M13.4 13.9l4.2 5.9M12 14.4v4.8M10.6 13.9l-4.2 5.9M9.7 12.7l-4.5 1.5M9.7 11.3 2.9 9M10.6 10.1 7.8 6.2" />, 2.2);
+export const CodexIcon = ({ size = 14 }: P) => svg(size, <><path d="M7.5 19h9a4.2 4.2 0 0 0 .7-8.35A5.6 5.6 0 0 0 6.4 9.9 4.6 4.6 0 0 0 7.5 19z" /><path d="m9.3 12.6 2 1.7-2 1.7M12.8 16h2.4" /></>, 1.8);

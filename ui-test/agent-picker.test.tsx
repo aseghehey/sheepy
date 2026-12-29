@@ -482,7 +482,9 @@ describe("the agent a session runs as", () => {
     const box = await openChat();
     expect((box as HTMLTextAreaElement).placeholder).toBe("Message oncall");
     const row = await one(".dock .badge-row");
-    const on = within(row).getByTitle("Runs as Claude Code's oncall agent");
+    // As the header's pill: pressed, the list to switch to another.
+    const on = within(row).getByTitle("Runs as Claude Code's oncall agent: switch to another");
+    expect(on.tagName).toBe("BUTTON");
     expect(on.textContent).toBe("oncall");
     expect(on.querySelector("svg")).toBeTruthy();
     // Once: not on the box's edge as well.

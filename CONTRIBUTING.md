@@ -230,13 +230,50 @@ export default function effort(view: ChatView): BadgeSpec[] {
 - `busy` draws a spinner (a dot with reduced motion), and what busy badges say
   is told to screen readers as it changes.
 
-An agent's own badge, its model's and the agent of its own it runs as are
-providers too (`agent.ts`, `model.ts`, `runs-as.ts`); each agent's colour and
-icon are its data (`badge` in `src/lib/agents.json`, see
-[docs/agents.md](docs/agents.md)).
+The model's badge and the agent of its own it runs as are providers too
+(`model.ts`, `runs-as.ts`). Which agent runs a session isn't a badge here:
+the sidebar's row badge says it (below).
 
 Test a provider as a function, and the row in `ui-test/badges.test.tsx`
-(the agent, model and agent-name badges in `ui-test/composer-badges.test.tsx`).
+(the model and agent-name badges in `ui-test/composer-badges.test.tsx`).
+
+## Badges after a session's title: add a row badge
+
+A session's row in the sidebar (and in Archived) has small badges right
+after its title: which agent it is, that it's a fork, that it's a shell
+Sheepy left. They're made the same way as the badges above the message box:
+each kind comes from a **provider**, a file in `src/lib/rowBadges/` whose
+default export is a pure function from what's known of the row (`RowView`
+in `src/lib/rowBadges.ts`: its agent, whether it's a fork, a shell, being
+closed) to a list of `RowBadgeSpec`s. Adding a kind is adding that file
+(and, if it needs data a row doesn't pass yet, a field in `RowView` and
+where the rows are drawn: `Sidebar.tsx`, `Palette.tsx`). The providers are
+found by their files; their badges are sorted by `order` (`ROW_ORDER`: who
+it is, then what it is).
+
+```ts
+// src/lib/rowBadges/pinned.ts
+import { ROW_ORDER, type RowBadgeSpec, type RowView } from "../rowBadges";
+
+export default function pinned(row: RowView): RowBadgeSpec[] {
+  return row.pinned ? [{ id: "pinned", tone: "neutral", icon: "PinIcon", label: "Pinned", title: "Kept at the top", order: ROW_ORDER.what + 2, priority: 45 }] : [];
+}
+```
+
+- Every row badge is icon-only and one size (`components/RowBadges.tsx`
+  draws each as the shared `Badge`, compact): `icon` is required, `label`
+  is what it says on hover and to assistive tech (tests find it by that
+  name: `getByRole("img", { name: "Pinned" })`), and `title` adds more on
+  hover.
+- `tone` is a badge tone, as above (an agent's is `agent-<id>`).
+- `priority`, 0–100, is how long it stays as the sidebar narrows: in a
+  sidebar 250 px wide or less, those below `NARROW_KEEPS` (50) hide. The
+  agent's (80) stays; the fork's (40) and the shell's (30) hide.
+- A row badge is never a button: the row is one.
+
+Test a provider as a function and the drawn badges in
+`ui-test/row-badges.test.tsx`; the contrast of every tone's icon on the
+rows it's on, in every theme, is checked in `ui-test/composer-badges.test.tsx`.
 
 ## Screenshots
 

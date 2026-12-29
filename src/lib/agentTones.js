@@ -1,5 +1,5 @@
-// Each agent's colour, as the badges above the message box show it (its
-// tone, lib/badges/agent.ts): made from its hue in agents.json (`badge.hue`,
+// Each agent's colour, as its badge after a session's title in the sidebar
+// and in Archived shows it (its tone, lib/rowBadges/agent.ts): made from its hue in agents.json (`badge.hue`,
 // one for light themes and one for dark; none for a neutral one, which is
 // the theme's own text colour) and the theme's colours, so a new agent
 // brings its own and it follows light, dark and every colour theme. The CSS

@@ -1,7 +1,7 @@
 // The sidebar's groups: the person's own, the rest by folder (newest first),
 // or one list, chosen in the Aa menu.
 import { describe, expect, it } from "vitest";
-import { render, screen, fireEvent, waitFor } from "@testing-library/react";
+import { render, screen, fireEvent, waitFor, within } from "@testing-library/react";
 import App from "../src/App";
 import { handlers, callsOf } from "./tauri";
 
@@ -87,8 +87,8 @@ describe("the sidebar's groups", () => {
     await waitFor(() => expect(rows()).toEqual(["Fix checkout", "Cut the release"]));
     expect(heads()).toEqual(["Release week"]);
     const row = screen.getByText("Cut the release", { selector: ".row .label" }).closest(".row")!;
-    expect(row.querySelector(".row-tag")?.textContent).toBe("Shell");
-    expect(screen.getByText("Fix checkout", { selector: ".row .label" }).closest(".row")!.querySelector(".row-tag")).toBeNull();
+    expect(within(row as HTMLElement).getByRole("img", { name: "Shell" })).toBeTruthy();
+    expect(within(screen.getByText("Fix checkout", { selector: ".row .label" }).closest(".row") as HTMLElement).queryByRole("img", { name: "Shell" })).toBeNull();
     fireEvent.click(row);
     await waitFor(() => expect(callsOf("terminal_open")[0]).toMatchObject({ address: "t2" }));
     expect(screen.queryByText("Chat", { selector: ".view-switch button" })).toBeNull();

@@ -52,7 +52,7 @@ test("the manifest says the same things of every agent", () => {
     assert.ok(a.processNames.includes(a.program), id);
     assert.ok(a.resume.includes("{session}"), id);
     assert.ok(a.install.command && a.install.signIn && a.install.docs.startsWith("https://"), id);
-    // Its badge above the message box (lib/badges/agent.ts): an icon of
+    // Its badge after a session's title (lib/rowBadges/agent.ts): an icon of
     // components/icons.tsx, its own, and its hue for light and dark themes,
     // or none to be drawn in the theme's text colour.
     assert.match(a.badge.icon, /^[A-Z]\w*Icon$/, id);

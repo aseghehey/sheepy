@@ -65,7 +65,8 @@ function useHelperEvents(machine: string | null, key: string | null) {
     const off = core.onLog((e) => {
       if (!alive || e.id !== id || !Array.isArray(e.lines)) return;
       const events = e.lines.map((l: any) => { try { return JSON.parse(l.line); } catch { return null; } });
-      setState((s) => readEvents(e.first ? NO_EVENTS : s, events));
+      // The first read is what it wrote before: its errors are the past.
+      setState((s) => readEvents(e.first ? NO_EVENTS : s, events, { replay: Boolean(e.first) }));
     });
     core.agentEvents(machine, key).then((file) => { if (alive) core.follow(id, machine, file, true); }).catch(() => {});
     return () => { alive = false; off.then((u) => u()); core.unfollow(id); };
@@ -798,6 +799,8 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
   // /status a card, /config Agent settings, a bare /model or /effort its menu.
   const [statusOpen, setStatusOpen] = useState(false);
   const [picking, setPicking] = useState<"model" | "effort" | null>(null);
+  // The badge the picker opened from, which it floats above; null for one typed (/model, /effort).
+  const [pickFrom, setPickFrom] = useState<HTMLElement | null>(null);
   // /mcp: its MCP servers, asked for each time the card opens.
   // The helper asks on its own when the session starts, so the last list
   // shows at once; it's asked again, and says so, while the answer comes.
@@ -817,17 +820,14 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
     else await tell({ c: "effort", effort: c.effort });
     onModelChanged(c);
   };
+  // A helper older than 11 says nothing of its model's efforts, and answers
+  // an effort for a model without one with this error: that's no error, but
+  // the same as its session saying the model has none.
+  const oldNoEffort = /doesn't let its effort be changed here/.test(helped.error ?? "");
   // Its model has no effort setting, as its session says: none is shown or offered.
-  const noEffort = Array.isArray(helper?.efforts) && helper!.efforts!.length === 0;
+  const noEffort = (Array.isArray(helper?.efforts) && helper!.efforts!.length === 0) || oldNoEffort;
   const shown = helper && !model.model ? { model: helper.model, effort: helper.effort } : { model: model.id ?? model.model, effort: model.effort };
   const shownNow = noEffort ? { ...shown, effort: null } : shown;
-  // The badges above the message box (lib/badges.ts): one row, from every
-  // provider. The model's opens its picker, where Sheepy's chat has one.
-  const badges = useMemo(() => composerBadges({ agent, model: shownNow.model, effort: shownNow.effort, state: status, activity: activityOf(terminal),
-    runsAs, efforts: helper?.efforts ?? null, pickModel: Boolean(helper) }),
-  [agent, shownNow.model, shownNow.effort, status, activityOf(terminal), runsAs, helper?.efforts, Boolean(helper)]);
-  // What a badge's press does, by its action.
-  const badgeActions: Record<string, () => void> = { "pick-model": () => { setStatusOpen(false); setPicking("model"); } };
   const localCommand = (text: string) => {
     const t = text.trim();
     if (t === "/status") { setSwitchOpen(false); setStatusOpen(true); return true; }
@@ -847,7 +847,7 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
       const what = m[1] as "model" | "effort";
       // An effort for a model without one: the card, which says why there's none.
       if (m[2] && !(what === "effort" && noEffort)) applyModel(what === "model" ? { model: m[2] } : { effort: m[2] }).catch((e) => setRenameError(plainError(e)));
-      else setPicking(what);
+      else { setPickFrom(null); setPicking(what); }
       return true;
     }
     return false;
@@ -866,6 +866,8 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
   const [switchLater, setSwitchLater] = useState<{ to: string | null } | null>(null);
   const [confirmSwitch, setConfirmSwitch] = useState<ConfirmRequest | null>(null);
   const switchAnchor = useRef<HTMLButtonElement>(null);
+  // The badge the list opened from, which it floats above; null for the header's.
+  const [switchFrom, setSwitchFrom] = useState<HTMLElement | null>(null);
   const busyToSwitch = status === "working" || status === "blocked" || (helper as any)?.queued > 0 || ((helper as any)?.background?.length ?? 0) > 0;
   useEffect(() => { setSwitchOpen(false); setSwitchLater(null); setConfirmSwitch(null); }, [target.address]);
   const doSwitch = async (to: string | null) => {
@@ -878,7 +880,26 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
       onOpenSubagent({ kind: "session", address, title });
     } catch (e) { setRenameError(plainError(e)); } finally { setSwitching(null); }
   };
-  const openSwitch = () => { if (canSwitch && !switching) { setStatusOpen(false); setSwitchOpen(true); } };
+  // From the header (`from` null) or a badge, which the list then floats above.
+  const openSwitch = (from: HTMLElement | null = null) => { if (canSwitch && !switching) { setStatusOpen(false); setSwitchFrom(from); setSwitchOpen(true); } };
+  // The badges above the message box (lib/badges.ts): one row, from every
+  // provider. The model's opens its picker, where Sheepy's chat has one.
+  const badges = useMemo(() => composerBadges({ agent, model: shownNow.model, effort: shownNow.effort, state: status, activity: activityOf(terminal),
+    runsAs, efforts: noEffort ? [] : helper?.efforts ?? null, pickModel: Boolean(helper), switchAgent: canSwitch && !switching }),
+  [agent, shownNow.model, shownNow.effort, status, activityOf(terminal), runsAs, helper?.efforts, noEffort, Boolean(helper), canSwitch, Boolean(switching)]);
+  // What a badge's press does, by its action, given the badge: what it opens
+  // opens above it (pressed again, it closes).
+  const pressedBadge = useRef<HTMLElement | null>(null);
+  const badgeActions: Record<string, (badge: HTMLElement | null) => void> = {
+    "pick-model": (badge) => {
+      if (picking && pickFrom && pickFrom === badge) { setPicking(null); return; }
+      setStatusOpen(false); setPickFrom(badge); setPicking("model");
+    },
+    "switch-agent": (badge) => {
+      if (switchOpen) { setSwitchOpen(false); return; }
+      openSwitch(badge);
+    },
+  };
   const askSwitch = (to: string | null) => {
     setSwitchOpen(false);
     if (!canSwitch || switching) return;
@@ -979,9 +1000,9 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
           </button>
         )}
         {switchOpen && canSwitch && (
-          <AgentList anchor={switchAnchor} machine={machine} folder={cwdHere || "~"} place={machine ?? "this computer"} value={runsAs}
+          <AgentList anchor={switchFrom ? { current: switchFrom } : switchAnchor} above={Boolean(switchFrom)} machine={machine} folder={cwdHere || "~"} place={machine ?? "this computer"} value={runsAs}
             title="Switch to…" align="left" onPick={askSwitch}
-            onClose={(back) => { setSwitchOpen(false); if (back) switchAnchor.current?.focus(); }} />
+            onClose={(back) => { setSwitchOpen(false); if (back) (switchFrom ?? switchAnchor.current)?.focus(); }} />
         )}
                 <button className={`head-btn ${finding ? "on" : ""}`} title={`Find in this conversation${hint.find}`} onClick={() => { setFinding(!finding); setTimeout(() => findBox.current?.focus(), 0); }}>
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round"><circle cx="11" cy="11" r="7" /><path d="m20 20-3.5-3.5" /></svg>
@@ -1144,15 +1165,18 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
       </div>)}
       {docked && terminal && (
         <div className="dock" ref={dock}>
-          <BadgeRow specs={badges} onAction={(action) => badgeActions[action]?.()} />
+          {/* The badge pressed, which what it opens is anchored to: BadgeRow tells its action only. */}
+          <div className="badge-hold" onClickCapture={(e) => { pressedBadge.current = (e.target as Element).closest<HTMLElement>(".badge"); }}>
+            <BadgeRow specs={badges} onAction={(action) => badgeActions[action]?.(pressedBadge.current)} />
+          </div>
           {helper ? (helped.asks[0] && <AskCard key={String(helped.asks[0].id)} ask={helped.asks[0]} agentName={agentName}
             onAnswer={(a) => tell({ c: "answer", ...a })} />)
             : (status === "blocked" || menuOpen) && <QuestionCard address={target.address} transcript={transcript} version={version}
             machine={machine} session={can(agent, "filesAsks") ? thisSession : null}
             watch={status !== "blocked"} onGone={() => setMenuOpen(false)} />}
-          {helper && helped.error && <div className="banner" role="alert">{helped.error}</div>}
-          {helper && picking && <PickCard what={picking} agent={agent} machine={machine} current={shownNow} efforts={helper?.efforts ?? null}
-            onPick={applyModel} onEffort={() => setPicking("effort")} onClose={() => setPicking(null)} />}
+          {helper && helped.error && !oldNoEffort && <div className="banner" role="alert">{helped.error}</div>}
+          {helper && picking && <PickCard what={picking} agent={agent} machine={machine} current={shownNow} efforts={noEffort ? [] : helper?.efforts ?? null}
+            anchor={pickFrom} onPick={applyModel} onEffort={() => setPicking("effort")} onClose={() => setPicking(null)} />}
           {helper && statusOpen && <StatusCard onClose={() => setStatusOpen(false)} rows={[
             ["Session", title], ["Session ID", helper.session ?? helped.session], ["Model", model.model ?? helper.model], ["Effort", noEffort ? null : model.effort ?? helper.effort],
             ["Runs as", runsAs],

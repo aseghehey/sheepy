@@ -8,7 +8,7 @@ import { agentId } from "./agents.js";
 const KEY = "sheepy.helper";
 
 /** The helper this Sheepy comes with (sheepy_agent.py VERSION): older ones are restarted on it. */
-export const HELPER_VERSION = 10;
+export const HELPER_VERSION = 11;
 const AGENT = "sheepy.agent";
 
 /** A helper's terminal: { key, agent }, or null for any other. */
@@ -88,10 +88,15 @@ export function helperMachines(terminals) {
 /**
  * What a helper's events say so far: { asks, commands, queue, error,
  * session, log }. `asks`: the questions still waiting, oldest first.
+ * `replay`: these are the events written before the window started reading
+ * them (the first read of the file): an error among them is the past, said
+ * when it happened, and isn't told again each time the chat opens; one
+ * while the window reads is.
  * @param {{ asks: any[], commands: any[] | null, queue: string[], error: string | null, session: string | null, log: string | null }} prev
  * @param {any[]} events
+ * @param {{ replay?: boolean }} [how]
  */
-export function readEvents(prev, events) {
+export function readEvents(prev, events, { replay = false } = {}) {
   const s = { asks: [...(prev?.asks ?? [])], commands: prev?.commands ?? null, queue: prev?.queue ?? [], error: prev?.error ?? null, session: prev?.session ?? null, log: prev?.log ?? null, mcp: prev?.mcp ?? null };
   for (const e of events ?? []) {
     if (!e || typeof e !== "object") continue;
@@ -101,7 +106,7 @@ export function readEvents(prev, events) {
     else if (e.t === "queue") s.queue = e.texts ?? [];
     // Its MCP servers (/mcp): the latest list, or why the latest ask failed.
     else if (e.t === "mcp") s.mcp = Array.isArray(e.servers) ? { servers: e.servers, error: null } : { servers: s.mcp?.servers ?? null, error: e.error ?? "Couldn't read its MCP servers" };
-    else if (e.t === "error") s.error = e.text ?? "Something went wrong";
+    else if (e.t === "error") { if (!replay) s.error = e.text ?? "Something went wrong"; }
     else if (e.t === "session" || e.t === "ready") { if (e.session) s.session = e.session; if (e.log) s.log = e.log; }
     else if (e.t === "status" && e.state === "working") s.error = null;
     else if (e.t === "exit") s.asks = [];

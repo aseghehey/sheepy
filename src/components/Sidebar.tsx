@@ -14,6 +14,7 @@ import { useShortcutHint } from "./Shortcuts";
 import { feature } from "../lib/features.js";
 import { Machines, useHealth, Health } from "./Machines";
 import { Confirm, type ConfirmRequest } from "./Confirm";
+import { RowBadges } from "./RowBadges";
 import { PlusIcon, CloseIcon, SearchIcon, SidebarIcon, SlidersIcon, MailIcon, MailOpenIcon, ChevronIcon } from "./icons";
 
 export type Target =
@@ -296,9 +297,8 @@ export function Sidebar({ hosts, target, logs, forked, forkParents, onSelect, on
                 onClick={() => onSelect({ kind: "session", address: s.address, title: s.title })}>
                 {/* One sign per row: a dot only while it works or needs you; unread is bold. */}
                 {s.status === "working" || s.status === "blocked" || s.status === "error" ? <StatusDot status={s.status} /> : <span className="dot-space" aria-hidden="true" />}
-                <span className="label">{isClosing ? `Closing ${s.title}…` : s.title}</span>
-                {forked?.has(s.address) && !isClosing && <span className="row-tag" title="A fork of another conversation">Forked</span>}
-                {s.shell && !isClosing && <span className="row-tag" title="A shell Sheepy left here when it moved the conversation on: close it once what runs in it is done">Shell</span>}
+                <span className="label with-badges">{isClosing ? `Closing ${s.title}…` : s.title}</span>
+                <RowBadges row={{ agent: s.agent, forked: Boolean(forked?.has(s.address)), shell: Boolean(s.shell), closing: isClosing }} />
                 <span className="slot">{isNew && <span className="unread-dot" aria-label="Unread" />}</span>
                 {!isClosing && (onMarkRead || onMarkUnread) && (
                   <span className="row-x row-mark" title={isNew ? "Mark as read" : "Mark as unread"} aria-label={isNew ? "Mark as read" : "Mark as unread"}
@@ -410,7 +410,8 @@ export function Sidebar({ hosts, target, logs, forked, forkParents, onSelect, on
                       <button key={x.address} className={`row ${target?.address === x.address ? "on" : ""}`} title={`${x.label} · ${x.app ?? "elsewhere"} · ${x.cwd ?? ""}`}
                         onClick={() => onSelect(elsewhereTarget(x) as Target)}>
                         <span className={`dot ${x.busy ? "dot-working" : "dot-idle"}`} />
-                        <span className="label">{x.label}</span>
+                        <span className="label with-badges">{x.label}</span>
+                        <RowBadges row={{ agent: x.agent }} />
                         <span className={`row-model ${x.duplicate ? "warn" : ""}`}>{x.duplicate ? "Also open in Sheepy" : [otherAgent(x.agent), x.app].filter(Boolean).join(" · ")}</span>
                       </button>
                     ))}</div>}

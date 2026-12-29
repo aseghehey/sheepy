@@ -30,6 +30,8 @@ export type ChatView = {
   efforts?: string[] | null;
   /** Whether the chat can open its model and effort picker (`pick-model`). */
   pickModel?: boolean;
+  /** Whether the chat can switch it to another of its agent's own agents (`switch-agent`). */
+  switchAgent?: boolean;
 };
 
 /**
@@ -48,6 +50,8 @@ export type BadgeSpec = {
   busy?: boolean;
   action?: string;
   order: number;
+  /** How long it keeps its full form as the row narrows, 0–100 (50 when unsaid): the lowest gives way first. Its place is `order`'s. */
+  priority?: number;
 };
 
 export type BadgeProvider = (view: ChatView) => BadgeSpec[];

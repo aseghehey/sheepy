@@ -2,6 +2,7 @@ import { useState } from "react";
 import type { AgentId } from "../lib/agents.js";
 import { NO_EFFORT } from "../lib/models.js";
 import { useOffers } from "./ModelMenu";
+import { Popover } from "./Popover";
 
 type Pick = "model" | "effort";
 type Choice = { id: string; label: string; note?: string };
@@ -11,11 +12,14 @@ type Choice = { id: string; label: string; note?: string };
 // current one marked. Picking one applies it; Esc or Close leaves it.
 // `efforts`: the ones its model takes now, as its session says ([] for a
 // model with no effort setting), where it says. `onEffort`: the model card's
-// way to the effort card, off (saying why) for a model with none.
-export function PickCard({ what, agent, machine, current, efforts = null, onPick, onEffort, onClose }: {
+// way to the effort card, off (saying why) for a model with none. `anchor`:
+// what it opened from (the model's badge), which it opens above, floating
+// over the chat; else it's a card above the message box (/model, /effort).
+export function PickCard({ what, agent, machine, current, efforts = null, onPick, onEffort, onClose, anchor = null }: {
   what: Pick; agent: AgentId; machine: string | null; current: { model: string | null; effort: string | null };
   efforts?: string[] | null;
   onPick: (change: { model?: string; effort?: string }) => Promise<void>; onEffort?: () => void; onClose: () => void;
+  anchor?: HTMLElement | null;
 }) {
   const { models, effortsOf, asking } = useOffers(agent, machine);
   const [busy, setBusy] = useState(false);
@@ -27,9 +31,9 @@ export function PickCard({ what, agent, machine, current, efforts = null, onPick
     setError(null);
     try { await onPick(what === "model" ? { model: id } : { effort: id }); onClose(); } catch (e) { setError(String(e)); setBusy(false); }
   };
-  return (
-    <div className="question pick-card" role="dialog" aria-label={what === "model" ? "Choose the model" : "Choose the effort"}
-      onKeyDown={(e) => { if (e.key === "Escape") { e.preventDefault(); onClose(); } }}>
+  const label = what === "model" ? "Choose the model" : "Choose the effort";
+  const body = (
+    <>
       <div className="question-head"><span>{what === "model" ? "Model" : "Effort"}</span></div>
       <div className="choices">
         {choices.map((c, n) => (
@@ -47,6 +51,13 @@ export function PickCard({ what, agent, machine, current, efforts = null, onPick
           : <button disabled={busy} onClick={onEffort}>Effort…</button>)}
         <button onClick={onClose}>Close</button>
       </div>
+    </>
+  );
+  if (anchor) return <Popover key={what} anchor={anchor} label={label} onClose={onClose} className="pick-pop">{body}</Popover>;
+  return (
+    <div className="question pick-card" role="dialog" aria-label={label}
+      onKeyDown={(e) => { if (e.key === "Escape") { e.preventDefault(); onClose(); } }}>
+      {body}
     </div>
   );
 }

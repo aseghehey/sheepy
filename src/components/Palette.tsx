@@ -5,6 +5,7 @@ import { Reconnect } from "./Reconnect";
 import { core, type Terminal } from "../lib/core";
 import { mergeResults, sessionLabel, snippetParts, archivedMatching, ago, terminalOfLive, searchNotes } from "../lib/palette.js";
 import type { Target } from "./Sidebar";
+import { RowBadges } from "./RowBadges";
 import { AGENT_IDS, agentNamed, can } from "../lib/agents.js";
 
 // The agents that keep a list of their conversations themselves.
@@ -180,7 +181,7 @@ export function Palette({ open, tab: initialTab = "search", onClose, machines, k
                     <input className="rename" autoFocus value={renaming.name} onChange={(e) => setRenaming({ key, name: e.target.value })}
                       onKeyDown={(e) => { if (e.key === "Enter") rename(s.machine, s, renaming.name); else if (e.key === "Escape") setRenaming(null); }}
                       onBlur={() => setRenaming(null)} />
-                  ) : <span className="label">{s.label}</span>}
+                  ) : <><span className="label with-badges">{s.label}</span><RowBadges row={{ agent: s.agent }} /></>}
                   <span className="meta">{[s.machine, (s.project ?? "").split("/").filter(Boolean).pop(), ago(s.last_ts)].filter(Boolean).join(" · ")}</span>
                   {can(s.agent, "keepsSavedList") ? <span className="chip">{agentNamed(s.agent).short}</span> : <button className="link" onClick={() => setRenaming({ key, name: s.label })}>Rename</button>}
                   <button className="link" disabled={busy} onClick={() => openSession(s.machine, s, s.hit)}>Resume</button>

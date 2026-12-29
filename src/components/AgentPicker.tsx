@@ -85,9 +85,11 @@ export function AgentChoice({ machine, folder, value, onChange, disabled = false
  * `align`: its left edge with the anchor's (and at least as wide), or its
  * right edge just inside the palette's or the anchor's.
  */
-export function AgentList({ anchor, machine, folder, place, value, onPick, onClose, title = null, align = "right" }: {
+export function AgentList({ anchor, machine, folder, place, value, onPick, onClose, title = null, align = "right", above = false }: {
   anchor: React.RefObject<HTMLElement | null>; machine: string | null; folder: string; place: string; value: string | null;
   onPick: (name: string | null) => void; onClose: (refocus: boolean) => void; title?: string | null; align?: "left" | "right";
+  /** Above its anchor (a badge over the message box), growing upward; else under it. */
+  above?: boolean;
 }) {
   const known = store.look(machine, folder);
   const [list, setList] = useState<List | null>(known.list);
@@ -95,7 +97,7 @@ export function AgentList({ anchor, machine, folder, place, value, onPick, onClo
   const [asking, setAsking] = useState(known.stale);
   const [query, setQuery] = useState("");
   const [sel, setSel] = useState(0);
-  const [at, setAt] = useState<{ left: number; top: number; width: number } | null>(null);
+  const [at, setAt] = useState<{ left: number; top?: number; bottom?: number; maxHeight?: number; width: number } | null>(null);
   const input = useRef<HTMLInputElement>(null);
   const box = useRef<HTMLDivElement>(null);
   const listEl = useRef<HTMLDivElement>(null);
@@ -128,7 +130,7 @@ export function AgentList({ anchor, machine, folder, place, value, onPick, onClo
     // the folders under it edge to edge.
     const width = Math.min(Math.max(360, align === "left" ? r.width : 0), window.innerWidth - 16);
     const left = Math.max(8, Math.min(align === "left" ? r.left : right - width, window.innerWidth - width - 8));
-    setAt({ left, top: r.bottom + 6, width });
+    setAt(above ? { left, bottom: window.innerHeight - r.top + 6, maxHeight: Math.max(160, Math.min(380, r.top - 14)), width } : { left, top: r.bottom + 6, width });
   }, []);
   useEffect(() => { input.current?.focus(); }, []);
   // Escape (wherever the focus is) closes it, back to what opened it; a
@@ -159,8 +161,8 @@ export function AgentList({ anchor, machine, folder, place, value, onPick, onClo
 
   let heading = "";
   return createPortal(
-    <div ref={box} className="agent-picker popover" role="dialog" aria-label={title ?? "Claude agents"}
-      style={at ? { left: at.left, top: at.top, width: at.width } : { visibility: "hidden" }}
+    <div ref={box} className={`agent-picker popover ${above ? "above" : ""}`} role="dialog" aria-label={title ?? "Claude agents"}
+      style={at ? { left: at.left, top: at.top, bottom: at.bottom, maxHeight: at.maxHeight, width: at.width } : { visibility: "hidden" }}
       onMouseDown={(e) => e.stopPropagation()}>
       {title && <div className="pop-heading agent-title">{title}</div>}
       <input ref={input} className="agent-search" value={query} placeholder="Find an agent" aria-label="Find an agent" spellCheck={false}

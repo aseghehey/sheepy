@@ -48,14 +48,21 @@ agent's own start with its name (`kiro_leases`).
 ## Adding an agent
 
 1. Describe it in `src/lib/agents.json`, with every feature false, and its
-   `badge`: the badge above the message box that says which agent runs a
-   session (`src/lib/badges/agent.ts`). `icon` names an icon of its own in
-   `src/components/icons.tsx` (a simple mark drawn for Sheepy, not the
-   program's logo); `hue` is its colour, `{ "light": "#rrggbb", "dark":
-   "#rrggbb" }`, or `null` for the theme's own text colour. Its tone
+   `badge`: the small badge right after each of its sessions' titles, in
+   the sidebar (Sheepy's sessions and those outside Sheepy) and in Archived,
+   that says which agent it is (`src/lib/rowBadges/agent.ts`, a row badge:
+   see [CONTRIBUTING.md](../CONTRIBUTING.md)). `icon` names an icon of its
+   own in `src/components/icons.tsx`: a single-colour glyph drawn for Sheepy
+   that brings the agent to mind (Claude Code's a spark, Kiro's a ghost,
+   Codex's a cloud with a prompt). These are Sheepy's own drawings, not the
+   programs' official logos; draw a new agent's the same way, never copy its
+   logo. The badge is that icon alone, its name on hover and to assistive
+   tech. `hue` is its colour, `{ "light": "#rrggbb", "dark": "#rrggbb" }`,
+   or `null` for the theme's own text colour. Its tone
    (`--badge-agent-<id>-fg`, `-bg`, `-border`) is made from that hue and
-   each theme's colours (`src/lib/agentTones.js`), and the tests check its
-   name reads (4.5:1) in every theme: pick a hue that passes in all of them.
+   each theme's colours (`src/lib/agentTones.js`), and the tests check it
+   reads, the icon 3:1 on its tint over every row it's on, in every theme:
+   pick a hue that passes in all of them.
 2. Add it to `enum Agent` (`agent.rs`) and write `agent/<agent>.rs`.
 3. Write its `Runner` and `Finder`, and add them to `RUNNERS`, `FINDERS`,
    `HELPER` and `AGENTS_PY`.
