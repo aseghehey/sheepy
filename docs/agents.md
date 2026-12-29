@@ -66,11 +66,10 @@ log, never the agent's screen.
    that says which agent it is (`src/lib/rowBadges/agent.ts`, a row badge:
    see [CONTRIBUTING.md](../CONTRIBUTING.md)). `icon` names its logo in
    `src/components/icons.tsx`, drawn with `logo("<id>", …)` twice: in its
-   own colours, and in one, the agent's tone. The logos are their owners'
-   trademarks (Claude Code's Anthropic's, Codex's OpenAI's, Kiro's
-   Amazon's), used only to show which agent a session runs; their SVGs are
-   from [Lobe Icons](https://github.com/lobehub/lobe-icons) under the MIT
-   licence (see [THIRD_PARTY_NOTICES](../THIRD_PARTY_NOTICES)). Claude
+   own colours, and in one, the agent's tone. The agents' logos are their
+   owners' trademarks, used only to show which agent a session runs; the
+   SVGs come from [Lobe Icons](https://github.com/lobehub/lobe-icons) (MIT,
+   see [THIRD_PARTY_NOTICES](../THIRD_PARTY_NOTICES)). Claude
    Code's is its own mark, the pixel figure its terminal greets you with,
    not Claude's spark. Add a new agent's the same way, from its owner's
    published logo or Lobe Icons, with its source in THIRD_PARTY_NOTICES.
