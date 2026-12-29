@@ -73,10 +73,11 @@ describe("the new session palette", () => {
     serveFolders();
     handlers.new_session = () => "devdesk/t9";
     // The models Claude Code lists on devdesk.
-    handlers.agent_models = ({ machine }: any) => (machine === "devdesk" ? { models: [{ slug: "opus[1m]", name: "Opus (1M context)", efforts: ["high", "xhigh"] }] } : { models: [] });
+    handlers.agent_models = ({ machine }: any) => (machine === "devdesk" ? { models: [{ slug: "default", name: "Default", efforts: ["high"] }, { slug: "opus[1m]", name: "Opus (1M context)", efforts: ["high", "xhigh"] }] } : { models: [] });
     const { input, onStarted, onDone } = open();
     fireEvent.change(screen.getByLabelText("Host"), { target: { value: "devdesk" } });
     await within(screen.getByLabelText("Model")).findByText("Opus (1M context)");
+    expect([...(screen.getByLabelText("Model") as HTMLSelectElement).options].map((o) => o.value), "the list's own Default isn't a second one").toEqual(["", "opus[1m]"]);
     fireEvent.change(screen.getByLabelText("Model"), { target: { value: "opus[1m]" } });
     fireEvent.change(screen.getByLabelText("Effort"), { target: { value: "xhigh" } });
     type(input, "~/code/shop/");

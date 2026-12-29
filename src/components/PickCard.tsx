@@ -1,6 +1,7 @@
 import { useRef, useState } from "react";
 import type { AgentId } from "../lib/agents.js";
 import { useOffers } from "./ModelMenu";
+import { modelIn } from "../lib/modelSource.js";
 import { useCapHeight } from "./badges/BadgePopover";
 
 type Pick = "model" | "effort";
@@ -22,7 +23,9 @@ export function PickCard({ what, agent, machine, current, onPick, onClose }: {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const choices: Choice[] = what === "model" ? models : effortsOf(current.model).map((e) => ({ id: e, label: e }));
-  const on = what === "model" ? current.model : current.effort;
+  // The session's model as the list names it: a log says what an alias
+  // stands for ("claude-sonnet-5-6" for "sonnet").
+  const on = what === "model" ? modelIn(models, current.model)?.id ?? current.model : current.effort;
   const card = useRef<HTMLDivElement>(null);
   const max = useCapHeight(card);
   const pick = async (id: string) => {
@@ -36,7 +39,7 @@ export function PickCard({ what, agent, machine, current, onPick, onClose }: {
       <div className="question-head"><span>{what === "model" ? "Model" : "Effort"}</span></div>
       <div className="choices popover-scroll">
         {choices.map((c, n) => (
-          <button key={c.id} className={`choice ${c.id === on || c.label === on ? "on" : ""}`} disabled={busy} autoFocus={n === 0} onClick={() => pick(c.id)}>
+          <button key={c.id} className={`choice ${c.id === on ? "on" : ""}`} disabled={busy} autoFocus={n === 0} onClick={() => pick(c.id)}>
             <span className="choice-n">{n + 1}</span>
             <span className="choice-body"><span className="choice-label">{c.label}</span>{c.id !== c.label && <span className="choice-desc">{c.id}</span>}</span>
           </button>

@@ -2,7 +2,7 @@
 // asked again, and what's shown when the agent can't be asked.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { createModelSource, effortsFor, listOf, modelIn, withCurrent, KEPT_PREFIX, NO_MODELS, RECHECK_MS } from "../src/lib/modelSource.js";
+import { createModelSource, effortsFor, listOf, modelIn, namedModels, withCurrent, KEPT_PREFIX, NO_MODELS, RECHECK_MS } from "../src/lib/modelSource.js";
 
 // What agents.py `offers` gives (test/agents.test.js runs it on the recorded output).
 const answer = (slugs, stamp = "aaaaaaaaaaaaaaaa", more = {}) => ({
@@ -50,6 +50,19 @@ test("effortsFor and modelIn: a model by its id or by the model its alias stands
   assert.deepEqual(effortsFor(models, "opus"), ["low", "max"]);
   assert.deepEqual(effortsFor(models, "router"), [], "a model without an effort setting takes none");
   assert.deepEqual(effortsFor(models, "unknown"), ["low", "max", "high"]);
+});
+
+test("modelIn and namedModels: the model a session's id stands for is a named one before the default; menus with their own default leave the list's out", () => {
+  const models = listOf({ models: [
+    { slug: "default", name: "Default", resolved: "claude-opus-5-6" },
+    { slug: "opus", name: "Opus", resolved: "claude-opus-5-6" },
+    { slug: "sonnet", name: "Sonnet", resolved: "claude-sonnet-5-6" },
+  ] });
+  assert.equal(modelIn(models, "claude-opus-5-6")?.id, "opus");
+  assert.equal(modelIn(models, "claude-sonnet-5-6")?.id, "sonnet");
+  assert.equal(modelIn(models, "default")?.id, "default", "by its own id, it's the default");
+  assert.equal(modelIn(models.slice(0, 1), "claude-opus-5-6")?.id, "default", "with nothing else, the default");
+  assert.deepEqual(namedModels(models).map((m) => m.id), ["opus", "sonnet"]);
 });
 
 test("withCurrent: the session's own model is a choice, named, when the list doesn't have it; its efforts unknown", () => {

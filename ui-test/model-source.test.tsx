@@ -25,6 +25,22 @@ describe("the model picker's choices", () => {
     expect(callsOf("agent_models")).toEqual([{ machine: null, agent: "claude", stamp: null }]);
   });
 
+  it("mark the session's model whether it's named by the alias it was chosen as or by the model that alias stands for, adding no second one", async () => {
+    handlers.agent_models = () => CLAUDE;
+    for (const current of ["claude-fable-5", "fable"]) {
+      const { unmount } = pick(current);
+      const card = screen.getByRole("dialog", { name: "Choose the model" });
+      const fable = (await within(card).findByText("Fable")).closest("button")!;
+      expect(fable.className, current).toContain("on");
+      expect(card.querySelectorAll(".choice.on").length, current).toBe(1);
+      expect(within(card).getAllByRole("button").filter((b) => b.classList.contains("choice")).length, current).toBe(4);
+      unmount();
+    }
+    pick("claude-opus-5-6");
+    const card = screen.getByRole("dialog", { name: "Choose the model" });
+    expect((await within(card).findByText("Default")).closest("button")!.className, "what the default stands for, with no other named").toContain("on");
+  });
+
   it("fail open: the last list Claude Code gave, with the session's own model, and how to type another", async () => {
     localStorage.setItem(`${KEPT_PREFIX}claude:vps`, JSON.stringify({ models: listOf(CLAUDE), standard: null, stamp: CLAUDE.stamp, at: 1 }));
     handlers.agent_models = () => { throw "claude: command not found"; };

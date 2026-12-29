@@ -294,6 +294,12 @@ with the session's own model (`current`) among the choices. Nothing else asks
   (localStorage, `models:<agent>:<machine>`). It shows at once, and stays when
   the agent can't be asked, with `error` saying why; the session's own model
   is always a choice, and `/model <id>` takes any id typed.
+- **The current one and the default:** a session's log names the model an
+  alias stands for (`claude-sonnet-5-6` for `sonnet`); `modelIn` finds it by
+  either, a named model before the list's `default`, and that's the one
+  marked. A menu with its own "default" choice (Agent settings, New session)
+  lists `namedModels`: without the list's `default`, which would show twice
+  and, picked, write `"default"` where its own leaves the setting unset.
 
 An agent lists its models by having `asksForModels` in `agents.json` and a
 `models` in its finder; test it with its program's real output, made generic,

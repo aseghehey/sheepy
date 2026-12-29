@@ -7,7 +7,7 @@ import { AGENT_IDS, DEFAULT_AGENT, agentId, agentNamed } from "../lib/agents.js"
 import type { AgentId } from "../lib/agents.js";
 import { splitPath, intoDir, upDir, baseName, folderItems } from "../lib/paths.js";
 import { hasModelMenu, modelName } from "../lib/models.js";
-import { modelIn } from "../lib/modelSource.js";
+import { modelIn, namedModels } from "../lib/modelSource.js";
 import { useOffers } from "./ModelMenu";
 
 type Listing = { key: string; state: "dir" | "missing" | "file" | "denied" | "error"; path?: string; dirs: string[]; error?: string };
@@ -65,7 +65,7 @@ export function NewSessionPalette({ hosts, initial, folders, groups, onDone, onS
   const choose = (c: { model?: string; effort?: string }) => setChoices((all) => ({ ...all, [agent]: { ...chosen, ...c } }));
   // The models its program lists on the chosen host (lib/offers.ts).
   const offer = useOffers(agent, machine || null);
-  const { models } = offer;
+  const models = namedModels(offer.models);
   const picked = modelIn(models, chosen.model);
   const efforts = offer.effortsOf(chosen.model || null);
   // An agent with no models known has no model or effort menu.

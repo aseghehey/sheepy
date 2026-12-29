@@ -59,13 +59,27 @@ export function listOf(answer) {
   }));
 }
 
+/** What an agent's list calls the model a session gets without choosing (Claude Code lists it first). */
+export const DEFAULT_MODEL = "default";
+
 /**
- * The model of `models` that `id` names: by its own id, or the one an alias stands for.
+ * The models for a menu that has its own "default" choice (a settings file's
+ * model, New session's): without the list's entry for it, which would show
+ * twice and, picked, write "default" where the menu's own leaves it unset.
+ * @param {Model[]} models
+ * @returns {Model[]}
+ */
+export const namedModels = (models) => models.filter((m) => m.id !== DEFAULT_MODEL);
+
+/**
+ * The model of `models` that `id` names: by its own id, or the one an alias
+ * stands for (a named one before the default, which stands for one too).
  * @param {Model[]} models
  * @param {string | null | undefined} id
  * @returns {Model | null}
  */
-export const modelIn = (models, id) => (id ? models.find((m) => m.id === id) ?? models.find((m) => m.resolved === id) ?? null : null);
+export const modelIn = (models, id) => (id ? models.find((m) => m.id === id) ?? namedModels(models).find((m) => m.resolved === id)
+  ?? models.find((m) => m.resolved === id) ?? null : null);
 
 /**
  * The efforts model `id` takes: its own, where the list says (its efforts

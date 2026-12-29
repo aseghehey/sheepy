@@ -3,6 +3,7 @@ import { core } from "../lib/core";
 import { DEFAULT_AGENT, agentId, agentNamed, can } from "../lib/agents.js";
 import type { AgentId } from "../lib/agents.js";
 import { useOffers } from "./ModelMenu";
+import { namedModels } from "../lib/modelSource.js";
 import { SETTINGS_AGENTS, getSetting, setSetting, settingsOf } from "../lib/agentSettings.js";
 import { useReturnFocus } from "./focus";
 
@@ -28,7 +29,7 @@ export function AgentSettings({ machines, onClose }: { machines: (string | null)
   useEffect(() => { load(); }, [machine, agent]);
   // The model's choices: the ones its program lists on that machine (lib/offers.ts).
   const offered = useOffers(agent, machine || null);
-  const models = offered.models.map((m) => ({ value: m.id, label: m.label }));
+  const models = namedModels(offered.models).map((m) => ({ value: m.id, label: m.label }));
 
   const save = async (text: string, what: string) => {
     setBusy(true);
