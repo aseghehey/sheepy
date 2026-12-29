@@ -1,0 +1,54 @@
+diff --git a/src/tally.rs b/src/tally.rs
+index a11227c..5913f7f 100644
+--- a/src/tally.rs
++++ b/src/tally.rs
+@@ -4 +4 @@
+-fn tally(names: &[&str], prefix: &str) -> usize {
++pub(super) fn tally(names: &[&str], prefix: &str) -> usize {
+@@ -9,18 +9 @@ fn tally(names: &[&str], prefix: &str) -> usize {
+-mod tests {
+-    use super::*;
+-
+-    #[test]
+-    fn counts_the_names_with_the_prefix() {
+-        let names = ["devhost-a", "devhost-b", "vps-a"];
+-        assert_eq!(tally(&names, "devhost"), 2);
+-        let count_for = |prefix: &str| {
+-            tally(&["devhost-a", "devhost-b", "vps-a", "vps-b", "vps-c"], prefix)
+-        };
+-        assert_eq!(count_for("vps"), 3);
+-    }
+-
+-    #[test]
+-    fn nothing_counts_in_an_empty_list() {
+-        assert_eq!(tally(&[], "devhost"), 0);
+-    }
+-}
++mod tests;
+diff --git a/src/tally/tests.rs b/src/tally/tests.rs
+new file mode 100644
+index 0000000..5e89c36
+--- /dev/null
++++ b/src/tally/tests.rs
+@@ -0,0 +1,21 @@
++//! Counting's tests (tally.rs).
++
++use super::*;
++
++#[test]
++fn counts_the_names_with_the_prefix() {
++    let names = ["devhost-a", "devhost-b", "vps-a"];
++    assert_eq!(tally(&names, "devhost"), 2);
++    let count_for = |prefix: &str| {
++        tally(
++            &["devhost-a", "devhost-b", "vps-a", "vps-b", "vps-c"],
++            prefix,
++        )
++    };
++    assert_eq!(count_for("vps"), 3);
++}
++
++#[test]
++fn nothing_counts_in_an_empty_list() {
++    assert_eq!(tally(&[], "devhost"), 0);
++}
