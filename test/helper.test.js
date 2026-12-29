@@ -90,6 +90,16 @@ test("events: questions waiting until answered, commands, the queue, the latest 
   assert.deepEqual(readEvents(NO_EVENTS, [null, "x", { t: "nope" }]), NO_EVENTS);
 });
 
+test("events: an error written before the window read them is the past, not told again each time the chat opens", () => {
+  const past = [{ t: "ready", session: "s1" }, { t: "error", text: "Kiro doesn't let its effort be changed here" }, { t: "status", state: "idle" }];
+  const opened = readEvents(NO_EVENTS, past, { replay: true });
+  assert.equal(opened.error, null);
+  assert.equal(opened.session, "s1", "the rest of what it said is read as ever");
+  // One while the window reads them is told.
+  assert.equal(readEvents(opened, [{ t: "error", text: "rate limited" }]).error, "rate limited");
+  assert.equal(readEvents(NO_EVENTS, past).error, "Kiro doesn't let its effort be changed here", "read as they come, it's the latest error");
+});
+
 test("events: what it's doing, the latest of it, gone once it exits; the helper's notices until the next status", () => {
   const doing = { t: "doing", at: 5, heard: 4, steps: [{ id: "u1", tool: "Bash", what: "Run the tests", since: 1 }], tasks: [], context: { used: 10 } };
   let s = readEvents(NO_EVENTS, [doing]);

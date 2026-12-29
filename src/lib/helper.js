@@ -87,9 +87,14 @@ export function helperMachines(terminals) {
  * What a helper's events say so far: { asks, commands, queue, error,
  * session, log, mcp, doing (what it's doing now: lib/doing.js), notice }. `asks`: the questions still waiting, oldest first.
  * @param {{ asks: any[], commands: any[] | null, queue: string[], error: string | null, session: string | null, log: string | null, mcp?: any, doing?: any, notice?: any }} prev
+ * `replay`: these are the events written before the window started reading
+ * them (the first read of the file): an error among them is the past, said
+ * when it happened, and isn't told again each time the chat opens; one
+ * while the window reads is.
  * @param {any[]} events
+ * @param {{ replay?: boolean }} [how]
  */
-export function readEvents(prev, events) {
+export function readEvents(prev, events, { replay = false } = {}) {
   const s = { asks: [...(prev?.asks ?? [])], commands: prev?.commands ?? null, queue: prev?.queue ?? [], error: prev?.error ?? null, session: prev?.session ?? null, log: prev?.log ?? null, mcp: prev?.mcp ?? null,
     doing: prev?.doing ?? NO_DOING, notice: prev?.notice ?? null };
   for (const e of events ?? []) {
@@ -100,7 +105,7 @@ export function readEvents(prev, events) {
     else if (e.t === "queue") { s.queue = e.texts ?? []; if (!s.queue.length) s.notice = null; }
     // Its MCP servers (/mcp): the latest list, or why the latest ask failed.
     else if (e.t === "mcp") s.mcp = Array.isArray(e.servers) ? { servers: e.servers, error: null } : { servers: s.mcp?.servers ?? null, error: e.error ?? "Couldn't read its MCP servers" };
-    else if (e.t === "error") s.error = e.text ?? "Something went wrong";
+    else if (e.t === "error") { if (!replay) s.error = e.text ?? "Something went wrong"; }
     else if (e.t === "session" || e.t === "ready") { if (e.session) s.session = e.session; if (e.log) s.log = e.log; }
     // A notice is about the turn it came in: the next status is news of its own.
     else if (e.t === "status") { if (e.state === "working") s.error = null; s.notice = null; }

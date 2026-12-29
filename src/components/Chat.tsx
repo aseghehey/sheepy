@@ -67,7 +67,8 @@ function useHelperEvents(machine: string | null, key: string | null) {
     const off = core.onLog((e) => {
       if (!alive || e.id !== id || !Array.isArray(e.lines)) return;
       const events = e.lines.map((l: any) => { try { return JSON.parse(l.line); } catch { return null; } });
-      setState((s) => readEvents(e.first ? NO_EVENTS : s, events));
+      // The first read is what it wrote before: its errors are the past.
+      setState((s) => readEvents(e.first ? NO_EVENTS : s, events, { replay: Boolean(e.first) }));
     });
     core.agentEvents(machine, key).then((file) => { if (alive) core.follow(id, machine, file, true); }).catch(() => {});
     return () => { alive = false; off.then((u) => u()); core.unfollow(id); };
@@ -834,8 +835,12 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
     else await tell({ c: "effort", effort: c.effort });
     onModelChanged(c);
   };
+  // A helper older than 14 says nothing of its model's efforts, and answers
+  // an effort for a model without one with this error: that's no error, but
+  // the same as its session saying the model has none.
+  const oldNoEffort = /doesn't let its effort be changed here/.test(helped.error ?? "");
   // Its model has no effort setting, as its session says: none is shown or offered.
-  const noEffort = Array.isArray(helper?.efforts) && helper!.efforts!.length === 0;
+  const noEffort = (Array.isArray(helper?.efforts) && helper!.efforts!.length === 0) || oldNoEffort;
   const shown = helper && !model.model ? { model: helper.model, effort: helper.effort } : { model: model.id ?? model.model, effort: model.effort };
   const shownNow = noEffort ? { ...shown, effort: null } : shown;
   // The model and effort picker: /model and /effort without a value, and the model's badge (pick-model).
@@ -1101,8 +1106,8 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
             : (status === "blocked" || menuOpen) && <QuestionCard address={target.address} transcript={transcript} version={version}
             machine={machine} session={can(agent, "filesAsks") ? thisSession : null}
             watch={status !== "blocked"} onGone={() => setMenuOpen(false)} />}
-          {helper && helped.error && <div className="banner" role="alert">{helped.error}</div>}
-          {helper && picking && <PickCard what={picking} agent={agent} machine={machine} current={shownNow} efforts={helper?.efforts ?? null}
+          {helper && helped.error && !oldNoEffort && <div className="banner" role="alert">{helped.error}</div>}
+          {helper && picking && <PickCard what={picking} agent={agent} machine={machine} current={shownNow} efforts={noEffort ? [] : helper?.efforts ?? null}
             onPick={applyModel} onEffort={() => setPicking("effort")} onClose={() => setPicking(null)} />}
           {helper && statusOpen && <StatusCard onClose={() => setStatusOpen(false)} rows={[
             ["Session", title], ["Session ID", helper.session ?? helped.session], ["Model", model.model ?? helper.model], ["Effort", noEffort ? null : model.effort ?? helper.effort],
