@@ -24,7 +24,6 @@ const OVER_BUDGET = [
   "src-tauri/src/agentd.rs", // 2743
   "src-tauri/src/agents/codex/run.py", // 854
   "src-tauri/src/core_update.rs", // 1670
-  "src-tauri/src/files.rs", // 2597
   "src-tauri/src/hc.rs", // 1201
   "src-tauri/src/hc/fake.rs", // 3674
   "src-tauri/src/lib.rs", // 17185
