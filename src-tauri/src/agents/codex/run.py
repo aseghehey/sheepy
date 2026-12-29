@@ -552,27 +552,42 @@ class CodexRunner(RpcRunner):
         res = message.get("result") or {}
         if what == "initialize":
             self.notify("initialized")
+            # The model chosen, if one was, for the thread from the start:
+            # without it Codex sets a new thread up on its config's model and
+            # a resumed one on the model of its last turn, and answers with
+            # that, whatever the turns will run on (each turn/start names
+            # settings' model).
+            chosen = {"model": self.settings["model"]} if self.settings["model"] else {}
             if plan.resume and plan.fork:
                 # A new thread with the conversation so far, its own id at once.
                 # From a turn in it: the conversation through that turn only.
-                params = {"threadId": plan.resume, "cwd": plan.cwd}
+                params = dict(chosen, threadId=plan.resume, cwd=plan.cwd)
                 if plan.fork_at:
                     params["lastTurnId"] = plan.fork_at
                 self.request("thread/fork", params, "thread")
             elif plan.resume:
-                self.request("thread/resume", {"threadId": plan.resume, "cwd": plan.cwd}, "thread")
+                self.request("thread/resume", dict(chosen, threadId=plan.resume, cwd=plan.cwd), "thread")
             else:
-                self.request("thread/start", {"cwd": plan.cwd}, "thread")
+                self.request("thread/start", dict(chosen, cwd=plan.cwd), "thread")
         elif what == "thread":
             t = res.get("thread") or {}
             self.thread = t.get("id")
+            # Its state says the model and effort its turns run on (turn/start
+            # sends them): the ones chosen, else Codex's. So a restart, and
+            # herdr-core's start again (OSC 7577), go on with them.
             self.settings["model"] = self.settings["model"] or res.get("model")
-            self.h.set(session=t.get("id"), log=t.get("path"), model=res.get("model"),
-                       effort=self.settings["effort"] or res.get("reasoningEffort"), title=t.get("name"), state="idle",
+            effort = self.settings["effort"] or res.get("reasoningEffort")
+            self.h.set(session=t.get("id"), log=t.get("path"), model=self.settings["model"],
+                       effort=effort, title=t.get("name"), state="idle",
                        ready_ms=since_start())
-            self.h.emit("ready", session=t.get("id"), log=t.get("path"), model=res.get("model"),
-                        effort=res.get("reasoningEffort"), mode=res.get("approvalPolicy"))
-            self.h.emit("session", session=t.get("id"), log=t.get("path"), model=res.get("model"))
+            # A resumed thread's name is the one it was given (by Sheepy as it
+            # began, or the person since), as a Claude Code log's own title
+            # is: the person's.
+            if plan.resume and not plan.fork and t.get("name"):
+                self.h.set(named=True)
+            self.h.emit("ready", session=t.get("id"), log=t.get("path"), model=self.settings["model"],
+                        effort=effort, mode=res.get("approvalPolicy"))
+            self.h.emit("session", session=t.get("id"), log=t.get("path"), model=self.settings["model"])
             # A new thread's name from the start (Codex keeps it with the thread).
             if plan.name and (not plan.resume or plan.fork) and t.get("id") and (plan.fork or not t.get("name")):
                 self.h.set(title=plan.name, named=True)
