@@ -12,7 +12,7 @@ export default function activity(view: ChatView): BadgeSpec[] {
   const name = view.agentName ?? "The agent";
   const quiet = quietness(view.doing, now, view.agent ?? "claude");
   if (quiet?.stuck) {
-    return [{ id: "activity", tone: "danger", label: `May be stuck · quiet ${clock(quiet.for)}`, order: ORDER.doing, action: "stop",
+    return [{ id: "activity", tone: "danger", label: `May be stuck · quiet ${clock(quiet.for)}`, order: ORDER.doing, priority: 90, action: "stop",
       title: `${name} has said nothing for ${clock(quiet.for)}, longer than it would while still working: it may be stuck. Press to stop it.` }];
   }
   const step = currentStep(view.doing);
@@ -20,8 +20,8 @@ export default function activity(view: ChatView): BadgeSpec[] {
     const others = (view.doing?.steps.length ?? 1) - 1;
     const label = `${stepText(step)}${others ? ` +${others}` : ""} · ${clock(now - step.since)}`;
     const all = (view.doing?.steps ?? []).map((s: any) => `${fullText(s)}: ${clock(now - s.since)}`).join("\n");
-    return [{ id: "activity", tone: "warn", label, title: `${name} is running:\n${all}`, busy: true, order: ORDER.doing }];
+    return [{ id: "activity", tone: "warn", label, title: `${name} is running:\n${all}`, busy: true, order: ORDER.doing, priority: 90 }];
   }
   const label = view.activity?.trim() || "Working…";
-  return [{ id: "activity", tone: "warn", label, title: label === "Working…" ? `${name} is working` : `${name} is working: ${label}`, busy: true, order: ORDER.doing }];
+  return [{ id: "activity", tone: "warn", label, title: label === "Working…" ? `${name} is working` : `${name} is working: ${label}`, busy: true, order: ORDER.doing, priority: 90 }];
 }

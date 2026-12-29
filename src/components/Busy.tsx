@@ -19,8 +19,8 @@ export function useNow(on: boolean) {
   return now;
 }
 
-/** The badges above the message box, from `view`, with the time now. */
-export function ChatBadges({ view, onAction }: { view: ChatView; onAction?: (action: string, spec: BadgeSpec) => void }) {
+/** The badges above the message box, from `view`, with the time now; `onAction` is told a pressed badge's element too, to anchor a popover to. */
+export function ChatBadges({ view, onAction }: { view: ChatView; onAction?: (action: string, spec: BadgeSpec, el: HTMLElement) => void }) {
   const ticking = view.state === "working" || runningTasks(view.doing).length > 0;
   const now = useNow(ticking);
   const specs = useMemo(() => composerBadges({ ...view, now }), [view, now]);
