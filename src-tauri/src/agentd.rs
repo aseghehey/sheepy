@@ -1158,6 +1158,9 @@ mod tests {
 
     /// Where ps can't be asked at all, a helper whose pid runs is taken to
     /// run: never a second copy of its conversation, never its folder lost.
+    /// Where there's a /proc (Linux), the command line is read there
+    /// whatever ps does, so the stand-in, no helper, is told apart. A
+    /// helper whose state names an earlier boot is gone either way.
     #[tokio::test]
     async fn without_ps_a_helper_whose_pid_runs_is_taken_to_run() {
         let home = hc::fake::Home::new();
@@ -1170,6 +1173,15 @@ mod tests {
             ),
         );
         aged(&home.join(".sheepy/agents/dddd0001/state"), 26);
+        // The same pid, named by a helper of an earlier boot of this machine.
+        home.write(
+            ".sheepy/agents/dddd0002/state",
+            &format!(
+                "{{\"state\": \"idle\", \"session\": \"s-e\", \"pid\": {}, \"boot\": \"an-earlier-boot\"}}",
+                other.pid()
+            ),
+        );
+        aged(&home.join(".sheepy/agents/dddd0002/state"), 26);
         // A ps that can't answer anything, first on the path.
         let bin = home.join("no-ps");
         std::fs::create_dir_all(&bin).unwrap();
@@ -1186,13 +1198,35 @@ mod tests {
                 .unwrap();
             String::from_utf8_lossy(&out.stdout).into_owned()
         };
-        let claims = claims_in(&script(RUNNING_WITH, &["s-d"]));
-        assert_eq!(keys_of(claims.clone()), ["dddd0001"]);
-        assert!(!claims[0].sure, "taken to run, not known to");
-        assert!(!script(STATE_OF, &["dddd0001"]).contains("gone"));
-        assert_eq!(script(CLEAN, &[]).trim(), "");
-        assert!(home.join(".sheepy/agents/dddd0001").exists());
+        let proc = std::path::Path::new(&format!("/proc/{}/cmdline", other.pid())).exists();
+        let (running, state, earlier_running, earlier, cleared) = (
+            claims_in(&script(RUNNING_WITH, &["s-d"])),
+            script(STATE_OF, &["dddd0001"]),
+            script(RUNNING_WITH, &["s-e"]),
+            script(STATE_OF, &["dddd0002"]),
+            script(CLEAN, &[]),
+        );
         other.end();
+        let mut cleared: Vec<&str> = cleared.split_whitespace().collect();
+        cleared.sort();
+        // A helper of an earlier boot is gone whatever ps or /proc say.
+        assert_eq!(earlier_running.trim(), "", "of an earlier boot");
+        assert!(earlier.trim_end().ends_with("gone"), "{earlier}");
+        if proc {
+            assert_eq!(
+                keys_of(running),
+                Vec::<String>::new(),
+                "/proc says it's no helper"
+            );
+            assert!(state.trim_end().ends_with("gone"), "{state}");
+            assert_eq!(cleared, ["dddd0001", "dddd0002"]);
+        } else {
+            assert_eq!(keys_of(running.clone()), ["dddd0001"]);
+            assert!(!running[0].sure, "taken to run, not known to");
+            assert!(!state.contains("gone"), "{state}");
+            assert_eq!(cleared, ["dddd0002"]);
+            assert!(home.join(".sheepy/agents/dddd0001").exists());
+        }
     }
 
     /// A helper of an earlier boot of its machine (its state's `boot`) is
