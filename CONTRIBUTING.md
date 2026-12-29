@@ -241,6 +241,19 @@ export default function effort(view: ChatView): BadgeSpec[] {
   anchor a popover to: `BadgePopover` (`src/components/badges/`) floats above
   it (below when there's no room), closes on Escape and a press outside, and
   takes the focus and gives it back. Each badge's root has `data-badge-id`.
+  Anything a badge opens goes in one, never into the dock (it would push the
+  message box): the background tasks' list does. A popover is never taller
+  than `popoverMaxHeight`, the least of 40% of the chat's height, 24rem and
+  the room beside its badge (`POPOVER_ROOM`). It's a column: mark the part
+  that should scroll (a list) `.popover-scroll`, and only it scrolls, its
+  heading and buttons staying in view; with nothing marked the whole card
+  scrolls. The model picker in the dock is held the same way
+  (`useCapHeight`). It places itself again when its own size changes (content that loads
+  after it opens), its badge's or the chat's, batched to a frame. It fades and
+  slides in a few pixels; give it `open={false}` rather than unmounting it to
+  have it fade out too. With reduced motion it does neither. `badgeAnchor`
+  finds where a badge is now (itself, or the "+N" it's folded into), to follow
+  it as the row refits.
 - `<Badge size="sm">` is the same badge smaller, for tags in a list (the
   sidebar's rows): the same tones and behaviour.
 - `busy` draws a spinner (a dot with reduced motion), and what busy badges say

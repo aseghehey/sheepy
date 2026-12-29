@@ -127,8 +127,8 @@ export function BadgeRow({ specs, onAction }: { specs: BadgeSpec[]; onAction?: P
           </button>
         )}
       </div>
-      {open && moreEl.current && (
-        <BadgePopover anchor={moreEl.current} label={`${hidden.length} more about this session`} className="badge-more-list" focus={pinned}
+      {hidden.length > 0 && moreEl.current && (
+        <BadgePopover open={open} anchor={moreEl.current} label={`${hidden.length} more about this session`} className="badge-more-list" focus={pinned}
           onClose={() => { setPinned(false); setHover(false); }} onMouseEnter={hoverOn} onMouseLeave={hoverOff}>
           {hidden.map((s) => (
             <Badge key={s.id} id={s.id} tone={s.tone} icon={iconOf(s.icon)} label={s.label} title={s.title} busy={s.busy} truncated={long.includes(s.id)} onClick={press(s, "more")} />
