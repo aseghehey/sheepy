@@ -308,11 +308,14 @@ pub async fn stop(machine: Option<&str>, key: &str) -> Result<Option<Value>, Str
 //   it always is; where neither can be read, this says nothing);
 // - the process must be the helper: its command line names its folder
 //   (`helper_argv`: `~/.sheepy/agents/<key>`, or the whole path, as older
-//   helpers were started).
-// When ps can't be asked at all, it's taken to run, and `unsure` says so
-// (1; else empty): a helper wrongly taken as gone loses its folder (CLEAN)
-// or gets a second copy of its conversation (RUNNING_WITH), both worse
-// than a wait.
+//   helpers were started). The folder comes after the helper's whole
+//   source (over 100 KB), and Linux's ps stops at 131071 bytes
+//   (procps-ng), so where there's a /proc its whole command line is read
+//   there; elsewhere (macOS) ps gives all of it.
+// When neither can be asked, it's taken to run, and `unsure` says so (1;
+// else empty): a helper wrongly taken as gone loses its folder (CLEAN) or
+// gets a second copy of its conversation (RUNNING_WITH), both worse than
+// a wait.
 macro_rules! helper_runs {
     () => {
         r#"boot_now() { [ -n "${booted+x}" ] || booted=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || /usr/sbin/sysctl -n kern.bootsessionuuid 2>/dev/null); }
@@ -321,6 +324,10 @@ helper_runs() {
   unsure=
   if [ -n "$3" ]; then boot_now; [ -n "$booted" ] && [ "$booted" != "$3" ] && return 1; fi
   kill -0 "$1" 2>/dev/null || return 1
+  if [ -r "/proc/$1/cmdline" ]; then
+    grep -aqF "/.sheepy/agents/$2" "/proc/$1/cmdline"
+    case $? in 0) return 0 ;; 1) return 1 ;; esac
+  fi
   a=$(ps -ww -o args= -p "$1" 2>/dev/null)
   case $a in *"/.sheepy/agents/$2"*) return 0 ;; esac
   [ -n "$a" ] && return 1
@@ -870,11 +877,47 @@ mod tests {
                     .spawn()
                     .unwrap(),
             )
+            .started()
+        }
+
+        /// Helper `key` of `home` laid out as `helper_argv` lays it out: its
+        /// source first, in parts (no one argument may pass 128 KB on
+        /// Linux), `bytes` of it, then its folder.
+        fn helper_after_source(home: &hc::fake::Home, key: &str, bytes: usize) -> Self {
+            let folder = home
+                .join(format!(".sheepy/agents/{key}"))
+                .display()
+                .to_string();
+            let source = "#".repeat(bytes);
+            let mut argv: Vec<String> = vec!["-c".into(), "sleep 300; :".into(), "sh".into()];
+            argv.extend(source_parts(&source));
+            argv.push(folder);
+            Self(local("sh").args(&argv).spawn().unwrap()).started()
         }
 
         /// Another program, that names no helper.
         fn other() -> Self {
-            Self(local("sh").args(["-c", "sleep 300; :"]).spawn().unwrap())
+            Self(local("sh").args(["-c", "sleep 300; :"]).spawn().unwrap()).started()
+        }
+
+        /// Started: once its command line is its own. Until the new
+        /// process runs sh, it shows the test's command line, which names
+        /// no helper. Waited for by the clock, at most 10 s: under heavy
+        /// load a start has been seen to take seconds.
+        fn started(self) -> Self {
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            let pid = self.0.id().to_string();
+            while std::time::Instant::now() < until {
+                let args = local("ps")
+                    .args(["-ww", "-o", "args=", "-p", &pid])
+                    .output()
+                    .unwrap();
+                if String::from_utf8_lossy(&args.stdout).contains("sleep 300; :") {
+                    return self;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            panic!("stand-in {pid} didn't start in 10 s");
         }
 
         fn pid(&self) -> u32 {
@@ -1082,6 +1125,34 @@ mod tests {
         );
         for p in [&mut other, &mut tilde, &mut whole] {
             p.end();
+        }
+    }
+
+    /// A helper whose source before its folder is longer than Linux's ps
+    /// shows (131071 bytes) is still found running: as is, and twice
+    /// what's shipped now.
+    #[tokio::test]
+    async fn a_helper_with_a_long_source_before_its_folder_is_found_running() {
+        let home = hc::fake::Home::new();
+        let shipped = source_parts(HELPER).iter().map(String::len).sum::<usize>();
+        for (key, bytes) in [
+            ("eeee0001", 140_000),
+            ("eeee0002", 2 * shipped.max(140_000)),
+        ] {
+            let mut helper = StandIn::helper_after_source(&home, key, bytes);
+            home.write(
+                &format!(".sheepy/agents/{key}/state"),
+                &format!(
+                    "{{\"state\": \"idle\", \"session\": \"s-{key}\", \"pid\": {}}}",
+                    helper.pid()
+                ),
+            );
+            let session = format!("s-{key}");
+            let found = running_with(None, &session).await.unwrap();
+            let state = hc::sh(None, STATE_OF, &[key], 5).await.unwrap().stdout;
+            helper.end();
+            assert_eq!(keys_of(found), [key], "{bytes} bytes of source");
+            assert!(!state.contains("gone"), "{bytes} bytes of source: {state}");
         }
     }
 

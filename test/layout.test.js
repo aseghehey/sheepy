@@ -61,3 +61,19 @@ test("the message box floats: the dock is placed over the conversation and the l
 test("a host's or group's + and × take no room: the counts line up on the right", () => {
   assert.match(bodyOf(".actions"), /position:\s*absolute/);
 });
+
+test("a notice at the top right is a solid card: what's under it never shows through its text", () => {
+  // The header's title and buttons sit under the notices; a see-through tint made them unreadable.
+  const notice = all.filter((r) => /(^|,)\s*\.notices > \.banner\s*(,|$)/.test(r.full)).map((r) => r.body).join(";");
+  assert.match(notice, /background:\s*var\(--card\)/);
+  assert.match(notice, /color:\s*var\(--fg\)/);
+  assert.match(notice, /box-shadow:\s*var\(--shadow\)/);
+  // Nothing later for a notice paints it see-through again.
+  for (const r of all.filter((r) => /\.notices\b/.test(r.full))) {
+    assert.doesNotMatch(r.body, /background:\s*(rgba|transparent|color-mix\([^)]*transparent)/, r.full);
+  }
+  // A notice that's only news has its own stripe; one about a failure keeps red.
+  const info = all.filter((r) => /(^|,)\s*\.notices > \.banner\.info\s*(,|$)/.test(r.full)).map((r) => r.body).join(";");
+  assert.match(notice, /border-left:\s*3px solid var\(--blocked\)/);
+  assert.match(info, /border-left-color:\s*var\(--mine\)/);
+});

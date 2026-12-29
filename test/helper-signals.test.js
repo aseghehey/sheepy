@@ -185,7 +185,8 @@ for line in lines:
 // its scripts, a Stop it refuses during a compaction is answered once the
 // compaction's script has said its turn ended, and a "stashed" step waits
 // until it has refused one so. "stops:<n>" waits until it
-// has read n Stops (turn/interrupt), answered or not. A Stop Codex takes
+// has read n Stops (turn/interrupt), answered or not; "stopRefused" waits
+// until it has refused one for its turn id. A Stop Codex takes
 // while the compaction's turn runs stops it: a message after it isn't
 // refused or dropped for the compaction.
 // "replaced:<X>:<C>" is the compaction C replacing it (spawn_task's
@@ -230,7 +231,7 @@ def turn_of(script):
 # the turn/starts refused but not yet answered ("lateRefuse"), how many it
 # has refused as not steerable, and the "steer" steps still to play.
 now = threading.Condition()
-thread = {"answered": set(), "compaction": None, "turn": None, "core": False, "probe": None, "steers": [], "interrupts": 0, "refused": [], "refusals": 0, "stops": [], "stops_read": 0, "taken": 0,
+thread = {"answered": set(), "compaction": None, "turn": None, "core": False, "probe": None, "steers": [], "interrupts": 0, "refused": [], "refusals": 0, "stops": [], "stops_read": 0, "stops_refused": 0, "taken": 0,
           "steer_left": sum(1 for s in scripts for step in s if isinstance(step, str) and (step == "steer" or step.startswith("steer:")))}
 answers = queue.Queue()
 requests = queue.Queue()
@@ -291,6 +292,8 @@ def dispatching():
                     thread["stops"].append((rid, words))
                 else:
                     refuse(rid, -32600, words)
+                    thread["stops_refused"] += 1
+                    now.notify_all()
                 continue
             if method == "turn/interrupt":
                 answer({"jsonrpc": "2.0", "id": rid, "result": {}})
@@ -376,6 +379,9 @@ def play(m, script):
         elif isinstance(step, str) and step.startswith("stops:"):
             with now:
                 now.wait_for(lambda: thread["stops_read"] >= int(step[len("stops:"):]), timeout=${GATE_SECONDS})
+        elif step == "stopRefused":
+            with now:
+                now.wait_for(lambda: thread["stops_refused"] > 0, timeout=${GATE_SECONDS})
         elif step == "taken":
             with now:
                 now.wait_for(lambda: thread["taken"] > 0, timeout=${GATE_SECONDS})
@@ -1914,9 +1920,11 @@ test("Codex: on a Codex that reads a Stop's turn id, a Stop it refuses because t
       [send("go"), { c: "interrupt", when: (s) => s.title === "Busy" }], { gates: { stopped: (s) => s.stopped }, done: (s) => s.turns === 1 }),
     ["T1"], ["error no active turn to interrupt"]],
     // A message's turn Codex has ended, unsaid, and a turn of its own runs:
-    // the Stop for it isn't sent on, since it settled no /compact.
-    ["a Stop for a message's turn that has ended while another runs", run("codex", [["idcheck", "own:T1:X2", busy, gate("stopped"), turn("main", "T1", "completed")]],
-      [send("go"), { c: "interrupt", when: (s) => s.title === "Busy" }], { gates: { stopped: (s) => s.stopped }, done: (s) => s.turns === 1 }),
+    // the Stop for it isn't sent on, since it settled no /compact. The state
+    // says stopped before the Stop is sent, so the turn ends only once Codex
+    // has refused the Stop: ended sooner, there'd be no turn to name.
+    ["a Stop for a message's turn that has ended while another runs", run("codex", [["idcheck", "own:T1:X2", busy, "stopRefused", turn("main", "T1", "completed")]],
+      [send("go"), { c: "interrupt", when: (s) => s.title === "Busy" }], { done: (s) => s.turns === 1 }),
     ["T1"], ["error expected active turn id T1 but found X2"]],
   ].map(async ([how, r, interrupts, errors]) => [how, await r, interrupts, errors]));
   for (const [how, { states, events, requests }, interrupts, errors] of runs) {
