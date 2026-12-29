@@ -41,6 +41,68 @@ describe("a session's terminal", () => {
 });
 
 
+describe("a session's terminal whose attach ends by itself", () => {
+  const LOST = "[lost the core; it keeps t1 running: hc attach t1]";
+  const settled = () => act(() => new Promise((r) => setTimeout(r, 20)));
+  async function openTerminal() {
+    serve();
+    render(<App />);
+    fireEvent.click(await side().findByText("Tune cache"));
+    fireEvent.click(await screen.findByText("Terminal"));
+    await waitFor(() => expect(callsOf("terminal_open").length).toBe(1));
+  }
+  // The latest view's attach ends by itself, as pty.rs says.
+  const endsByItself = () => emit("pty", { id: callsOf("terminal_open").slice(-1)[0].id, exit: true, code: 0, signal: null, said: LOST, closed: false });
+
+  it("attaches again while herdr-core says the terminal runs, and stops after a few times a minute", async () => {
+    handlers.terminal = () => ({ address: "t1", state: "live" });
+    await openTerminal();
+    for (let n = 2; n <= 4; n++) {
+      endsByItself();
+      await waitFor(() => expect(callsOf("terminal_open").length).toBe(n));
+      expect(callsOf("terminal_open")[n - 1]).toMatchObject({ address: "t1" });
+      expect(callsOf("terminal").slice(-1)[0]).toEqual({ address: "t1" });
+    }
+    // Each view had its own id; the ended ones were let go.
+    const ids = callsOf("terminal_open").map((o) => o.id);
+    expect(new Set(ids).size).toBe(4);
+    expect(screen.queryByRole("status")).toBeNull();
+    // A fourth end within the minute: it says so, and attaches again only when asked.
+    endsByItself();
+    expect(await screen.findByText(`The terminal still runs, but its view keeps being cut off (${LOST}).`, { exact: false })).toBeTruthy();
+    await settled();
+    expect(callsOf("terminal_open").length).toBe(4);
+    fireEvent.click(screen.getByText("Attach again"));
+    await waitFor(() => expect(callsOf("terminal_open").length).toBe(5));
+    await waitFor(() => expect(screen.queryByText(/keeps being cut off/)).toBeNull());
+  });
+
+  it("says the terminal ended only once herdr-core says it finished, or is gone", async () => {
+    handlers.terminal = () => ({ address: "t1", state: "finished", reason: "exited", exit_code: 0 });
+    await openTerminal();
+    endsByItself();
+    expect(await screen.findByText("The terminal ended (its program exited with code 0).")).toBeTruthy();
+    expect(screen.queryByText("Attach again")).toBeNull();
+    await settled();
+    expect(callsOf("terminal_open").length).toBe(1);
+  });
+
+  it("says a terminal herdr-core no longer has is gone, and one it can't ask about isn't called ended", async () => {
+    handlers.terminal = () => { throw new Error(JSON.stringify({ error: { kind: "not_found", message: 'no terminal "t1"' } })); };
+    await openTerminal();
+    endsByItself();
+    expect(await screen.findByText("The terminal is gone: herdr-core no longer has it.")).toBeTruthy();
+    handlers.terminal = () => { throw new Error("herdr-core didn't answer"); };
+    fireEvent.click(screen.getByText("Chat"));
+    fireEvent.click(screen.getByText("Terminal"));
+    await waitFor(() => expect(callsOf("terminal_open").length).toBe(2));
+    endsByItself();
+    expect(await screen.findByText(/Sheepy couldn't ask herdr-core about this terminal/)).toBeTruthy();
+    expect(screen.queryByText(/ended/)).toBeNull();
+    expect(screen.getByText("Attach again")).toBeTruthy();
+  });
+});
+
 describe("a draft typed in the terminal, shown in the chat as a note", () => {
   // Claude Code's screen as herdr-core reads it: its input box (rules 73
   // columns wide) holding `text`, or a question in its place (null).
