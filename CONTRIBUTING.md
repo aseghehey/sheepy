@@ -1,8 +1,10 @@
 # Contributing to Sheepy
 
 Thanks for helping. This page covers building Sheepy, testing a change,
-and how it's put together. For what Sheepy does, see the
-[README](README.md) and the [guide](docs/usage.md).
+opening a pull request and how it's put together. How the code is written
+(where things go, sizes, tests, errors, each language's rules) is in
+[AGENTS.md](AGENTS.md), which coding agents read too. For what Sheepy does,
+see the [README](README.md) and the [guide](docs/usage.md).
 
 ## Set up
 
@@ -179,22 +181,25 @@ Python), since the share is by line.
 
 ## Pull requests
 
-- **Add a test with every change**, in `test/` for logic and in `ui-test/`
-  for anything on screen. Run `npm run check` before you push.
+- **One change per pull request**, with its tests ([AGENTS.md](AGENTS.md)
+  says which). Run `npm run check` before you push.
 - **Write a Release notes section** in the pull request's description, a
   bullet or two for people who use Sheepy. It goes into the release's notes
   and into Sheepy's "What's new". A pull request without one is listed by
-  its title.
+  its title. Say so when there's nothing for them (docs, tests, tools).
 
   ```md
   ## Release notes
   - Slash commands work: /model, /effort and /status show their menus here.
   ```
 
-- **A new Rust command** must be added in three places: `generate_handler!` in
-  `src-tauri/src/lib.rs`, `COMMANDS` in `src-tauri/build.rs`, and
-  `allow-<name>` in `src-tauri/capabilities/default.json`. A test checks
-  that all three match.
+  Below it, **What and why** (the problem, and what changed) and **Tests**
+  (what checks it, and that each new test fails without the change).
+- **Commits** say what changed in the subject, with its area when that
+  helps (`Reconciler: a session a hidden helper holds waits, not done`),
+  and a body with what, why, how it was verified, and what it touches.
+- **Every comment in a review is answered** in its thread: fixed, or why
+  not.
 - **If the window looks different**, update the screenshots (see below).
 
 ## Badges above the message box: add a provider
@@ -384,7 +389,7 @@ herdr-core, and a React window (`src/`) draws the chat in macOS's own WebKit.
   read forgivingly (`src/lib/comments.js`). Threads find their text again by
   their quote and the text around it (`src/lib/anchor.js`).
 - **The window can call only Sheepy's own commands**, each by name (see
-  *A new Rust command* above).
+  *A Rust command* in [AGENTS.md](AGENTS.md#one-way-to-do-each-thing)).
 
 ## Releasing
 

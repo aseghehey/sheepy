@@ -283,6 +283,9 @@ describe("the tones' colours", () => {
   const contrast = (x: Rgba, y: Rgba) => { const [a, b] = [lum(x), lum(y)].sort((m, n) => n - m); return (a + 0.05) / (b + 0.05); };
   const themes: [string, Record<string, string>][] = [["light", light], ["dark", dark],
     ...PALETTES.map((p) => [p.id, { ...(p.dark ? dark : light), ...paletteVars(p) }] as [string, Record<string, string>])];
+  // A rule of styles.css by its whole selector, and one of its properties.
+  const rule = (sel: string) => { const at = css.search(new RegExp(`(^|\\n)${sel.replace(/[.[\]]/g, "\\$&")} \\{`)); return at < 0 ? "" : css.slice(at, css.indexOf("}", at)); };
+  const prop = (sel: string, name: string) => new RegExp(`(?:^|[;{\\s])${name}:\\s*([^;]+);`).exec(rule(sel))?.[1].trim() ?? "";
 
   it("are each three variables, on every element that sets a theme, made from the theme's own colours", () => {
     for (const tone of ["neutral", "accent", "warn", "danger"]) {
@@ -298,8 +301,6 @@ describe("the tones' colours", () => {
     // a failed one's state the danger badge's text. Muted alone is too faint on
     // some themes' cards (4.3:1 in Frappé): a quarter of the text colour in it.
     const QUIET = "color-mix(in srgb, var(--muted) 75%, var(--fg))";
-    const rule = (sel: string) => { const at = css.search(new RegExp(`(^|\\n)${sel.replace(/[.[\]]/g, "\\$&")} \\{`)); return at < 0 ? "" : css.slice(at, css.indexOf("}", at)); };
-    const prop = (sel: string, name: string) => new RegExp(`(?:^|[;{\\s])${name}:\\s*([^;]+);`).exec(rule(sel))?.[1].trim() ?? "";
     expect(prop(".badge-popover", "background")).toBe("var(--card)");
     const parts: [string, string][] = [
       ["popover text", prop(".badge-popover", "color")],
@@ -315,6 +316,21 @@ describe("the tones' colours", () => {
       for (const [part, v] of parts) {
         expect(contrast(over(colour(v, theme), card), card), `${part} in ${name}`).toBeGreaterThanOrEqual(4.5);
       }
+    }
+  });
+
+  it("a badge's popover shows the background tasks' dividers in light, dark and every colour theme, quietly, on its card", () => {
+    // The rows' dividers and the list's edge (.status-row, .status-rows) are
+    // the text colour, a little of it: the theme's --border is its card's
+    // own colour in dark and several themes. Seen (1.15:1 or more against the
+    // card) and no louder than a hairline (1.5:1 at most).
+    const line = prop(".tasks-pop .status-rows, .tasks-pop .status-row", "border-color");
+    expect(line, "the dividers' colour, from the theme's").toMatch(/var\(--/);
+    for (const [name, theme] of themes) {
+      const card = over(colour(theme["--card"], theme), colour(theme["--bg"], theme));
+      const seen = contrast(over(colour(line, theme), card), card);
+      expect(seen, `dividers in ${name}`).toBeGreaterThanOrEqual(1.15);
+      expect(seen, `dividers in ${name}`).toBeLessThanOrEqual(1.5);
     }
   });
 

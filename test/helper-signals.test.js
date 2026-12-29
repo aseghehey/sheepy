@@ -689,8 +689,11 @@ async function run(agent, scripts, commands, { gap = 300, settle = 600, gates = 
       // The helper failing itself, out of its loop: its inbox can't be read
       // any more (a file where the folder was). A command that fails doesn't.
       if (c.fail) {
+        // Stopped meanwhile: a look between the two finds no inbox at all, another failure.
+        p.kill("SIGSTOP");
         rmSync(inbox, { recursive: true, force: true });
         writeFileSync(inbox, "");
+        p.kill("SIGCONT");
         continue;
       }
       // Whole before it's named .json, as Sheepy writes it (agentd.rs SEND): the helper never reads half a command.
@@ -1277,7 +1280,7 @@ test("Codex: once it has quit or been stopped, its state has no questions, sub-a
 
 test("the helper failing itself leaves no questions or background work in its state", async () => {
   const { states, events, dir } = await run("claude", [[state("running"), tasks("local_bash"), bash("r1", "make deploy")]],
-    [send(), { fail: true, when: (s) => s.state === "waiting" && s.background.length === 1 }]);
+    [send(), { fail: true, when: (s) => s.state === "waiting" && s.background.length === 1 }], { done: (s) => s.state === "exited" });
   assert.deepEqual(settled(states.at(-1)), gone);
   assert.deepEqual(trail(events).slice(-2), [`error the helper stopped: [Errno 20] Not a directory: '${join(dir, "agent", "inbox")}'`, "status exited"]);
 });
