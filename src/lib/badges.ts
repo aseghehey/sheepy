@@ -40,7 +40,8 @@ export type ChatView = {
  * of an icon in components/icons.tsx ("TerminalIcon"); `action` makes it a
  * button, whose press BadgeRow hands to the chat by that name (Chat.tsx
  * badgeActions: "tasks", "stop"; one it has none for does nothing);
- * `order` places it in the row (smallest first; see ORDER).
+ * `order` places it in the row (smallest first; see ORDER); `priority`
+ * says what gives way first when the row is short of room (see PRIORITY).
  */
 export type BadgeSpec = {
   id: string;
@@ -51,12 +52,31 @@ export type BadgeSpec = {
   busy?: boolean;
   action?: string;
   order: number;
+  /** 0–100, default 50: higher keeps its full form longer (PRIORITY). */
+  priority?: number;
 };
 
 export type BadgeProvider = (view: ChatView) => BadgeSpec[];
 
 /** Where each kind of badge goes in the row, left to right: who, then what it's doing, then its context. */
 export const ORDER = { who: 0, doing: 100, context: 200 } as const;
+
+/**
+ * What gives way when the row is short of room, apart from where a badge
+ * sits (`order`): `priority`, 0 to 100, higher keeps its full form longer;
+ * without one, 50. Lowest first, the row shrinks badges to their icons, then
+ * folds them into "+N", then truncates labels (lib/badgeFit.ts); equal
+ * priorities give way in the reverse of `order`. A danger badge is never
+ * folded. As set: activity 90 (stuck: danger), context 80 at warn or
+ * danger and 25 else, background 40 while a task runs and 10 once all are done.
+ */
+export const PRIORITY = { min: 0, default: 50, max: 100 } as const;
+
+/** A badge's priority: its own, held to 0–100, else the default. */
+export function priorityOf(spec: Pick<BadgeSpec, "priority">): number {
+  const p = spec.priority;
+  return typeof p === "number" && Number.isFinite(p) ? Math.min(PRIORITY.max, Math.max(PRIORITY.min, p)) : PRIORITY.default;
+}
 
 export type Registered = { name: string; provide: BadgeProvider };
 

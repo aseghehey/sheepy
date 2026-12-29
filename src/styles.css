@@ -164,11 +164,32 @@ button { font: inherit; color: inherit; background: none; border: 0; cursor: poi
 
 .to-latest { position: absolute; right: 24px; bottom: 16px; padding: 6px 12px; border-radius: 14px; background: var(--card); box-shadow: var(--shadow); font-size: 12.5px; }
 /* The badges above the message box (components/badges/). */
-.badge-row { position: relative; max-width: 820px; width: 100%; margin: 0 auto; padding: 4px 28px 0; display: flex; align-items: center; gap: 6px; overflow: hidden; }
-.badge { display: inline-flex; align-items: center; gap: 5px; flex: none; max-width: 100%; height: 22px; padding: 0 8px; border-radius: 11px; border: 1px solid var(--b-border); background: var(--b-bg); color: var(--b-fg); font-size: 11.5px; font-weight: 500; line-height: 1; white-space: nowrap; }
-.badge.compact { padding: 0 6px; }
-.badge-label { overflow: hidden; text-overflow: ellipsis; }
-.badge-icon { display: inline-flex; }
+/* The row is fitted to its room by BadgeRow (lib/badgeFit.ts), so it never
+   needs to clip: nothing here hides overflow, and no badge has a fixed height
+   or a line too short for its letters (descenders and accents). */
+.badge-row { --badge-gap: 6px; position: relative; max-width: 820px; width: 100%; margin: 0 auto; padding: 4px 28px 0; }
+.badge-fit { display: flex; align-items: center; gap: var(--badge-gap); width: 100%; min-width: 0; }
+.badge { display: inline-flex; align-items: center; gap: 5px; flex: none; min-width: 0; max-width: 100%; min-height: 22px; padding: 2px 8px; border-radius: 999px; border: 1px solid var(--b-border); background: var(--b-bg); color: var(--b-fg); font-size: 11.5px; font-weight: 500; line-height: 1.4; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.badge.compact { padding: 2px 6px; }
+/* Smaller, for tags in a list (the sidebar's rows): the same tones and ways. */
+.badge.sm { min-height: 18px; padding: 1px 6px; gap: 4px; font-size: 10.5px; }
+.badge.sm.compact { padding: 1px 4px; }
+/* A label never grows past 24em (a long status ends in an ellipsis, its whole
+   text in the tooltip); its box keeps a pixel above and below its line. */
+.badge-label { min-width: 0; max-width: 24em; overflow: hidden; text-overflow: ellipsis; padding-block: 1px; }
+.badge-more { --b-fg: var(--badge-neutral-fg); --b-bg: var(--badge-neutral-bg); --b-border: var(--badge-neutral-border); }
+button.badge-more:hover, button.badge-more[aria-expanded="true"] { background: color-mix(in srgb, var(--b-fg) 12%, var(--b-bg)); }
+/* The copy of the row BadgeRow measures: each badge whole, laid out but never seen. */
+.badge-measure { position: absolute; left: 0; top: 0; width: 0; height: 0; overflow: hidden; visibility: hidden; pointer-events: none; }
+.badge-ghost { display: flex; gap: var(--badge-gap); width: max-content; }
+.badge-ghost .badge-label::before { content: attr(data-label); }
+.badge-ghost .badge-busy { animation: none; }
+.badge-floor { display: block; flex: none; width: 56px; height: 1px; }
+/* A card anchored to a badge (BadgePopover), over the chat; the "+N" list. */
+.badge-popover { position: fixed; z-index: 60; max-width: min(360px, calc(100vw - 16px)); padding: 6px; border-radius: 12px; border: 1px solid var(--border); background: var(--card); box-shadow: 0 6px 24px rgba(0, 0, 0, 0.12); }
+.badge-popover:focus { outline: none; }
+.badge-more-list { display: flex; flex-wrap: wrap; gap: var(--badge-gap, 6px); }
+.badge-icon { display: inline-flex; flex: none; }
 button.badge:hover { background: color-mix(in srgb, var(--b-fg) 12%, var(--b-bg)); }
 button.badge:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .badge-said { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
