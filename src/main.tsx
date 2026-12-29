@@ -24,7 +24,7 @@ document.documentElement.dataset.theme = parseView(localStorage.getItem("view"))
 // Development only: draw the window to a PNG when Sheepy's Rust side asks
 // (see watch_snapshot_requests), for checking changes without a screen capture.
 if (import.meta.env.DEV) {
-  Promise.all([import("@tauri-apps/api/event"), import("@tauri-apps/api/core"), import("html-to-image")]).then(([ev, core, h2i]) => {
+  Promise.all([import("@tauri-apps/api/event"), import("./lib/core"), import("html-to-image")]).then(([ev, { core }, h2i]) => {
     // A shortcut pressed from outside ("ctrl+cmd+s", "cmd+k", "escape").
     ev.listen<string>("dev-key", (e) => {
       const parts = e.payload.toLowerCase().split("+");
@@ -54,7 +54,7 @@ if (import.meta.env.DEV) {
       } finally {
         moved.forEach((undo) => undo?.());
       }
-      await core.invoke("save_snapshot", { data });
+      await core.saveSnapshot(data);
       const entries = [...document.querySelectorAll(".entry")];
       console.warn("SNAPSHOT entries", entries.length, JSON.stringify(entries.slice(0, 3).map((e) => [e.getBoundingClientRect().top, e.getBoundingClientRect().height, (e as HTMLElement).innerText.slice(0, 80)])),
         "scroller", JSON.stringify([...document.querySelectorAll("[data-virtuoso-scroller]")].map((e) => [e.scrollTop, e.scrollHeight, e.clientHeight])));
