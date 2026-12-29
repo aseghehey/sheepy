@@ -270,6 +270,73 @@ What the agent is doing comes from its helper's `doing` events, read and
 worded in `src/lib/doing.js`; the chat draws the row through
 `src/components/Busy.tsx`, which ticks its clocks once a second.
 
+## Menus: one dropdown for every list of choices
+
+Every list you pick from (the slash menu, the model picker, the agent
+picker, the status cards) is `Menu` from `src/components/Menu.tsx`, moved by
+`useMenuNav` from `src/components/useMenuNav.ts`, so they all look and work alike.
+Don't build another.
+
+- `<Menu label header? footer? listProps?>` is a column: a small, quiet
+  `.menu-header`, the `.menu-list` (a `listbox` named `label`, the only part
+  that scrolls) and a `.menu-footer` for controls that stay in view (an
+  effort segment). `<MenuSection title>` groups rows under a title.
+- `<MenuItem detail? hint? icon? selected? disabled? onPick>` is one row: its
+  words, then a quieter `detail` ("Opus  1M context"; it's cut short first
+  when the row is narrow), then a `hint` at the end, or a check when it's
+  `selected` (the current choice, `aria-selected`). Its name is its words and
+  detail joined by a comma ("Opus, 1M context"); the hint describes it.
+- `useMenuNav({ count, onPick, onClose?, onTab?, labelOf?, disabled?, initial?, holdsFocus? })`
+  gives the `active` row and `onKeyDown`: ↑ and ↓ round the list, Home and
+  End, Enter picks, Escape closes (an empty menu too), Tab completes when
+  `onTab` is given (else it moves the focus on), and with `labelOf` typing
+  jumps to a row. Rows `disabled(i)` says are off are passed over by the
+  keys and the pointer, and never picked. Spread
+  `itemProps(i)` on each row (the pointer over a row makes it active) and
+  `listProps` on the menu. With `holdsFocus` the list takes the focus and its
+  keys. Without, another control keeps the focus (the message box, its caret
+  staying put): call `onKeyDown` from its handler (it says whether it took
+  the key; Home, End and typing stay the box's) and spread `ownerProps` on
+  it for `aria-activedescendant`. The
+  active row is kept scrolled into view.
+- To float, put it in a `BadgePopover`: by a badge, or by the message box
+  with `focus={false}`. It shrinks to the popover's height.
+- Its size and colours are the `--menu-*` tokens in `src/styles/menu.css`: 26px rows
+  (a macOS menu row is 22 to 24pt, plus room for 12.5px text and a hint),
+  240 to 280px wide, at most 320px tall. The active row and the quiet text
+  are made from the theme's own colours so they read (4.5:1) in every theme;
+  `ui-test/menu.test.tsx` measures them, with `ui-test/cssColours.ts`.
+
+## Slash commands: one registry per agent
+
+Each agent's commands are one list, `src/lib/agents/<agent>/slash.js`: an
+entry per command with its `name`, `help` (a few words), `args` (`<x>` it
+needs, `[x]` it may take), `aliases`, `group` (Session, Context, Project) and
+`chat`, how it runs in Sheepy's chat. Adding a command is adding its entry.
+`src/lib/slash.js` says what each field means and does the rest:
+`commandsFor` (what the menu offers), `slashMenu` (what matches what's typed,
+best first), `commandNamed` (what was typed).
+
+- **In a terminal** every command is typed into the agent, which draws its
+  own menu (QuestionCard shows it). One the agent's terminal lacks has
+  `terminal: false`.
+- **In Sheepy's chat** a command runs by its `chat` (`CHAT_RUNS`): `agent`
+  (the default) goes to the agent; `pick` opens Sheepy's model or effort
+  picker when given nothing (the same one the model's badge opens), and
+  sets what it's given; `status`, `mcp` and `settings` are Sheepy's cards
+  and Agent settings; `menu` (/help) is the menu itself; `terminal` isn't
+  offered, and typed says it works only in the agent's terminal and how to
+  move there; `off` (a terminal's look) isn't offered. The commands the
+  agent's helper lists (Claude Code's skills) are offered too, under "More".
+- The menu (`components/SlashMenu.tsx`) is a `Menu` floating above the
+  message box in a `BadgePopover`; the box keeps the focus and its keys
+  (`useMenuNav`): ↑ and ↓, Enter runs (fills in one that needs more), Tab
+  fills in, Esc hides it.
+
+Test a registry's shape in `test/agent-contract.test.js` and `test/slash.test.js`,
+the menu in `ui-test/slash.test.tsx`, and each kind in the chat in
+`ui-test/slash-chat.test.tsx`.
+
 ## Models: one source for every list
 
 Every list of models in the window (the picker `/model` opens, the model's

@@ -7,7 +7,7 @@ import { SETTINGS_AGENTS, getSetting, setSetting, settingsOf } from "../src/lib/
 import { helperOf } from "../src/lib/helper.js";
 import { logReader, sessionOfLog } from "../src/lib/logs.js";
 import { agentOf, sessionTitle, windows } from "../src/lib/sessions.js";
-import { inChatOf, slashOf } from "../src/lib/slash.js";
+import { CHAT_RUNS, GROUPS, registryOf } from "../src/lib/slash.js";
 
 const U = "0412402d-2239-43de-b2a4-2e360538da88";
 
@@ -83,9 +83,16 @@ for (const id of AGENT_IDS) {
     assert.equal(t.ends[at], 3);
   });
 
-  test(`${id}: its slash commands are there to suggest`, () => {
-    assert.ok(slashOf(id).length > 3);
-    for (const c of [...slashOf(id), ...(inChatOf(id) ?? [])]) assert.ok(/^[\w-]+$/.test(c.name) && c.help, `${id} /${c.name}`);
+  test(`${id}: its slash commands are one registry, each entry saying what it is and how it runs`, () => {
+    const registry = registryOf(id);
+    assert.ok(registry.length > 3);
+    for (const c of registry) {
+      assert.ok(/^[\w-]+$/.test(c.name) && c.help, `${id} /${c.name}`);
+      assert.ok(GROUPS.includes(c.group), `${id} /${c.name}'s group`);
+      assert.ok(CHAT_RUNS.includes(c.chat ?? "agent"), `${id} /${c.name} says how it runs in the chat`);
+      assert.equal(c.chat === "pick", ["model", "effort"].includes(c.pick), `${id} /${c.name}: a picker says which`);
+    }
+    assert.equal(new Set(registry.map((c) => c.name)).size, registry.length, `${id}: each command once`);
   });
 
   test(`${id}: its settings can be changed exactly when it says so`, () => {
@@ -105,8 +112,7 @@ test("an agent Sheepy doesn't know can do nothing, and reads as the usual one", 
     assert.equal(otherAgent(id), null);
   }
   assert.ok(logReader("gemini") instanceof logReader(DEFAULT_AGENT).constructor);
-  assert.deepEqual(slashOf("gemini"), slashOf(DEFAULT_AGENT));
-  assert.equal(inChatOf("gemini"), inChatOf(DEFAULT_AGENT));
+  assert.equal(registryOf("gemini"), registryOf(DEFAULT_AGENT));
 });
 
 test("the agents' names, in a sentence and in a list of mostly the usual one's sessions", () => {

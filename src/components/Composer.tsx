@@ -1,12 +1,14 @@
 import { DEFAULT_AGENT, agentNamed } from "../lib/agents.js";
 import type { AgentId } from "../lib/agents.js";
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { placeholder } from "../lib/placeholder.js";
 import { core, machineOf } from "../lib/core";
 import { annotationMessage } from "../lib/anno.js";
 import { parsePrompt, freeTextOption, toFreeText } from "../lib/prompt.js";
 import type { Anno } from "./Annotations";
-import { slashMatches, unfinishedSlash } from "../lib/slash.js";
+import { commandsFor, onEnter, parseSlash, slashMenu, unfinishedSlash, type SlashCommand } from "../lib/slash.js";
+import { SlashMenu } from "./SlashMenu";
+import { useMenuNav } from "./useMenuNav";
 import { plainError } from "../lib/errors.js";
 import { continueList, indentList, toggleMark, pasteLink, applyEdit } from "../lib/editing.js";
 import { imageFiles, readImage, withImagePaths } from "../lib/images.js";
@@ -18,9 +20,10 @@ export type PastedImage = { ext: string; data: string };
 // session. It's a plain text area: the Mac's own editing, spelling, Look Up,
 // Services and right-click menu come with it.
 //
-// Typing "/" suggests the agent's slash commands: ↑/↓ pick one, Enter runs it
-// (or, for one that needs more, fills it in), Tab fills it in, Esc hides the
-// list. Anything typed is still sent as it is.
+// Typing "/" shows the agent's slash commands (SlashMenu), narrowed as a name
+// is typed: ↑/↓ pick one (round the list), Enter runs it (or, for one that
+// needs more, fills it in), Tab fills it in, Esc hides the menu, and the
+// pointer picks and runs one too. Anything typed is still sent as it is.
 //
 // Markdown shortcuts (lib/editing.js): Shift+Enter continues a list (an
 // empty item ends it), Tab and Shift+Tab indent list items, ⌘B, ⌘I and ⌘E
@@ -32,14 +35,15 @@ export type PastedImage = { ext: string; data: string };
 // it's sent (× takes one off). Through `sendVia` they're sent as images; to
 // an agent in a terminal, they're saved on its machine and their paths added.
 // `sendVia` and `stopVia`: a session Sheepy's helper runs takes messages and
-// interruptions through it; `commands`: that agent's own slash commands.
-// `local`: commands Sheepy answers itself (in its chat, /status and the
-// like): true when it took the text.
+// interruptions through it; `commands`: the slash commands to offer
+// (lib/slash.js commandsFor; a terminal's, when not given). `local`: in
+// Sheepy's chat, the commands Sheepy runs itself (/model, /status and the
+// like): true when it took the text, or what to say when it can't be done.
 export function Composer({ agent = DEFAULT_AGENT, agentName = agentNamed(agent).short, address, working, blocked = false, annos = [], onSentAnnos, onSent, sendVia, stopVia, commands = null, local, narrow = false, note, onDismissNote }: {
   agent?: AgentId; agentName?: string; address: string; working: boolean; blocked?: boolean; annos?: Anno[];
   onSentAnnos?: () => void; onSent?: (text: string, working: boolean) => void;
-  sendVia?: (text: string, images: PastedImage[]) => Promise<void>; stopVia?: () => Promise<void>; commands?: { name: string; help: string; args?: string }[] | null;
-  local?: (text: string) => boolean; narrow?: boolean;
+  sendVia?: (text: string, images: PastedImage[]) => Promise<void>; stopVia?: () => Promise<void>; commands?: SlashCommand[] | null;
+  local?: (text: string) => boolean | string; narrow?: boolean;
   /** A note shown over the box (draftMirror.ts: a draft unsent in the terminal), with a button to close it. */
   note?: string | null; onDismissNote?: () => void;
 }) {
@@ -48,8 +52,9 @@ export function Composer({ agent = DEFAULT_AGENT, agentName = agentNamed(agent).
   const [error, setError] = useState<string | null>(null);
   const [sending, setSending] = useState(false);
   const box = useRef<HTMLTextAreaElement>(null);
-  const [pick, setPick] = useState(0);
   const [hidden, setHidden] = useState(false);
+  // The box the slash menu floats above.
+  const [shell, setShell] = useState<HTMLDivElement | null>(null);
   const [images, setImages] = useState<(PastedImage & { id: number })[]>([]);
   const nextImage = useRef(0);
   const addImages = (files: File[]) => {
@@ -59,8 +64,13 @@ export function Composer({ agent = DEFAULT_AGENT, agentName = agentNamed(agent).
     }
   };
   useEffect(() => { setImages([]); }, [address]);
-  useEffect(() => { setPick(0); setHidden(false); }, [text]);
-  const suggestions = hidden || annos.length ? [] : slashMatches(agent, text, commands);
+  const offered = useMemo(() => commands ?? commandsFor(agent), [commands, agent]);
+  const suggestions = useMemo(() => (hidden || annos.length ? [] : slashMenu(text, offered)), [hidden, annos.length, text, offered]);
+  // The menu's keys are the box's: ↑/↓, Enter runs, Tab fills in, Esc hides.
+  const nav = useMenuNav({
+    count: suggestions.length, onPick: (i) => choose(suggestions[i]), onTab: (i) => choose(suggestions[i], true), onClose: () => setHidden(true),
+  });
+  useEffect(() => { nav.setActive(0); setHidden(false); }, [text]);
 
   // An edit to the text, made the way typing makes it (the Mac's undo keeps
   // it); where the editor can't, the text is set and the selection after.
@@ -101,10 +111,15 @@ export function Composer({ agent = DEFAULT_AGENT, agentName = agentNamed(agent).
 
   useEffect(() => { box.current?.focus(); }, [address]);
 
-  // A suggested command: run it, or fill it in when it needs more (`<name>`).
-  const choose = (c: { name: string; args?: string }, fill = false) => {
-    if (fill || c.args?.startsWith("<")) { setText(`/${c.name} `); box.current?.focus(); return; }
+  // A command from the menu: run it, or fill it in when it needs more (`<name>`).
+  const choose = (c: SlashCommand, fill = false) => {
+    if (fill || onEnter(c, Boolean(local)) === "fill") { setText(`/${c.name} `); box.current?.focus(); return; }
     send(`/${c.name}`);
+  };
+  // In Sheepy's chat, /help is this menu.
+  const showsMenu = (message: string) => {
+    const typed = parseSlash(message);
+    return Boolean(local && typed && !typed.arg && offered.some((c) => c.chat === "menu" && c.name === typed.name.toLowerCase()));
   };
 
   const send = async (typed?: string) => {
@@ -112,9 +127,12 @@ export function Composer({ agent = DEFAULT_AGENT, agentName = agentNamed(agent).
     const message = typed ?? (annos.length ? annotationMessage(annos, text) : text.trim());
     const pics = typed ? [] : images.map(({ ext, data }) => ({ ext, data }));
     if ((!message && !pics.length) || sending) return;
-    if (!annos.length && !pics.length && local?.(message)) { setText(""); return; }
+    if (!annos.length && !pics.length && showsMenu(message)) { setText("/"); setHidden(false); box.current?.focus(); return; }
+    const took = !annos.length && !pics.length ? local?.(message) : false;
+    if (took === true) { setText(""); setError(null); return; }
+    if (typeof took === "string") { setError(took); return; }
     // Never half a command: the agent would complete it to one of its own.
-    const unfinished = annos.length || pics.length ? null : unfinishedSlash(agent, message, commands);
+    const unfinished = annos.length || pics.length ? null : unfinishedSlash(message, offered);
     if (unfinished) { setError(unfinished); setHidden(false); return; }
     setSending(true);
     setError(null);
@@ -188,16 +206,8 @@ export function Composer({ agent = DEFAULT_AGENT, agentName = agentNamed(agent).
           <button type="button" className="c-x" aria-label="Dismiss" onClick={onDismissNote}>×</button>
         </div>
       )}
-      {suggestions.length > 0 && (
-        <div className="slash-list" role="listbox" aria-label="Slash commands">
-          {suggestions.map((c, i) => (
-            <button key={c.name} role="option" aria-selected={i === pick} className={`slash-item ${i === pick ? "on" : ""}`}
-              onMouseDown={(e) => e.preventDefault()} onClick={() => choose(c)}>
-              <span className="slash-name">/{c.name}</span>{c.args && <span className="slash-args">{c.args}</span>}
-              <span className="slash-help">{c.help}</span>
-            </button>
-          ))}
-        </div>
+      {suggestions.length > 0 && shell && (
+        <SlashMenu agent={agent} anchor={shell} items={suggestions} grouped={text === "/"} nav={nav} onClose={() => setHidden(true)} />
       )}
       {images.length > 0 && (
         <div className="composer-images" aria-label="Images to send">
@@ -209,12 +219,13 @@ export function Composer({ agent = DEFAULT_AGENT, agentName = agentNamed(agent).
           ))}
         </div>
       )}
-      <div className="composer">
+      <div className="composer" ref={setShell}>
         <textarea
           ref={box}
           value={text}
           rows={1}
           placeholder={placeholder({ agentName, working, blocked, narrow })}
+          {...(suggestions.length ? nav.ownerProps : {})}
           spellCheck
           onChange={(e) => setText(e.target.value)}
           onPaste={(e) => {
@@ -231,12 +242,7 @@ export function Composer({ agent = DEFAULT_AGENT, agentName = agentNamed(agent).
           }}
           onKeyDown={(e) => {
             if (e.nativeEvent.isComposing) return;
-            if (suggestions.length) {
-              const move = e.key === "ArrowDown" ? 1 : e.key === "ArrowUp" ? -1 : 0;
-              if (move) { e.preventDefault(); setPick((p) => (p + move + suggestions.length) % suggestions.length); return; }
-              if (e.key === "Tab" || (e.key === "Enter" && !e.shiftKey)) { e.preventDefault(); choose(suggestions[pick] ?? suggestions[0], e.key === "Tab"); return; }
-              if (e.key === "Escape") { e.preventDefault(); setHidden(true); return; }
-            }
+            if (suggestions.length && nav.onKeyDown(e)) return;
             if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); send(); return; }
             const el = e.currentTarget;
             const [a, b] = [el.selectionStart, el.selectionEnd];
