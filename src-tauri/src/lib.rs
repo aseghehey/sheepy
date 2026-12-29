@@ -2040,6 +2040,7 @@ async fn saved_sessions(machine: Option<String>, agent: String) -> Result<Value,
 /// (`chat_else_terminal`), and else says the exact command that goes on
 /// with it. The new address.
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 async fn take_over<R: Runtime>(
     app: AppHandle<R>,
     machine: Option<String>,
@@ -2048,14 +2049,26 @@ async fn take_over<R: Runtime>(
     session: String,
     cwd: String,
     title: Option<String>,
+    clear: Option<String>,
 ) -> Result<String, String> {
     let mut clock = timing::Clock::new();
     let on = machine.clone();
-    let r = take_over_noted(&mut clock, machine, pid, agent, session, cwd, title).await;
+    let r = take_over_noted_through(
+        &mut clock,
+        machine,
+        pid,
+        agent,
+        session,
+        cwd,
+        title,
+        clear.as_deref(),
+    )
+    .await;
     timing::timed(&app, "resume", on.as_deref(), &r, &clock);
     r
 }
 
+#[cfg(test)]
 /// `take_over_timed`, written to the session record's journal while it
 /// runs (person.rs): one that ended the copy there and couldn't go on stays
 /// in it, for the reconciler to finish.
@@ -2068,6 +2081,22 @@ async fn take_over_noted(
     cwd: String,
     title: Option<String>,
 ) -> Result<String, String> {
+    take_over_noted_through(clock, machine, pid, agent, session, cwd, title, None).await
+}
+
+/// `take_over_noted`, first ending helper `clear` when it holds the
+/// conversation though nothing shows it (`clear_unseen`).
+#[allow(clippy::too_many_arguments)]
+async fn take_over_noted_through(
+    clock: &mut timing::Clock,
+    machine: Option<String>,
+    pid: u64,
+    agent: String,
+    session: String,
+    cwd: String,
+    title: Option<String>,
+    clear: Option<&str>,
+) -> Result<String, String> {
     let doing = person::conversation(
         act::TAKE_OVER,
         &act::Conversation {
@@ -2079,7 +2108,7 @@ async fn take_over_noted(
             grp: None,
         },
     )?;
-    let r = take_over_timed(clock, machine, pid, agent, session, cwd, title).await;
+    let r = take_over_through(clock, machine, pid, agent, session, cwd, title, clear).await;
     person::ended(doing, &r, ended_there(&r));
     r
 }
@@ -2113,6 +2142,7 @@ pub(crate) fn may_have_started(e: &str) -> bool {
     e.contains("Its chat may still be") || e.contains("can't tell whether its chat started")
 }
 
+#[cfg(test)]
 async fn take_over_timed(
     clock: &mut timing::Clock,
     machine: Option<String>,
@@ -2121,6 +2151,44 @@ async fn take_over_timed(
     session: String,
     cwd: String,
     title: Option<String>,
+) -> Result<String, String> {
+    take_over_through(clock, machine, pid, agent, session, cwd, title, None).await
+}
+
+/// Ends helper `key` on `machine` when it holds `session` though nothing
+/// shows it (`Holder::Unseen`), at the person's word (the way through the
+/// refusal `open_already` says); nothing when another holds it, or none.
+async fn clear_unseen(
+    machine: Option<&str>,
+    session: &str,
+    key: &str,
+    taken_over: &[u64],
+    then: &Then,
+) -> Result<(), String> {
+    let found = open_in(machine, session, taken_over)
+        .await
+        .map_err(|e| cant_tell(machine, &e, then))?;
+    if let Some(Holder::Unseen(c)) = &found.open
+        && c.key == key
+    {
+        agentd::retire(machine, c).await?;
+        log::info!("ended helper {key}, which held {session} unseen");
+    }
+    Ok(())
+}
+
+/// `take_over_timed`, first ending helper `clear` when it holds the
+/// conversation though nothing shows it (`clear_unseen`).
+#[allow(clippy::too_many_arguments)]
+async fn take_over_through(
+    clock: &mut timing::Clock,
+    machine: Option<String>,
+    pid: u64,
+    agent: String,
+    session: String,
+    cwd: String,
+    title: Option<String>,
+    clear: Option<&str>,
 ) -> Result<String, String> {
     let kind = Agent::parse(Some(&agent))?;
     if pid < 2 {
@@ -2132,6 +2200,9 @@ async fn take_over_timed(
     test_build_may_move(option_env!("SHEEPY_TEST_BUILD") == Some("1"), &cwd)?;
     let machine = machine.as_deref();
     let _moving = Moving::start(machine, &session)?;
+    if let Some(key) = clear {
+        clear_unseen(machine, &session, key, &[pid], &TAKING_OVER).await?;
+    }
     let taking = can_take_over(machine, kind, &session, &cwd, pid).await?;
     // It goes ahead: before it ends anything there.
     untie(machine, &session, &taking.leftovers, &TAKING_OVER).await?;
@@ -2413,9 +2484,17 @@ async fn can_take_over(
         doing(machine, agent, session)
     );
     let found = found.map_err(|e| cant_tell(machine, &e, &TAKING_OVER))?;
+    if let Some(holder) = &found.open {
+        return Err(open_already(
+            machine,
+            holder,
+            Some("so it was left running there"),
+            sessions::record::now_ms(),
+        ));
+    }
     // A chat that holds for it is in the sidebar too (a move before this
     // one that didn't begin).
-    if found.open.is_some() || found.held.is_some() {
+    if found.held.is_some() {
         return Err("It's open in Sheepy already, so it was left running there.".into());
     }
     if let Some(elsewhere) = found.copies.elsewhere() {
@@ -2965,10 +3044,45 @@ fn runs_under(t: &Value, agent: Agent) -> String {
     )
 }
 
+/// What holds a conversation open in Sheepy on a machine (`Found::open`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Holder {
+    /// A live terminal there: Sheepy's sidebar shows it, by `name`.
+    Shown { address: String, name: String },
+    /// A chat's helper whose state says it runs the conversation, its
+    /// process there and its own (`agentd::running_with`), with no live
+    /// terminal there that carries its key: nothing Sheepy shows holds it.
+    Unseen(agentd::Claim),
+}
+
+#[cfg(test)]
+impl Holder {
+    /// The terminal that holds it, when one does.
+    fn address(&self) -> Option<&str> {
+        match self {
+            Holder::Shown { address, .. } => Some(address),
+            Holder::Unseen(_) => None,
+        }
+    }
+}
+
+/// The name a terminal record `t` is shown by in the sidebar: its title,
+/// else its folder's name (`sessions::view::name_of`), else "a session".
+fn shown_name(t: &Value) -> String {
+    let title = t["labels"][TITLE_LABEL]
+        .as_str()
+        .or_else(|| t["title"].as_str());
+    let cwd = t["foreground"]["cwd"]
+        .as_str()
+        .or_else(|| t["cwd"].as_str())
+        .unwrap_or("");
+    sessions::view::name_of(title, cwd).unwrap_or_else(|| "a session".into())
+}
+
 /// What runs conversation `session` on a machine, as `open_in` found it.
 struct Found {
-    /// Where it's open, if it is.
-    open: Option<String>,
+    /// What holds it open in Sheepy, if anything does.
+    open: Option<Holder>,
     /// A chat readied for a move of it and labelled with it, whose helper
     /// holds yet (the move's begin didn't come): its address and helper's
     /// key. It runs nothing of it, and isn't `open`: what goes on with it
@@ -2981,6 +3095,95 @@ struct Found {
     /// What the look for what runs it though nothing of Sheepy's shows it
     /// found (`look_for_copies`).
     copies: Copies,
+}
+
+/// Why a start of a conversation stops: `holder` holds it open in Sheepy on
+/// `machine` already (`so`: what that left as it was). One the sidebar
+/// shows, by its name there. One nothing shows (`Holder::Unseen`): which
+/// helper on which machine, and since when, with the way through (end that
+/// helper, then go on: `resume_through`), as an error the window reads
+/// (`unseen_error`).
+fn open_already(machine: Option<&str>, holder: &Holder, so: Option<&str>, now: i64) -> String {
+    let place = machine.unwrap_or("this computer");
+    let so = so.map(|s| format!(", {s}")).unwrap_or_default();
+    match holder {
+        Holder::Shown { name, .. } => {
+            format!("It's open in Sheepy already: “{name}” on {place}, in the sidebar{so}.")
+        }
+        Holder::Unseen(c) => unseen_error(machine, c, &so, now),
+    }
+}
+
+/// How the refusal of a session a hidden helper holds begins: the
+/// reconciler waits on it (`act::held_unseen`) rather than count the
+/// session open, as nothing shows it.
+pub(crate) const HELD_UNSEEN: &str = "It's open in Sheepy already, but in nothing Sheepy shows";
+
+/// The error for a conversation held by helper `c` on `machine`, which no
+/// terminal there carries: in words (which helper, where, for how long),
+/// and as JSON for the window (`{"error": {"message", "holder"}}`, as
+/// herdr-core's own errors are: src/lib/errors.js `plainError`, `holderOf`),
+/// so it can offer to end that helper and go on.
+fn unseen_error(machine: Option<&str>, c: &agentd::Claim, so: &str, now: i64) -> String {
+    let place = machine.unwrap_or("this computer");
+    // From its start; else (a helper older than `started`) its state's last
+    // change, said as that.
+    let since = match (c.since, c.started) {
+        (Some(at), true) => format!(", running for {}", for_how_long(now - at)),
+        (Some(at), false) => format!(", its state last changed {} ago", for_how_long(now - at)),
+        (None, _) => String::new(),
+    };
+    // Busy: ending it ends what it's doing, which the window asks about
+    // first (`busy` in the JSON).
+    let busy = match c.busy.as_deref() {
+        Some("working") => " It's working on a turn now: ending it ends that turn.",
+        Some("waiting") => " It's waiting on a question to you now: ending it drops that question.",
+        _ => "",
+    };
+    let unsure = if c.sure {
+        ""
+    } else {
+        " (ps can't be asked there, so Sheepy can't check that its process is that helper)"
+    };
+    let message = format!(
+        "{HELD_UNSEEN}: chat helper {} on {place} has it{since}, with no terminal of its \
+         own{unsure}{so}.{busy} End that helper to go on with it here",
+        c.key
+    );
+    serde_json::json!({
+        "error": {
+            "message": message,
+            "holder": {
+                "machine": machine,
+                "key": c.key,
+                "since": c.since,
+                "sure": c.sure,
+                "busy": c.busy,
+            },
+        }
+    })
+    .to_string()
+}
+
+/// `ms` in words, to the unit people say it in: "a moment", "5 minutes",
+/// "3 hours", "2 days".
+fn for_how_long(ms: i64) -> String {
+    let (n, unit) = match ms.max(0) / 60_000 {
+        0 => return "a moment".into(),
+        m if m < 60 => (m, "minute"),
+        m if m < 48 * 60 => (m / 60, "hour"),
+        m => (m / (24 * 60), "day"),
+    };
+    format!("{n} {unit}{}", if n == 1 { "" } else { "s" })
+}
+
+/// An error's words, when it's an error the window reads as JSON
+/// (`unseen_error`); else the error as it is.
+pub(crate) fn words_of(e: &str) -> String {
+    serde_json::from_str::<Value>(e)
+        .ok()
+        .and_then(|v| v["error"]["message"].as_str().map(|m| format!("{m}.")))
+        .unwrap_or_else(|| e.to_string())
 }
 
 /// Where conversation `session` is open on `machine`, if it is: a live
@@ -3024,6 +3227,9 @@ async fn open_in(machine: Option<&str>, session: &str, except: &[u64]) -> Result
         records.spawn(async move { (i, hc::run(&["get", &address, "--json"]).await) });
     }
     let (mut opens, mut leftovers) = (vec![], vec![]);
+    // Each live terminal's helper key, with its name: a helper there is one
+    // the sidebar shows.
+    let mut keyed: Vec<(usize, String, String)> = vec![];
     while let Some(got) = records.join_next().await {
         let (i, got) = got.map_err(|e| NotKnown::Unanswered(e.to_string()))?;
         let got = got.map_err(NotKnown::Unanswered)?;
@@ -3040,36 +3246,60 @@ async fn open_in(machine: Option<&str>, session: &str, except: &[u64]) -> Result
                     "herdr-core's record of a terminal there couldn't be read".into(),
                 )
             })?;
+        if let Some(key) = t["labels"][agentd::KEY_LABEL].as_str() {
+            keyed.push((i, key.to_string(), shown_name(&t)));
+        }
         let theirs = [&t["pid"], &t["foreground"]["pid"]]
             .iter()
             .any(|p| p.as_u64().is_some_and(|p| except.contains(&p)));
         match holds(&t, session) {
             Holds::Open if !theirs => {
                 let key = t["labels"][agentd::KEY_LABEL].as_str().map(String::from);
-                opens.push((i, sessions::view::started_held(&t), key));
+                opens.push((i, sessions::view::started_held(&t), key, shown_name(&t)));
             }
             Holds::Leftover => leftovers.push(i),
             Holds::Open | Holds::Nothing => {}
         }
     }
-    let helper = helper.map_err(NotKnown::Unanswered)?;
+    let claims = helper.map_err(NotKnown::Unanswered)?;
     let copies = elsewhere?;
     leftovers.sort_unstable();
+    keyed.sort_unstable();
     // The first listed, whichever answered first. A chat started held runs
     // it once it has begun: its helper's state has the conversation then
     // (`agentd::running_with`).
     opens.sort_unstable();
-    let begun = |(_, held, key): &&(usize, bool, Option<String>)| !held || *key == helper;
-    let open = opens.iter().find(begun).map(|o| o.0);
+    let claimed = |key: &Option<String>| claims.iter().any(|c| Some(&c.key) == key.as_ref());
+    let begun = |(_, held, key, _): &&(usize, bool, Option<String>, String)| !held || claimed(key);
+    let open = opens
+        .iter()
+        .find(begun)
+        .map(|(i, _, _, name)| Holder::Shown {
+            address: live[*i].clone(),
+            name: name.clone(),
+        });
     let held = opens
         .iter()
         .find(|o| !begun(o))
-        .and_then(|(i, _, key)| Some((live[*i].clone(), key.clone()?)));
+        .and_then(|(i, _, key, _)| Some((live[*i].clone(), key.clone()?)));
+    // Else a helper running it: in the terminal that carries its key, if
+    // one does; else in nothing shown.
+    let by_helper = || {
+        claims.iter().find_map(|c| {
+            keyed
+                .iter()
+                .find(|(_, key, _)| *key == c.key)
+                .map(|(i, _, name)| Holder::Shown {
+                    address: live[*i].clone(),
+                    name: name.clone(),
+                })
+        })
+    };
+    let open = open
+        .or_else(by_helper)
+        .or_else(|| claims.first().cloned().map(Holder::Unseen));
     Ok(Found {
-        open: match open {
-            Some(i) => Some(format!("in {}", live[i])),
-            None => helper.map(|_| "in a chat".into()),
-        },
+        open,
         held,
         leftovers: leftovers.into_iter().map(|i| live[i].clone()).collect(),
         copies,
@@ -4747,10 +4977,11 @@ async fn resume<R: Runtime>(
     session: String,
     title: Option<String>,
     agent: Option<String>,
+    clear: Option<String>,
 ) -> Result<String, String> {
     let mut clock = timing::Clock::new();
     let on = machine.clone();
-    let r = reopen(&mut clock, machine, project, session, title, agent).await;
+    let r = reopen_clearing(&mut clock, machine, project, session, title, agent, clear).await;
     timing::timed(&app, "resume", on.as_deref(), &r, &clock);
     r
 }
@@ -4765,6 +4996,21 @@ async fn reopen(
     title: Option<String>,
     agent: Option<String>,
 ) -> Result<String, String> {
+    reopen_clearing(clock, machine, project, session, title, agent, None).await
+}
+
+/// `reopen`, ending first the helper with key `clear` when it holds the
+/// conversation though nothing Sheepy shows does (`Holder::Unseen`): the
+/// person's way through that refusal.
+async fn reopen_clearing(
+    clock: &mut timing::Clock,
+    machine: Option<String>,
+    project: String,
+    session: String,
+    title: Option<String>,
+    agent: Option<String>,
+    clear: Option<String>,
+) -> Result<String, String> {
     let doing = person::conversation(
         act::REOPEN,
         &act::Conversation {
@@ -4776,11 +5022,22 @@ async fn reopen(
             grp: None,
         },
     )?;
-    let r = resume_timed(clock, machine, project, session, title, agent).await;
+    let r = resume_through(
+        clock,
+        machine,
+        project,
+        session,
+        title,
+        agent,
+        None,
+        clear.as_deref(),
+    )
+    .await;
     person::ended(doing, &r, false);
     r
 }
 
+#[cfg(test)]
 async fn resume_timed(
     clock: &mut timing::Clock,
     machine: Option<String>,
@@ -4802,6 +5059,24 @@ async fn resume_grouped(
     agent: Option<String>,
     group: Option<&str>,
 ) -> Result<String, String> {
+    resume_through(clock, machine, project, session, title, agent, group, None).await
+}
+
+/// `resume_grouped`, ending first the helper with key `clear` if that's
+/// what holds the conversation, unseen (`Holder::Unseen`): read again,
+/// ended (`agentd::retire`), and the conversation looked for again before
+/// anything starts. A holder the sidebar shows is never ended here.
+#[allow(clippy::too_many_arguments)] // what places the conversation, and the helper to clear
+async fn resume_through(
+    clock: &mut timing::Clock,
+    machine: Option<String>,
+    project: String,
+    session: String,
+    title: Option<String>,
+    agent: Option<String>,
+    group: Option<&str>,
+    clear: Option<&str>,
+) -> Result<String, String> {
     let kind = Agent::parse(agent.as_deref())?;
     if !valid_session_id(&session) {
         return Err("not a session id".into());
@@ -4809,19 +5084,48 @@ async fn resume_grouped(
     // One move of it at a time: two resumes at once (a reopen after a
     // restart and a click, two windows) would both find it not open.
     let _moving = Moving::start(machine.as_deref(), &session)?;
-    let found = open_in(machine.as_deref(), &session, &[])
-        .await
-        .map_err(|e| cant_tell(machine.as_deref(), &e, &RESUMING))?;
-    if found.open.is_some() {
-        return Err("It's open in Sheepy already.".into());
+    let look = || async {
+        open_in(machine.as_deref(), &session, &[])
+            .await
+            .map_err(|e| cant_tell(machine.as_deref(), &e, &RESUMING))
+    };
+    let mut found = look().await?;
+    if let (Some(Holder::Unseen(c)), Some(key)) = (&found.open, clear)
+        && c.key == key
+    {
+        agentd::retire(machine.as_deref(), c).await?;
+        log::info!("ended helper {key}, which held {session} unseen");
+        found = look().await?;
+    }
+    if let Some(holder) = &found.open {
+        return Err(open_already(
+            machine.as_deref(),
+            holder,
+            None,
+            sessions::record::now_ms(),
+        ));
     }
     if let Some(elsewhere) = found.copies.elsewhere() {
         return Err(runs_already(machine.as_deref(), elsewhere, &RESUMING));
     }
-    // A move of it whose begin didn't come: it goes on in that chat.
-    if let Some((at, key)) = found.held {
-        begin(clock, machine.as_deref(), &key, &at, &session).await?;
-        return Ok(at);
+    // A move of it whose begin didn't come: it goes on in that chat. One
+    // that can't begin (its helper gone) is removed, and it starts afresh
+    // below, as a move does when its begin fails (`take_over_timed`).
+    if let Some((at, key)) = &found.held {
+        match begin(clock, machine.as_deref(), key, at, &session).await {
+            Ok(()) => return Ok(at.clone()),
+            Err(e) => {
+                log::warn!("{at}, readied for a move, didn't begin ({e}): starting it afresh");
+                remove_terminal(at).await.map_err(|r| {
+                    format!(
+                        "Its chat readied for a move on {} couldn't begin ({e}), and Sheepy \
+                         couldn't end it ({r}): nothing else was started. Try again once it has \
+                         ended.",
+                        machine.as_deref().unwrap_or("this computer")
+                    )
+                })?;
+            }
+        }
     }
     untie(machine.as_deref(), &session, &found.leftovers, &RESUMING).await?;
     Ok(chat_else_terminal(
@@ -5874,6 +6178,7 @@ impl act::Hands for Hands {
             c.grp.as_deref(),
         )
         .await
+        .map_err(|e| words_of(&e))
     }
 
     async fn start_in_terminal(&self, c: &act::Conversation) -> Result<String, String> {
@@ -6783,6 +7088,60 @@ mod tests {
     use crate::hc::fake::answer::{Answer, Exec, Kind};
     use crate::hc::fake::{self, Herdr};
     use serde_json::json;
+
+    /// A hidden holder is said as it is: how long it has run when its
+    /// state says its start, else when its state last changed (a helper
+    /// older than `started`), never "running for"; and when it's working or
+    /// waiting on a question, that ending it ends that (`busy`, which the
+    /// window asks about first).
+    #[test]
+    fn a_hidden_holder_says_since_what_and_whether_ending_it_ends_a_turn() {
+        let now = 1_700_000_000_000 + 3 * 3_600_000;
+        let claim = |started, busy: Option<&str>| crate::agentd::Claim {
+            key: "abcd1234abcd".into(),
+            pid: 42,
+            sure: true,
+            since: Some(1_700_000_000_000),
+            started,
+            busy: busy.map(String::from),
+        };
+        let said = |c: &crate::agentd::Claim| -> serde_json::Value {
+            serde_json::from_str(&super::unseen_error(Some("vps"), c, "", now)).unwrap()
+        };
+        let idle = said(&claim(true, None));
+        assert_eq!(
+            idle["error"]["message"],
+            "It's open in Sheepy already, but in nothing Sheepy shows: chat helper abcd1234abcd on \
+             vps has it, running for 3 hours, with no terminal of its own. End that helper to go on \
+             with it here"
+        );
+        assert_eq!(idle["error"]["holder"]["busy"], serde_json::Value::Null);
+        let older = said(&claim(false, None));
+        assert!(
+            older["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("has it, its state last changed 3 hours ago, with no terminal"),
+            "{older}"
+        );
+        let working = said(&claim(true, Some("working")));
+        assert!(
+            working["error"]["message"].as_str().unwrap().contains(
+                "of its own. It's working on a turn now: ending it ends that turn. End that helper"
+            ),
+            "{working}"
+        );
+        assert_eq!(working["error"]["holder"]["busy"], "working");
+        let waiting = said(&claim(true, Some("waiting")));
+        assert!(
+            waiting["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("It's waiting on a question to you now: ending it drops that question."),
+            "{waiting}"
+        );
+        assert_eq!(waiting["error"]["holder"]["busy"], "waiting");
+    }
 
     #[test]
     fn a_chat_is_waited_for_well_past_the_slowest_start_seen() {
@@ -9411,6 +9770,7 @@ echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --
                 CLAUDE_SESSION.into(),
                 "/w".into(),
                 Some("Gouda".into()),
+                None,
             )
             .await;
             assert_eq!(r, Err(why), "{code}");
@@ -9493,6 +9853,7 @@ echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --
             codex_id.into(),
             "/srv/api".into(),
             Some("Gouda".into()),
+            None,
         )
         .await;
         assert_eq!(new, Ok("tt/t5".to_string()));
@@ -14116,6 +14477,7 @@ echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --
                 "/w".into(),
                 "a b".into(),
                 None,
+                None,
                 None
             )
             .await,
@@ -14171,6 +14533,7 @@ echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --
             codex_id.into(),
             "/srv/api".into(),
             Some("Gouda".into()),
+            None,
         )
         .await;
         assert_eq!(new, Ok("tv/t6".to_string()));
@@ -14231,6 +14594,7 @@ echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --
                 agent.into(),
                 CLAUDE_SESSION.into(),
                 "/w".into(),
+                None,
                 None,
             )
         };
@@ -16550,8 +16914,10 @@ mod real_machine {
         let open = super::open_in(Some("vps"), &id, &[]).await;
         println!("open one: {}", said(&open));
         assert_eq!(
-            open.as_ref().ok().and_then(|f| f.open.clone()),
-            Some(format!("in {at}")),
+            open.as_ref()
+                .ok()
+                .and_then(|f| f.open.as_ref()?.address().map(String::from)),
+            Some(at.clone()),
             "{}",
             said(&open)
         );

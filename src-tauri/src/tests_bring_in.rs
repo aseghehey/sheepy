@@ -1277,11 +1277,7 @@ async fn a_retry_after_it_was_continued_starts_no_second_session() {
         Ok("t1")
     );
     let again = take_over_of(None, &outside, "claude", SID, &w).await;
-    assert_eq!(
-        again,
-        Err("It's open in Sheepy already, so it was left running there.".into()),
-        "not resumed a second time"
-    );
+    shown_in_sidebar(&again, "this computer", "so it was left running there");
     let runs = starts(&herdr);
     assert_eq!(runs.len(), 1, "{runs:?}");
     let (helpers, terminals) = agents_on(&home, SID).await;
@@ -1617,10 +1613,180 @@ async fn a_chat_whose_begin_didnt_come_is_begun_by_a_resume() {
         (vec![key], vec![]),
         "it runs, once"
     );
+    shown_in_sidebar(&resume_sid(Some("vps"), &w).await, "vps", "");
+}
+
+/// A conversation that a chat's helper holds, by its state, its process
+/// running and its own, with no terminal that carries its key (nothing in
+/// the sidebar holds it): a resume isn't a dead end. It says exactly what
+/// holds it (that helper's key, its machine, how long it's run), as an
+/// error the window reads and offers the way through for; then a resume
+/// that clears that helper asks it to stop, ends it when it doesn't, marks
+/// its state exited, and goes on in a new chat. A clear never ends a
+/// holder the sidebar shows: that's refused, pointing at it.
+#[tokio::test]
+async fn a_conversation_held_by_a_helper_nothing_shows_can_be_had_back() {
+    let home = Home::new();
+    agents_in(&home);
+    let herdr = Herdr::with_terminals("");
+    let w = home.join("w");
+    let key = "abcd1234abcd";
+    // A helper's process, by its command line (`helper_argv`), that takes
+    // no commands: as a helper stuck, or one whose terminal went. It
+    // sleeps 300 s, past this test's end on a loaded computer (where 60 s
+    // ran out before the clear); the clear ends it.
+    let folder = home.join(format!(".sheepy/agents/{key}"));
+    let mut stuck = fake::command("sh")
+        .args(["-c", "sleep 300; :", "sh", folder.to_str().unwrap()])
+        .spawn()
+        .unwrap();
+    let since = sessions::record::now_ms() - 2 * 24 * 3600 * 1000 - 60_000;
+    std::fs::create_dir_all(folder.join("inbox")).unwrap();
+    std::fs::write(
+        folder.join("state"),
+        format!(
+            "{{\"state\": \"idle\", \"session\": \"{SID}\", \"pid\": {}, \"started\": {since}}}",
+            stuck.id()
+        ),
+    )
+    .unwrap();
+    let e = resume_sid(None, &w).await.unwrap_err();
+    let said: Value = serde_json::from_str(&e).unwrap_or_else(|_| panic!("{e}"));
     assert_eq!(
-        resume_sid(Some("vps"), &w).await,
-        Err("It's open in Sheepy already.".into())
+        said["error"]["message"],
+        "It's open in Sheepy already, but in nothing Sheepy shows: chat helper abcd1234abcd on \
+         this computer has it, running for 2 days, with no terminal of its own. End that helper \
+         to go on with it here",
     );
+    assert_eq!(
+        said["error"]["holder"],
+        serde_json::json!({"machine": null, "key": key, "since": since, "sure": true, "busy": null})
+    );
+    assert_eq!(starts(&herdr), Vec::<Vec<String>>::new(), "nothing started");
+    // Another key than the one that holds it ends nothing.
+    let other = reopen_clearing(
+        &mut timing::Clock::new(),
+        None,
+        w.to_str().unwrap().into(),
+        SID.into(),
+        None,
+        Some("claude".into()),
+        Some("ffff0000ffff".into()),
+    )
+    .await;
+    assert_eq!(other, Err(e.clone()));
+    assert!(alive(stuck.id().into()));
+    let address = reopen_clearing(
+        &mut timing::Clock::new(),
+        None,
+        w.to_str().unwrap().into(),
+        SID.into(),
+        None,
+        Some("claude".into()),
+        Some(key.into()),
+    )
+    .await;
+    assert_eq!(address.as_deref(), Ok("t1"));
+    assert_eq!(
+        stuck.try_wait().unwrap().map(|s| s.success()),
+        Some(false),
+        "that helper was ended"
+    );
+    let cleared = state_of(&home, key);
+    assert_eq!(
+        (cleared["state"].as_str(), cleared["cleared"].as_bool()),
+        (Some("exited"), Some(true))
+    );
+    let runs = starts(&herdr);
+    assert_eq!(runs.len(), 1, "{runs:?}");
+    let new = key_of(&runs[0]);
+    assert_eq!(agents_on(&home, SID).await, (vec![new.clone()], vec![]));
+    // Now its chat holds it, in the sidebar: a clear of that one is refused,
+    // and names where it's open.
+    let shown = reopen_clearing(
+        &mut timing::Clock::new(),
+        None,
+        w.to_str().unwrap().into(),
+        SID.into(),
+        None,
+        Some("claude".into()),
+        Some(new.clone()),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        shown,
+        "It's open in Sheepy already: “w” on this computer, in the sidebar."
+    );
+    assert_eq!(
+        agents_on(&home, SID).await,
+        (vec![new], vec![]),
+        "still running"
+    );
+}
+
+/// Move to chat of a conversation that a helper nothing shows holds: the
+/// refusal says that helper (for the window's way through), as a resume's
+/// does, and a move that clears it ends that helper, then moves it: its
+/// copy outside Sheepy is ended and it goes on in a new chat.
+#[tokio::test]
+async fn a_move_to_chat_held_by_a_helper_nothing_shows_can_end_that_helper() {
+    let home = Home::new();
+    agents_in(&home);
+    let herdr = Herdr::with_terminals("");
+    let w = home.join("w");
+    let key = "abcd5678abcd";
+    let folder = home.join(format!(".sheepy/agents/{key}"));
+    // A stuck helper's process (no commands taken); 300 s outlasts a
+    // loaded run, and the clear ends it.
+    let mut stuck = fake::command("sh")
+        .args(["-c", "sleep 300; :", "sh", folder.to_str().unwrap()])
+        .spawn()
+        .unwrap();
+    std::fs::create_dir_all(folder.join("inbox")).unwrap();
+    std::fs::write(
+        folder.join("state"),
+        format!(
+            "{{\"state\": \"idle\", \"session\": \"{SID}\", \"pid\": {}, \"started\": {}}}",
+            stuck.id(),
+            sessions::record::now_ms() - 3_600_000
+        ),
+    )
+    .unwrap();
+    let mut outside = Outside::start(&home, &home.join("bin/claude"), &["--resume", SID]);
+    let e = take_over_of(None, &outside, "claude", SID, &w)
+        .await
+        .unwrap_err();
+    let said: Value = serde_json::from_str(&e).unwrap_or_else(|_| panic!("{e}"));
+    assert_eq!(said["error"]["holder"]["key"], key, "{e}");
+    assert!(
+        said["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("so it was left running there"),
+        "{e}"
+    );
+    assert!(outside.running(), "left running there");
+    assert_eq!(starts(&herdr), Vec::<Vec<String>>::new(), "nothing started");
+    let moved = crate::take_over_through(
+        &mut timing::Clock::new(),
+        None,
+        outside.pid(),
+        "claude".into(),
+        SID.into(),
+        w.to_str().unwrap().into(),
+        Some("API work".into()),
+        Some(key),
+    )
+    .await;
+    assert_eq!(moved.as_deref(), Ok("t1"));
+    assert!(stuck.try_wait().unwrap().is_some(), "that helper was ended");
+    let cleared = state_of(&home, key);
+    assert_eq!(
+        (cleared["state"].as_str(), cleared["cleared"].as_bool()),
+        (Some("exited"), Some(true))
+    );
+    assert_eq!(starts(&herdr).len(), 1, "moved once");
 }
 
 /// The agent's program goes as the session there ends (an update replaced
@@ -2400,7 +2566,7 @@ async fn slow_to_list(ls_on: bool) {
             .await
         }
     };
-    assert_eq!(resume().await, Err("It's open in Sheepy already.".into()));
+    shown_in_sidebar(&resume().await, "vps", "");
     assert!(herdr.calls().contains(&LS_VPS.map(String::from).to_vec()));
     let asked_there = herdr
         .calls()
@@ -2569,6 +2735,24 @@ fn untying(t: &str) -> Vec<String> {
     .to_vec()
 }
 
+/// That `r` is a refusal because a terminal the sidebar shows on `place`
+/// holds the conversation already, by its name there (`open_already`),
+/// with what it left as it was (`so`).
+#[track_caller]
+fn shown_in_sidebar(r: &Result<String, String>, place: &str, so: &str) {
+    let e = r.as_ref().expect_err("refused");
+    let so = if so.is_empty() {
+        String::new()
+    } else {
+        format!(", {so}")
+    };
+    assert!(
+        e.starts_with("It's open in Sheepy already: “")
+            && e.ends_with(&format!("” on {place}, in the sidebar{so}.")),
+        "{e}"
+    );
+}
+
 /// Resumes SID on `machine` from `w`, as Archived and the reopen after a
 /// restart do.
 async fn resume_sid(machine: Option<&str>, w: &Path) -> Result<String, String> {
@@ -2624,10 +2808,7 @@ async fn a_terminal_left_with_only_a_shell_is_untied_and_the_conversation_resume
     );
     // It's no terminal of the conversation now: resuming it again finds
     // the chat's open, and asks nothing of the shell.
-    assert_eq!(
-        resume_sid(None, &w).await,
-        Err("It's open in Sheepy already.".into())
-    );
+    shown_in_sidebar(&resume_sid(None, &w).await, "this computer", "");
     assert_eq!(labels_asked(&herdr).len(), 1);
 }
 
@@ -2797,9 +2978,10 @@ async fn a_conversation_resumed_by_hand_in_a_terminal_is_open_there() {
     seen_in_front("t1").await;
     let mut by_hand = fake::command("sleep").arg("30").spawn().unwrap();
     herdr.in_front("t1", by_hand.id(), &["claude", "--resume", SID]);
-    assert_eq!(
-        resume_sid(None, &home.join("w")).await,
-        Err("It's open in Sheepy already.".into())
+    shown_in_sidebar(
+        &resume_sid(None, &home.join("w")).await,
+        "this computer",
+        "",
     );
     assert_eq!(starts(&herdr).len(), 1, "nothing else started");
     let _ = by_hand.kill();
@@ -2837,10 +3019,10 @@ async fn a_terminal_started_resuming_it_holds_it_whatever_is_in_front() {
         (child.id().into(), &["node", "/opt/cli.js"][..]),
     ] {
         herdr.in_front("t1", u32::try_from(pid).unwrap(), argv);
-        assert_eq!(
-            resume_sid(None, &home.join("w")).await,
-            Err("It's open in Sheepy already.".into()),
-            "{argv:?}"
+        shown_in_sidebar(
+            &resume_sid(None, &home.join("w")).await,
+            "this computer",
+            "",
         );
     }
     assert_eq!(starts(&herdr).len(), 1, "nothing else started");
@@ -2873,11 +3055,7 @@ async fn an_agent_started_again_in_a_terminals_shell_has_it_open() {
             Some(name) => herdr.in_front_as(&t, again.id(), name, argv),
             None => herdr.in_front(&t, again.id(), argv),
         }
-        assert_eq!(
-            resume_sid(None, &w).await,
-            Err("It's open in Sheepy already.".into()),
-            "{name:?} {argv:?}"
-        );
+        shown_in_sidebar(&resume_sid(None, &w).await, "this computer", "");
         assert_eq!(starts(&herdr).len(), 1, "nothing else started");
         left_running(&t, &shell, shell["labels"].clone()).await;
         assert_eq!(labels_asked(&herdr), Vec::<Vec<String>>::new());
@@ -2971,15 +3149,9 @@ async fn a_leftover_is_untouched_by_a_move_that_doesnt_go_ahead() {
     assert_eq!(labels_asked(&herdr), Vec::<Vec<String>>::new());
     // Open in a terminal of its own, beside the leftover.
     let _ = resume_in_terminal_of(&herdr, None, &w).await;
-    assert_eq!(
-        resume_sid(None, &w).await,
-        Err("It's open in Sheepy already.".into())
-    );
+    shown_in_sidebar(&resume_sid(None, &w).await, "this computer", "");
     let r = take_over_of(None, &outside, "claude", SID, &w).await;
-    assert_eq!(
-        r,
-        Err("It's open in Sheepy already, so it was left running there.".into())
-    );
+    shown_in_sidebar(&r, "this computer", "so it was left running there");
     assert!(outside.running(), "left running");
     left_running(&t, &shell, shell["labels"].clone()).await;
     assert_eq!(labels_asked(&herdr), Vec::<Vec<String>>::new());
@@ -3057,14 +3229,12 @@ async fn a_terminal_just_started_with_nothing_in_front_yet_has_it_open() {
         (&Value::Null, &Value::from(SID)),
         "nothing in front yet"
     );
-    assert_eq!(
-        resume_sid(None, &w).await,
-        Err("It's open in Sheepy already.".into())
-    );
+    shown_in_sidebar(&resume_sid(None, &w).await, "this computer", "");
     let mut outside = Outside::start(&home, &home.join("bin/claude"), &["--resume", SID]);
-    assert_eq!(
-        take_over_of(None, &outside, "claude", SID, &w).await,
-        Err("It's open in Sheepy already, so it was left running there.".into())
+    shown_in_sidebar(
+        &take_over_of(None, &outside, "claude", SID, &w).await,
+        "this computer",
+        "so it was left running there",
     );
     assert!(outside.running());
     assert_eq!(record_of(&t).await["foreground"], Value::Null, "still");
@@ -3128,9 +3298,10 @@ async fn an_agent_started_resuming_it_has_it_open_whatever_it_shows_in_front() {
         record_of(&t).await["foreground"]["argv"],
         serde_json::json!(["claude"])
     );
-    assert_eq!(
-        resume_sid(None, &home.join("w")).await,
-        Err("It's open in Sheepy already.".into())
+    shown_in_sidebar(
+        &resume_sid(None, &home.join("w")).await,
+        "this computer",
+        "",
     );
     assert_eq!(starts(&herdr).len(), 1, "no second agent");
 }
