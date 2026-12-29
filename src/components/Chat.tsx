@@ -873,8 +873,15 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
   const shown = helper && !model.model ? { model: helper.model, effort: helper.effort } : { model: model.id ?? model.model, effort: model.effort };
   const shownNow = noEffort ? { ...shown, effort: null } : shown;
   // The model and effort picker: /model and /effort without a value, and
-  // the model's badge (pick-model), above which it floats (`from`).
-  const openPicker = (what: "model" | "effort", from: HTMLElement | null = null) => { setStatusOpen(false); setPickFrom(from); setPicking(what); };
+  // the model's badge (pick-model), above which it floats (`from`). Typed,
+  // it floats above the model's badge too (or the "+N" it's folded into),
+  // over the badges and the message box, never between them; inline only
+  // when there's no badge row to rise from.
+  const openPicker = (what: "model" | "effort", from: HTMLElement | null = null) => {
+    setStatusOpen(false);
+    setPickFrom(from ?? badgeAnchor(dock.current, "model"));
+    setPicking(what);
+  };
   // The slash commands this session offers (lib/slash.js): in Sheepy's chat,
   // Sheepy's own and those the helper says the agent takes there.
   const said = helper ? helped.commands : null;

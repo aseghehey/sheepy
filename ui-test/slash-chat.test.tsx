@@ -46,6 +46,19 @@ describe("slash commands in Claude Code's chat", () => {
     expect(sent()).toEqual([]);
   });
 
+  it("/model and /effort typed: the picker floats above the model's badge, over the badges and the box, not between them", async () => {
+    await openChat("claude");
+    for (const [typed, name] of [["/model", "Choose the model"], ["/effort", "Choose the effort"]]) {
+      enter(typed);
+      const card = await screen.findByRole("dialog", { name });
+      expect(card.classList.contains("badge-popover"), `${typed}: the badge's popover`).toBe(true);
+      expect(card.parentElement, `${typed}: over the chat, not in the dock`).toBe(document.body);
+      expect(document.querySelector(".dock .pick-card"), `${typed}: nothing between the badges and the box`).toBeNull();
+      fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+      await waitFor(() => expect(screen.queryByRole("dialog", { name })).toBeNull());
+    }
+  });
+
   it("the picker /model and /effort open is the compact one the model's badge opens: a Menu, the current one checked and in focus, its efforts below", async () => {
     await openChat("claude");
     enter("/model");
