@@ -1058,7 +1058,7 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
           {helper && statusOpen && <StatusCard onClose={() => setStatusOpen(false)} rows={[
             ["Session", title], ["Session ID", helper.session ?? helped.session], ["Model", model.model ?? helper.model], ["Effort", model.effort ?? helper.effort],
             ["Permissions", transcript?.mode ?? null], ["Folder", cwdHere], ["Machine", machine ?? "This computer"],
-            ["Context", contextText(usage && { used: usage.used, window: (usage as any).max ?? (usage as any).window })], ["Agent", agentLabel],
+            ["Context", contextText(usage && { used: usage.used, window: (usage as any).max ?? (usage as any).window, percent: (usage as any).percent })], ["Agent", agentLabel],
           ]} />}
           {helper && mcpOpen && <McpCard agent={agent} servers={helped.mcp?.servers ?? null} error={mcpError} refreshing={mcpAsking}
             onRefresh={askMcp}
