@@ -339,9 +339,10 @@ The plans:
   the link is written.
 - **Tidy**: a conversation that runs again loses its ended archive row
   ("it runs again"), and its old finished terminals are removed.
-- **MoveHelper**: a session on an older helper (its `VERSION`, now 8)
+- **MoveHelper**: a session on an older helper (its `VERSION`, now 11)
   moves to the current one while idle: idle in the helper's state, and
-  idle or no status in herdr-core's.
+  idle or no status in herdr-core's. It goes on with the model and effort
+  its turns ran on ("Restart in the chat" below).
 - **Retry**: a failed helper is started again (below).
 - **Archive**: a final end that isn't a close is archived and told ("End
   notices").
@@ -454,7 +455,14 @@ lib.rs). A journaled one refuses while another action runs on the session:
   helper, never into a plain terminal (lib.rs `restart_in_helper`,
   journaled as the person's `move_helper`). A restart and a helper move
   keep the model and effort the helper ran with, as its last state says; a
-  restart's own choice wins (question 14).
+  restart's own choice wins (question 14). A Codex helper's state says the
+  model its turns run on from helper 11; before it, it said the one Codex
+  answered with as the thread began (its config's for a new thread, its
+  last turn's for a resumed one), while the turns ran on the one the helper
+  was started with. So for those, the model is its terminal's `--model`,
+  unless its state's differs from the one its last `ready` event gave: one
+  chosen since (lib.rs `settings_of`). The new helper also tells Codex the
+  model as the thread starts, resumes or forks.
 - **Fork**: a new conversation from the parent's, whole or through a
   point, started with the labels `sheepy.forked_from` and
   `sheepy.forked_at`; the reconciler writes its link once it has its own

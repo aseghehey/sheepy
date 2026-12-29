@@ -1,10 +1,14 @@
 // Sessions Sheepy's helper runs through the agent's own protocol: their
 // status, what they ask, sending, the model, and moving to a terminal.
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { render, screen, fireEvent, waitFor, within } from "@testing-library/react";
 import App from "../src/App";
 import { handlers, emit, callsOf } from "./tauri";
 import { HELPER_VERSION } from "../src/lib/helper.js";
+
+// The pages the window opened in the browser.
+const opened = vi.hoisted(() => [] as string[]);
+vi.mock("@tauri-apps/plugin-opener", () => ({ openUrl: async (url: string) => { opened.push(url); }, revealItemInDir: async () => {} }));
 
 const KEY = "6b133875abcd";
 const LOG = "/h/.claude/projects/-srv-shop/s1.jsonl";
@@ -158,6 +162,31 @@ describe("a Codex session in the chat", () => {
     expect(screen.getByText("Fix the parser")).toBeTruthy();
     fireEvent.click(screen.getByText("Allow for this session"));
     await waitFor(() => expect(callsOf("agent_command").slice(-1)[0].command).toEqual({ c: "answer", id: 4, behavior: "allow", decision: "acceptForSession" }));
+  });
+
+  it("opens an MCP server's sign-in page when the person allows it, and only then accepts", async () => {
+    serve("waiting");
+    await openIt();
+    opened.length = 0;
+    const url = "https://sign-in.example/connect?client=sheepy";
+    events({ t: "ask", id: 0, tool: "Question", kind: "mcpServer/elicitation/request",
+      input: { threadId: "th1", turnId: null, serverName: "chat-tools", mode: "url", message: "Connect your account to use its tools.", url, elicitationId: "e1" } });
+    expect(await screen.findByText("chat-tools is asking")).toBeTruthy();
+    // The page, whole, before anything opens it.
+    expect(document.querySelector(".ask-page")!.textContent).toBe(url);
+    expect(screen.queryByText("Allow for this session")).toBeNull();
+    fireEvent.click(screen.getByText("Open the page"));
+    await waitFor(() => expect(callsOf("agent_command").slice(-1)[0]!.command).toEqual({ c: "answer", id: 0, behavior: "allow", result: { action: "accept", content: {} } }));
+    expect(opened).toEqual([url]);
+    // A form, or a page that isn't on the web, opens nothing: a plain Allow.
+    opened.length = 0;
+    events({ t: "asked", id: 0 }, { t: "ask", id: 1, tool: "Question", kind: "mcpServer/elicitation/request",
+      input: { serverName: "chat-tools", mode: "url", message: "Run this.", url: "file:///etc/passwd" } });
+    await waitFor(() => expect(document.querySelector(".ask-page")).toBeNull());
+    expect(await screen.findByText("Allow")).toBeTruthy();
+    fireEvent.click(screen.getByText("Allow"));
+    await waitFor(() => expect(callsOf("agent_command").slice(-1)[0]!.command).toMatchObject({ c: "answer", id: 1, behavior: "allow" }));
+    expect(opened).toEqual([]);
   });
 
   it("suggests only the commands that work in the chat", async () => {

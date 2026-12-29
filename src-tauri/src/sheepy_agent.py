@@ -58,7 +58,7 @@ POLL = 0.15
 TAKEN = 1000
 # This helper's version, in its state: Sheepy restarts an idle session's
 # helper on its own when it's older (src/lib/helper.js HELPER_VERSION).
-VERSION = 10
+VERSION = 11
 # When this helper started: how long its agent took to take messages is
 # kept in its state (ready_ms), for Sheepy's timings.
 STARTED = time.time()
@@ -1888,27 +1888,43 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
                 res = m.get("result") or {}
                 if what == "initialize":
                     write({"jsonrpc": "2.0", "method": "initialized"})
+                    # The model chosen, if one was, for the thread from the
+                    # start: without it Codex sets a new thread up on its
+                    # config's model and a resumed one on the model of its
+                    # last turn, and answers with that, whatever the turns
+                    # will run on (each turn/start names settings' model).
+                    chosen = {"model": settings["model"]} if settings["model"] else {}
                     if resume and fork:
                         # A new thread with the conversation so far, its own id at once.
                         # From a turn in it: the conversation through that turn only.
-                        params = {"threadId": resume, "cwd": cwd}
+                        params = dict(chosen, threadId=resume, cwd=cwd)
                         if fork_at:
                             params["lastTurnId"] = fork_at
                         request("thread/fork", params, "thread")
                     elif resume:
-                        request("thread/resume", {"threadId": resume, "cwd": cwd}, "thread")
+                        request("thread/resume", dict(chosen, threadId=resume, cwd=cwd), "thread")
                     else:
-                        request("thread/start", {"cwd": cwd}, "thread")
+                        request("thread/start", dict(chosen, cwd=cwd), "thread")
                 elif what == "thread":
                     t = res.get("thread") or {}
                     thread[0] = t.get("id")
+                    # Its state says the model and effort its turns run on
+                    # (turn/start sends them): the ones chosen, else Codex's.
+                    # So a restart, and herdr-core's start again (OSC 7577),
+                    # go on with them.
                     settings["model"] = settings["model"] or res.get("model")
-                    h.set(session=t.get("id"), log=t.get("path"), model=res.get("model"),
-                          effort=settings["effort"] or res.get("reasoningEffort"), title=t.get("name"), state="idle",
+                    effort_now = settings["effort"] or res.get("reasoningEffort")
+                    h.set(session=t.get("id"), log=t.get("path"), model=settings["model"],
+                          effort=effort_now, title=t.get("name"), state="idle",
                           ready_ms=since_start())
-                    h.emit("ready", session=t.get("id"), log=t.get("path"), model=res.get("model"),
-                           effort=res.get("reasoningEffort"), mode=res.get("approvalPolicy"))
-                    h.emit("session", session=t.get("id"), log=t.get("path"), model=res.get("model"))
+                    # A resumed thread's name is the one it was given (by
+                    # Sheepy as it began, or the person since), as a Claude
+                    # Code log's own title is: the person's.
+                    if resume and not fork and t.get("name"):
+                        h.set(named=True)
+                    h.emit("ready", session=t.get("id"), log=t.get("path"), model=settings["model"],
+                           effort=effort_now, mode=res.get("approvalPolicy"))
+                    h.emit("session", session=t.get("id"), log=t.get("path"), model=settings["model"])
                     # A new thread's name from the start (Codex keeps it with the thread).
                     if name and (not resume or fork) and t.get("id") and (fork or not t.get("name")):
                         h.set(title=name, named=True)
