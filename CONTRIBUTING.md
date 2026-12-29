@@ -237,8 +237,9 @@ export default function effort(view: ChatView): BadgeSpec[] {
   into a "+N" button that lists them (on hover, or pressed), then truncates
   labels with an ellipsis (the whole label in the tooltip). Equal priorities
   give way in the reverse of `order`. A `danger` badge is never folded. As set
-  now: activity 90, context 80 at warn or danger and 25 else, background 40
-  while a task runs and 10 once all are done. The fitting is a pure function,
+  now: activity 90, context 80 at warn or danger and 25 else, annotations 70
+  (the person's own, about to be sent), background 40 while a task runs and
+  10 once all are done. The fitting is a pure function,
   `fitBadges` in `src/lib/badgeFit.ts`, tested on its own; a label is never
   wider than 24em, and nothing in the row clips (it's fitted instead).
 - `action` makes it a button; the chat's `onAction` is told the action's name,

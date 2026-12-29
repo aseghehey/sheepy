@@ -33,6 +33,8 @@ export type ChatView = {
   agentName?: string;
   /** What it's doing, as its helper says (lib/doing.js readDoing): its steps, background tasks, when it last said anything. */
   doing?: { steps: any[]; tasks: any[]; heard: number | null } | null;
+  /** How many annotations the person has queued to go with their next message (components/Annotations.tsx). */
+  annotations?: number;
 };
 
 /**
@@ -69,7 +71,8 @@ export const ORDER = { who: 0, doing: 100, context: 200 } as const;
  * folds them into "+N", then truncates labels (lib/badgeFit.ts); equal
  * priorities give way in the reverse of `order`. A danger badge is never
  * folded. As set: activity 90 (stuck: danger), context 80 at warn or
- * danger and 25 else, background 40 while a task runs and 10 once all are done.
+ * danger and 25 else, annotations 70, background 40 while a task runs and
+ * 10 once all are done.
  */
 export const PRIORITY = { min: 0, default: 50, max: 100 } as const;
 

@@ -8,6 +8,7 @@ import {
 } from "../lib/comments.js";
 import { anchorAll, describe, headingAt, locate, stackCards } from "../lib/anchor.js";
 import { canHighlight } from "./findHighlights";
+import { lastRect, offsetAt, rangeOf, rectOf, textIndex, type Place, type TextIndex } from "./textIndex";
 import { Markdown } from "./Markdown";
 import { CheckIcon, CommentIcon } from "./icons";
 
@@ -30,72 +31,22 @@ export type Draft = {
   id: string; kind: "thread" | "reply"; thread: string | null; quote: string; prefix: string; suffix: string;
   heading: string | null; text: string; at: number;
 };
-type Place = { start: number; end: number } | null;
 type Pick = { quote: string; prefix: string; suffix: string; heading: string | null; x: number; y: number };
 
 /** Below this width the viewer has no room for a margin: threads are a list in it instead. */
 export const MARGIN_MIN = 680;
 
-// The document's text as one string, and which text node each part is:
-// what quotes are found in and highlights drawn from. Not the code
+// The document's text as one string (textIndex.ts), with where its headings
+// are: what quotes are found in and highlights drawn from. Not the code
 // blocks' Copy buttons, or an image's placeholder while it loads.
-type Index = { text: string; nodes: { node: Text; start: number }[]; headings: { at: number; text: string; el: HTMLElement }[] };
+type Index = TextIndex & { headings: { at: number; text: string; el: HTMLElement }[] };
 const SKIP = "button, .doc-image-missing";
 function indexOf(root: HTMLElement): Index {
-  const nodes: Index["nodes"] = [];
-  let text = "";
-  const walk = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
-  for (let n = walk.nextNode(); n; n = walk.nextNode()) {
-    if ((n.parentElement as HTMLElement | null)?.closest(SKIP)) continue;
-    nodes.push({ node: n as Text, start: text.length });
-    text += n.nodeValue ?? "";
-  }
-  const ix: Index = { text, nodes, headings: [] };
+  const ix: Index = { ...textIndex(root, SKIP), headings: [] };
   ix.headings = [...root.querySelectorAll<HTMLElement>("h1, h2, h3, h4, h5, h6")]
     .map((el) => ({ at: offsetAt(ix, el, 0), text: (el.textContent ?? "").trim(), el }))
     .filter((h) => h.text);
   return ix;
-}
-// A point in the DOM (a text node and a character, or an element and a
-// child) as an offset in the index's text.
-function offsetAt(ix: Index, node: Node, offset: number): number {
-  if (node.nodeType === Node.TEXT_NODE) {
-    const e = ix.nodes.find((x) => x.node === node);
-    if (e) return e.start + Math.min(offset, (node.nodeValue ?? "").length);
-    const parent = node.parentNode;
-    return parent ? offsetAt(ix, parent, [...parent.childNodes].indexOf(node as ChildNode)) : ix.text.length;
-  }
-  const child = node.childNodes[offset] ?? null;
-  for (const e of ix.nodes) {
-    const after = child
-      ? child === e.node || child.contains(e.node) || Boolean(child.compareDocumentPosition(e.node) & Node.DOCUMENT_POSITION_FOLLOWING)
-      : !node.contains(e.node) && Boolean(node.compareDocumentPosition(e.node) & Node.DOCUMENT_POSITION_FOLLOWING);
-    if (after) return e.start;
-  }
-  return ix.text.length;
-}
-// The DOM range of the index's text from start to end.
-function rangeOf(ix: Index | null, p: Place): Range | null {
-  if (!ix || !p || !ix.nodes.length) return null;
-  const at = (o: number, end: boolean) => {
-    for (const e of ix.nodes) {
-      const len = (e.node.nodeValue ?? "").length;
-      if (end ? o > e.start && o <= e.start + len : o >= e.start && o < e.start + len) return { node: e.node, offset: o - e.start };
-    }
-    return null;
-  };
-  const a = at(p.start, false), b = at(p.end, true);
-  if (!a || !b) return null;
-  const r = document.createRange();
-  r.setStart(a.node, a.offset);
-  r.setEnd(b.node, b.offset);
-  return r;
-}
-// Where a range is drawn (jsdom draws nothing: no rectangles there).
-const rectOf = (r: Range | null) => (r && typeof r.getBoundingClientRect === "function" ? r.getBoundingClientRect() : null);
-function lastRect(r: Range) {
-  const rects = typeof r.getClientRects === "function" ? r.getClientRects() : null;
-  return rects?.[rects.length - 1] ?? rectOf(r) ?? { right: 0, bottom: 0, top: 0, left: 0 };
 }
 
 const draftsKey = (key: string) => `comments.drafts:${key}`;
