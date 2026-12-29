@@ -710,9 +710,10 @@ async fn carry_out<H: Hands>(
                                 return Ok(Some((a, o)));
                             }
                             let r = hands.start(&c).await;
-                            // herdr-core busy: nothing started, so it isn't
-                            // one of the tries (decision 20).
-                            let was_busy = r.as_ref().is_err_and(|e| busy(e));
+                            // herdr-core busy, or a helper nothing shows
+                            // holds it: nothing started, so it isn't one of
+                            // the tries (decision 20).
+                            let was_busy = r.as_ref().is_err_and(|e| busy(e) || held_unseen(e));
                             // `stop`: its shell was ended first, so the
                             // next pass knows that end for Sheepy's own,
                             // busy or not.
@@ -730,6 +731,9 @@ async fn carry_out<H: Hands>(
                             }
                             match r {
                                 Ok(to) => Outcome::Acted(json!({"from": address, "to": to})),
+                                // Held by a helper nothing shows: not open
+                                // to the person; waits until it's ended.
+                                Err(e) if held_unseen(&e) => Outcome::Wait(e),
                                 Err(e) if open_already(&e) => Outcome::Acted(json!({"already": e})),
                                 Err(e) if busy(&e) => Outcome::Wait(e),
                                 // Counted (`retried`): the next pass tries again
@@ -831,6 +835,12 @@ async fn carry_out<H: Hands>(
 
 fn open_already(e: &str) -> bool {
     e.starts_with("It's open in Sheepy already")
+}
+
+/// Whether a start was refused as a helper nothing shows holds the
+/// session (`unseen_error`): open nowhere the person can see.
+fn held_unseen(e: &str) -> bool {
+    e.starts_with(crate::HELD_UNSEEN)
 }
 
 /// The notice of a final end that wasn't a close.
@@ -1079,6 +1089,9 @@ async fn finish<H: Hands>(
             }
             match hands.start(&c).await {
                 Ok(to) => reopened(record, a, &c, json!({"started": to}), now),
+                // Held by a helper nothing shows: not reopened (its archive
+                // row stays) until that helper is ended.
+                Err(e) if held_unseen(&e) => Outcome::Wait(e),
                 Err(e) if open_already(&e) => reopened(record, a, &c, json!({"already": e}), now),
                 Err(e) if busy(&e) => Outcome::Wait(e),
                 Err(e) => Outcome::Failed(e),

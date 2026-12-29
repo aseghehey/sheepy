@@ -498,7 +498,11 @@ lib.rs). A journaled one refuses while another action runs on the session:
     that field says when its state last changed instead. One working on a
     turn, or waiting on a question to the person (its state's `state`),
     says so, as ending it ends that turn or drops that question, and the
-    window asks before it ends it ("End it anyway").
+    window asks before it ends it ("End it anyway"). The reconciler
+    (`SHEEPY_RECONCILE=1`) doesn't count a session such a helper holds as
+    open (act.rs `held_unseen`, lib.rs `HELD_UNSEEN`): its reopen or retry
+    waits, the archive row stays and no try is counted, until the person
+    ends that helper.
 
   A chat readied for a move whose begin never came is begun by the resume;
   one that can't begin (its helper gone) is removed, and the conversation

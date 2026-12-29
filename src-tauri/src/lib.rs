@@ -3114,6 +3114,11 @@ fn open_already(machine: Option<&str>, holder: &Holder, so: Option<&str>, now: i
     }
 }
 
+/// How the refusal of a session a hidden helper holds begins: the
+/// reconciler waits on it (`act::held_unseen`) rather than count the
+/// session open, as nothing shows it.
+pub(crate) const HELD_UNSEEN: &str = "It's open in Sheepy already, but in nothing Sheepy shows";
+
 /// The error for a conversation held by helper `c` on `machine`, which no
 /// terminal there carries: in words (which helper, where, for how long),
 /// and as JSON for the window (`{"error": {"message", "holder"}}`, as
@@ -3141,9 +3146,8 @@ fn unseen_error(machine: Option<&str>, c: &agentd::Claim, so: &str, now: i64) ->
         " (ps can't be asked there, so Sheepy can't check that its process is that helper)"
     };
     let message = format!(
-        "It's open in Sheepy already, but in nothing Sheepy shows: chat helper {} on {place} \
-         has it{since}, with no terminal of its own{unsure}{so}.{busy} End that helper to go on \
-         with it here",
+        "{HELD_UNSEEN}: chat helper {} on {place} has it{since}, with no terminal of its \
+         own{unsure}{so}.{busy} End that helper to go on with it here",
         c.key
     );
     serde_json::json!({
