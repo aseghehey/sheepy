@@ -1,5 +1,5 @@
 // Sheepy's one dropdown (components/Menu.tsx) and its keys
-// (lib/useMenuNav.ts): roles, keys, type-ahead, a menu driven from the
+// (components/useMenuNav.ts): roles, keys, type-ahead, a menu driven from the
 // message box, the active row kept in view, a row's detail, and the
 // --menu-* tokens' sizes and colours in every theme.
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -7,7 +7,7 @@ import { act, fireEvent, render, screen } from "@testing-library/react";
 import { useState } from "react";
 import { Menu, MenuItem, MenuSection } from "../src/components/Menu";
 import { BadgePopover } from "../src/components/badges/BadgePopover";
-import { TYPE_AHEAD_MS, useMenuNav } from "../src/lib/useMenuNav";
+import { TYPE_AHEAD_MS, useMenuNav } from "../src/components/useMenuNav";
 import { cardOf, colour, contrast, derived, over, prop, themes } from "./cssColours";
 
 type Row = { label: string; detail?: string; hint?: string; selected?: boolean };

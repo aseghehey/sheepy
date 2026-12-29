@@ -1,15 +1,18 @@
-// styles.css's colours worked out for Sheepy's light and dark themes and
+// The window's colours (styles.css, and the sheets in src/styles/) worked out for Sheepy's light and dark themes and
 // every colour theme, as a browser would: color-mix in sRGB of "#rrggbb",
 // "transparent" and var(--x), for tests that measure contrast.
 // @ts-expect-error no @types/node here (as in vite.config.ts and shortcuts.test.tsx)
-import { readFileSync } from "node:fs";
+import { readFileSync, readdirSync } from "node:fs";
 // @ts-expect-error the same
 import { dirname, join } from "node:path";
 // @ts-expect-error the same
 import { fileURLToPath } from "node:url";
 import { PALETTES, paletteVars } from "../src/lib/themes.js";
 
-export const css: string = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "../src/styles.css"), "utf8");
+const src = join(dirname(fileURLToPath(import.meta.url)), "../src");
+/** Every rule, in the order main.tsx loads the sheets: styles.css, then src/styles/'s. */
+export const css: string = [join(src, "styles.css"), ...readdirSync(join(src, "styles")).sort().map((f: string) => join(src, "styles", f))]
+  .map((path) => readFileSync(path, "utf8")).join("\n");
 
 /** Every block with exactly this selector, joined. */
 const blocks = (selector: string) => [...css.matchAll(new RegExp(`(?:^|\\n)${selector.replace(/[.[\]()*+?^$|]/g, "\\$&")} \\{([^}]*)\\}`, "g"))]
@@ -54,6 +57,6 @@ export const themes: [string, Record<string, string>][] = [["light", light], ["d
 /** A theme's card, over its window. */
 export const cardOf = (theme: Record<string, string>) => over(colour(theme["--card"], theme), colour(theme["--bg"], theme));
 
-/** A rule of styles.css by its whole selector, and one of its properties. */
+/** A rule by its whole selector, and one of its properties. */
 export const rule = (sel: string) => { const at = css.search(new RegExp(`(^|\\n)${sel.replace(/[.[\]()*+?^$|]/g, "\\$&")} \\{`)); return at < 0 ? "" : css.slice(at, css.indexOf("}", at)); };
 export const prop = (sel: string, name: string) => new RegExp(`(?:^|[;{\\s])${name}:\\s*([^;]+);`).exec(rule(sel))?.[1].trim() ?? "";

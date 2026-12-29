@@ -1,7 +1,7 @@
 // Sheepy's one dropdown: a compact list of choices (the slash menu, the model
 // picker, the agent picker, the status cards), the same look and keys
 // everywhere. Its rows' size and colours are the --menu-* tokens in
-// styles.css; lib/useMenuNav.ts moves the active row. It's drawn in place:
+// styles/menu.css; useMenuNav.ts moves the active row. It's drawn in place:
 // to float, it goes in a BadgePopover (by a badge, or by the message box).
 import { useId, type HTMLAttributes, type ReactNode } from "react";
 

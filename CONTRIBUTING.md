@@ -274,7 +274,7 @@ worded in `src/lib/doing.js`; the chat draws the row through
 
 Every list you pick from (the slash menu, the model picker, the agent
 picker, the status cards) is `Menu` from `src/components/Menu.tsx`, moved by
-`useMenuNav` from `src/lib/useMenuNav.ts`, so they all look and work alike.
+`useMenuNav` from `src/components/useMenuNav.ts`, so they all look and work alike.
 Don't build another.
 
 - `<Menu label header? footer? listProps?>` is a column: a small, quiet
@@ -298,7 +298,7 @@ Don't build another.
   active row is kept scrolled into view.
 - To float, put it in a `BadgePopover`: by a badge, or by the message box
   with `focus={false}`. It shrinks to the popover's height.
-- Its size and colours are the `--menu-*` tokens in `styles.css`: 26px rows
+- Its size and colours are the `--menu-*` tokens in `src/styles/menu.css`: 26px rows
   (a macOS menu row is 22 to 24pt, plus room for 12.5px text and a hint),
   240 to 280px wide, at most 320px tall. The active row and the quiet text
   are made from the theme's own colours so they read (4.5:1) in every theme;
