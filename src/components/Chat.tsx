@@ -489,7 +489,7 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
   const doing = helper ? helped.doing : null;
   const usage = doing?.context ?? transcript?.context ?? null;
   const badgeView: ChatView = useMemo(() => ({ agent, agentName, model: model.model, effort: model.effort, state: status, activity: activityOf(terminal), doing, usage }),
-    [agent, agentName, model.model, model.effort, status, activityOf(terminal), doing, usage?.used, usage?.max, usage?.window, usage?.threshold]);
+    [agent, agentName, model.model, model.effort, status, activityOf(terminal), doing, usage?.used, usage?.max, usage?.window, usage?.threshold, usage?.percent]);
   const [tasksOpen, setTasksOpen] = useState(false);
   useEffect(() => { setTasksOpen(false); }, [target.address]);
   const title = isSub ? target.title : (transcript?.title ?? target.title);
@@ -727,7 +727,7 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
   const badgeActions: Record<string, () => void> = { tasks: () => setTasksOpen((o) => !o), stop: stopAgent };
   // Send what waits at once (lib/doing.js waitingWhy): Claude Code takes it as
   // the step that runs is stopped; Codex's helper steers it into the turn.
-  const sendNow = helper ? () => { tell(agent === "codex" ? { c: "steer" } : { c: "interrupt" }).catch((e) => setRenameError(plainError(e))); } : undefined;
+  const sendNow = helper ? () => { tell(can(agent, "steersTurn") ? { c: "steer" } : { c: "interrupt" }).catch((e) => setRenameError(plainError(e))); } : undefined;
   const rename = async () => {
     const name = newName.replace(/\s+/g, " ").trim();
     setRenaming(false);

@@ -54,7 +54,13 @@ log, never the agent's screen.
 
 1. Describe it in `src/lib/agents.json`, with every feature false. It then
    has no model or effort menu: an agent gets one by listing its models
-   (`asksForModels`); `modelAliases` is Claude Code's own list.
+   (`asksForModels`); `modelAliases` is Claude Code's own list. How the
+   chat reads it while it works is said there too, never by its name: it
+   says a step still runs every 30 s (`beatsDuringSteps`), it compacts near
+   its window without saying where (`compactsNearWindow`), it takes a
+   message sent mid-turn at its next step (`takesMidTurn`), or its helper
+   can put one into the turn that runs (`steersTurn`). With none, a message
+   sent while it works waits for its turn to end.
 2. Add it to `enum Agent` (`agent.rs`) and write `agent/<agent>.rs`. Its
    `conversation_of` tells its logs from the others' (which log is whose,
    by its path), and `Agent::of_log` asks every agent in `Agent::ALL`, so
