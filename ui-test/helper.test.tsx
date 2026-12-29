@@ -198,8 +198,8 @@ describe("a Codex session in the chat", () => {
     await openIt();
     const box = await screen.findByPlaceholderText("Message Codex");
     fireEvent.change(box, { target: { value: "/" } });
-    const names = [...document.querySelectorAll(".slash-name")].map((e) => e.textContent);
-    expect(names).toEqual(["/compact", "/model", "/status", "/config", "/mcp"]);
+    const names = [...document.querySelectorAll(".slash-menu .menu-label")].map((e) => e.textContent);
+    expect(names, "by group: the session's, then the context's").toEqual(["/model", "/effort", "/status", "/config", "/mcp", "/help", "/compact"]);
   });
 
   it("lists what its helper has queued, a /compact too, until it starts", async () => {

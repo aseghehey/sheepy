@@ -10,13 +10,13 @@ import { core, machineOf, type Terminal, type SubAgent } from "../lib/core";
 import { logReader, sessionOfLog, whyNot } from "../lib/logs.js";
 import { DEFAULT_AGENT, agentId, agentNamed, can } from "../lib/agents.js";
 import type { AgentId } from "../lib/agents.js";
-import { hasModelMenu } from "../lib/models.js";
+import { hasModelMenu, validModel } from "../lib/models.js";
 import { statusOf, activityOf, subagentRow, agentOf, lockedElsewhere, isLeftShell } from "../lib/sessions.js";
 import { Markdown, copyToClipboard, FilePlace, filesMayHaveChanged } from "./Markdown";
 import { Composer } from "./Composer";
 import { QuestionCard } from "./QuestionCard";
-import { isSlash, inChatOf, withMcp } from "../lib/slash.js";
-import { handoffStart, agentCommand, withAgent, switchBody, agentLabel as runsAsLabel } from "../lib/handoff.js";
+import { commandNamed, commandsFor, isSlash, onlyInTerminal, parseSlash } from "../lib/slash.js";
+import { handoffStart, agentCommand, switchBody, agentLabel as runsAsLabel } from "../lib/handoff.js";
 import { McpCard } from "./McpCard";
 import { type Shown } from "./ModelMenu";
 import { PickCard } from "./PickCard";
@@ -764,7 +764,7 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
     stop: stopAgent,
     "pick-model": (_spec, badge) => {
       if (picking && pickFrom && pickFrom === badge) { setPicking(null); return; }
-      setStatusOpen(false); setPickFrom(badge); setPicking("model");
+      openPicker("model", badge);
     },
     "switch-agent": (_spec, badge) => {
       if (switchOpen) { setSwitchOpen(false); return; }
@@ -872,30 +872,47 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
   const noEffort = (Array.isArray(helper?.efforts) && helper!.efforts!.length === 0) || oldNoEffort;
   const shown = helper && !model.model ? { model: helper.model, effort: helper.effort } : { model: model.id ?? model.model, effort: model.effort };
   const shownNow = noEffort ? { ...shown, effort: null } : shown;
-  const localCommand = (text: string) => {
-    const t = text.trim();
-    if (t === "/status") { setSwitchOpen(false); setStatusOpen(true); return true; }
+  // The model and effort picker: /model and /effort without a value, and
+  // the model's badge (pick-model), above which it floats (`from`).
+  const openPicker = (what: "model" | "effort", from: HTMLElement | null = null) => { setStatusOpen(false); setPickFrom(from); setPicking(what); };
+  // The slash commands this session offers (lib/slash.js): in Sheepy's chat,
+  // Sheepy's own and those the helper says the agent takes there.
+  const said = helper ? helped.commands : null;
+  const slashCommands = useMemo(() => commandsFor(agent, { chat: Boolean(helper), said }), [agent, Boolean(helper), said]);
+  // How each command Sheepy runs in its chat runs (its registry's `chat`):
+  // true when done, what to say when it can't be, false to send it as typed.
+  const runs: Record<string, (arg: string, name: string, pick?: "model" | "effort") => boolean | string> = {
+    pick: (arg, _name, what = "model") => {
+      if (!hasModelMenu(agent)) return false;
+      // An effort for a model without one: the picker, which says why there's none.
+      if (!arg || (what === "effort" && noEffort)) { openPicker(what); return true; }
+      if (what === "model" && !validModel(arg)) return `“${arg}” isn't a model's id.`;
+      applyModel(what === "model" ? { model: arg } : { effort: arg }).catch((e) => setRenameError(plainError(e)));
+      return true;
+    },
+    status: () => { setSwitchOpen(false); setStatusOpen(true); return true; },
     // /agent: the list to switch from; /agent <name> or none, that one.
-    const switchTo = canSwitch ? agentCommand(t) : null;
-    if (switchTo) {
-      if ("error" in switchTo) setRenameError(switchTo.error ?? null);
-      else if ("open" in switchTo) openSwitch();
-      else askSwitch(switchTo.to ?? null);
+    switch: (arg, name) => {
+      const to = canSwitch ? agentCommand(arg ? `/${name} ${arg}` : `/${name}`) : null;
+      if (!to) return false;
+      if ("error" in to) setRenameError(to.error ?? null);
+      else if ("open" in to) openSwitch();
+      else askSwitch(to.to ?? null);
       return true;
-    }
-    if (t === "/mcp") { setMcpOpen(true); askMcp(); return true; }
-    if (t === "/config" && can(agent, "settingsFile")) { window.dispatchEvent(new Event("sheepy:agent-settings")); return true; }
-    // /model and /effort: their choices as a card; with a name, that one.
-    // An agent with no model menu gets them as typed.
-    const m = /^\/(model|effort)(?:\s+(\S+))?$/.exec(t);
-    if (m && hasModelMenu(agent)) {
-      const what = m[1] as "model" | "effort";
-      // An effort for a model without one: the card, which says why there's none.
-      if (m[2] && !(what === "effort" && noEffort)) applyModel(what === "model" ? { model: m[2] } : { effort: m[2] }).catch((e) => setRenameError(plainError(e)));
-      else { setPickFrom(null); setPicking(what); }
+    },
+    mcp: () => { setMcpOpen(true); askMcp(); return true; },
+    settings: (arg) => {
+      if (arg || !can(agent, "settingsFile")) return false;
+      window.dispatchEvent(new Event("sheepy:agent-settings"));
       return true;
-    }
-    return false;
+    },
+    terminal: (_arg, name) => onlyInTerminal(agent, name),
+  };
+  const localCommand = (text: string) => {
+    const typed = parseSlash(text);
+    const cmd = typed && commandNamed(agent, typed.name, said);
+    const run = cmd && runs[cmd.chat ?? "agent"];
+    return run ? run(typed.arg, cmd.name, cmd.pick) : false;
   };
   const group = (terminal as any)?.labels?.["sheepy.group"] || null;
   const cwdHere = terminal?.foreground?.cwd ?? (terminal as any)?.cwd ?? "";
@@ -1239,7 +1256,7 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
           <Composer agent={agent} agentName={agentName} address={target.address} narrow={narrow} note={mirror.note} onDismissNote={mirror.dismiss}
             sendVia={helper ? (text, images) => tell(images.length ? { c: "send", text, images } : { c: "send", text }) : undefined}
             stopVia={helper ? () => tell({ c: "interrupt" }) : undefined}
-            commands={helper ? (helped.commands ? withAgent(withMcp(helped.commands, agent), agent) : inChatOf(agent)) : null}
+            commands={slashCommands}
             local={helper ? localCommand : undefined} working={status === "working"} blocked={status === "blocked"} annos={notes.annos} onSentAnnos={notes.clear}
             onSent={(text, busy) => {
               // Sent through the terminal's input, with whatever was unsent there.

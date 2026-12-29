@@ -100,8 +100,10 @@ log, never the agent's screen.
    `resumes` doesn't know yet, those words.
 4. Write its `Runner` and `Finder`, and add them to `RUNNERS`, `FINDERS`,
    `HELPER` and `AGENTS_PY`.
-5. Write its log reader and slash commands, and add them to `logs.js` and
-   `slash.js`; its settings, if Sheepy edits them, to `agentSettings.js`.
+5. Write its log reader and its slash commands' registry
+   (`agents/<agent>/slash.js`, one entry a command: CONTRIBUTING *Slash
+   commands*), and add them to `logs.js` and `slash.js`; its settings, if
+   Sheepy edits them, to `agentSettings.js`.
 6. Give `test/agent-contract.test.js` a short log of it, and run the tests.
    The contract tests (that file, `agent.rs`, `test/agents.test.js`,
    `test/agent-runners.test.js`) ask the same of every agent, and name what

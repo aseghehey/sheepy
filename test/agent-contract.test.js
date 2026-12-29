@@ -8,7 +8,7 @@ import { SETTINGS_AGENTS, getSetting, setSetting, settingsOf } from "../src/lib/
 import { helperOf } from "../src/lib/helper.js";
 import { logReader, sessionOfLog } from "../src/lib/logs.js";
 import { agentOf, sessionTitle, windows } from "../src/lib/sessions.js";
-import { inChatOf, slashOf } from "../src/lib/slash.js";
+import { CHAT_RUNS, GROUPS, registryOf } from "../src/lib/slash.js";
 import { PALETTES } from "../src/lib/themes.js";
 
 const icons = readFileSync(new URL("../src/components/icons.tsx", import.meta.url), "utf8");
@@ -106,9 +106,17 @@ for (const id of AGENT_IDS) {
     assert.equal(t.ends[at], 3);
   });
 
-  test(`${id}: its slash commands are there to suggest`, () => {
-    assert.ok(slashOf(id).length > 3);
-    for (const c of [...slashOf(id), ...(inChatOf(id) ?? [])]) assert.ok(/^[\w-]+$/.test(c.name) && c.help, `${id} /${c.name}`);
+  test(`${id}: its slash commands are one registry, each entry saying what it is and how it runs`, () => {
+    const registry = registryOf(id);
+    assert.ok(registry.length > 3);
+    for (const c of registry) {
+      assert.ok(/^[\w-]+$/.test(c.name) && c.help, `${id} /${c.name}`);
+      assert.ok(GROUPS.includes(c.group), `${id} /${c.name}'s group`);
+      assert.ok(CHAT_RUNS.includes(c.chat ?? "agent"), `${id} /${c.name} says how it runs in the chat`);
+      assert.equal(c.chat === "pick", ["model", "effort"].includes(c.pick), `${id} /${c.name}: a picker says which`);
+      if (c.chat === "switch") assert.ok(can(id, "hasAgents") && c.terminal === false, `${id} /${c.name}: a switch to its own agents is Sheepy's, for an agent that has them`);
+    }
+    assert.equal(new Set(registry.map((c) => c.name)).size, registry.length, `${id}: each command once`);
   });
 
   test(`${id}: its settings can be changed exactly when it says so`, () => {
@@ -128,8 +136,7 @@ test("an agent Sheepy doesn't know can do nothing, and reads as the usual one", 
     assert.equal(otherAgent(id), null);
   }
   assert.ok(logReader("gemini") instanceof logReader(DEFAULT_AGENT).constructor);
-  assert.deepEqual(slashOf("gemini"), slashOf(DEFAULT_AGENT));
-  assert.equal(inChatOf("gemini"), inChatOf(DEFAULT_AGENT));
+  assert.equal(registryOf("gemini"), registryOf(DEFAULT_AGENT));
 });
 
 test("the agents' names, in a sentence and in a list of mostly the usual one's sessions", () => {

@@ -7,7 +7,6 @@
 // session is archived). Plain functions, tested in test/handoff-window.test.js.
 
 import { plausibleAgent } from "./claudeAgents.js";
-import { can } from "./agents.js";
 
 const MARK = /^<sheepy-handoff from="([0-9a-fA-F][0-9a-fA-F-]{7,63})" was="([^"]*)" (?:to="([^"]*)" )?end="(\d+)">/;
 
@@ -75,11 +74,3 @@ export function agentCommand(text) {
   return { to: arg };
 }
 
-/** Sheepy's /agent in a Claude Code chat: switches it to another agent. */
-export const AGENT_IN_CHAT = { name: "agent", help: "Switch to another of Claude Code's agents", args: "[name|none]" };
-
-/** A chat's commands, with Sheepy's /agent among them when it's Claude Code's. */
-export function withAgent(list, agent) {
-  if (!list || !can(agent, "hasAgents")) return list;
-  return [...list.filter((c) => c.name !== "agent"), AGENT_IN_CHAT];
-}

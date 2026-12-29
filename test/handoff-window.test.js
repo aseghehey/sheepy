@@ -3,7 +3,8 @@
 // switches; a handoff is never one of the person's queued messages.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { handoffOf, handoffStart, isHandoff, switchedText, switchBody, agentLabel, agentCommand, withAgent, AGENT_IN_CHAT } from "../src/lib/handoff.js";
+import { commandNamed, commandsFor } from "../src/lib/slash.js";
+import { handoffOf, handoffStart, isHandoff, switchedText, switchBody, agentLabel, agentCommand } from "../src/lib/handoff.js";
 import { logReader } from "../src/lib/logs.js";
 import { queuedView } from "../src/lib/queue.js";
 
@@ -80,11 +81,14 @@ test("/agent: alone the list, with a name that agent, with none Claude Code on i
   for (const not of ["/agents", "/agentx", "agent oncall", "/model opus", "", null]) assert.equal(agentCommand(not), null, String(not));
 });
 
-test("/agent is among a Claude Code chat's commands, once; not Codex's", () => {
-  const list = [{ name: "model", help: "" }, { name: "agent", help: "theirs" }];
-  assert.deepEqual(withAgent(list, "claude"), [{ name: "model", help: "" }, AGENT_IN_CHAT]);
-  assert.equal(withAgent(list, "codex"), list);
-  assert.equal(withAgent(null, "claude"), null);
+test("/agent is among a Claude Code chat's commands, once, Sheepy's; not its terminal's, nor Codex's", () => {
+  const agent = (list) => list.filter((c) => c.name === "agent");
+  assert.deepEqual(agent(commandsFor("claude", { chat: true, said: [{ name: "model" }, { name: "agent", help: "theirs" }] })).map((c) => [c.chat, c.help]),
+    [["switch", "Switch to another of Claude Code's agents"]]);
+  assert.equal(agent(commandsFor("claude", { chat: true, said: null })).length, 1, "before the helper has said its commands");
+  assert.deepEqual(agent(commandsFor("claude")), [], "its terminal has /agents, not /agent");
+  assert.deepEqual(agent(commandsFor("codex", { chat: true, said: null })), []);
+  assert.equal(commandNamed("claude", "agent").chat, "switch");
 });
 
 test("a handoff Sheepy sent is never shown as a queued message", () => {
