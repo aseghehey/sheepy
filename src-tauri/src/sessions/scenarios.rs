@@ -1306,7 +1306,7 @@ async fn real_switch_to_another_agent_hands_the_conversation_to_a_fresh_one() {
     };
     let flag = |s: &[String], f: &str| s.iter().position(|a| a == f).map(|i| s[i + 1].clone());
     let before = starts().len();
-    let new = crate::switch_to(&at, &key, Some("writer".into()))
+    let new = crate::switch::switch_to(&at, &key, Some("writer".into()))
         .await
         .expect("switched");
     assert_ne!(new, at);
