@@ -1,0 +1,110 @@
+{
+  "claude": {
+    "label": "Claude Code",
+    "short": "Claude",
+    "program": "claude",
+    "processNames": ["claude", "claude-code"],
+    "untitled": ["claude", "claude code"],
+    "quit": "/exit",
+    "resume": ["--resume", "{session}"],
+    "install": {
+      "command": "npm install -g @anthropic-ai/claude-code",
+      "signIn": "claude",
+      "docs": "https://docs.claude.com/en/docs/claude-code/setup"
+    },
+    "features": {
+      "asksForModels": false,
+      "modelAliases": true,
+      "beatsDuringSteps": true,
+      "compactsNearWindow": false,
+      "steersTurn": false,
+      "takesMidTurn": true,
+      "keepsSavedList": false,
+      "subAgentLogs": true,
+      "forkSharesLog": true,
+      "filesAsks": true,
+      "renameByCommand": true,
+      "renamesInChat": false,
+      "effortByCommand": true,
+      "restartsForEffort": false,
+      "draftOnScreen": true,
+      "outputStyles": true,
+      "settingsFile": true,
+      "reconnectsMcp": true,
+      "reloadsMcp": false,
+      "locksConversation": false
+    }
+  },
+  "codex": {
+    "label": "Codex",
+    "short": "Codex",
+    "program": "codex",
+    "processNames": ["codex"],
+    "untitled": [],
+    "quit": "/quit",
+    "resume": ["resume", "{session}"],
+    "install": {
+      "command": "npm install -g @openai/codex",
+      "signIn": "codex",
+      "docs": "https://github.com/openai/codex"
+    },
+    "features": {
+      "asksForModels": true,
+      "modelAliases": false,
+      "beatsDuringSteps": false,
+      "compactsNearWindow": true,
+      "steersTurn": true,
+      "takesMidTurn": false,
+      "keepsSavedList": true,
+      "subAgentLogs": false,
+      "forkSharesLog": false,
+      "filesAsks": false,
+      "renameByCommand": false,
+      "renamesInChat": false,
+      "effortByCommand": false,
+      "restartsForEffort": true,
+      "draftOnScreen": false,
+      "outputStyles": false,
+      "settingsFile": true,
+      "reconnectsMcp": false,
+      "reloadsMcp": true,
+      "locksConversation": true
+    }
+  },
+  "kiro": {
+    "label": "Kiro",
+    "short": "Kiro",
+    "program": "kiro-cli",
+    "processNames": ["kiro-cli", "kiro-cli-chat"],
+    "untitled": ["kiro", "kiro cli", "kiro-cli"],
+    "quit": "/quit",
+    "resume": ["--resume-id", "{session}"],
+    "install": {
+      "command": "curl -fsSL https://cli.kiro.dev/install | bash",
+      "signIn": "kiro-cli login",
+      "docs": "https://kiro.dev/docs/cli/"
+    },
+    "features": {
+      "asksForModels": true,
+      "modelAliases": false,
+      "beatsDuringSteps": false,
+      "compactsNearWindow": false,
+      "steersTurn": false,
+      "takesMidTurn": false,
+      "keepsSavedList": true,
+      "subAgentLogs": false,
+      "forkSharesLog": false,
+      "filesAsks": false,
+      "renameByCommand": false,
+      "renamesInChat": true,
+      "effortByCommand": false,
+      "restartsForEffort": false,
+      "draftOnScreen": false,
+      "outputStyles": false,
+      "settingsFile": false,
+      "reconnectsMcp": false,
+      "reloadsMcp": false,
+      "locksConversation": false
+    }
+  }
+}

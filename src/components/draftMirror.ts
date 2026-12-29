@@ -22,6 +22,7 @@
 //   or the person closes it.
 import { useEffect, useRef, useState } from "react";
 import { core } from "../lib/core";
+import { can } from "../lib/agents.js";
 import { agentOf, statusOf } from "../lib/sessions.js";
 import { terminalDraft, keyEffect, typedText, leftOf, inTime, draftPreview, isPlaceholder } from "../lib/draft.js";
 
@@ -77,7 +78,7 @@ export function useDraftMirror({ address, terminal, entries, own }: {
 
   const reads = () => {
     const t = now.current.terminal;
-    return agentOf(t) === "claude" && statusOf(t) !== "blocked";
+    return can(agentOf(t), "draftOnScreen") && statusOf(t) !== "blocked";
   };
   const read = async (): Promise<string | null> => terminalDraft(await inTime(core.screen(address, 0), READ_MS));
 
@@ -90,7 +91,7 @@ export function useDraftMirror({ address, terminal, entries, own }: {
 
   // Listed with something else in front, or Claude Code started again: its draft went with it.
   useEffect(() => {
-    if (unsent && terminal && (agentOf(terminal) !== "claude" || pidOf(terminal) !== unsent.pid)) setUnsent(null);
+    if (unsent && terminal && (!can(agentOf(terminal), "draftOnScreen") || pidOf(terminal) !== unsent.pid)) setUnsent(null);
   }, [terminal, unsent]);
 
   const onTerminalView = () => { visit.current = newVisit(visit.current.n + 1); };

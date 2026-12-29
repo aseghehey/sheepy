@@ -6,35 +6,26 @@
 // Nothing here depends on timing: each step waits for what it causes to be
 // written (the stand-in's record of what it got, the helper's events or
 // state), and everything is checked once the helper has stopped and exited.
-import { test as nodeTest, after } from "node:test";
+import { test as nodeTest } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdtempSync, realpathSync, mkdirSync, writeFileSync, readFileSync, renameSync, chmodSync, existsSync, readdirSync, rmSync, statSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, chmodSync, existsSync, readdirSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { helperArgs } from "./python.js";
-import { PATIENCE_ENV, PATIENT, jsonLines, until } from "./patience.js";
+import { EXIT_LIMIT, IN_HERDR, asked, chatWith, pick, running, within, without } from "./chat.js";
+import { AGENT_IDS } from "../src/lib/agents.js";
+import { HELPER, HELPER_SOURCE, helperArgs } from "./python.js";
+import { PATIENCE_ENV, PATIENT, until } from "./patience.js";
 
-const HELPER = new URL("../src-tauri/src/sheepy_agent.py", import.meta.url).pathname;
 
 // Time limits, so a helper that hangs fails its test, saying so, instead of
 // hanging the run: a helper run to its end, and each test, which waits for
 // several things. Long enough that only a helper that won't do it runs one
 // out (test/patience.js).
 const RUN_LIMIT = PATIENT;
-// The helper's exit once it's told to stop, from when Sheepy tells it: Sheepy
-// gives up on it after 20 s (agentd.rs), so it has to be over by then.
-const EXIT_LIMIT = 20_000;
 const TEST_LIMIT = 5 * PATIENT;
 const test = (name, fn) => nodeTest(name, { timeout: TEST_LIMIT }, fn);
-
-/** `promise`, or a failure saying what didn't happen within `ms`. */
-function within(promise, ms, what) {
-  let timer;
-  const late = new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(`${what} didn't happen within ${ms / 1000} s`)), ms); });
-  return Promise.race([promise, late]).finally(() => clearTimeout(timer));
-}
 
 // Claude Code in stream-json mode, as its Agent SDK drives it (`claude -p
 // --input-format stream-json --output-format stream-json`). It keeps every
@@ -151,83 +142,7 @@ for line in sys.stdin:
             out(o)
 `;
 
-// The helpers these tests started that are still running (a test that
-// failed before stopping its own): ended when the tests are done.
-const running = new Set();
-after(() => {
-  for (const p of running) p.kill();
-});
-
-const readLines = (file) => (existsSync(file) ? jsonLines(readFileSync(file, "utf8")) : []);
-
-/**
- * The helper started on a stand-in `agent` that follows `plan`, in a
- * temporary home (`home`, or a new one) with the shell's environment off,
- * run as Sheepy runs it, with `env` besides; its folder is removed when
- * test `t` is done. `terminal()`: what it wrote on its terminal so far.
- */
-function chat(t, agent, plan, { args = [], home, cwd, env = {}, folder: inFolder } = {}) {
-  // Resolved: on macOS the temporary folder is a link (/var to /private/var),
-  // and what the helper reports is where it really runs.
-  const root = realpathSync(mkdtempSync(join(tmpdir(), `sheepy-chat-${agent}-`)));
-  t.after(() => rmSync(root, { recursive: true, force: true }));
-  const program = join(root, agent);
-  writeFileSync(program, agent === "claude" ? CLAUDE : CODEX);
-  chmodSync(program, 0o755);
-  writeFileSync(program + ".plan", JSON.stringify(plan));
-  if (!home) {
-    home = join(root, "home");
-    mkdirSync(home);
-  }
-  const folder = inFolder ?? join(root, "agent");
-  const p = spawn("python3", helperArgs(HELPER, [folder, agent, cwd ?? root, program, ...args]), {
-    stdio: ["ignore", "pipe", "ignore"],
-    env: { ...without(process.env, IN_HERDR), HOME: home, SHEEPY_SHELL_ENV: "0", PYTHONDONTWRITEBYTECODE: "1", ...PATIENCE_ENV, ...env },
-  });
-  const written = [];
-  p.stdout.on("data", (d) => written.push(d));
-  const terminal = () => Buffer.concat(written).toString("utf8");
-  running.add(p);
-  const exited = new Promise((resolve) => p.on("exit", (code) => {
-    running.delete(p);
-    resolve(code);
-  }));
-  // Its events without their times.
-  const events = (...types) => readLines(join(folder, "events.jsonl")).map(({ at, ...e }) => e).filter((e) => !types.length || types.includes(e.t));
-  const state = () => {
-    try { return JSON.parse(readFileSync(join(folder, "state"), "utf8")); } catch { return null; }
-  };
-  const requests = () => readLines(program + ".requests");
-  let sent = 0;
-  /** Puts a command in the inbox (whole, as Sheepy writes it) and waits until the helper has taken it. */
-  const command = async (cmd, name = `${String(++sent).padStart(4, "0")}.json`) => {
-    const file = join(folder, "inbox", name);
-    await until("the inbox", () => existsSync(join(folder, "inbox")));
-    writeFileSync(file + ".part", typeof cmd === "string" ? cmd : JSON.stringify(cmd));
-    renameSync(file + ".part", file);
-    await until(`the helper to take ${name}`, () => !existsSync(file));
-  };
-  const event = (what, match) => until(what, () => events().find(match));
-  const request = (what, match) => until(what, () => requests().find(match));
-  /** Stops it as Sheepy does, and its exit code once it has ended, within EXIT_LIMIT of the stop. */
-  const stop = async () => {
-    const exit = within(exited, EXIT_LIMIT, "the helper's exit after stop");
-    await command({ c: "stop" });
-    return exit;
-  };
-  return { root, home, folder, program, events, state, requests, command, event, request, stop, exited, terminal, pid: p.pid };
-}
-
-// What herdr-core gives each of its terminals: the helper reports to it
-// only there. A test's own run (in a herdr-core terminal, say) gives none.
-const IN_HERDR = ["HC_TERMINAL_ID", "OSC7577_TOKEN"];
-const without = (env, keys) => Object.fromEntries(Object.entries(env).filter(([k]) => !keys.includes(k)));
-
-// What the tests compare of a state: the fields a test is about; its
-// questions without when each was asked (asked below), which varies.
-const pick = (state, keys) => Object.fromEntries(keys.map((k) => [k, k === "asks" ? state.asks.map(({ at, ...q }) => q) : state[k]]));
-/** Whether each question in the state says when it was asked, from `from` (ms) on, oldest first. */
-const asked = (state, from) => state.asks.every((q, i) => Number.isFinite(q.at) && q.at >= from && (i === 0 || q.at >= state.asks[i - 1].at));
+const chat = chatWith({ claude: CLAUDE, codex: CODEX });
 
 // ---------------------------------------------------------------- Claude Code
 
@@ -314,9 +229,15 @@ test("Claude Code: a title being made when the helper fails ends with it too", a
   await s.command({ c: "send", text: FIRST });
   const pid = Number(await until("the title run's pid", () => existsSync(s.program + ".title-pid") && readFileSync(s.program + ".title-pid", "utf8")));
   t.after(() => { try { process.kill(pid, "SIGKILL"); } catch { /* ended, as it should be */ } });
-  // An image without its data: the helper itself fails, out of its loop.
-  const exit = within(s.exited, EXIT_LIMIT, "the helper's exit after it failed");
+  // A command that fails (an image without its data) is said, and doesn't end it.
   await s.command({ c: "send", text: "Look", images: [{ ext: "png" }] });
+  await s.event("the failed command, said", (e) => e.t === "error" && /^couldn't do send: KeyError\('data'\)/.test(e.text));
+  assert.equal(s.state().state === "exited", false, "still running");
+  // Its inbox gone (a file where the folder was): the helper itself fails,
+  // out of its loop.
+  const exit = within(s.exited, EXIT_LIMIT, "the helper's exit after it failed");
+  rmSync(join(s.folder, "inbox"), { recursive: true, force: true });
+  writeFileSync(join(s.folder, "inbox"), "");
   assert.equal(await exit, 1);
   assert.match(s.state().error, /^the helper stopped: /);
   assert.throws(() => process.kill(pid, 0), { code: "ESRCH" }, "the title run was ended and waited for before the helper exited");
@@ -843,7 +764,7 @@ test("the helper's usage, when it's started without what it needs", (t) => {
     { encoding: "utf8", timeout: RUN_LIMIT, env: { ...process.env, HOME: root, SHEEPY_SHELL_ENV: "0" } });
   assert.equal(done.status, 2);
   assert.deepEqual(readdirSync(root), [], "nothing made");
-  assert.equal(done.stderr, "usage: sheepy_agent.py <dir> claude|codex <cwd> <program> [--resume id [--fork 1 [--fork-at p]]] [--model m] [--effort e] [--name n] [--hold 1]\n");
+  assert.equal(done.stderr, `usage: sheepy_agent.py <dir> ${AGENT_IDS.join("|")} <cwd> <program> [--resume id [--fork 1 [--fork-at p]]] [--model m] [--effort e] [--name n] [--trust 1] [--hold 1]\n`);
 });
 
 test("a session folder that isn't a folder: exited at once, saying why", async (t) => {
@@ -888,7 +809,7 @@ test("herdr-core: the helper keeps a copy of itself and says how to start it aga
     { args: ["--effort", "high"], env: HERDR });
   await s.event("the MCP servers", (e) => e.t === "mcp");
   const copy = join(s.folder, "helper.py");
-  assert.equal(readFileSync(copy, "utf8"), readFileSync(HELPER, "utf8"), "its own source");
+  assert.equal(readFileSync(copy, "utf8"), HELPER_SOURCE, "its own source");
   assert.equal(statSync(copy).mode & 0o777, 0o600, "the person's alone");
   const start = ["python3", "-I", copy, s.folder, "claude", ".", s.program];
   const [first] = resumeReports(s.terminal());

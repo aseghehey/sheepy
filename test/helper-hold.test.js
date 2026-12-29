@@ -14,11 +14,10 @@ import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { helperArgs } from "./python.js";
+import { HELPER, helperArgs } from "./python.js";
 import { PATIENCE_ENV, PATIENT, jsonLines, until } from "./patience.js";
 import { scratch } from "./scratch.js";
 
-const HELPER = new URL("../src-tauri/src/sheepy_agent.py", import.meta.url).pathname;
 const test = (name, fn) => nodeTest(name, { timeout: 5 * PATIENT }, fn);
 // The helper's exit once it's told to stop: Sheepy gives up on it after 20 s (agentd.rs).
 const EXIT_LIMIT = 20_000;
@@ -380,7 +379,7 @@ for code, out, err in cases["runs"]:
 signins = []
 for agent, code, out, err in cases["signins"]:
     a.run_check = answering(code, out, err)
-    signins.append(a.signed_in(agent, agent, "."))
+    signins.append(a.RUNNERS[agent].signed_in(agent, "."))
 print(json.dumps({"runs": runs, "signins": signins, "asked": asked}))`, JSON.stringify({
     runs: [
       [0, "2.1.0 (Claude Code)\n", ""],

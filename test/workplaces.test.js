@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { placesOf, addPlaces, searchOrder, MOST_PLACES } from "../src/lib/workplaces.js";
-import { Transcript } from "../src/lib/parse.js";
+import { logReader } from "../src/lib/logs.js";
 
 test("the folders a command moves to, in order", () => {
   assert.deepEqual(placesOf({ command: "cd /srv/review/src/Shop && sed -n 60,175p crates/api/src/lib.rs" }), ["/srv/review/src/Shop"]);
@@ -62,7 +62,7 @@ test("where to look: the latest folders first, the session's own last", () => {
 });
 
 test("a Claude Code transcript collects the folders its agent worked in", () => {
-  const t = new Transcript("claude");
+  const t = logReader("claude");
   const use = (id, name, input) => t.feed(JSON.stringify({ type: "assistant", message: { role: "assistant", content: [{ type: "tool_use", id, name, input }] } }));
   use("1", "Bash", { command: "cd /srv/review/src/Shop && git log -1" });
   use("2", "Read", { file_path: "/srv/notes/plan.md" });
@@ -72,7 +72,7 @@ test("a Claude Code transcript collects the folders its agent worked in", () => 
 });
 
 test("so does a Codex one", () => {
-  const t = new Transcript("codex");
+  const t = logReader("codex");
   t.feed(JSON.stringify({ type: "response_item", payload: { type: "function_call", call_id: "c1", name: "exec_command", arguments: JSON.stringify({ cmd: "cd /srv/review && ls", workdir: "/srv/shop" }) } }));
   t.feed(JSON.stringify({ type: "response_item", payload: { type: "custom_tool_call", call_id: "c2", name: "apply_patch", input: "*** Begin Patch\n*** Update File: /srv/lib/x.rs\n*** End Patch" } }));
   assert.deepEqual(t.places, ["/srv/shop", "/srv/review", "/srv/lib"]);

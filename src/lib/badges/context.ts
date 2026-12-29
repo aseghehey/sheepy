@@ -12,7 +12,7 @@ export default function context(view: ChatView): BadgeSpec[] {
   if (!c) return [];
   const name = view.agentName ?? "The agent";
   const label = c.pct != null ? `${c.pct}% context` : `${tokens(c.used)} tokens`;
-  const lines = [c.max ? `${n(c.used)} of ${n(c.max)} tokens of context used (${c.pct}%)` : `${n(c.used)} tokens of context used`];
+  const lines = [c.used == null ? `${c.pct}% of its context used` : c.max ? `${n(c.used)} of ${n(c.max)} tokens of context used (${c.pct}%)` : `${n(c.used)} tokens of context used`];
   if (c.threshold != null && c.max) {
     lines.push(c.level === "full" ? `${name} compacts the conversation now: it's past ${n(c.threshold)}`
       : `${name} compacts the conversation at ${n(c.threshold)} (${Math.round((100 * c.threshold) / c.max)}%)`);

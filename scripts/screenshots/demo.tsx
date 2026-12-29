@@ -142,7 +142,7 @@ Object.assign(handlers, {
   newer_installed: () => false,
   machine_stats: () => STATS,
   models: ({ pids }: any) => pids.map((pid: number) => ({ pid, model: "claude-opus-5-5", effort: "high", at: "2026-12-17T15:00:00Z" })),
-  codex_models: () => ({ models: [{ slug: "gpt-5.5-codex", name: "GPT-5.5 Codex", efforts: ["low", "medium", "high"], effort: "medium" }], default: "gpt-5.5-codex" }),
+  agent_models: () => ({ models: [{ slug: "gpt-5.5-codex", name: "GPT-5.5 Codex", efforts: ["low", "medium", "high"], effort: "medium" }], default: "gpt-5.5-codex" }),
   discover: () => ({ sessions: [] }),
   agent_states: () => [],
   store_sessions: () => [],

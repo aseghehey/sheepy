@@ -130,7 +130,7 @@ describe("a Codex session in the chat", () => {
   function serveCodex(state = "waiting") {
     serve(state);
     handlers.terminals = () => ({ terminals: [codexTerm] });
-    handlers.codex_models = () => ({ models: [] });
+    handlers.agent_models = () => ({ models: [] });
   }
 
   it("answers Codex's question by its id, a secret one hidden as it's typed", async () => {
