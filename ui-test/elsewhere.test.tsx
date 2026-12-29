@@ -229,3 +229,84 @@ describe("a conversation running twice", () => {
     expect(callsOf("take_over")).toEqual([]);
   });
 });
+
+describe("a session moving between Sheepy's chat and a terminal", () => {
+  it("never shows outside Sheepy when the terminal it ran in ends (Move to chat), though the last look still lists it", async () => {
+    serve();
+    render(<App />);
+    await side().findByText("API work");
+    expect(side().queryByText("Mine (Sheepy's)")).toBeNull();
+    // Its terminal ended (the move to the chat ends it); the machine's last
+    // look, from before, still lists its agent.
+    act(() => emit("terminals", { terminals: [] }));
+    await waitFor(() => expect(side().queryByText("Mine")).toBeNull());
+    expect(side().queryByText("Mine (Sheepy's)")).toBeNull();
+    expect(side().getByText("API work")).toBeTruthy();
+  });
+
+  it("is Sheepy's from the first moment of the terminal it opens in (Open in terminal, a resume), before herdr-core shows what's in front", async () => {
+    serve();
+    const opened = { address: "t2", state: "live", agent: "claude", title: "Opened", labels: { "sheepy.agent_session_id": "s-new" }, pid: 801, foreground: null, status: null };
+    handlers.terminals = () => ({ terminals: [mine, opened] });
+    handlers.discover = () => ({ sessions: [...outside, { agent: "claude", pid: 801, ancestors: [7, 1], cwd: "/srv/shop", session: "s-new", log: "/h/n.jsonl", title: "Just opened", status: "idle", app: "herdr" }] });
+    render(<App />);
+    await side().findByText("API work");
+    expect(side().queryByText("Just opened")).toBeNull();
+  });
+
+  it("moved to the chat from outside: gone from outside at once, and the machine looked at again", async () => {
+    serveIdle();
+    let moved = false;
+    handlers.take_over = () => { moved = true; return "t7"; };
+    // Until the next look, discovery's answer from before the move.
+    const before = [{ ...outside[0], status: "idle" }, outside[1]];
+    handlers.discover = () => ({ sessions: moved ? [outside[1]] : before });
+    render(<App />);
+    await side().findByText("Sessions outside Sheepy");
+    fireEvent.click(side().getByText("API work"));
+    fireEvent.click(await screen.findByText("Move to chat"));
+    const looks = callsOf("discover").length;
+    fireEvent.click(within(screen.getByRole("alertdialog")).getByText("Move to chat"));
+    await waitFor(() => expect(callsOf("take_over").length).toBe(1));
+    await waitFor(() => expect(side().queryByText("API work")).toBeNull());
+    expect(callsOf("discover").length).toBeGreaterThan(looks);
+  });
+
+  it("a look begun before the move that answers after the move's own doesn't bring the moved copy back", async () => {
+    serveIdle();
+    const before = [{ ...outside[0], status: "idle" }, outside[1]];
+    handlers.take_over = () => "t7";
+    render(<App />);
+    await side().findByText("Sessions outside Sheepy");
+    fireEvent.click(side().getByText("API work"));
+    fireEvent.click(await screen.findByText("Move to chat"));
+    // The regular look begins, and is slow to answer.
+    let answer: (v: any) => void = () => {};
+    handlers.discover = () => new Promise((r) => { answer = r; });
+    act(() => { fireEvent.focus(window); });
+    // The move, and its own look, which no longer finds it.
+    handlers.discover = () => ({ sessions: [outside[1]] });
+    fireEvent.click(within(screen.getByRole("alertdialog")).getByText("Move to chat"));
+    await waitFor(() => expect(side().queryByText("API work")).toBeNull());
+    // Then the earlier look answers, from before the move.
+    await act(async () => { answer({ sessions: before }); await Promise.resolve(); });
+    await act(async () => { await new Promise((r) => setTimeout(r, 50)); });
+    expect(side().queryByText("API work")).toBeNull();
+  });
+
+  it("Move to chat refused by a helper nothing shows offers to end that helper and move it", async () => {
+    serveIdle();
+    const UNSEEN = JSON.stringify({ error: {
+      message: "It's open in Sheepy already, but in nothing Sheepy shows: chat helper abcd1234abcd on this computer has it, running for 2 hours, with no terminal of its own, so it was left running there. End that helper to go on with it here",
+      holder: { machine: null, key: "abcd1234abcd", since: 1700000000000, sure: true } } });
+    handlers.take_over = ({ clear }: any) => { if (clear !== "abcd1234abcd") throw UNSEEN; return "t7"; };
+    render(<App />);
+    await side().findByText("Sessions outside Sheepy");
+    fireEvent.click(side().getByText("API work"));
+    fireEvent.click(await screen.findByText("Move to chat"));
+    fireEvent.click(within(screen.getByRole("alertdialog")).getByText("Move to chat"));
+    fireEvent.click(await screen.findByText("End that helper and move it"));
+    await waitFor(() => expect(callsOf("take_over").slice(-1)[0]).toEqual({ machine: null, pid: 101, agent: "claude", session: "s-api", cwd: "/srv/api", title: "API work", clear: "abcd1234abcd" }));
+    await waitFor(() => expect(screen.queryByText("End that helper and move it")).toBeNull());
+  });
+});

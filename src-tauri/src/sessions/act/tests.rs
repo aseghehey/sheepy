@@ -416,6 +416,61 @@ fn acting_needs_asking_and_never_in_tests() {
     assert!(!acting());
 }
 
+/// A Sheepy's pid used again by a later process (after the Mac restarted,
+/// any program may get it) isn't that Sheepy: its actions were left part
+/// way, so they're finished, and the person's close isn't refused as
+/// "busy" for good. A process that began before the owner acted may be it.
+#[test]
+fn an_action_whose_sheepys_pid_runs_a_later_process_was_left() {
+    // ps, which tells each process's age, sees the test's own processes.
+    let _home = crate::hc::fake::Home::new();
+    let mut later = crate::hc::fake::command("sleep").arg("30").spawn().unwrap();
+    let pid = later.id();
+    let mut r = Record::in_memory("t").unwrap();
+    let mut action = |since: i64, c: &str| {
+        let d = detail(
+            Owner { pid, since },
+            Some("vps/t5"),
+            Some(1),
+            Some(&conversation("vps", c)),
+        );
+        let id = r
+            .action_begin(Some(c), "vps", CLOSE, &d, By::Person, NOW)
+            .unwrap()
+            .unwrap();
+        r.actions()
+            .unwrap()
+            .into_iter()
+            .find(|a| a.id == id)
+            .unwrap()
+    };
+    let now = crate::sessions::record::now_ms();
+    assert!(
+        left(&action(now - 3_600_000, "c1")),
+        "its owner acted an hour before this process began"
+    );
+    assert!(
+        !left(&action(now + 60_000, "c2")),
+        "this process began before its owner acted: it may be it"
+    );
+    let _ = later.kill();
+    let _ = later.wait();
+}
+
+#[test]
+fn ps_etime_reads_as_seconds() {
+    for (t, s) in [
+        ("00:07", Some(7)),
+        ("01:02:03", Some(3723)),
+        ("2-01:02:03", Some(2 * 86400 + 3723)),
+        ("", None),
+        ("x:1", None),
+        ("1:2:3:4", None),
+    ] {
+        assert_eq!(super::etime_secs(t), s, "{t}");
+    }
+}
+
 #[test]
 fn an_action_is_left_part_way_only_when_its_sheepy_is_gone() {
     let mut r = Record::in_memory("t").unwrap();
@@ -1621,4 +1676,60 @@ async fn an_action_of_a_running_sheepy_is_left_to_it() {
     let d = w.act("vps", &[]).await;
     assert_eq!(d, Done::default());
     assert_eq!(w.hands.terminal("vps/t1").unwrap()["state"], "live");
+}
+
+/// A refusal as a helper nothing shows holds it (`unseen_error`).
+fn held_unseen() -> String {
+    format!(
+        "{}: chat helper k1 on vps has it, with no terminal of its own",
+        crate::HELD_UNSEEN
+    )
+}
+
+/// A reopen whose start a hidden helper refused: nothing shows the
+/// session, so it isn't reopened; the archive row and the action stay,
+/// tried again once that helper is ended.
+#[tokio::test]
+async fn a_reopen_a_hidden_helper_refused_waits_and_leaves_the_archive_row() {
+    let mut w = World::new();
+    let c = conversation("vps", "c1");
+    w.r.archive_put(&c.archived(true, "closed in Sheepy", 5), By::Person, NOW)
+        .unwrap();
+    let gone = Owner {
+        pid: u32::MAX,
+        since: 1,
+    };
+    w.r.action_begin(
+        Some("c1"),
+        "vps",
+        REOPEN,
+        &detail(gone, None, None, Some(&c)),
+        By::Person,
+        NOW,
+    )
+    .unwrap();
+    w.hands.fail("start", &held_unseen());
+    let d = w.act("vps", &[]).await;
+    assert_eq!((d.acted, d.waiting), (0, 1));
+    assert_eq!(w.r.archived().unwrap().len(), 1, "still in the archive");
+    assert_eq!(w.r.actions().unwrap().len(), 1, "tried again later");
+    assert!(w.hands.terminals.borrow().is_empty(), "nothing started");
+}
+
+/// A retry whose start a hidden helper refused: not done (nothing shows
+/// it) and not one of the tries, so it waits rather than run out.
+#[tokio::test]
+async fn a_retry_a_hidden_helper_refused_waits_and_isnt_counted() {
+    let mut w = World::new();
+    w.hands.add(view::tests::back_as_a_shell(chat(
+        "vps/t1",
+        Some("c1"),
+        None,
+    )));
+    w.hands.fail("start", &held_unseen());
+    let (_, d) = w.pass("vps").await;
+    assert_eq!((d.acted, d.waiting), (0, 1));
+    let tries = crate::sessions::watch::retries(&w.r, "vps").unwrap();
+    assert!(!tries["c1"][0].counted, "held: not a try");
+    assert_eq!(w.r.actions().unwrap().len(), 1, "tried again later");
 }

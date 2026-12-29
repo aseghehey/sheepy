@@ -4,6 +4,7 @@ import type { AgentId } from "./agents.js";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { loopsOf } from "./reconciler.js";
+import { holderOf } from "./errors.js";
 
 export interface Foreground { argv?: string[]; cwd?: string; name?: string; pid?: number }
 export interface Terminal {
@@ -40,6 +41,18 @@ export interface SubAgent { id: string; file: string; size: number; mtime: numbe
 export interface FileRead { path: string; size: number; mtime: number; text: string | null; data: string | null }
 
 export const machineOf = (address: string): string | null => (address.includes("/") ? address.split("/")[0] : null);
+
+/**
+ * A session moved, resumed or forked on `machine` (null: this computer):
+ * the window is told ("sheepy:moved"), so what discovery found there is
+ * looked at again at once, and `ended`, the process of the copy the move
+ * ended, if any, is no session outside Sheepy meanwhile (App.tsx). Its
+ * new address, as the command gave it.
+ */
+function moved(machine: string | null, ended: number | null, address: string) {
+  if (typeof window !== "undefined") window.dispatchEvent(new CustomEvent("sheepy:moved", { detail: { machine, ended } }));
+  return address;
+}
 
 /** A model an agent offers: its efforts, and the one it starts with. */
 export interface AgentModel { slug: string; name: string; efforts: string[]; effort: string | null }
@@ -91,8 +104,14 @@ export const core = {
   agentModels: (machine: string | null, agent: AgentId) =>
     invoke<{ models: AgentModel[]; default?: string | null }>("agent_models", { machine, agent }),
   discover: (machine: string | null) => invoke<{ sessions: any[]; note?: string }>("discover", { machine }),
-  takeOver: (machine: string | null, pid: number, agent: string, session: string, cwd: string, title: string | null) =>
-    invoke<string>("take_over", { machine, pid, agent, session, cwd, title }),
+  // `clear`, and a refusal by a helper nothing shows, as for `resume`: the
+  // window offers to end that helper and move it (`take`: what to move).
+  takeOver: (machine: string | null, pid: number, agent: string, session: string, cwd: string, title: string | null, clear?: string) =>
+    invoke<string>("take_over", { machine, pid, agent, session, cwd, title, ...(clear ? { clear } : {}) })
+      .then((a) => moved(machine, pid, a), (e) => {
+        if (holderOf(e)) window.dispatchEvent(new CustomEvent("sheepy:held", { detail: { machine, project: cwd, session, title, agent, error: String(e), take: { pid } } }));
+        throw e;
+      }),
   endOutside: (machine: string | null, pid: number, agent: string, session: string) =>
     invoke<string>("end_outside", { machine, pid, agent, session }),
   machineLogin: (machine: string) => invoke<string>("machine_login", { machine }),
@@ -100,8 +119,17 @@ export const core = {
   // The conversations an agent keeps a list of itself (feature "keepsSavedList"); the rest are encontra's to find.
   savedSessions: (machine: string | null, agent: AgentId) => invoke<{ sessions: any[] }>("saved_sessions", { machine, agent }),
   // `agent`: the conversation's (an id in agents.json); Sheepy says it can't for any other.
-  resume: (machine: string | null, project: string, session: string, title?: string, agent?: string) =>
-    invoke<string>("resume", { machine, project, session, title: title ?? null, agent: agent ?? null }),
+  // `clear`: the key of a helper that holds the conversation though nothing
+  // shows it (errors.js `holderOf`), to end before resuming.
+  // Refused because a helper nothing shows holds it, wherever the resume
+  // came from: the window is told ("sheepy:held"), and offers to end that
+  // helper and go on (App.tsx).
+  resume: (machine: string | null, project: string, session: string, title?: string, agent?: string, clear?: string) =>
+    invoke<string>("resume", { machine, project, session, title: title ?? null, agent: agent ?? null, ...(clear ? { clear } : {}) })
+      .then((a) => moved(machine, null, a), (e) => {
+        if (holderOf(e)) window.dispatchEvent(new CustomEvent("sheepy:held", { detail: { machine, project, session, title, agent, error: String(e) } }));
+        throw e;
+      }),
   models: (machine: string | null, pids: number[]) =>
     invoke<{ pid: number; model: string | null; effort: string | null; at: string | null }[]>("models", { machine, pids }),
   machineStats: (machine: string | null) => invoke<string>("machine_stats", { machine }),
@@ -117,9 +145,9 @@ export const core = {
   agentRestart: (address: string, key: string, agent: string, session: string, cwd: string, title: string | null, group: string | null) =>
     invoke<string>("agent_restart", { address, key, agent, session, cwd, title, group }),
   agentToTerminal: (address: string, key: string, agent: string, session: string, cwd: string, title: string | null, group: string | null) =>
-    invoke<string>("agent_to_terminal", { address, key, agent, session, cwd, title, group }),
+    invoke<string>("agent_to_terminal", { address, key, agent, session, cwd, title, group }).then((a) => moved(machineOf(address), null, a)),
   agentFromTerminal: (address: string, pid: number, agent: string, session: string, cwd: string, title: string | null, group: string | null) =>
-    invoke<string>("agent_from_terminal", { address, pid, agent, session, cwd, title, group }),
+    invoke<string>("agent_from_terminal", { address, pid, agent, session, cwd, title, group }).then((a) => moved(machineOf(address), pid, a)),
   listDirs: (machine: string | null, folder: string) =>
     invoke<{ state: "dir" | "missing" | "file" | "denied"; path: string; dirs: string[] }>("list_dirs", { machine, folder }),
   sshHosts: () => invoke<string[]>("ssh_hosts"),
@@ -140,7 +168,8 @@ export const core = {
     invoke<string>("restart_session", { address, log, model, effort }),
   // A new session with this one's conversation so far (src-tauri/src/lib.rs: fork_session).
   // `at`: from a point in the conversation (Transcript.forkPoint), else all of it.
-  forkSession: (address: string, log: string, title: string, at: string | null = null) => invoke<string>("fork_session", { address, log, title, at }),
+  forkSession: (address: string, log: string, title: string, at: string | null = null) =>
+    invoke<string>("fork_session", { address, log, title, at }).then((a) => moved(machineOf(address), null, a)),
   // Which sessions are forks of which (src-tauri/src/store.rs).
   storeForks: () => invoke<any[]>("store_forks"),
   storeTimings: () => invoke<{ kind: string; machine: string | null; count: number; failed: number; p50: number; p90: number; max: number; last: number; steps: [string, number][] }[]>("store_timings"),
