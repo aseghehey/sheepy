@@ -39,6 +39,8 @@ import { AgentList } from "./AgentPicker";
 import { TerminalView } from "./TerminalView";
 import { useDraftMirror } from "./draftMirror";
 import { notYet } from "../lib/elsewhere.js";
+import { composerBadges } from "../lib/badges";
+import { BadgeRow } from "./badges/BadgeRow";
 
 type Entry = any;
 
@@ -505,6 +507,9 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
     }, 140);
   }, [scroller, stopSettling]);
   const status = terminal ? statusOf(terminal) : "idle";
+  // The badges above the message box (lib/badges.ts): one row, from every provider.
+  const badges = useMemo(() => composerBadges({ agent, model: model.model, effort: model.effort, state: status, activity: activityOf(terminal) }),
+    [agent, model.model, model.effort, status, activityOf(terminal)]);
   const title = isSub ? target.title : (transcript?.title ?? target.title);
 
   // Find in the conversation (⌘F): every entry with all the words; Enter goes
@@ -1135,7 +1140,7 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
       </div>)}
       {docked && terminal && (
         <div className="dock" ref={dock}>
-          {status === "working" && <div className="activity" role="status" aria-live="polite"><span className="spinner" aria-hidden="true" /> {activityOf(terminal) ?? "Working…"}</div>}
+          <BadgeRow specs={badges} />
           {helper ? (helped.asks[0] && <AskCard key={String(helped.asks[0].id)} ask={helped.asks[0]} agentName={agentName}
             onAnswer={(a) => tell({ c: "answer", ...a })} />)
             : (status === "blocked" || menuOpen) && <QuestionCard address={target.address} transcript={transcript} version={version}
