@@ -19,7 +19,7 @@ function read(...lines) {
 const texts = (t) => t.entries.map((e) => [e.kind, e.text]);
 
 test("a session is known by its log's name", () => {
-  const id = "0412402d-2239-43de-b2a4-2e360538da88";
+  const id = "00000000-0000-4000-8000-000000000019";
   assert.equal(idOfLog(`/home/me/.codex/sessions/2026/12/01/rollout-2026-12-01T15-45-27-${id}.jsonl`), id);
   for (const file of [`/home/me/.codex/${id}.jsonl`, "/home/me/rollout-1.jsonl"]) assert.equal(idOfLog(file), null, file);
 });

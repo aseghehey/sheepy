@@ -429,19 +429,25 @@ impl Behaviour for Kiro {
                     return false;
                 }
             } else if let Some(short) = option.strip_prefix('-').filter(|s| !s.is_empty()) {
+                // Every letter is known before `a` counts: one it isn't known
+                // to take may take a value (`-xa`, `-ax`: `a` may be x's), so
+                // its chat asks. After one that takes a value, the rest of the
+                // word is that value (`-fa`), or else the next word is.
+                let mut all = false;
                 for (at, c) in short.char_indices() {
                     if c == 'a' {
-                        return true;
-                    }
-                    if SHORT_VALUE.contains(&c) {
+                        all = true;
+                    } else if SHORT_VALUE.contains(&c) {
                         if at + 1 == short.len() {
                             options.next();
                         }
                         break;
-                    }
-                    if !SHORT_NONE.contains(&c) {
+                    } else if !SHORT_NONE.contains(&c) {
                         return false;
                     }
+                }
+                if all {
+                    return true;
                 }
             } else if in_chat || option != CHAT {
                 return false;

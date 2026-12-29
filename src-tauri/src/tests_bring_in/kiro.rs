@@ -1,7 +1,7 @@
 use super::*;
 
 /// The session the stand-in has.
-const KID: &str = "sess_0412402d-2239-43de-b2a4-2e360538da88";
+const KID: &str = "sess_00000000-0000-4000-8000-000000000019";
 
 /// Kiro: `acp` is Sheepy's chat (the Agent Client Protocol: initialize,
 /// session/load of a session whose log is under ~/.kiro/sessions, else its
@@ -347,7 +347,10 @@ async fn a_kiro_session_on_a_machine_is_continued_in_sheepys_chat() {
             (state["state"].as_str(), state["session"].as_str()),
             (Some("idle"), Some(KID))
         );
-        assert_eq!(settings_of(Some(&state), Agent::Kiro).trusts_all, trusts);
+        assert_eq!(
+            settings_of(Some(&state), Agent::Kiro, &[], None).trusts_all,
+            trusts
+        );
         assert_eq!(
             agents_on(&m, KID).await,
             (vec![key_of(&run)], vec![]),

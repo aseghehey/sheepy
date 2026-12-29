@@ -1,6 +1,7 @@
 // What a busy agent is doing, in the chat: the badges above the message box
 // (live: the clocks in them tick), why a message sent meanwhile waits, with
-// Send now when it can go at once, and the list of its background tasks.
+// Send now when it can go at once, and the list of its background tasks (in
+// the background badge's popover).
 // Each ticks on its own, so the chat around them doesn't render every second.
 import { useEffect, useMemo, useState } from "react";
 import { composerBadges, type BadgeSpec, type ChatView } from "../lib/badges";
@@ -19,8 +20,8 @@ export function useNow(on: boolean) {
   return now;
 }
 
-/** The badges above the message box, from `view`, with the time now. */
-export function ChatBadges({ view, onAction }: { view: ChatView; onAction?: (action: string, spec: BadgeSpec) => void }) {
+/** The badges above the message box, from `view`, with the time now; `onAction` is told a pressed badge's element too, to anchor a popover to. */
+export function ChatBadges({ view, onAction }: { view: ChatView; onAction?: (action: string, spec: BadgeSpec, el: HTMLElement) => void }) {
   const ticking = view.state === "working" || runningTasks(view.doing).length > 0;
   const now = useNow(ticking);
   const specs = useMemo(() => composerBadges({ ...view, now }), [view, now]);
@@ -46,15 +47,20 @@ export function WaitingWhy({ doing, agent, agentName, onSendNow, onStop, notice 
   );
 }
 
-/** The agent's background tasks, each with its state and time, as a card (Escape or Close). */
-export function TasksCard({ tasks, agentName, onClose }: { tasks: any[]; agentName: string; onClose: () => void }) {
+/**
+ * What the background badge's popover lists (Chat.tsx draws it in a
+ * BadgePopover anchored to the badge): the agent's background tasks, each
+ * with its state and time, ticking while one runs. Each row is kept by its
+ * task's id, so the list updates where it is and its scroll stays put.
+ * Only the list scrolls (`.popover-scroll`): its heading stays in view.
+ */
+export function BackgroundTasks({ tasks, agentName }: { tasks: any[]; agentName: string }) {
   const now = useNow(tasks.some((t) => t.state === "running"));
   return (
-    <div className="question status-card tasks-card" role="dialog" aria-label="Background tasks" tabIndex={-1}
-      onKeyDown={(e) => { if (e.key === "Escape") { e.preventDefault(); onClose(); } }}>
-      <div className="question-head"><span>{agentName}'s background tasks</span></div>
+    <>
+      <div className="tasks-head">{agentName}'s background tasks</div>
       {tasks.length ? (
-        <dl className="status-rows">
+        <dl className="status-rows popover-scroll">
           {tasks.map((t) => (
             <div key={t.id} className={`status-row task-${t.state}`}>
               <dt title={t.now ? `${taskText(t)} (${t.now})` : taskText(t)}>{taskText(t)}{t.kind === "agent" ? " · sub-agent" : ""}</dt>
@@ -63,7 +69,6 @@ export function TasksCard({ tasks, agentName, onClose }: { tasks: any[]; agentNa
           ))}
         </dl>
       ) : <div className="hint">None now.</div>}
-      <div className="question-keys"><button onClick={onClose}>Close</button></div>
-    </div>
+    </>
   );
 }

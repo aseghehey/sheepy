@@ -308,13 +308,56 @@ pub async fn stop(machine: Option<&str>, key: &str) -> Result<Option<Value>, Str
     Err("the session didn't stop in 20 s".into())
 }
 
+// `helper_runs PID KEY BOOT`: whether process PID is still helper KEY's,
+// started in boot BOOT of its machine (its state's `boot`; none from a
+// helper older than that). A helper's state names its pid, and a pid is
+// used again once its process is gone (after a restart of the machine, by
+// any program, even a thread of one, which `kill -0` finds too). So:
+// - a helper of another boot than this one is gone, whatever has its pid
+//   now (Linux's boot id, a Mac's boot session from /usr/sbin/sysctl, where
+//   it always is; where neither can be read, this says nothing);
+// - the process must be the helper: its command line names its folder
+//   (`helper_argv`: `~/.sheepy/agents/<key>`, or the whole path, as older
+//   helpers were started). The folder comes after the helper's whole
+//   source (over 100 KB), and Linux's ps stops at 131071 bytes
+//   (procps-ng), so where there's a /proc its whole command line is read
+//   there; elsewhere (macOS) ps gives all of it.
+// When neither can be asked, it's taken to run, and `unsure` says so (1;
+// else empty): a helper wrongly taken as gone loses its folder (CLEAN) or
+// gets a second copy of its conversation (RUNNING_WITH), both worse than
+// a wait.
+macro_rules! helper_runs {
+    () => {
+        r#"boot_now() { [ -n "${booted+x}" ] || booted=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || /usr/sbin/sysctl -n kern.bootsessionuuid 2>/dev/null); }
+boot_of() { printf '%s' "$1" | sed -n 's/.*"boot": *"\([^"]*\)".*/\1/p'; }
+helper_runs() {
+  unsure=
+  if [ -n "$3" ]; then boot_now; [ -n "$booted" ] && [ "$booted" != "$3" ] && return 1; fi
+  kill -0 "$1" 2>/dev/null || return 1
+  if [ -r "/proc/$1/cmdline" ]; then
+    grep -aqF "/.sheepy/agents/$2" "/proc/$1/cmdline"
+    case $? in 0) return 0 ;; 1) return 1 ;; esac
+  fi
+  a=$(ps -ww -o args= -p "$1" 2>/dev/null)
+  case $a in *"/.sheepy/agents/$2"*) return 0 ;; esac
+  [ -n "$a" ] && return 1
+  ps -o pid= -p $$ >/dev/null 2>&1 && return 1
+  unsure=1
+  return 0
+}
+"#
+    };
+}
+
 // Removes the folders of helpers that ended: not among the keys still
 // running ($@), and either stopped (their state says "exited"), or with
 // their process gone and not heard from in 25 hours (herdr-core keeps a
 // finished terminal 24 hours, and may start a kept helper again from its
 // folder until then: an idle helper never writes its state, so its age
 // alone says nothing), or never started (no state) an hour on.
-pub(crate) const CLEAN: &str = r#"now=$(date +%s)
+pub(crate) const CLEAN: &str = concat!(
+    helper_runs!(),
+    r#"now=$(date +%s)
 age() { echo $(( now - $(date -r "$1" +%s 2>/dev/null || stat -c %Y "$1" 2>/dev/null || echo $now) )); }
 for d in "$HOME"/.sheepy/agents/*/; do
   [ -d "$d" ] || continue; k=${d%/}; k=${k##*/}
@@ -323,14 +366,15 @@ for d in "$HOME"/.sheepy/agents/*/; do
   if [ -f "$s" ]; then
     if ! grep -q '"state": "exited"' "$s"; then
       pid=$(sed -n 's/.*"pid": *\([0-9][0-9]*\).*/\1/p' "$s")
-      [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null && continue
+      [ -n "$pid" ] && helper_runs "$pid" "$k" "$(boot_of "$(cat "$s")")" && continue
       [ "$(age "$s")" -gt 90000 ] || continue
     fi
   else
     [ "$(age "${d%/}")" -gt 3600 ] || continue
   fi
   rm -rf -- "$d" && echo "$k"
-done"#;
+done"#
+);
 
 /// Clears the folders of helpers that ended on `machine`, keeping those of
 /// `running` (the live terminals' keys). The keys cleared.
@@ -349,14 +393,32 @@ pub async fn clean(machine: Option<&str>, running: &[String]) -> Result<Vec<Stri
         .collect())
 }
 
+// What helper $1 said the last time it became ready (its last `ready`
+// event, as sheepy_agent.py writes it), or nothing.
+pub(crate) const READY_SAID: &str = r#"f="$HOME/.sheepy/agents/$1/events.jsonl"; [ -f "$f" ] || exit 0; grep '"t": "ready"' "$f" | tail -n 1; exit 0"#;
+
+/// What helper `key` on `machine` said the last time it became ready (its
+/// `ready` event: the model and effort Codex answered with), if it did and
+/// that can be read.
+pub async fn ready_said(machine: Option<&str>, key: &str) -> Option<Value> {
+    if !valid_key(key) {
+        return None;
+    }
+    let out = hc::sh(machine, READY_SAID, &[key], 20).await.ok()?;
+    serde_json::from_str(out.stdout.trim()).ok()
+}
+
 // One helper's state ($1, a key), or nothing yet.
 /// A helper's state, and "gone" on the next line when its process isn't
 /// running any more (it crashed, or was killed, before saying so).
-pub(crate) const STATE_OF: &str = r#"s=$(cat "$HOME/.sheepy/agents/$1/state" 2>/dev/null) || exit 0
+pub(crate) const STATE_OF: &str = concat!(
+    helper_runs!(),
+    r#"s=$(cat "$HOME/.sheepy/agents/$1/state" 2>/dev/null) || exit 0
 printf '%s\n' "$s"
 pid=$(printf '%s' "$s" | sed -n 's/.*"pid": *\([0-9][0-9]*\).*/\1/p')
-[ -n "$pid" ] && ! kill -0 "$pid" 2>/dev/null && echo gone
-exit 0"#;
+[ -n "$pid" ] && ! helper_runs "$pid" "$1" "$(boot_of "$s")" && echo gone
+exit 0"#
+);
 
 /// Waits up to `secs` for the helper of `key`, running in `terminal`, to
 /// take messages: its state, read often (a session starts as soon as it
@@ -497,23 +559,239 @@ async fn ended(address: &str) -> Option<String> {
     Some(format!("the chat's helper ended before it started{how}"))
 }
 
-// The keys of the helpers still running conversation $1: their state says
-// so (not exited) and their process is there.
-pub(crate) const RUNNING_WITH: &str = r#"for f in "$HOME"/.sheepy/agents/*/state; do [ -f "$f" ] || continue; s=$(tr -d '\n' < "$f"); case "$s" in *"\"session\": \"$1\""*) ;; *) continue ;; esac; case "$s" in *'"state": "exited"'*) continue ;; esac; pid=$(printf '%s' "$s" | sed -n 's/.*"pid": *\([0-9][0-9]*\).*/\1/p'); [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null || continue; k=${f%/state}; echo "${k##*/}"; done"#;
+// The helpers still running conversation $1, one a line: their key, pid,
+// whether that's unsure (1: ps can't be asked there, `helper_runs`; else
+// 0), and since when they run (their state's `started`, else its last
+// change, `updated`; ms, 0 when it says neither). Their state says so (not
+// exited), and their process is there, and is still theirs (`helper_runs`).
+pub(crate) const RUNNING_WITH: &str = concat!(
+    helper_runs!(),
+    r#"for f in "$HOME"/.sheepy/agents/*/state; do
+  [ -f "$f" ] || continue; s=$(tr -d '\n' < "$f")
+  case "$s" in *"\"session\": \"$1\""*) ;; *) continue ;; esac
+  case "$s" in *'"state": "exited"'*) continue ;; esac
+  pid=$(printf '%s' "$s" | sed -n 's/.*"pid": *\([0-9][0-9]*\).*/\1/p'); k=${f%/state}; k=${k##*/}
+  [ -n "$pid" ] && helper_runs "$pid" "$k" "$(boot_of "$s")" || continue
+  since=$(printf '%s' "$s" | sed -n 's/.*"started": *\([0-9][0-9]*\).*/\1/p') from=s
+  [ -n "$since" ] || { since=$(printf '%s' "$s" | sed -n 's/.*"updated": *\([0-9][0-9]*\).*/\1/p'); from=u; }
+  st=$(printf '%s' "$s" | sed -n 's/.*"state": *"\([a-z]*\)".*/\1/p')
+  echo "$k $pid ${unsure:-0} ${since:-0} $from ${st:-unknown}"
+done"#
+);
 
-/// The key of a helper on `machine` still running conversation `session`,
-/// if one is.
-pub async fn running_with(machine: Option<&str>, session: &str) -> Result<Option<String>, String> {
+/// A helper whose state says it runs a conversation, its process there and
+/// its own (`RUNNING_WITH`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Claim {
+    /// Its key, which names its folder.
+    pub key: String,
+    pub pid: u64,
+    /// Whether its process could be told to be the helper's (false where ps
+    /// can't be asked: then it's only taken to be).
+    pub sure: bool,
+    /// Since when (ms), when its state says: its start (`started`), else,
+    /// from a helper older than that, when its state last changed.
+    pub since: Option<i64>,
+    /// Whether `since` is its start (else its state's last change).
+    pub started: bool,
+    /// What it's doing, when it's more than waiting for a message:
+    /// "working" (on a turn) or "waiting" (on a question to the person).
+    pub busy: Option<String>,
+}
+
+/// What RUNNING_WITH says: the helpers running the conversation.
+pub fn claims_in(out: &str) -> Vec<Claim> {
+    out.lines()
+        .filter_map(|l| {
+            let mut w = l.split_whitespace();
+            let key = w.next().filter(|k| valid_key(k))?.to_string();
+            let pid = w.next()?.parse().ok()?;
+            let sure = w.next() != Some("1");
+            let since = w.next().and_then(|s| s.parse().ok()).filter(|&s| s > 0);
+            let started = w.next() != Some("u");
+            let busy = w
+                .next()
+                .filter(|s| *s == "working" || *s == "waiting")
+                .map(String::from);
+            Some(Claim {
+                key,
+                pid,
+                sure,
+                since,
+                started,
+                busy,
+            })
+        })
+        .collect()
+}
+
+/// The helpers on `machine` still running conversation `session`
+/// (`RUNNING_WITH`), if any: the first is the one taken to run it.
+pub async fn running_with(machine: Option<&str>, session: &str) -> Result<Vec<Claim>, String> {
     if !crate::valid_session_id(session) {
         return Err("not a session id".into());
     }
     let out = hc::sh(machine, RUNNING_WITH, &[session], 20).await?;
-    Ok(out
-        .stdout
-        .lines()
-        .map(str::trim)
-        .find(|k| valid_key(k))
-        .map(String::from))
+    Ok(claims_in(&out.stdout))
+}
+
+// Ends helper $1 (pid $2), which holds a conversation though no terminal
+// shows it, once it didn't stop when asked (`retire`), with all it
+// started, and only then marks its state exited. Says:
+// - `cleared`: nothing of it runs (its state is gone, or names that pid
+//   and the helper is known gone, or it was ended with every process
+//   under it); its state says exited.
+// - `moved`: its state names another pid now (it started again): nothing
+//   was signalled or marked.
+// - `unsure`: that pid runs but whether it's the helper can't be told
+//   (neither /proc nor ps answers, `helper_runs`): nothing signalled or
+//   marked.
+// - `unlisted`: it's the helper, but the processes under it can't be
+//   listed: nothing signalled or marked.
+// - `runs <pid>…`: these outlived KILL; its state isn't marked.
+// The helper starts its agent with a plain Popen (no group of its own),
+// and the agent starts commands, so the processes under it are found by
+// their parents: frozen (STOP) from the helper down, again until a look
+// finds none new (a process can't start another while frozen), for at most
+// RETIRE_WAIT; then each gets TERM and CONT; those left after RETIRE_WAIT
+// get KILL. A process whose parent ended is reaped by init, and one its
+// parent hasn't reaped yet (a zombie: `kill -0` still finds it, ps says Z)
+// has ended.
+pub(crate) const RETIRE: &str = concat!(
+    helper_runs!(),
+    r#"s="$HOME/.sheepy/agents/$1/state"
+[ -f "$s" ] || { echo cleared; exit 0; }
+st=$(tr -d '\n' < "$s")
+pid=$(printf '%s' "$st" | sed -n 's/.*"pid": *\([0-9][0-9]*\).*/\1/p')
+exited() { case "$st" in *'"state": "exited"'*) return 0 ;; esac; return 1; }
+[ "$pid" = "$2" ] || { if exited; then echo cleared; else echo moved; fi; exit 0; }
+# Each process's pid and its parent's: ps's, else /proc's.
+pairs() {
+  ps -A -o pid= -o ppid= 2>/dev/null && return 0
+  [ -r /proc/self/stat ] || return 1
+  for f in /proc/[0-9]*/stat; do
+    z=$(cat "$f" 2>/dev/null) || continue
+    p=${f#/proc/}; set -- ${z##*) }; printf '%s %s\n' "${p%/stat}" "$2"
+  done
+}
+# $1 and every process under it.
+tree_of() {
+  pairs | awk -v r="$1" '{ up[$1] = $2; p[NR] = $1 }
+    END { keep[r] = 1; more = 1
+      while (more) { more = 0; for (i = 1; i <= NR; i++) { q = p[i]; if (!(q in keep) && (up[q] in keep)) { keep[q] = 1; more = 1 } } }
+      for (k in keep) print k }'
+}
+if helper_runs "$pid" "$1" "$(boot_of "$st")"; then
+  [ -z "$unsure" ] || { echo unsure; exit 0; }
+  [ -n "$(pairs | head -n 1)" ] || { echo unlisted; exit 0; }
+  all=" " end=$(( $(date +%s) + $3 / 10 ))
+  while :; do
+    new=
+    for p in $(tree_of "$pid"); do
+      case $all in *" $p "*) ;; *) kill -STOP "$p" 2>/dev/null; all="$all$p "; new=1 ;; esac
+    done
+    [ -n "$new" ] && [ "$(date +%s)" -le "$end" ] || break
+  done
+  for p in $all; do kill -TERM "$p" 2>/dev/null; kill -CONT "$p" 2>/dev/null; done
+  # Those of them still running, in one look: /proc's where there is one,
+  # else ps's list (a zombie has ended).
+  left() {
+    if [ -r /proc/self/stat ]; then
+      l=; for p in $all; do z=$(cat "/proc/$p/stat" 2>/dev/null) && case "${z##*) }" in Z*) ;; *) l="$l $p" ;; esac; done
+    else
+      l=$(ps -A -o pid= -o stat= 2>/dev/null | awk -v all="$all" 'index(all, " " $1 " ") && $2 !~ /^Z/ { printf " %s", $1 }')
+    fi
+  }
+  # Until they're gone or $3 tenths of a second (by the clock) have passed.
+  wait_for() { end=$(( $(date +%s) + ($3 + 9) / 10 )); left; while [ -n "$l" ] && [ "$(date +%s)" -lt "$end" ]; do sleep 0.1; left; done; }
+  wait_for "$@"
+  for p in $l; do kill -KILL "$p" 2>/dev/null; done
+  wait_for "$@"
+  [ -z "$l" ] || { echo "runs$l"; exit 0; }
+fi
+exited && { echo cleared; exit 0; }
+printf '%s\n' "$st" | sed 's/"state": "[a-z]*"/"state": "exited", "cleared": true/' > "$s.cleared.$$" && mv -f "$s.cleared.$$" "$s" && echo cleared"#
+);
+
+/// How long a helper asked to stop (`retire`) has to say it has: a running
+/// helper takes its commands every POLL (0.15 s, sheepy_agent.py) and
+/// stops within the 20 s `stop` gives it; one that hasn't by then isn't
+/// taking any.
+const RETIRE_ASK: std::time::Duration =
+    std::time::Duration::from_secs(if cfg!(test) { 2 } else { 20 });
+
+/// How long the processes of a helper given TERM have to end before KILL,
+/// and those given KILL to be gone, in tenths of a second (RETIRE's $3),
+/// and the longest the freeze of the processes under it goes on: the
+/// helper has no TERM handler, so it ends as soon as the signal comes, and
+/// an agent asked to stop ends within a second or two; 5 s leaves room for
+/// a loaded machine.
+const RETIRE_WAIT: &str = "50";
+
+/// Ends helper claim `c` on `machine`, which holds a conversation though
+/// no terminal there carries its key (lib.rs `Holder::Unseen`), at the
+/// person's word. Asked to stop first, as the chat's own stop does (it
+/// stops its agent, and says "exited"); one that doesn't answer in
+/// RETIRE_ASK is ended (RETIRE) when its process is known to be the
+/// helper, and its state marked exited either way: a process that may not
+/// be the helper (ps can't be asked) is never signalled.
+pub async fn retire(machine: Option<&str>, c: &Claim) -> Result<(), String> {
+    if !valid_key(&c.key) {
+        return Err("not a helper's key".into());
+    }
+    let place = machine.unwrap_or("this computer");
+    if command(machine, &c.key, &serde_json::json!({ "c": "stop" }))
+        .await
+        .is_ok()
+    {
+        let until = std::time::Instant::now() + RETIRE_ASK;
+        while std::time::Instant::now() < until {
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            let Ok(out) = hc::sh(machine, STATE_OF, &[&c.key], 10).await else {
+                continue;
+            };
+            let mut lines = out.stdout.lines();
+            let state = lines.next().unwrap_or("");
+            if state.trim().is_empty()
+                || state.contains("\"state\": \"exited\"")
+                || lines.any(|l| l.trim() == "gone")
+            {
+                break;
+            }
+        }
+    }
+    let pid = c.pid.to_string();
+    let out = hc::sh(machine, RETIRE, &[&c.key, &pid, RETIRE_WAIT], 30).await?;
+    let said = out.stdout.trim();
+    match said {
+        "cleared" => Ok(()),
+        "moved" => Err(format!(
+            "Chat helper {} on {place} started again as Sheepy went to end it: nothing was \
+             ended or started. Resume it again to see what has it now.",
+            c.key
+        )),
+        "unsure" => Err(format!(
+            "Sheepy can't tell whether process {} on {place} is chat helper {} (neither ps \
+             nor /proc answers there): nothing was ended or started.",
+            c.pid, c.key
+        )),
+        "unlisted" => Err(format!(
+            "Sheepy can't list the processes on {place}, so it can't end all that chat helper \
+             {} started: nothing was ended or started.",
+            c.key
+        )),
+        _ if said.starts_with("runs") => Err(format!(
+            "Chat helper {} on {place}, or a process it started ({}), still runs after Sheepy \
+             ended it: nothing was started.",
+            c.key,
+            said["runs".len()..].trim()
+        )),
+        _ => Err(format!(
+            "Sheepy couldn't end chat helper {} on {place} ({}): nothing was started.",
+            c.key,
+            out.stderr.trim()
+        )),
+    }
 }
 
 /// What a helper's state says of its start: taking messages (with how long
@@ -676,6 +954,114 @@ mod tests {
         );
     }
 
+    /// A process standing in for a helper (its command line names its
+    /// folder, as `helper_argv`'s does), or for another program.
+    struct StandIn(std::process::Child);
+
+    impl StandIn {
+        /// Helper `key` of `home`, named by its whole path.
+        fn helper(home: &hc::fake::Home, key: &str) -> Self {
+            Self::helper_as(
+                &home
+                    .join(format!(".sheepy/agents/{key}"))
+                    .display()
+                    .to_string(),
+            )
+        }
+
+        /// A helper whose command line names its folder as `folder`. The
+        /// `; :` keeps sh from running sleep in its place. It sleeps 300 s,
+        /// longer than a test that uses it takes on a loaded computer (one
+        /// took over 30 s); each test ends it.
+        fn helper_as(folder: &str) -> Self {
+            Self(
+                local("sh")
+                    .args(["-c", "sleep 300; :", "sh", folder])
+                    .spawn()
+                    .unwrap(),
+            )
+            .started()
+        }
+
+        /// Helper `key` of `home` laid out as `helper_argv` lays it out: its
+        /// source first, in parts (no one argument may pass 128 KB on
+        /// Linux), `bytes` of it, then its folder.
+        fn helper_after_source(home: &hc::fake::Home, key: &str, bytes: usize) -> Self {
+            let folder = home
+                .join(format!(".sheepy/agents/{key}"))
+                .display()
+                .to_string();
+            let source = "#".repeat(bytes);
+            let mut argv: Vec<String> = vec!["-c".into(), "sleep 300; :".into(), "sh".into()];
+            argv.extend(source_parts(&source));
+            argv.push(folder);
+            Self(local("sh").args(&argv).spawn().unwrap()).started()
+        }
+
+        /// Another program, that names no helper.
+        fn other() -> Self {
+            Self(local("sh").args(["-c", "sleep 300; :"]).spawn().unwrap()).started()
+        }
+
+        /// Started: once its command line is its own. Until the new
+        /// process runs sh, it shows the test's command line, which names
+        /// no helper. Waited for by the clock, at most 10 s: under heavy
+        /// load a start has been seen to take seconds.
+        fn started(self) -> Self {
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            let pid = self.0.id().to_string();
+            while std::time::Instant::now() < until {
+                let args = local("ps")
+                    .args(["-ww", "-o", "args=", "-p", &pid])
+                    .output()
+                    .unwrap();
+                if String::from_utf8_lossy(&args.stdout).contains("sleep 300; :") {
+                    return self;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            panic!("stand-in {pid} didn't start in 10 s");
+        }
+
+        fn pid(&self) -> u32 {
+            self.0.id()
+        }
+
+        fn end(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    /// The keys of `claims`.
+    fn keys_of(claims: Vec<Claim>) -> Vec<String> {
+        claims.into_iter().map(|c| c.key).collect()
+    }
+
+    /// This machine's boot, as `helper_runs` reads it (and the helper
+    /// writes it: sheepy_agent.py `boot_id`).
+    fn this_boot() -> String {
+        let out = local("sh")
+            .args([
+                "-c",
+                "cat /proc/sys/kernel/random/boot_id 2>/dev/null || /usr/sbin/sysctl -n kern.bootsessionuuid",
+            ])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    /// `file` last changed `hours` ago.
+    fn aged(file: &std::path::Path, hours: u64) {
+        let then = std::time::SystemTime::now() - std::time::Duration::from_secs(hours * 3600);
+        std::fs::File::options()
+            .write(true)
+            .open(file)
+            .unwrap()
+            .set_modified(then)
+            .unwrap();
+    }
+
     /// STATE_OF itself: the state, then "gone" only when its pid isn't running.
     #[tokio::test]
     async fn the_state_script_says_when_a_helper_is_gone() {
@@ -690,11 +1076,13 @@ mod tests {
                     .stdout
             }
         };
+        let mut helper = StandIn::helper(&home, "aaaa1111bbbb");
         let live = run(format!(
             "{{\"state\": \"starting\", \"pid\": {}}}",
-            std::process::id()
+            helper.pid()
         ))
         .await;
+        helper.end();
         assert_eq!(said_of(&live, ready_of), None, "{live}");
         let mut child = local("true").spawn().unwrap();
         let dead = child.id();
@@ -762,24 +1150,480 @@ mod tests {
         let mut child = local("true").spawn().unwrap();
         let dead = child.id();
         child.wait().unwrap();
-        let live = std::process::id();
+        let mut helpers: Vec<_> = ["aaaa0002", "aaaa0003", "aaaa0004"]
+            .iter()
+            .map(|k| StandIn::helper(&home, k))
+            .collect();
+        let live = |i: usize| helpers[i].pid();
         for (key, session, state, pid) in [
             ("aaaa0001", "s-1", "idle", dead),
-            ("aaaa0002", "s-1", "exited", live),
-            ("aaaa0003", "s-2", "working", live),
-            ("aaaa0004", "s-1x", "idle", live),
+            ("aaaa0002", "s-1", "exited", live(0)),
+            ("aaaa0003", "s-2", "working", live(1)),
+            ("aaaa0004", "s-1x", "idle", live(2)),
         ] {
             home.write(
                 &format!(".sheepy/agents/{key}/state"),
                 &format!("{{\"state\": \"{state}\", \"session\": \"{session}\", \"pid\": {pid}}}"),
             );
         }
-        assert_eq!(running_with(None, "s-1").await.unwrap(), None);
+        assert_eq!(running_with(None, "s-1").await.unwrap(), []);
         assert_eq!(
-            running_with(None, "s-2").await.unwrap().as_deref(),
-            Some("aaaa0003")
+            keys_of(running_with(None, "s-2").await.unwrap()),
+            ["aaaa0003"]
         );
         assert!(running_with(None, "s-1\"*").await.is_err(), "not an id");
+        helpers.iter_mut().for_each(StandIn::end);
+    }
+
+    /// A helper's pid used again by another program (after the machine
+    /// restarted, the helper gone without saying so) isn't that helper: its
+    /// conversation isn't open there, its state says it's gone, and its
+    /// folder goes once it's past the day herdr-core may start it again.
+    /// The helper itself is known by its folder in its command line, as
+    /// `~/.sheepy/agents/<key>` or the whole path (older helpers).
+    #[tokio::test]
+    async fn a_helpers_pid_used_again_by_another_program_isnt_the_helper() {
+        let home = hc::fake::Home::new();
+        let mut other = StandIn::other();
+        let mut tilde = StandIn::helper_as(&format!("~/.sheepy/agents/{}", "cccc0002"));
+        let mut whole = StandIn::helper(&home, "cccc0003");
+        for (key, pid) in [
+            ("cccc0001", other.pid()),
+            ("cccc0002", tilde.pid()),
+            ("cccc0003", whole.pid()),
+        ] {
+            home.write(
+                &format!(".sheepy/agents/{key}/state"),
+                &format!("{{\"state\": \"idle\", \"session\": \"s-{key}\", \"pid\": {pid}}}"),
+            );
+            aged(&home.join(format!(".sheepy/agents/{key}/state")), 26);
+        }
+        assert_eq!(
+            running_with(None, "s-cccc0001").await.unwrap(),
+            [],
+            "another program's"
+        );
+        assert_eq!(
+            keys_of(running_with(None, "s-cccc0002").await.unwrap()),
+            ["cccc0002"]
+        );
+        assert_eq!(
+            keys_of(running_with(None, "s-cccc0003").await.unwrap()),
+            ["cccc0003"]
+        );
+        let state_of =
+            |k: &'static str| async move { hc::sh(None, STATE_OF, &[k], 5).await.unwrap().stdout };
+        assert!(state_of("cccc0001").await.trim_end().ends_with("gone"));
+        assert!(!state_of("cccc0002").await.contains("gone"));
+        assert!(!state_of("cccc0003").await.contains("gone"));
+        let out = local("sh").args(["-c", CLEAN, "sh"]).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "cccc0001");
+        assert!(
+            home.join(".sheepy/agents/cccc0002").exists(),
+            "its helper runs: kept, 26 hours idle"
+        );
+        assert!(
+            home.join(".sheepy/agents/cccc0003").exists(),
+            "its helper runs: kept, 26 hours idle"
+        );
+        for p in [&mut other, &mut tilde, &mut whole] {
+            p.end();
+        }
+    }
+
+    /// A helper whose source before its folder is longer than Linux's ps
+    /// shows (131071 bytes) is still found running: as is, and twice
+    /// what's shipped now.
+    #[tokio::test]
+    async fn a_helper_with_a_long_source_before_its_folder_is_found_running() {
+        let home = hc::fake::Home::new();
+        let shipped = source_parts(HELPER).iter().map(String::len).sum::<usize>();
+        for (key, bytes) in [
+            ("eeee0001", 140_000),
+            ("eeee0002", 2 * shipped.max(140_000)),
+        ] {
+            let mut helper = StandIn::helper_after_source(&home, key, bytes);
+            home.write(
+                &format!(".sheepy/agents/{key}/state"),
+                &format!(
+                    "{{\"state\": \"idle\", \"session\": \"s-{key}\", \"pid\": {}}}",
+                    helper.pid()
+                ),
+            );
+            let session = format!("s-{key}");
+            let found = running_with(None, &session).await.unwrap();
+            let state = hc::sh(None, STATE_OF, &[key], 5).await.unwrap().stdout;
+            helper.end();
+            assert_eq!(keys_of(found), [key], "{bytes} bytes of source");
+            assert!(!state.contains("gone"), "{bytes} bytes of source: {state}");
+        }
+    }
+
+    /// Where ps can't be asked at all, a helper whose pid runs is taken to
+    /// run: never a second copy of its conversation, never its folder lost.
+    /// Where there's a /proc (Linux), the command line is read there
+    /// whatever ps does, so the stand-in, no helper, is told apart. A
+    /// helper whose state names an earlier boot is gone either way.
+    #[tokio::test]
+    async fn without_ps_a_helper_whose_pid_runs_is_taken_to_run() {
+        let home = hc::fake::Home::new();
+        let mut other = StandIn::other();
+        home.write(
+            ".sheepy/agents/dddd0001/state",
+            &format!(
+                "{{\"state\": \"idle\", \"session\": \"s-d\", \"pid\": {}}}",
+                other.pid()
+            ),
+        );
+        aged(&home.join(".sheepy/agents/dddd0001/state"), 26);
+        // The same pid, named by a helper of an earlier boot of this machine.
+        home.write(
+            ".sheepy/agents/dddd0002/state",
+            &format!(
+                "{{\"state\": \"idle\", \"session\": \"s-e\", \"pid\": {}, \"boot\": \"an-earlier-boot\"}}",
+                other.pid()
+            ),
+        );
+        aged(&home.join(".sheepy/agents/dddd0002/state"), 26);
+        // A ps that can't answer anything, first on the path.
+        let bin = home.join("no-ps");
+        std::fs::create_dir_all(&bin).unwrap();
+        home.write("no-ps/ps", "#!/bin/sh\nexit 1\n");
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(bin.join("ps"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+        let script = |s: &str, args: &[&str]| {
+            let out = local("sh")
+                .env("PATH", &path)
+                .args(["-c", s, "sh"])
+                .args(args)
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        let proc = std::path::Path::new(&format!("/proc/{}/cmdline", other.pid())).exists();
+        let (running, state, earlier_running, earlier, cleared) = (
+            claims_in(&script(RUNNING_WITH, &["s-d"])),
+            script(STATE_OF, &["dddd0001"]),
+            script(RUNNING_WITH, &["s-e"]),
+            script(STATE_OF, &["dddd0002"]),
+            script(CLEAN, &[]),
+        );
+        other.end();
+        let mut cleared: Vec<&str> = cleared.split_whitespace().collect();
+        cleared.sort();
+        // A helper of an earlier boot is gone whatever ps or /proc say.
+        assert_eq!(earlier_running.trim(), "", "of an earlier boot");
+        assert!(earlier.trim_end().ends_with("gone"), "{earlier}");
+        if proc {
+            assert_eq!(
+                keys_of(running),
+                Vec::<String>::new(),
+                "/proc says it's no helper"
+            );
+            assert!(state.trim_end().ends_with("gone"), "{state}");
+            assert_eq!(cleared, ["dddd0001", "dddd0002"]);
+        } else {
+            assert_eq!(keys_of(running.clone()), ["dddd0001"]);
+            assert!(!running[0].sure, "taken to run, not known to");
+            assert!(!state.contains("gone"), "{state}");
+            assert_eq!(cleared, ["dddd0002"]);
+            assert!(home.join(".sheepy/agents/dddd0001").exists());
+        }
+    }
+
+    /// Whether process `pid` runs (a zombie doesn't), as the test's ps says.
+    fn runs(pid: u32) -> bool {
+        let out = local("ps")
+            .args(["-o", "stat=", "-p", &pid.to_string()])
+            .output()
+            .unwrap();
+        let stat = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        !stat.is_empty() && !stat.starts_with('Z')
+    }
+
+    /// The pid a stand-in wrote to `file`, once it has (at most 60 s: with
+    /// a load average near 600, a start took more than 10 s).
+    fn pid_in(file: &std::path::Path) -> u32 {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while std::time::Instant::now() < until {
+            if let Some(p) = std::fs::read_to_string(file)
+                .ok()
+                .and_then(|t| t.trim().parse().ok())
+            {
+                return p;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        panic!("nothing in {} in 60 s", file.display());
+    }
+
+    /// A helper ended at the person's word (RETIRE) goes with all it
+    /// started: its agent, which it starts with a plain Popen (no group of
+    /// its own), and a command the agent started, even when all of them
+    /// ignore TERM. Its state says exited only once none of them runs.
+    #[tokio::test]
+    async fn a_retired_helper_goes_with_its_agent_and_the_agents_commands() {
+        let home = hc::fake::Home::new();
+        let key = "ffff0001";
+        let folder = home.join(format!(".sheepy/agents/{key}"));
+        std::fs::create_dir_all(&folder).unwrap();
+        let pids = home.join("pids");
+        std::fs::create_dir_all(&pids).unwrap();
+        // The helper, its agent and the agent's command, each ignoring TERM
+        // (an ignored signal stays ignored in what it starts).
+        let helper = local("sh")
+            .env("D", &pids)
+            .args([
+                "-c",
+                r#"trap '' TERM
+sh -c 'echo $$ > "$D/agent"; sh -c '"'"'echo $$ > "$D/command"; sleep 300; :'"'"' & sleep 300; :' &
+sleep 300; :"#,
+                "sh",
+                folder.to_str().unwrap(),
+            ])
+            .spawn()
+            .unwrap();
+        let mut helper = StandIn(helper);
+        let (agent, command) = (pid_in(&pids.join("agent")), pid_in(&pids.join("command")));
+        home.write(
+            &format!(".sheepy/agents/{key}/state"),
+            &format!(
+                "{{\"state\": \"idle\", \"session\": \"s-f\", \"pid\": {}}}",
+                helper.pid()
+            ),
+        );
+        let pid = helper.pid().to_string();
+        let out = hc::sh(None, RETIRE, &[key, &pid, RETIRE_WAIT], 60)
+            .await
+            .unwrap();
+        let ended = helper.0.try_wait().unwrap();
+        helper.end();
+        assert_eq!(out.stdout.trim(), "cleared", "{}", out.stderr);
+        assert!(ended.is_some(), "the helper was ended");
+        assert!(!runs(agent), "its agent was ended");
+        assert!(!runs(command), "the agent's command was ended");
+        let state = std::fs::read_to_string(folder.join("state")).unwrap();
+        assert!(
+            state.contains("\"state\": \"exited\", \"cleared\": true"),
+            "{state}"
+        );
+    }
+
+    /// A helper's state is marked exited only when it's known gone, never
+    /// when it started again with another pid (nothing is signalled), or
+    /// where its process can't be told to be the helper (no ps, no /proc).
+    #[tokio::test]
+    async fn a_helper_not_known_gone_is_not_marked_exited() {
+        let home = hc::fake::Home::new();
+        let key = "ffff0002";
+        let mut helper = StandIn::helper(&home, key);
+        let state = format!(
+            "{{\"state\": \"idle\", \"session\": \"s-g\", \"pid\": {}}}",
+            helper.pid()
+        );
+        home.write(&format!(".sheepy/agents/{key}/state"), &state);
+        let read =
+            || std::fs::read_to_string(home.join(format!(".sheepy/agents/{key}/state"))).unwrap();
+        // Claimed by an earlier pid of it: it started again since.
+        let earlier = Claim {
+            key: key.into(),
+            pid: u64::from(helper.pid()) + 1,
+            sure: true,
+            since: None,
+            started: true,
+            busy: None,
+        };
+        let r = retire(None, &earlier).await;
+        assert_eq!(
+            r,
+            Err(format!(
+                "Chat helper {key} on this computer started again as Sheepy went to end it: \
+                 nothing was ended or started. Resume it again to see what has it now."
+            ))
+        );
+        assert!(runs(helper.pid()), "nothing signalled");
+        assert_eq!(read(), state, "not marked");
+        // Where neither ps nor /proc can say what that pid runs.
+        if !std::path::Path::new(&format!("/proc/{}/cmdline", helper.pid())).exists() {
+            let bin = home.join("no-ps");
+            std::fs::create_dir_all(&bin).unwrap();
+            home.write("no-ps/ps", "#!/bin/sh\nexit 1\n");
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(bin.join("ps"), std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+            let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+            let pid = helper.pid().to_string();
+            let out = local("sh")
+                .env("PATH", &path)
+                .args(["-c", RETIRE, "sh", key, &pid, "5"])
+                .output()
+                .unwrap();
+            assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "unsure");
+            assert!(runs(helper.pid()), "nothing signalled");
+            assert_eq!(read(), state, "not marked");
+        }
+        helper.end();
+    }
+
+    /// A helper of an earlier boot of its machine (its state's `boot`) is
+    /// gone, whatever runs with its pid now, even a process whose command
+    /// line names its folder (herdr-core starting it again after the
+    /// restart is a new process, with a state of its own): its
+    /// conversation isn't open, its state says gone, its folder goes once
+    /// past its day. Where ps can't be asked, the boot still tells. One of
+    /// this boot runs; one with no boot (older helpers) is told as before,
+    /// by its command line.
+    #[tokio::test]
+    async fn a_helper_of_an_earlier_boot_is_gone_whatever_has_its_pid() {
+        let home = hc::fake::Home::new();
+        let boot = this_boot();
+        assert!(!boot.is_empty(), "this machine's boot can be read");
+        let mut helpers: Vec<_> = ["eeee0001", "eeee0002", "eeee0003"]
+            .iter()
+            .map(|k| StandIn::helper(&home, k))
+            .collect();
+        for (i, (key, b)) in [
+            ("eeee0001", Some("an-earlier-boot")),
+            ("eeee0002", Some(boot.as_str())),
+            ("eeee0003", None),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let boot = b.map_or(String::new(), |b| format!(", \"boot\": \"{b}\""));
+            home.write(
+                &format!(".sheepy/agents/{key}/state"),
+                &format!(
+                    "{{\"state\": \"idle\", \"session\": \"s-{key}\", \"pid\": {}, \"started\": 1700000000000{boot}}}",
+                    helpers[i].pid()
+                ),
+            );
+            aged(&home.join(format!(".sheepy/agents/{key}/state")), 26);
+        }
+        assert_eq!(running_with(None, "s-eeee0001").await.unwrap(), []);
+        let this = running_with(None, "s-eeee0002").await.unwrap();
+        assert_eq!(
+            this,
+            [Claim {
+                key: "eeee0002".into(),
+                pid: helpers[1].pid().into(),
+                sure: true,
+                since: Some(1_700_000_000_000),
+                started: true,
+                busy: None,
+            }]
+        );
+        assert_eq!(
+            keys_of(running_with(None, "s-eeee0003").await.unwrap()),
+            ["eeee0003"]
+        );
+        let state_of =
+            |k: &'static str| async move { hc::sh(None, STATE_OF, &[k], 5).await.unwrap().stdout };
+        assert!(state_of("eeee0001").await.trim_end().ends_with("gone"));
+        assert!(!state_of("eeee0002").await.contains("gone"));
+        assert!(!state_of("eeee0003").await.contains("gone"));
+        let out = local("sh").args(["-c", CLEAN, "sh"]).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "eeee0001");
+        // No ps to ask: the boot alone says the earlier one is gone.
+        let bin = home.join("no-ps");
+        std::fs::create_dir_all(&bin).unwrap();
+        home.write("no-ps/ps", "#!/bin/sh\nexit 1\n");
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(bin.join("ps"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        home.write(
+            ".sheepy/agents/eeee0004/state",
+            &format!(
+                "{{\"state\": \"idle\", \"session\": \"s-e4\", \"pid\": {}, \"boot\": \"an-earlier-boot\"}}",
+                helpers[0].pid()
+            ),
+        );
+        let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+        let out = local("sh")
+            .env("PATH", &path)
+            .args(["-c", RUNNING_WITH, "sh", "s-e4"])
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "");
+        helpers.iter_mut().for_each(StandIn::end);
+    }
+
+    /// RUNNING_WITH's lines read as claims: a key that isn't one, or a
+    /// line cut short, is passed over; no `since` (0) is none; a `since`
+    /// from its state's last change (`u`) isn't its start; working and
+    /// waiting are said, any other state isn't.
+    #[test]
+    fn running_with_says_each_helper_and_since_when() {
+        let claim = |key: &str, pid, sure, since, started, busy: Option<&str>| Claim {
+            key: key.into(),
+            pid,
+            sure,
+            since,
+            started,
+            busy: busy.map(String::from),
+        };
+        assert_eq!(
+            claims_in(
+                "abcd1234 42 0 1700000000000 s idle\n../x 1 0 0 s idle\nabcd5678\n\
+                 abcd9999 7 1 0 u working\nabcd0001 8 0 1700000000000 u waiting\n\
+                 abcd0002 9 0 0 s starting\n"
+            ),
+            [
+                claim("abcd1234", 42, true, Some(1_700_000_000_000), true, None),
+                claim("abcd9999", 7, false, None, false, Some("working")),
+                claim(
+                    "abcd0001",
+                    8,
+                    true,
+                    Some(1_700_000_000_000),
+                    false,
+                    Some("waiting")
+                ),
+                claim("abcd0002", 9, true, None, true, None),
+            ]
+        );
+    }
+
+    /// What RUNNING_WITH says of a helper's state: since its start, else
+    /// since its state last changed (an older helper's), and what it's doing.
+    #[tokio::test]
+    async fn running_with_says_whether_since_is_a_start_and_what_it_does() {
+        let home = hc::fake::Home::new();
+        let mut helpers = [
+            StandIn::helper(&home, "dddd1001"),
+            StandIn::helper(&home, "dddd1002"),
+        ];
+        home.write(
+            ".sheepy/agents/dddd1001/state",
+            &format!(
+                "{{\"state\": \"working\", \"session\": \"s-w\", \"pid\": {}, \"started\": 1700000000000, \"updated\": 1700000500000, \"state_at\": 1700000500000}}",
+                helpers[0].pid()
+            ),
+        );
+        home.write(
+            ".sheepy/agents/dddd1002/state",
+            &format!(
+                "{{\"state\": \"waiting\", \"session\": \"s-q\", \"pid\": {}, \"updated\": 1700000600000}}",
+                helpers[1].pid()
+            ),
+        );
+        let working = running_with(None, "s-w").await.unwrap();
+        let waiting = running_with(None, "s-q").await.unwrap();
+        helpers.iter_mut().for_each(StandIn::end);
+        assert_eq!(
+            working
+                .iter()
+                .map(|c| (c.since, c.started, c.busy.as_deref()))
+                .collect::<Vec<_>>(),
+            [(Some(1_700_000_000_000), true, Some("working"))]
+        );
+        assert_eq!(
+            waiting
+                .iter()
+                .map(|c| (c.since, c.started, c.busy.as_deref()))
+                .collect::<Vec<_>>(),
+            [(Some(1_700_000_600_000), false, Some("waiting"))]
+        );
     }
 
     #[test]
@@ -819,7 +1663,7 @@ mod tests {
     #[test]
     fn a_kept_helpers_folder_stays_while_herdr_core_may_start_it_again() {
         let home = hc::fake::Home::new();
-        let mut alive = local("sleep").arg("30").spawn().unwrap();
+        let mut alive = StandIn::helper(&home, "bbbb0001");
         let dead = {
             let mut c = local("true").spawn().unwrap();
             let pid = c.id();
@@ -840,14 +1684,13 @@ mod tests {
                 .set_modified(then)
                 .unwrap();
         };
-        write("bbbb0001", alive.id(), 30);
+        write("bbbb0001", alive.pid(), 30);
         write("bbbb0002", dead, 2);
         write("bbbb0003", dead, 26);
         let unstarted = home.join(".sheepy/agents/bbbb0004");
         std::fs::create_dir_all(&unstarted).unwrap();
         let out = local("sh").args(["-c", CLEAN, "sh"]).output().unwrap();
-        let _ = alive.kill();
-        let _ = alive.wait();
+        alive.end();
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "bbbb0003");
         for (k, why) in [
             ("bbbb0001", "its process runs: kept, idle 30 hours"),
@@ -1234,6 +2077,37 @@ exit 5"#,
                 "sh"
             ]])
         );
+    }
+
+    /// The last `ready` event of a helper, read on its machine from the
+    /// events it wrote (sheepy_agent.py's `json.dumps`); nothing for one
+    /// that never said it, or has no events, or isn't a helper's key.
+    #[tokio::test]
+    async fn a_helpers_last_ready_event_is_read_from_its_events() {
+        let herdr = Herdr::machine("");
+        let dir = herdr.home().join(".sheepy/agents/abc12345");
+        std::fs::create_dir_all(&dir).unwrap();
+        let line = |v: Value| {
+            serde_json::to_string(&v)
+                .unwrap()
+                .replace("\":", "\": ")
+                .replace(",\"", ", \"")
+        };
+        let events = [
+            line(json!({ "model": "first", "t": "ready", "at": 1 })),
+            line(json!({ "state": "idle", "t": "status", "at": 2 })),
+            line(json!({ "model": "codex-own", "effort": "high", "t": "ready", "at": 3 })),
+            line(json!({ "text": "said \"t\": \"ready\" in words", "t": "notice", "at": 4 })),
+        ];
+        std::fs::write(dir.join("events.jsonl"), events.join("\n") + "\n").unwrap();
+        assert_eq!(
+            ready_said(Some("vps"), "abc12345").await,
+            Some(json!({ "model": "codex-own", "effort": "high", "t": "ready", "at": 3 }))
+        );
+        std::fs::create_dir_all(herdr.home().join(".sheepy/agents/abc12346")).unwrap();
+        assert_eq!(ready_said(Some("vps"), "abc12346").await, None, "no events");
+        assert_eq!(ready_said(Some("vps"), "x y").await, None, "not a key");
+        assert_eq!(herdr.calls().len(), 2, "nothing asked for a bad key");
     }
 
     #[tokio::test]

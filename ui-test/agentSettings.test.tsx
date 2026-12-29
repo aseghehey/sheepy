@@ -10,16 +10,18 @@ function serve(files: Record<string, string>) {
     return { path: agent === "codex" ? "/h/.codex/config.toml" : "/h/.claude/settings.json", text: files[key] ?? "", exists: key in files };
   };
   handlers.agent_settings_write = ({ machine, agent, text }: any) => { files[`${machine ?? ""}:${agent}`] = text; return "saved"; };
-  handlers.agent_models = () => ({ models: [{ slug: "openai.gpt-5.6-sol", name: "GPT-5.6 Sol", efforts: ["high"] }] });
+  handlers.agent_models = () => ({ models: [{ slug: "default", name: "Default", efforts: ["high"] }, { slug: "openai.gpt-5.6-sol", name: "GPT-5.6 Sol", efforts: ["high"] }] });
 }
 
 describe("agent settings", () => {
   it("show Claude Code's common settings, including values they don't list, and save a change", async () => {
     const files: Record<string, string> = { ":claude": '{\n  "model": "opus",\n  "permissions": { "defaultMode": "auto", "allow": ["Bash(ls)"] }\n}\n' };
     serve(files);
-    render(<AgentSettings machines={[null, "devdesk"]} onClose={() => {}} />);
+    render(<AgentSettings machines={[null, "devhost"]} onClose={() => {}} />);
     const model = await screen.findByLabelText("Default model") as HTMLSelectElement;
     expect(model.value).toBe("opus");
+    await waitFor(() => expect([...model.options].map((o) => o.value)).toContain("openai.gpt-5.6-sol"));
+    expect([...model.options].map((o) => o.value), "the list's own Default isn't a second one").not.toContain("default");
     const mode = screen.getByLabelText("Permission mode") as HTMLSelectElement;
     expect(mode.value).toBe("auto");
     fireEvent.change(mode, { target: { value: "plan" } });
@@ -30,17 +32,17 @@ describe("agent settings", () => {
   });
 
   it("edit Codex's config on another machine, keeping its comments and sections", async () => {
-    const files: Record<string, string> = { "devdesk:codex": '# mine\nmodel = "openai.gpt-5.6-sol"\n\n[model_providers.x]\nname = "x"\n' };
+    const files: Record<string, string> = { "devhost:codex": '# mine\nmodel = "openai.gpt-5.6-sol"\n\n[model_providers.x]\nname = "x"\n' };
     serve(files);
-    render(<AgentSettings machines={[null, "devdesk"]} onClose={() => {}} />);
-    fireEvent.change(await screen.findByLabelText("Host"), { target: { value: "devdesk" } });
+    render(<AgentSettings machines={[null, "devhost"]} onClose={() => {}} />);
+    fireEvent.change(await screen.findByLabelText("Host"), { target: { value: "devhost" } });
     fireEvent.change(screen.getByLabelText("Agent"), { target: { value: "codex" } });
     const sandbox = await screen.findByLabelText("Sandbox") as HTMLSelectElement;
     await waitFor(() => expect((screen.getByLabelText("Default model") as HTMLSelectElement).value).toBe("openai.gpt-5.6-sol"));
     fireEvent.change(sandbox, { target: { value: "workspace-write" } });
     await screen.findByText(/Sandbox saved/);
-    expect(files["devdesk:codex"]).toBe('# mine\nmodel = "openai.gpt-5.6-sol"\nsandbox_mode = "workspace-write"\n\n[model_providers.x]\nname = "x"\n');
-    expect(callsOf("agent_settings_write")[0]).toMatchObject({ machine: "devdesk", agent: "codex" });
+    expect(files["devhost:codex"]).toBe('# mine\nmodel = "openai.gpt-5.6-sol"\nsandbox_mode = "workspace-write"\n\n[model_providers.x]\nname = "x"\n');
+    expect(callsOf("agent_settings_write")[0]).toMatchObject({ machine: "devhost", agent: "codex" });
   });
 
   it("edit the whole file, and show why a save was refused", async () => {

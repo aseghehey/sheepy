@@ -68,7 +68,7 @@ asked = set()
 def out(o): print(json.dumps(o), flush=True)
 def state(s):
     if says_state:
-        out({"type": "system", "subtype": "session_state_changed", "state": s, "sdk_host_only": True, "session_id": "0412402d-2239-43de-b2a4-2e360538da88"})
+        out({"type": "system", "subtype": "session_state_changed", "state": s, "sdk_host_only": True, "session_id": "00000000-0000-4000-8000-000000000019"})
 def say(messages):
     questions = [o for o in messages if o.get("type") == "control_request" and o["request"]["subtype"] == "can_use_tool"]
     for o in messages:
@@ -146,7 +146,7 @@ const chat = chatWith({ claude: CLAUDE, codex: CODEX });
 
 // ---------------------------------------------------------------- Claude Code
 
-const SESSION = "0412402d-2239-43de-b2a4-2e360538da88";
+const SESSION = "00000000-0000-4000-8000-000000000019";
 // The initialize answer and an empty /mcp list, as Claude Code gives them.
 const READY = {
   initialize: [{ response: { commands: [{ name: "review", description: "Review a pull request", argumentHint: "<pr>" }], output_style: "default" } }],
@@ -205,6 +205,76 @@ test("Claude Code: a new session's id and log come from its init, and a quick mo
   assert.deepEqual(pick(s.state(), ["state", "session", "log", "model", "effort", "mode", "title", "named", "turns", "error"]),
     { state: "exited", session: SESSION, log, model: "claude-opus-5-5", effort: "high", mode: "default", title: "Fix the checkout timeout", named: false, turns: 1, error: undefined },
     "a model's title: not a name the person gave");
+});
+
+// This machine's boot, as the helper and Sheepy's liveness checks read it
+// (sheepy_agent.py `boot_id`, agentd.rs `helper_runs`).
+const thisBoot = () => {
+  try { return readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim(); } catch { /* not Linux */ }
+  return execFileSync("/usr/sbin/sysctl", ["-n", "kern.bootsessionuuid"], { encoding: "utf8" }).trim();
+};
+
+test("the helper's state says which boot of its machine it runs in, and when its process began", async (t) => {
+  const before = Date.now();
+  const s = chat(t, "claude", { answers: READY });
+  await s.event("the MCP servers", (e) => e.t === "mcp");
+  const state = s.state();
+  assert.equal(state.boot, thisBoot(), "so a helper of an earlier boot is known gone, whatever has its pid now");
+  assert.ok(state.started >= before - 1000 && state.started <= Date.now(), `started ${state.started}, the test began at ${before}`);
+  assert.equal(state.pid, s.pid);
+  assert.equal(await s.stop(), 0);
+  assert.equal(s.state().started, state.started, "the same process: the same start");
+});
+
+test("a state that can't be written (a full disk) leaves the last one whole; the helper and its agent go on, and write it once they can", async (t) => {
+  const s = chat(t, "claude", { answers: READY, reactions: [{ on: { type: "user" }, say: [init(), reply("Found it."), result()] }] });
+  await s.event("the MCP servers", (e) => e.t === "mcp");
+  const last = readFileSync(join(s.folder, "state"), "utf8");
+  // Where the state is written first, something that can't be written to:
+  // every write fails, as on a full disk; and so do the events.
+  mkdirSync(join(s.folder, "state.tmp"));
+  rmSync(join(s.folder, "events.jsonl"));
+  mkdirSync(join(s.folder, "events.jsonl"));
+  await s.command({ c: "send", text: "Find the timeout" });
+  await s.request("the message, at its agent", (r) => r.type === "user");
+  await until("the helper to say it couldn't write", () => s.terminal().includes("couldn't write its state"));
+  assert.equal(readFileSync(join(s.folder, "state"), "utf8"), last, "the last state, whole");
+  assert.equal(s.terminal().split("couldn't write its state").length, 2, "said once");
+  rmSync(join(s.folder, "state.tmp"), { recursive: true });
+  rmSync(join(s.folder, "events.jsonl"), { recursive: true });
+  assert.equal(await s.stop(), 0, "it went on, and stops as asked");
+  assert.equal(s.state().state, "exited", "written again once it can be");
+  assert.equal(s.state().session, SESSION, "with what happened meanwhile");
+});
+
+// An event written after one that couldn't be (a full disk, which may
+// leave half a line) starts on a line of its own, so it can be read: by
+// calling the helper's emit.
+test("an event after a write that failed is on a line of its own, past what that write left", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "sheepy-events-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const py = `import json, os, sys, threading
+sys.path.insert(0, sys.argv[1])
+import sheepy_agent as a
+a.to_terminal = lambda text: None
+h = a.Helper.__new__(a.Helper)
+h.lock, h.dir, h.unsent = threading.Lock(), sys.argv[2], 0
+events = os.path.join(h.dir, "events.jsonl")
+os.mkdir(events)
+a.Helper.emit(h, "status", state="working")
+os.rmdir(events)
+with open(events, "w") as f:
+    f.write('{"t": "status", "sta')
+a.Helper.emit(h, "status", state="idle")
+a.Helper.emit(h, "status", state="waiting")
+print(json.dumps(open(events).read()))
+`;
+  const out = spawnSync("python3", ["-c", py, HELPER.replace(/\/[^/]+$/, ""), dir], { encoding: "utf8", timeout: 30000, env: { ...process.env, PYTHONDONTWRITEBYTECODE: "1" } });
+  assert.equal(out.status, 0, out.stderr);
+  const lines = JSON.parse(out.stdout).split("\n");
+  const read = lines.map((l) => { try { return JSON.parse(l); } catch { return null; } });
+  assert.equal(read[0], null, "the half line, alone");
+  assert.deepEqual(read.filter(Boolean).map((e) => e.state), ["idle", "waiting"], "each event after it, whole");
 });
 
 test("Claude Code: a title still being made when the session stops ends with the helper, so nothing it started runs on or is saved after", async (t) => {
@@ -943,6 +1013,13 @@ test("herdr-core: a report herdr-core would refuse isn't sent (it would take bac
 // background sub-agent, runs two steps at once and ends while both still run;
 // a 100 s command with its heartbeats; a message sent mid-turn; a Stop.
 const recorded = (name) => JSON.parse(readFileSync(new URL(`./fixtures/stream/claude-${name}.json`, import.meta.url), "utf8"));
+
+test("the recorded streams keep none of their runs' own ids: each one is made up, the session's too", () => {
+  const ids = ["background", "heartbeat", "interrupt", "midturn"]
+    .flatMap((name) => JSON.stringify(recorded(name)).match(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi) ?? []);
+  assert.ok(ids.includes(SESSION));
+  assert.deepEqual(ids.filter((id) => !/^00000000-0000-4000-8000-\d{12}$/.test(id)), []);
+});
 // Claude Code's get_context_usage answers as recorded (2.1.358), the fields the helper reads.
 const CONTEXT = { totalTokens: 19391, maxTokens: 400000, rawMaxTokens: 400000, autoCompactThreshold: 367000, isAutoCompactEnabled: true, percentage: 5, autocompactSource: "experiment", model: "claude-sonnet-5-6" };
 const doings = (s) => s.events("doing");

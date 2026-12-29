@@ -148,6 +148,17 @@ pub fn local_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
     cmd
 }
 
+/// `local_command`, for code that can't wait on tokio (a quick look such
+/// as a process's age, made while an action is checked): a std process,
+/// with the same environment, the fake home's in tests.
+#[allow(clippy::disallowed_methods)] // local_command's, for std.
+pub fn local_std_command(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
+    #[cfg(test)]
+    return fake::command(program);
+    #[cfg(not(test))]
+    std::process::Command::new(program)
+}
+
 /// A program started on this computer in a process group of its own. If
 /// this is dropped before the program ended (Sheepy stopped waiting: a
 /// timeout, a call given up), the whole group is ended: the program and

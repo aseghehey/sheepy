@@ -1,8 +1,10 @@
 # Contributing to Sheepy
 
 Thanks for helping. This page covers building Sheepy, testing a change,
-and how it's put together. For what Sheepy does, see the
-[README](README.md) and the [guide](docs/usage.md).
+opening a pull request and how it's put together. How the code is written
+(where things go, sizes, tests, errors, each language's rules) is in
+[AGENTS.md](AGENTS.md), which coding agents read too. For what Sheepy does,
+see the [README](README.md) and the [guide](docs/usage.md).
 
 ## Set up
 
@@ -179,22 +181,25 @@ Python), since the share is by line.
 
 ## Pull requests
 
-- **Add a test with every change**, in `test/` for logic and in `ui-test/`
-  for anything on screen. Run `npm run check` before you push.
+- **One change per pull request**, with its tests ([AGENTS.md](AGENTS.md)
+  says which). Run `npm run check` before you push.
 - **Write a Release notes section** in the pull request's description, a
   bullet or two for people who use Sheepy. It goes into the release's notes
   and into Sheepy's "What's new". A pull request without one is listed by
-  its title.
+  its title. Say so when there's nothing for them (docs, tests, tools).
 
   ```md
   ## Release notes
   - Slash commands work: /model, /effort and /status show their menus here.
   ```
 
-- **A new Rust command** must be added in three places: `generate_handler!` in
-  `src-tauri/src/lib.rs`, `COMMANDS` in `src-tauri/build.rs`, and
-  `allow-<name>` in `src-tauri/capabilities/default.json`. A test checks
-  that all three match.
+  Below it, **What and why** (the problem, and what changed) and **Tests**
+  (what checks it, and that each new test fails without the change).
+- **Commits** say what changed in the subject, with its area when that
+  helps (`Reconciler: a session a hidden helper holds waits, not done`),
+  and a body with what, why, how it was verified, and what it touches.
+- **Every comment in a review is answered** in its thread: fixed, or why
+  not.
 - **If the window looks different**, update the screenshots (see below).
 
 ## Badges above the message box: add a provider
@@ -224,16 +229,153 @@ export default function effort(view: ChatView): BadgeSpec[] {
   theme's colours so they follow every theme). A new tone sets its three the
   same way; a tone without them is drawn as neutral.
 - `icon` is the name of an icon in `src/components/icons.tsx`
-  (`"TerminalIcon"`); when the row is too narrow, badges with an icon show it
-  alone, with their label in the tooltip.
-- `action` makes it a button; the chat's `onAction` is told the action's name.
+  (`"TerminalIcon"`); when the row is short of room, a badge with an icon can
+  show it alone, with its label in the tooltip.
+- `priority`, 0 to 100 (default 50), says what gives way when the row is short
+  of room, apart from where a badge sits (`order`): higher keeps its full form
+  longer. Lowest first, the row shrinks badges to their icons, then folds them
+  into a "+N" button that lists them (on hover, or pressed), then truncates
+  labels with an ellipsis (the whole label in the tooltip). Equal priorities
+  give way in the reverse of `order`. A `danger` badge is never folded. As set
+  now: activity 90, context 80 at warn or danger and 25 else, background 40
+  while a task runs and 10 once all are done. The fitting is a pure function,
+  `fitBadges` in `src/lib/badgeFit.ts`, tested on its own; a label is never
+  wider than 24em, and nothing in the row clips (it's fitted instead).
+- `action` makes it a button; the chat's `onAction` is told the action's name,
+  the spec and the badge's element (for one folded into "+N", that button), to
+  anchor a popover to: `BadgePopover` (`src/components/badges/`) floats above
+  it (below when there's no room), closes on Escape and a press outside, and
+  takes the focus and gives it back. Each badge's root has `data-badge-id`.
+  Anything a badge opens goes in one, never into the dock (it would push the
+  message box): the background tasks' list does. A popover is never taller
+  than `popoverMaxHeight`, the least of 40% of the chat's height, 24rem and
+  the room beside its badge (`POPOVER_ROOM`). It's a column: mark the part
+  that should scroll (a list) `.popover-scroll`, and only it scrolls, its
+  heading and buttons staying in view; with nothing marked the whole card
+  scrolls. The model picker in the dock is held the same way
+  (`useCapHeight`). It places itself again when its own size changes (content that loads
+  after it opens), its badge's or the chat's, batched to a frame. It fades and
+  slides in a few pixels; give it `open={false}` rather than unmounting it to
+  have it fade out too. With reduced motion it does neither. `badgeAnchor`
+  finds where a badge is now (itself, or the "+N" it's folded into), to follow
+  it as the row refits.
+- `<Badge size="sm">` is the same badge smaller, for tags in a list (the
+  sidebar's rows): the same tones and behaviour.
 - `busy` draws a spinner (a dot with reduced motion), and what busy badges say
   is told to screen readers as it changes.
 
-Test a provider as a function, and the row in `ui-test/badges.test.tsx`.
+Test a provider as a function, and the row in `ui-test/badges.test.tsx`
+(its fitting in `ui-test/badge-fit.test.tsx`).
 What the agent is doing comes from its helper's `doing` events, read and
 worded in `src/lib/doing.js`; the chat draws the row through
 `src/components/Busy.tsx`, which ticks its clocks once a second.
+
+## Menus: one dropdown for every list of choices
+
+Every list you pick from (the slash menu, the model picker, the agent
+picker, the status cards) is `Menu` from `src/components/Menu.tsx`, moved by
+`useMenuNav` from `src/components/useMenuNav.ts`, so they all look and work alike.
+Don't build another.
+
+- `<Menu label header? footer? listProps?>` is a column: a small, quiet
+  `.menu-header`, the `.menu-list` (a `listbox` named `label`, the only part
+  that scrolls) and a `.menu-footer` for controls that stay in view (an
+  effort segment). `<MenuSection title>` groups rows under a title.
+- `<MenuItem detail? hint? icon? selected? disabled? onPick>` is one row: its
+  words, then a quieter `detail` ("Opus  1M context"; it's cut short first
+  when the row is narrow), then a `hint` at the end, or a check when it's
+  `selected` (the current choice, `aria-selected`). Its name is its words and
+  detail joined by a comma ("Opus, 1M context"); the hint describes it.
+- `useMenuNav({ count, onPick, onClose?, onTab?, labelOf?, disabled?, initial?, holdsFocus? })`
+  gives the `active` row and `onKeyDown`: ↑ and ↓ round the list, Home and
+  End, Enter picks, Escape closes (an empty menu too), Tab completes when
+  `onTab` is given (else it moves the focus on), and with `labelOf` typing
+  jumps to a row. Rows `disabled(i)` says are off are passed over by the
+  keys and the pointer, and never picked. Spread
+  `itemProps(i)` on each row (the pointer over a row makes it active) and
+  `listProps` on the menu. With `holdsFocus` the list takes the focus and its
+  keys. Without, another control keeps the focus (the message box, its caret
+  staying put): call `onKeyDown` from its handler (it says whether it took
+  the key; Home, End and typing stay the box's) and spread `ownerProps` on
+  it for `aria-activedescendant`. The
+  active row is kept scrolled into view.
+- To float, put it in a `BadgePopover`: by a badge, or by the message box
+  with `focus={false}`. It shrinks to the popover's height.
+- Its size and colours are the `--menu-*` tokens in `src/styles/menu.css`: 26px rows
+  (a macOS menu row is 22 to 24pt, plus room for 12.5px text and a hint),
+  240 to 280px wide, at most 320px tall. The active row and the quiet text
+  are made from the theme's own colours so they read (4.5:1) in every theme;
+  `ui-test/menu.test.tsx` measures them, with `ui-test/cssColours.ts`.
+
+## Slash commands: one registry per agent
+
+Each agent's commands are one list, `src/lib/agents/<agent>/slash.js`: an
+entry per command with its `name`, `help` (a few words), `args` (`<x>` it
+needs, `[x]` it may take), `aliases`, `group` (Session, Context, Project) and
+`chat`, how it runs in Sheepy's chat. Adding a command is adding its entry.
+`src/lib/slash.js` says what each field means and does the rest:
+`commandsFor` (what the menu offers), `slashMenu` (what matches what's typed,
+best first), `commandNamed` (what was typed).
+
+- **In a terminal** every command is typed into the agent, which draws its
+  own menu (QuestionCard shows it). One the agent's terminal lacks has
+  `terminal: false`.
+- **In Sheepy's chat** a command runs by its `chat` (`CHAT_RUNS`): `agent`
+  (the default) goes to the agent; `pick` opens Sheepy's model or effort
+  picker when given nothing (the same one the model's badge opens), and
+  sets what it's given; `status`, `mcp` and `settings` are Sheepy's cards
+  and Agent settings; `menu` (/help) is the menu itself; `terminal` isn't
+  offered, and typed says it works only in the agent's terminal and how to
+  move there; `off` (a terminal's look) isn't offered. The commands the
+  agent's helper lists (Claude Code's skills) are offered too, under "More".
+- The menu (`components/SlashMenu.tsx`) is a `Menu` floating above the
+  message box in a `BadgePopover`; the box keeps the focus and its keys
+  (`useMenuNav`): ↑ and ↓, Enter runs (fills in one that needs more), Tab
+  fills in, Esc hides it.
+
+Test a registry's shape in `test/agent-contract.test.js` and `test/slash.test.js`,
+the menu in `ui-test/slash.test.tsx`, and each kind in the chat in
+`ui-test/slash-chat.test.tsx`.
+
+## Models: one source for every list
+
+Every list of models in the window (the picker `/model` opens, the model's
+badge, New session, Agent settings) comes from one function, `modelsFor(agent,
+machine)` in `src/lib/offers.ts` (the logic is `createModelSource` in
+`src/lib/modelSource.js`, tested in `test/model-source.test.js`). A component
+takes it through `useOffers(agent, machine, current)`
+(`src/components/ModelMenu.tsx`): `{ models, effortsOf(model), asking, error,
+standard }`, the last list known at once and the current one when it comes,
+with the session's own model (`current`) among the choices. Nothing else asks
+`core.agentModels`, and Sheepy keeps no list of an agent's models itself.
+
+- **Where a list comes from:** the agent, on its machine (`agents.py offers
+  <agent> <program>`, each `Finder.models`): Claude Code's answer to its
+  stream-json `initialize` (what its `/model` lists, the models its settings
+  add too, each with its efforts), `codex debug models`, and `kiro-cli chat
+  --list-models --format json`. Each answer has a stamp of the agent's
+  `--version`.
+- **When it's asked again:** a list changes with the agent's version (an
+  update brings new models) and with its settings or account, which Sheepy
+  can't watch. So the first time a list is wanted after Sheepy starts, it's
+  asked whole; after that, each time it's wanted, once a minute at most
+  (`RECHECK_MS`), only the version is checked (`offers` given the stamp
+  answers `{ same: true }` while it's still that, in a fraction of a second),
+  and the whole list asked again once it changed.
+- **Fail open:** the last list each agent gave on each machine is kept
+  (localStorage, `models:<agent>:<machine>`). It shows at once, and stays when
+  the agent can't be asked, with `error` saying why; the session's own model
+  is always a choice, and `/model <id>` takes any id typed.
+- **The current one and the default:** a session's log names the model an
+  alias stands for (`claude-sonnet-5-6` for `sonnet`); `modelIn` finds it by
+  either, a named model before the list's `default`, and that's the one
+  marked. A menu with its own "default" choice (Agent settings, New session)
+  lists `namedModels`: without the list's `default`, which would show twice
+  and, picked, write `"default"` where its own leaves the setting unset.
+
+An agent lists its models by having `asksForModels` in `agents.json` and a
+`models` in its finder; test it with its program's real output, made generic,
+in `test/fixtures/models/` (`test/agents.test.js`).
 
 ## Screenshots
 
@@ -269,8 +411,8 @@ herdr-core, and a React window (`src/`) draws the chat in macOS's own WebKit.
   process id in it, so `src-tauri/src/agents.py` finds it on that machine: a
   resumed session's id from its command line, else the log in the process's
   folder that began when the process did. The same script (with each agent's
-  `agents/<agent>/find.py`) lists the models an agent offers and discovers
-  sessions running outside Sheepy.
+  `agents/<agent>/find.py`) lists the models an agent offers (see *Models*
+  above) and discovers sessions running outside Sheepy.
 - **A Kiro session's log** (`~/.kiro/sessions/…/<session>/messages.jsonl`)
   is found by the lease its process holds (`~/.kiro/session-leases`).
 - **Following a log** uses encontra on that machine: the end of the log
@@ -310,7 +452,7 @@ herdr-core, and a React window (`src/`) draws the chat in macOS's own WebKit.
   read forgivingly (`src/lib/comments.js`). Threads find their text again by
   their quote and the text around it (`src/lib/anchor.js`).
 - **The window can call only Sheepy's own commands**, each by name (see
-  *A new Rust command* above).
+  *A Rust command* in [AGENTS.md](AGENTS.md#one-way-to-do-each-thing)).
 
 ## Releasing
 

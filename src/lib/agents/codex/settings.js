@@ -2,7 +2,7 @@
 
 export const format = "toml";
 
-// The model's choices are the ones Codex offers (agent_models).
+// The model's choices are the ones Codex lists (lib/offers.ts modelsFor).
 export const fields = [
   { key: "model", label: "Default model", help: "What new sessions start with", options: [] },
   { key: "model_reasoning_effort", label: "Reasoning effort", help: "How hard it thinks by default",

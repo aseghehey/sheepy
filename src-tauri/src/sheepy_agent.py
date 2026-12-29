@@ -12,7 +12,10 @@
 #                          doing (what it's doing now: see Doing)
 #   <dir>/state            the latest of it, for the sidebar: agent, state,
 #                          session, log, model, effort, title, turns (finished,
-#                          for unread), pid, updated; and for notifications:
+#                          for unread), pid, updated, started (when its
+#                          process began), boot (its machine's boot, so a
+#                          helper of an earlier boot is known gone); and
+#                          for notifications:
 #                          state_at (when state last changed), asks (the
 #                          questions it's waiting on: id, text), background
 #                          (work still running: kind agent|command, since),
@@ -62,10 +65,35 @@ POLL = 0.15
 TAKEN = 1000
 # This helper's version, in its state: Sheepy restarts an idle session's
 # helper on its own when it's older (src/lib/helper.js HELPER_VERSION).
-VERSION = 11
+VERSION = 13
 # When this helper started: how long its agent took to take messages is
 # kept in its state (ready_ms), for Sheepy's timings.
 STARTED = time.time()
+# When this process began, in its state (`started`, ms) as it was: STARTED
+# starts over when a held start begins.
+BORN_MS = int(STARTED * 1000)
+
+
+def boot_id():
+    """Which boot of its machine this helper runs in: Linux's boot id, a
+    Mac's boot session; None where neither can be read. In its state
+    (`boot`), so Sheepy knows a helper of an earlier boot is gone, whatever
+    process has its pid now (agentd.rs `helper_runs`)."""
+    try:
+        with open("/proc/sys/kernel/random/boot_id") as f:
+            return f.read().strip() or None
+    except OSError:
+        pass
+    try:
+        said = subprocess.run(["/usr/sbin/sysctl", "-n", "kern.bootsessionuuid"], stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL, universal_newlines=True, timeout=5)
+        return said.stdout.strip() or None
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+# Read once: a process runs in one boot.
+BOOT = boot_id()
 
 
 def since_start():
@@ -213,7 +241,12 @@ class Helper:
         self.state = {"agent": agent, "state": "starting", "session": None, "log": None, "model": None,
                       "effort": None, "title": None, "turns": 0, "pid": os.getpid(), "updated": 0, "version": VERSION,
                       "state_at": None, "asks": [], "background": [], "queued": 0, "input_at": None, "stopped": False,
-                      "reply": None, "failed": None, "named": False, "held": False, "trust": False}
+                      "reply": None, "failed": None, "named": False, "held": False, "trust": False,
+                      "boot": BOOT, "started": BORN_MS}
+        # Why its state couldn't be written last (a full disk), till it can
+        # be; and how many events couldn't, in a row.
+        self.unsaved = None
+        self.unsent = 0
         # Started again in its own folder (herdr-core lost it): its turns go on
         # counting from the last one's, so a turn after this one is unread.
         try:
@@ -327,8 +360,22 @@ class Helper:
         # Not "kind": an event's fields may have one (Codex's asks do).
         event = dict(fields, t=event_type, at=int(time.time() * 1000))
         with self.lock:
-            with open(os.path.join(self.dir, "events.jsonl"), "a") as f:
-                f.write(json.dumps(event) + "\n")
+            try:
+                with open(os.path.join(self.dir, "events.jsonl"), "a") as f:
+                    # After a write that failed, which may have left half a
+                    # line, this one starts on a line of its own: that half
+                    # can't be read, this one can (readers pass over a line
+                    # that isn't an event, and an empty one).
+                    f.write(("\n" if self.unsent else "") + json.dumps(event) + "\n")
+            except OSError as e:
+                # A full disk: the event is lost, the helper and its agent
+                # go on (its state says what's so once it can be written).
+                # Said once while they can't be written.
+                if not self.unsent:
+                    say("couldn't write its events: %s" % e)
+                self.unsent += 1
+                return
+            self.unsent = 0
 
     def set(self, **fields):
         # Its status events in the order its state changed, whichever thread changed it.
@@ -339,15 +386,37 @@ class Helper:
             self.state["updated"] = int(time.time() * 1000)
             if changed:
                 self.state["state_at"] = self.state["updated"]
-            tmp = os.path.join(self.dir, "state.tmp")
-            with open(tmp, "w") as f:
-                json.dump(self.state, f)
-            os.replace(tmp, os.path.join(self.dir, "state"))
+            self.save()
             if changed:
                 self.emit("status", state=fields["state"])
             self.tell_status()
             if moved:
                 self.report()
+
+    def save(self):
+        """Its state in its folder, whole or not at all: written to a file
+        beside it, on disk (fsync: a machine that stops a moment later
+        keeps this state, not an empty file), then put in its place. One
+        that can't be written (a full disk) leaves the last one there and
+        is said once on its terminal; the helper and its agent go on, and
+        the next change writes it all. Under lock."""
+        tmp = os.path.join(self.dir, "state.tmp")
+        try:
+            with open(tmp, "w") as f:
+                json.dump(self.state, f)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, os.path.join(self.dir, "state"))
+        except OSError as e:
+            if self.unsaved is None:
+                say("couldn't write its state: %s" % e)
+            self.unsaved = str(e)
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            return
+        self.unsaved = None
 
     def exited(self, **fields):
         """Its agent is gone: nothing waits on the person and nothing runs any more."""
@@ -453,10 +522,6 @@ def beat_secs():
         except ValueError:
             pass
     return BEAT_SECS
-
-
-def now_ms():
-    return int(time.time() * 1000)
 
 
 def what_of(tool, inp):
@@ -928,10 +993,16 @@ class Runner(abc.ABC):
 
     # ---- its questions
 
-    def ask(self, rid, tool, inp, reason=None, blocking=True, about=None, **event):
+    def ask(self, rid, tool, inp, reason=None, blocking=True, about=None, plain=False, **event):
         """The agent asks the person: into the events, and the state's list
-        when it waits for the answer (`blocking`)."""
-        shown = {"text": ask_text(tool, inp, reason), "at": now_ms(), "kind": ask_kind(tool)} if blocking else None
+        when it waits for the answer (`blocking`). `plain`: `tool` is only
+        a name to show (an ACP tool call's title), not one a card knows; the
+        window then shows it with its whole input."""
+        if plain:
+            shown = {"text": clip(reason or "Wants to use %s" % tool), "at": now_ms(), "kind": "permission"} if blocking else None
+            event["plain"] = True
+        else:
+            shown = {"text": ask_text(tool, inp, reason), "at": now_ms(), "kind": ask_kind(tool)} if blocking else None
         with self.asks_lock:
             self.asks[rid] = Ask(about, shown)
             self.h.emit("ask", id=rid, tool=tool, input=inp, reason=reason, blocking=blocking, **event)

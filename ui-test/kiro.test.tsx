@@ -7,11 +7,10 @@ import { McpCard } from "../src/components/McpCard";
 import { NewSessionPalette } from "../src/components/NewSessionPalette";
 import { Palette } from "../src/components/Palette";
 import { PickCard } from "../src/components/PickCard";
-import { ModelMenu } from "../src/components/ModelMenu";
 import { HELPER_VERSION } from "../src/lib/helper.js";
 import { handlers, emit, callsOf } from "./tauri";
 
-const ID = "sess_0412402d-2239-43de-b2a4-2e360538da88";
+const ID = "sess_00000000-0000-4000-8000-000000000019";
 const LOG = `/home/me/.kiro/sessions/0123456789abcdef/${ID}/messages.jsonl`;
 const KEY = "6b133875abcd";
 const kiroTerm = { address: "t2", state: "live", title: "kiro-cli", labels: {},
@@ -99,6 +98,8 @@ describe("Kiro sessions", () => {
 
   it("say their status in Sheepy's chat, the context as a share", async () => {
     await openInChat();
+    // The badge above the message box, from the share alone.
+    expect(await screen.findByText("42% context")).toBeTruthy();
     await run("/status");
     const card = await screen.findByRole("dialog", { name: "Session status" });
     expect(within(card).getByText("42%")).toBeTruthy();
@@ -167,7 +168,7 @@ describe("starting a Kiro session", () => {
     expect(screen.getByRole("dialog", { name: "New Kiro session" })).toBeTruthy();
     const model = screen.getByLabelText("Model");
     expect(await within(model).findByText("Kiro's default (Auto)")).toBeTruthy();
-    expect(callsOf("agent_models")).toEqual([{ machine: null, agent: "kiro" }]);
+    expect(callsOf("agent_models").filter((c) => c.agent === "kiro")).toEqual([{ machine: null, agent: "kiro", stamp: null }]);
     fireEvent.change(model, { target: { value: "sonnet-x" } });
     const effort = screen.getByLabelText("Effort");
     expect(within(effort).getByText("Default (high)")).toBeTruthy();
@@ -199,17 +200,8 @@ describe("Kiro's choices and lists", () => {
     expect(screen.getByText("Reading the models…")).toBeTruthy();
     expect(await screen.findByText("This model has no efforts to choose from.")).toBeTruthy();
     handlers.agent_models = () => { throw "kiro-cli isn't installed there"; };
-    rerender(<PickCard {...props} what="model" machine="devdesk" current={{ model: null, effort: null }} />);
-    expect(await screen.findByText("Its models couldn't be read.")).toBeTruthy();
-  });
-
-  it("an effort in its terminal goes in as typed, with no restart", async () => {
-    handlers.agent_models = () => MODELS;
-    handlers.send = () => null;
-    render(<ModelMenu address="t2" machine="kiro-host" agent="kiro" status="idle" shown={{ model: "Sonnet X", effort: null, pending: false, id: "sonnet-x" }} onChanged={() => {}} />);
-    await waitFor(() => expect(within(screen.getByLabelText("Effort")).getByText("low")).toBeTruthy());
-    fireEvent.change(screen.getByLabelText("Effort"), { target: { value: "low" } });
-    await waitFor(() => expect(callsOf("send")[0]).toMatchObject({ address: "t2", text: "/effort low" }));
+    rerender(<PickCard {...props} what="model" machine="devhost" current={{ model: null, effort: null }} />);
+    expect(await screen.findByText(/^Its models couldn't be read\. Type \/model and a model's id/)).toBeTruthy();
   });
 
   it("its MCP servers are listed, with nothing to reconnect", () => {

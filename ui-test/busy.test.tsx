@@ -10,13 +10,13 @@ import { HELPER_VERSION } from "../src/lib/helper.js";
 
 const KEY = "6b133875abcd";
 const LOG = "/h/.claude/projects/-srv-shop/s1.jsonl";
-const term = (agent: string) => ({ address: "devdesk/t7", state: "live", agent: null, title: "", status: null,
+const term = (agent: string) => ({ address: "devhost/t7", state: "live", agent: null, title: "", status: null,
   labels: { "sheepy.helper": KEY, "sheepy.agent": agent, "sheepy.title": "Fix checkout", "sheepy.group": "Shop" },
   foreground: { name: "Python", pid: 70, cwd: "/srv/shop" } });
 
 function serve(agent = "claude", state = "working") {
   handlers.terminals = () => ({ terminals: [term(agent)] });
-  handlers.machines = () => ({ machines: [{ name: "devdesk", state: "connected" }] });
+  handlers.machines = () => ({ machines: [{ name: "devhost", state: "connected" }] });
   handlers.ssh_hosts = () => [];
   handlers.models = () => [];
   handlers.codex_models = () => ({ models: [] });
@@ -27,7 +27,7 @@ function serve(agent = "claude", state = "working") {
 }
 const side = () => within(document.querySelector("aside.sidebar") as HTMLElement);
 // Each call is the whole of the events file so far (first: true).
-const events = (...es: any[]) => emit("log", { id: `agent:devdesk:${KEY}`, first: true, from: 0, to: 10, lines: es.map((e, i) => ({ at: i, line: JSON.stringify(e) })) });
+const events = (...es: any[]) => emit("log", { id: `agent:devhost:${KEY}`, first: true, from: 0, to: 10, lines: es.map((e, i) => ({ at: i, line: JSON.stringify(e) })) });
 const doing = (more: any = {}) => ({ t: "doing", heard: Date.now(), steps: [], tasks: [], context: null, ...more });
 const step = (tool: string, what: string, ago: number) => ({ id: `u-${what}`, tool, what, since: Date.now() - ago, now: null });
 const lastCommand = () => callsOf("agent_command").slice(-1)[0]?.command;
@@ -39,11 +39,11 @@ async function openIt() {
   await waitFor(() => expect(callsOf("follow").some((f) => f.file === `/h/.sheepy/agents/${KEY}/events.jsonl`)).toBe(true));
   // Its conversation, read (empty so far), so the messages waiting show under it.
   await waitFor(() => expect(callsOf("follow").some((f) => f.file === LOG)).toBe(true));
-  emit("log", { id: "session:devdesk/t7", first: true, from: 0, to: 0, lines: [] });
+  emit("log", { id: "session:devhost/t7", first: true, from: 0, to: 0, lines: [] });
 }
 
 async function sendWhileBusy(agent = "Claude") {
-  const box = await screen.findByPlaceholderText(new RegExp(`^Message ${agent}`));
+  const box = await screen.findByRole("textbox", { name: `Message ${agent}` });
   fireEvent.change(box, { target: { value: "Also fix the README" } });
   fireEvent.keyDown(box, { key: "Enter" });
   await waitFor(() => expect(lastCommand()).toEqual({ c: "send", text: "Also fix the README" }));
@@ -62,7 +62,7 @@ describe("a busy agent, as its helper says", () => {
     await waitFor(() => expect(label.textContent).not.toBe(before), { timeout: 2500 });
   });
 
-  it("lists its background tasks: how many run, and a card with each one's state, closed with Escape", async () => {
+  it("lists its background tasks: how many run, and a popover with each one's state, closed with Escape", async () => {
     serve();
     await openIt();
     const now = Date.now();

@@ -4,7 +4,6 @@ import { describe, expect, it, vi } from "vitest";
 import { render, screen, fireEvent, waitFor } from "@testing-library/react";
 import { QuestionCard } from "../src/components/QuestionCard";
 import { Composer } from "../src/components/Composer";
-import { ModelMenu } from "../src/components/ModelMenu";
 import { ErrorBoundary } from "../src/components/ErrorBoundary";
 import { handlers, callsOf } from "./tauri";
 
@@ -57,21 +56,21 @@ describe("the question card", () => {
       " Do you want to proceed?", " ❯ 1. Yes", "   2. No", " Esc to cancel · Tab to amend",
     ].join("\n");
     handlers.asks = () => [{ tool: "Bash", input: { command: "ls", description: "List" } }, { tool: "Bash", input: { command, description: "Loop over specs" } }];
-    const { container } = render(<QuestionCard address="devdesk/t1" machine="devdesk" session="6a6d8ac6-009a-430d-bd94-aa7632dcbd1f" transcript={null} />);
+    const { container } = render(<QuestionCard address="devhost/t1" machine="devhost" session="00000000-0000-4000-8000-000000000001" transcript={null} />);
     expect(await screen.findByText("Run a command")).toBeTruthy();
     expect(container.querySelector("pre.ask-code")!.textContent).toBe(command);
     expect(screen.getByText(/can't be sure it read this command/)).toBeTruthy();
     expect(screen.getByText("Do you want to proceed?")).toBeTruthy();
     expect(screen.queryByText("Bash command")).toBeNull();
-    expect(callsOf("asks")[0]).toEqual({ machine: "devdesk", session: "6a6d8ac6-009a-430d-bd94-aa7632dcbd1f" });
+    expect(callsOf("asks")[0]).toEqual({ machine: "devhost", session: "00000000-0000-4000-8000-000000000001" });
     fireEvent.click(screen.getByText("No"));
-    await waitFor(() => expect(callsOf("keys")[0]).toEqual({ address: "devdesk/t1", keys: ["down", "enter"] }));
+    await waitFor(() => expect(callsOf("keys")[0]).toEqual({ address: "devhost/t1", keys: ["down", "enter"] }));
   });
 
   it("shows the prompt from the screen when no filed request matches it", async () => {
     handlers.screen = () => MENU;
     handlers.asks = () => [{ tool: "Bash", input: { command: "rm -rf build" } }];
-    const { container } = render(<QuestionCard address="t1" session="6a6d8ac6-009a-430d-bd94-aa7632dcbd1f" transcript={null} />);
+    const { container } = render(<QuestionCard address="t1" session="00000000-0000-4000-8000-000000000001" transcript={null} />);
     expect(await screen.findByText("Which size?")).toBeTruthy();
     await waitFor(() => expect(callsOf("asks").length).toBeGreaterThan(0));
     expect(container.querySelector("pre.ask-code")).toBeNull();
@@ -114,10 +113,10 @@ describe("the question card", () => {
 
   it("shows a failed key press instead of breaking", async () => {
     handlers.screen = () => MENU;
-    handlers.keys = () => { throw "devdesk is unreachable"; };
+    handlers.keys = () => { throw "devhost is unreachable"; };
     render(<QuestionCard address="t1" transcript={null} />);
     fireEvent.click(await screen.findByText("L"));
-    expect(await screen.findByText(/devdesk is unreachable/)).toBeTruthy();
+    expect(await screen.findByText(/devhost is unreachable/)).toBeTruthy();
   });
 });
 
@@ -147,7 +146,7 @@ describe("the message box", () => {
     handlers.send = ({ force }: any) => { if (!force) throw "blocked: t1 is blocked (question)"; };
     handlers.screen = () => MENU;
     render(<Composer address="t1" working={false} blocked />);
-    const box = screen.getByPlaceholderText(/Answer the question above/);
+    const box = screen.getByPlaceholderText(/Answer above/);
     fireEvent.change(box, { target: { value: "Medium" } });
     fireEvent.keyDown(box, { key: "Enter" });
     await waitFor(() => expect(callsOf("send").slice(-1)[0]).toEqual({ address: "t1", text: "Medium", force: true }));
@@ -155,12 +154,12 @@ describe("the message box", () => {
   });
 
   it("says why a message didn't go, and keeps it", async () => {
-    handlers.send = () => { throw "lost the line to devdesk during the call"; };
-    render(<Composer address="devdesk/t1" working={false} />);
+    handlers.send = () => { throw "lost the line to devhost during the call"; };
+    render(<Composer address="devhost/t1" working={false} />);
     const box = screen.getByPlaceholderText("Message Claude") as HTMLTextAreaElement;
     fireEvent.change(box, { target: { value: "hello" } });
     fireEvent.keyDown(box, { key: "Enter" });
-    expect(await screen.findByText(/lost the line to devdesk/)).toBeTruthy();
+    expect(await screen.findByText(/lost the line to devhost/)).toBeTruthy();
     expect(box.value).toBe("hello");
   });
 
@@ -170,53 +169,6 @@ describe("the message box", () => {
     await waitFor(() => expect(callsOf("interrupt")).toEqual([{ address: "t1" }]));
   });
 });
-
-describe("the model and effort dropdowns", () => {
-  const shown = { model: "Opus 5.5", effort: "high", pending: false, id: "global.anthropic.claude-opus-5-5" };
-
-  it("show what a Claude Code session runs with, and change it with its own commands", async () => {
-    const onChanged = vi.fn();
-    render(<ModelMenu address="t1" status="idle" shown={shown} onChanged={onChanged} />);
-    const model = screen.getByLabelText("Model") as HTMLSelectElement;
-    const effort = screen.getByLabelText("Effort") as HTMLSelectElement;
-    expect(model.selectedOptions[0].textContent).toBe("Opus 5.5");
-    expect(effort.value).toBe("high");
-    fireEvent.change(model, { target: { value: "sonnet" } });
-    await waitFor(() => expect(callsOf("send")).toEqual([{ address: "t1", text: "/model sonnet", force: false }]));
-    expect(onChanged).toHaveBeenCalledWith({ model: "sonnet" });
-    fireEvent.change(effort, { target: { value: "xhigh" } });
-    await waitFor(() => expect(callsOf("send").slice(-1)[0].text).toBe("/effort xhigh"));
-  });
-
-  it("can't change anything while the agent works", () => {
-    render(<ModelMenu address="t1" status="working" shown={shown} onChanged={() => {}} />);
-    expect((screen.getByLabelText("Model") as HTMLSelectElement).disabled).toBe(true);
-    expect((screen.getByLabelText("Effort") as HTMLSelectElement).disabled).toBe(true);
-  });
-
-  it("offer Codex's own models; a model goes in live, an effort restarts after asking", async () => {
-    handlers.agent_models = () => ({ models: [
-      { slug: "openai.gpt-5.6-sol", name: "GPT-5.6 Sol", efforts: ["low", "medium", "high"], effort: "low" },
-      { slug: "openai.gpt-5.5", name: "GPT-5.5", efforts: ["low", "medium"], effort: "medium" },
-    ] });
-    const onRestart = vi.fn();
-    render(<ModelMenu address="t2" machine="vps-codex" agent="codex" status="idle"
-      shown={{ model: "GPT-5.6 Sol", effort: "high", pending: false, id: "openai.gpt-5.6-sol" }} onChanged={() => {}} onRestart={onRestart} />);
-    const model = screen.getByLabelText("Model") as HTMLSelectElement;
-    await waitFor(() => expect(model.value).toBe("openai.gpt-5.6-sol"));
-    fireEvent.change(model, { target: { value: "openai.gpt-5.5" } });
-    await waitFor(() => expect(callsOf("send")).toEqual([{ address: "t2", text: "/model openai.gpt-5.5", force: false }]));
-    fireEvent.change(screen.getByLabelText("Effort"), { target: { value: "medium" } });
-    expect(onRestart).toHaveBeenCalledWith("medium");
-    expect(callsOf("send").length).toBe(1);
-  });
-
-  it("say what's known before the first reply", () => {
-    render(<ModelMenu address="t1" status="idle" shown={{ model: null, effort: null, pending: false, id: null }} onChanged={() => {}} />);
-    expect((screen.getByLabelText("Model") as HTMLSelectElement).selectedOptions[0].textContent).toBe("Model");
-  });
-});
-
 
 describe("a part of the window that breaks", () => {
   function Broken(): never { throw new Error("drawing failed"); }

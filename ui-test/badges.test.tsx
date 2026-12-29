@@ -1,21 +1,15 @@
 // The badges above the message box: the providers' registry (lib/badges.ts),
 // one badge (components/badges/Badge.tsx), the row (BadgeRow.tsx), the
 // tones' colours in styles.css, and the row in a working session's chat.
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { render, screen, fireEvent, within } from "@testing-library/react";
-// @ts-expect-error no @types/node here (as in vite.config.ts and shortcuts.test.tsx)
-import { readFileSync } from "node:fs";
-// @ts-expect-error the same
-import { dirname, join } from "node:path";
-// @ts-expect-error the same
-import { fileURLToPath } from "node:url";
 import { composerBadges, PROVIDERS, ORDER, type BadgeSpec, type ChatView, type Registered } from "../src/lib/badges";
 import activity from "../src/lib/badges/activity";
 import background from "../src/lib/badges/background";
 import context from "../src/lib/badges/context";
 import { Badge, toneStyle } from "../src/components/badges/Badge";
 import { BadgeRow } from "../src/components/badges/BadgeRow";
-import { PALETTES, paletteVars } from "../src/lib/themes.js";
+import { cardOf, colour, contrast, derived, over, prop, themes } from "./cssColours";
 import App from "../src/App";
 import { handlers } from "./tauri";
 
@@ -84,7 +78,7 @@ describe("the activity provider", () => {
   });
 
   it("without its helper: what herdr-core says it's doing, else that it works, as a busy badge", () => {
-    expect(activity({ ...view, state: "working" })).toEqual([{ id: "activity", tone: "warn", label: "Working…", title: "The agent is working", busy: true, order: ORDER.doing }]);
+    expect(activity({ ...view, state: "working" })).toEqual([{ id: "activity", tone: "warn", label: "Working…", title: "The agent is working", busy: true, order: ORDER.doing, priority: 90 }]);
     expect(activity({ ...working, activity: "  Running tests " })[0]).toMatchObject({ label: "Running tests", title: "Claude is working: Running tests" });
     expect(activity({ ...working, activity: "   " })[0].label).toBe("Working…");
     // Thinking, between steps.
@@ -93,7 +87,7 @@ describe("the activity provider", () => {
 
   it("the step it's on, how long it has run, and the others beside it in the tooltip", () => {
     const one = activity({ ...working, doing: doing([step("Bash", "Run the tests", NOW - 65_000)]) });
-    expect(one).toEqual([{ id: "activity", tone: "warn", label: "Run the tests · 1:05", title: "Claude is running:\nRun the tests: 1:05", busy: true, order: ORDER.doing }]);
+    expect(one).toEqual([{ id: "activity", tone: "warn", label: "Run the tests · 1:05", title: "Claude is running:\nRun the tests: 1:05", busy: true, order: ORDER.doing, priority: 90 }]);
     const two = activity({ ...working, doing: doing([step("Bash", "Run the tests", NOW - 65_000), step("Read", "/srv/shop/parse.js", NOW - 2000)]) })[0];
     expect(two.label).toBe("Reading parse.js +1 · 2s");
     expect(two.title).toBe("Claude is running:\nRun the tests: 1:05\nReading parse.js: 2s");
@@ -104,7 +98,7 @@ describe("the activity provider", () => {
     const bash = doing([step("Bash", "Run the tests", NOW - 200_000)], [], NOW - 90_000);
     expect(activity({ ...working, doing: bash })[0].tone).toBe("warn");
     const quiet = activity({ ...working, doing: { ...bash, heard: NOW - 90_001 } })[0];
-    expect(quiet).toMatchObject({ tone: "danger", label: "May be stuck · quiet 1:30", action: "stop" });
+    expect(quiet).toMatchObject({ tone: "danger", label: "May be stuck · quiet 1:30", action: "stop", priority: 90 });
     expect(quiet.busy).toBeFalsy();
     expect(quiet.title).toMatch(/^Claude has said nothing for 1:30/);
     // Codex says nothing while a command runs: its stream's limit only.
@@ -121,12 +115,12 @@ describe("the background provider", () => {
 
   it("how many still run, each in the tooltip with its state, and a button that lists them", () => {
     const [b] = background({ ...view, now: NOW, doing: doing([], [task("a", "running"), task("b", "done", { kind: "agent" }), task("c", "failed")]) });
-    expect(b).toEqual({ id: "background", tone: "accent", label: "1 in background", busy: true, action: "tasks", order: ORDER.doing + 10,
+    expect(b).toEqual({ id: "background", tone: "accent", label: "1 in background", busy: true, action: "tasks", order: ORDER.doing + 10, priority: 40,
       title: "Task a: running 40s\nTask b: done in 30s\nTask c: failed after 30s" });
   });
 
   it("all done: how many, quiet", () => {
-    expect(background({ ...view, now: NOW, doing: doing([], [task("a", "done")]) })[0]).toMatchObject({ tone: "neutral", label: "1 background task done", busy: false });
+    expect(background({ ...view, now: NOW, doing: doing([], [task("a", "done")]) })[0]).toMatchObject({ tone: "neutral", label: "1 background task done", busy: false, priority: 10 });
     expect(background({ ...view, now: NOW, doing: doing([], [task("a", "done"), task("b", "stopped")]) })[0].label).toBe("2 background tasks done");
   });
 });
@@ -140,10 +134,10 @@ describe("the context provider", () => {
   it("its share of the window, the tokens and where it compacts in the tooltip; warn near it, danger at it", () => {
     // Claude Code's own numbers, as recorded: a 400k window, compacting at 367k.
     const at = (used: number) => context({ ...view, agentName: "Claude", usage: { used, max: 400000, threshold: 367000 } })[0];
-    expect(at(19391)).toEqual({ id: "context", tone: "neutral", label: "5% context", order: ORDER.context,
+    expect(at(19391)).toEqual({ id: "context", tone: "neutral", label: "5% context", order: ORDER.context, priority: 25,
       title: "19,391 of 400,000 tokens of context used (5%)\nClaude compacts the conversation at 367,000 (92%)" });
-    expect(at(334000).tone).toBe("warn");
-    expect(at(367000)).toMatchObject({ tone: "danger", label: "92% context" });
+    expect(at(334000)).toMatchObject({ tone: "warn", priority: 80 });
+    expect(at(367000)).toMatchObject({ tone: "danger", label: "92% context", priority: 80 });
     expect(at(367000).title).toMatch(/Claude compacts the conversation now: it's past 367,000$/);
   });
 
@@ -216,21 +210,6 @@ describe("a badge", () => {
 });
 
 describe("the row of badges", () => {
-  // jsdom lays nothing out: the row is 300 px wide, and its badges take 120 px
-  // each at full size, 30 px compact.
-  const layOut = () => {
-    const proto = HTMLElement.prototype as any;
-    const was = [Object.getOwnPropertyDescriptor(proto, "scrollWidth"), Object.getOwnPropertyDescriptor(proto, "clientWidth")];
-    Object.defineProperty(proto, "clientWidth", { configurable: true, get() { return this.classList.contains("badge-row") ? (globalThis as any).__rowWidth ?? 300 : 0; } });
-    Object.defineProperty(proto, "scrollWidth", { configurable: true, get() {
-      if (!this.classList.contains("badge-row")) return 0;
-      return [...this.querySelectorAll(".badge")].reduce((n: number, b: Element) => n + (b.classList.contains("compact") ? 30 : 120), 0);
-    } });
-    return () => { Object.defineProperty(proto, "scrollWidth", was[0] ?? { configurable: true, value: 0 }); Object.defineProperty(proto, "clientWidth", was[1] ?? { configurable: true, value: 0 }); };
-  };
-  let restore: (() => void) | null = null;
-  afterEach(() => { restore?.(); restore = null; delete (globalThis as any).__rowWidth; });
-
   it("draws nothing without badges", () => {
     const { container } = render(<BadgeRow specs={[]} />);
     expect(container.innerHTML).toBe("");
@@ -238,22 +217,10 @@ describe("the row of badges", () => {
 
   it("shows the badges in the order given, each with its icon from icons.tsx by name", () => {
     render(<BadgeRow specs={[spec("agent", 0, { label: "Claude Code", icon: "TerminalIcon" }), spec("ctx", 200, { label: "12% context", icon: "NoSuchIcon" })]} />);
-    const badges = [...document.querySelectorAll(".badge-row .badge")];
+    const badges = [...document.querySelectorAll(".badge-fit .badge")];
     expect(badges.map((b) => b.textContent)).toEqual(["Claude Code", "12% context"]);
     expect(badges[0].querySelector(".badge-icon svg")).toBeTruthy();
     expect(badges[1].querySelector(".badge-icon")).toBeNull();
-  });
-
-  it("fits: when its badges don't, those with icons go compact, and open up again when there's room", () => {
-    restore = layOut();
-    const specs = [spec("a", 0, { label: "Claude Code", icon: "TerminalIcon" }), spec("b", 1, { label: "Opus 5.5", icon: "SlidersIcon" }), spec("c", 2, { label: "High", icon: "CheckIcon" })];
-    const { rerender } = render(<BadgeRow specs={specs} />);
-    const compact = () => [...document.querySelectorAll(".badge-row .badge")].map((b) => b.classList.contains("compact"));
-    expect(compact()).toEqual([true, true, true]);
-    expect(screen.getByRole("img", { name: "Opus 5.5" })).toBeTruthy();
-    rerender(<BadgeRow specs={specs.slice(0, 2)} />);
-    expect(compact()).toEqual([false, false]);
-    expect(screen.getByText("Opus 5.5")).toBeTruthy();
   });
 
   it("hands a badge's action to the chat when it's pressed; one without an action, or with no one to hand it to, is no button", () => {
@@ -262,7 +229,7 @@ describe("the row of badges", () => {
     const { rerender } = render(<BadgeRow specs={specs} onAction={onAction} />);
     expect(screen.getAllByRole("button").map((b) => b.textContent)).toEqual(["Opus 5.5"]);
     fireEvent.click(screen.getByRole("button", { name: "Opus 5.5" }));
-    expect(onAction).toHaveBeenCalledWith("pick-model", specs[0]);
+    expect(onAction).toHaveBeenCalledWith("pick-model", specs[0], screen.getByRole("button", { name: "Opus 5.5" }));
     rerender(<BadgeRow specs={specs} />);
     expect(screen.queryByRole("button")).toBeNull();
   });
@@ -276,45 +243,78 @@ describe("the row of badges", () => {
 });
 
 // The tones' colours, from styles.css, worked out for Sheepy's light and dark
-// themes and every colour theme, as a browser would: color-mix in sRGB of
-// "#rrggbb", "transparent" and var(--x).
+// themes and every colour theme (cssColours.ts).
 describe("the tones' colours", () => {
-  const css: string = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "../src/styles.css"), "utf8");
-  const block = (selector: string) => {
-    const at = css.indexOf(`${selector} {`);
-    return at < 0 ? "" : css.slice(at, css.indexOf("}", at));
-  };
-  const varsOf = (text: string) => Object.fromEntries([...text.matchAll(/(--[\w-]+):\s*([^;]+);/g)].map((m) => [m[1], m[2].trim()]));
-  const tones = varsOf(block(":root, [data-theme-preview]"));
-  const light = varsOf(block(':root, [data-theme-preview="light"], [data-theme-preview="dark"]'));
-  const dark = { ...light, ...varsOf(block(':root[data-theme="dark"], [data-theme-preview="dark"]')) };
-  type Rgba = [number, number, number, number];
-  const hex = (h: string): Rgba => [parseInt(h.slice(1, 3), 16), parseInt(h.slice(3, 5), 16), parseInt(h.slice(5, 7), 16), 1];
-  const colour = (v: string, theme: Record<string, string>): Rgba => {
-    v = v.trim();
-    if (v === "transparent") return [0, 0, 0, 0];
-    if (/^#[0-9a-f]{6}$/i.test(v)) return hex(v);
-    const ref = /^var\((--[\w-]+)\)$/.exec(v);
-    if (ref) return colour(theme[ref[1]] ?? tones[ref[1]], theme);
-    const mix = /^color-mix\(in srgb, (.+) (\d+)%, (.+)\)$/.exec(v);
-    if (!mix) throw new Error(`can't read ${v}`);
-    const [a, b, p] = [colour(mix[1], theme), colour(mix[3], theme), Number(mix[2]) / 100];
-    // Premultiplied, as CSS mixes colours with transparency.
-    const alpha = a[3] * p + b[3] * (1 - p);
-    const ch = (i: number) => (alpha ? (a[i] * a[3] * p + b[i] * b[3] * (1 - p)) / alpha : 0);
-    return [ch(0), ch(1), ch(2), alpha];
-  };
-  const over = (top: Rgba, under: Rgba): Rgba => [0, 1, 2].map((i) => top[i] * top[3] + under[i] * (1 - top[3])).concat(1) as Rgba;
-  const lum = ([r, g, b]: Rgba) => [r, g, b].map((v) => { const s = v / 255; return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4; })
-    .reduce((n, c, i) => n + c * [0.2126, 0.7152, 0.0722][i], 0);
-  const contrast = (x: Rgba, y: Rgba) => { const [a, b] = [lum(x), lum(y)].sort((m, n) => n - m); return (a + 0.05) / (b + 0.05); };
-  const themes: [string, Record<string, string>][] = [["light", light], ["dark", dark],
-    ...PALETTES.map((p) => [p.id, { ...(p.dark ? dark : light), ...paletteVars(p) }] as [string, Record<string, string>])];
+  const tones = derived;
 
   it("are each three variables, on every element that sets a theme, made from the theme's own colours", () => {
     for (const tone of ["neutral", "accent", "warn", "danger"]) {
       for (const part of ["fg", "bg", "border"]) {
         expect(tones[`--badge-${tone}-${part}`], `--badge-${tone}-${part}`).toMatch(/var\(--/);
+      }
+    }
+  });
+
+  it("a badge's popover reads in light, dark and every colour theme: the background tasks' heading, names, states and a failure, on its card", () => {
+    // styles.css: .badge-popover is var(--card) with var(--fg); in .tasks-pop the
+    // heading is the accent badge's text, a task's name var(--fg), its state and "None now." QUIET,
+    // a failed one's state the danger badge's text. Muted alone is too faint on
+    // some themes' cards (4.3:1 in Frappé): a quarter of the text colour in it.
+    const QUIET = "color-mix(in srgb, var(--muted) 75%, var(--fg))";
+    expect(prop(".badge-popover", "background")).toBe("var(--card)");
+    const parts: [string, string][] = [
+      ["popover text", prop(".badge-popover", "color")],
+      ["heading", prop(".tasks-pop .tasks-head", "color")],
+      ["task", prop(".tasks-pop .status-row dt", "color")],
+      ["state", prop(".tasks-pop .status-row dd", "color")],
+      ["none", prop(".tasks-pop .hint", "color")],
+      ["failed", prop(".tasks-pop .task-failed dd", "color").replace(/^var\((--[\w-]+), .+\)$/, "var($1)")],
+    ];
+    expect(parts.map(([, v]) => v)).toEqual(["var(--fg)", "var(--badge-accent-fg)", "var(--fg)", QUIET, QUIET, "var(--badge-danger-fg)"]);
+    for (const [name, theme] of themes) {
+      const card = cardOf(theme);
+      for (const [part, v] of parts) {
+        expect(contrast(over(colour(v, theme), card), card), `${part} in ${name}`).toBeGreaterThanOrEqual(4.5);
+      }
+    }
+  });
+
+  it("a badge's popover shows the background tasks' dividers in light, dark and every colour theme, quietly, on its card", () => {
+    // The rows' dividers and the list's edge (.status-row, .status-rows) are
+    // the text colour, a little of it: the theme's --border is its card's
+    // own colour in dark and several themes. Seen (1.15:1 or more against the
+    // card) and no louder than a hairline (1.5:1 at most).
+    const line = prop(".tasks-pop .status-rows, .tasks-pop .status-row", "border-color");
+    expect(line, "the dividers' colour, from the theme's").toMatch(/var\(--/);
+    for (const [name, theme] of themes) {
+      const card = cardOf(theme);
+      const seen = contrast(over(colour(line, theme), card), card);
+      expect(seen, `dividers in ${name}`).toBeGreaterThanOrEqual(1.15);
+      expect(seen, `dividers in ${name}`).toBeLessThanOrEqual(1.5);
+    }
+  });
+
+  it("stay crisp as the conversation scrolls behind the dock: the badge row sits on its solid part, whatever text is under it", () => {
+    // A tone's background is see-through (5% of a colour), so what's under
+    // the badge row shows through it. The dock (styles.css) fades in over its
+    // top padding: its gradient's last stop, where the badges begin, must be
+    // opaque, so a line of text passing behind (var(--fg)) changes nothing.
+    const top = (list: string) => { const out: string[] = []; let depth = 0, from = 0;
+      [...list].forEach((ch, i) => { depth += ch === "(" ? 1 : ch === ")" ? -1 : 0; if (ch === "," && !depth) { out.push(list.slice(from, i).trim()); from = i + 1; } });
+      return [...out, list.slice(from).trim()]; };
+    const gradient = /^linear-gradient\((.+)\)$/.exec(prop(".dock", "background"))?.[1] ?? "";
+    const stops = top(gradient), last = stops[stops.length - 1] ?? "";
+    const at = last.slice(last.lastIndexOf(" ") + 1);
+    expect(at, "the scrim ends where the dock's padding (and the badge row) begins").toBe(prop(".dock", "padding-top"));
+    const dock = last.slice(0, last.lastIndexOf(" "));
+    for (const [name, theme] of themes) {
+      const page = colour(theme["--bg"], theme), text = colour(theme["--fg"], theme);
+      for (const tone of ["neutral", "accent", "warn", "danger"]) {
+        const tint = colour(tones[`--badge-${tone}-bg`], theme);
+        const overText = over(tint, over(colour(dock, theme), text));
+        const overPage = over(tint, over(colour(dock, theme), page));
+        expect(Math.max(...[0, 1, 2].map((i) => Math.abs(overText[i] - overPage[i]))), `${tone} in ${name}: the same over text as over the page`).toBeLessThan(1);
+        expect(contrast(over(colour(tones[`--badge-${tone}-fg`], theme), overText), overText), `${tone} in ${name}, over text`).toBeGreaterThanOrEqual(4.5);
       }
     }
   });

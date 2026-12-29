@@ -54,7 +54,13 @@ log, never the agent's screen.
 
 1. Describe it in `src/lib/agents.json`, with every feature false. It then
    has no model or effort menu: an agent gets one by listing its models
-   (`asksForModels`); `modelAliases` is Claude Code's own list.
+   (`asksForModels`, its finder's `models`: CONTRIBUTING.md, *Models*). How the
+   chat reads it while it works is said there too, never by its name: it
+   says a step still runs every 30 s (`beatsDuringSteps`), it compacts near
+   its window without saying where (`compactsNearWindow`), it takes a
+   message sent mid-turn at its next step (`takesMidTurn`), or its helper
+   can put one into the turn that runs (`steersTurn`). With none, a message
+   sent while it works waits for its turn to end.
 2. Add it to `enum Agent` (`agent.rs`) and write `agent/<agent>.rs`. Its
    `conversation_of` tells its logs from the others' (which log is whose,
    by its path), and `Agent::of_log` asks every agent in `Agent::ALL`, so
@@ -67,8 +73,10 @@ log, never the agent's screen.
    `resumes` doesn't know yet, those words.
 4. Write its `Runner` and `Finder`, and add them to `RUNNERS`, `FINDERS`,
    `HELPER` and `AGENTS_PY`.
-5. Write its log reader and slash commands, and add them to `logs.js` and
-   `slash.js`; its settings, if Sheepy edits them, to `agentSettings.js`.
+5. Write its log reader and its slash commands' registry
+   (`agents/<agent>/slash.js`, one entry a command: CONTRIBUTING *Slash
+   commands*), and add them to `logs.js` and `slash.js`; its settings, if
+   Sheepy edits them, to `agentSettings.js`.
 6. Give `test/agent-contract.test.js` a short log of it, and run the tests.
    The contract tests (that file, `agent.rs`, `test/agents.test.js`,
    `test/agent-runners.test.js`) ask the same of every agent, and name what

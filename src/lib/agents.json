@@ -13,8 +13,11 @@
       "docs": "https://docs.claude.com/en/docs/claude-code/setup"
     },
     "features": {
-      "asksForModels": false,
-      "modelAliases": true,
+      "asksForModels": true,
+      "beatsDuringSteps": true,
+      "compactsNearWindow": false,
+      "steersTurn": false,
+      "takesMidTurn": true,
       "keepsSavedList": false,
       "subAgentLogs": true,
       "forkSharesLog": true,
@@ -46,7 +49,10 @@
     },
     "features": {
       "asksForModels": true,
-      "modelAliases": false,
+      "beatsDuringSteps": false,
+      "compactsNearWindow": true,
+      "steersTurn": true,
+      "takesMidTurn": false,
       "keepsSavedList": true,
       "subAgentLogs": false,
       "forkSharesLog": false,
@@ -78,7 +84,10 @@
     },
     "features": {
       "asksForModels": true,
-      "modelAliases": false,
+      "beatsDuringSteps": false,
+      "compactsNearWindow": false,
+      "steersTurn": false,
+      "takesMidTurn": false,
       "keepsSavedList": true,
       "subAgentLogs": false,
       "forkSharesLog": false,

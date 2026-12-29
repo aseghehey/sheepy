@@ -837,7 +837,7 @@ esac"#
     async fn updates_here_then_every_older_machine_it_reaches() {
         let _home = Home::new();
         let machines = r#"{"machines":[
-            {"name":"devdesk","state":"connected","version":"0.1.21"},
+            {"name":"devhost","state":"connected","version":"0.1.21"},
             {"name":"box","state":"connected","version":"0.1.23"},
             {"name":"newer","state":"connected","version":"0.2.0"},
             {"name":"asleep","state":"needs_login","version":"0.1.20"},
@@ -859,7 +859,7 @@ esac"#
             steps,
             [
                 step(None, "0.1.21"),
-                step(Some("devdesk"), "0.1.21"),
+                step(Some("devhost"), "0.1.21"),
                 step(Some("vps"), "0.1.22"),
             ]
         );
@@ -871,7 +871,7 @@ esac"#
                 "update --version 0.1.23 --json",
                 "--version",
                 "machine ls --json",
-                "machine update devdesk --json",
+                "machine update devhost --json",
                 "machine update vps --json",
             ],
             "never --force, and only the older machines it reaches"
@@ -883,8 +883,8 @@ esac"#
             [
                 ("", true),
                 ("", false),
-                ("devdesk", true),
-                ("devdesk", false),
+                ("devhost", true),
+                ("devhost", false),
                 ("vps", true),
                 ("vps", false)
             ],
@@ -897,8 +897,8 @@ esac"#
     #[tokio::test]
     async fn after_updating_here_it_waits_for_the_machines_to_reconnect() {
         let _home = Home::new();
-        let connecting = r#"{"machines":[{"name":"devdesk","state":"connecting","version":null}]}"#;
-        let back = r#"{"machines":[{"name":"devdesk","state":"connected","version":"0.1.21"}]}"#;
+        let connecting = r#"{"machines":[{"name":"devhost","state":"connecting","version":null}]}"#;
+        let back = r#"{"machines":[{"name":"devhost","state":"connected","version":"0.1.21"}]}"#;
         // The first two looks find it connecting.
         let listing = format!(
             r#"n=$(cat "$s/looks" 2>/dev/null || echo 0); echo $((n + 1)) > "$s/looks"; if [ "$n" -lt 2 ]; then printf '%s\n' '{connecting}'; else printf '%s\n' '{back}'; fi"#
@@ -919,7 +919,7 @@ esac"#
                 .collect::<Vec<_>>(),
             [
                 (None, Some("0.1.23".to_string())),
-                (Some("devdesk".to_string()), Some("0.1.23".to_string())),
+                (Some("devhost".to_string()), Some("0.1.23".to_string())),
             ]
         );
         let looks = calls(&herdr)
@@ -935,7 +935,7 @@ esac"#
     async fn with_nothing_updated_here_a_connecting_machine_waits_its_turn() {
         let _home = Home::new();
         let machines =
-            r#"{"machines":[{"name":"devdesk","state":"connecting","version":"0.1.21"}]}"#;
+            r#"{"machines":[{"name":"devhost","state":"connecting","version":"0.1.21"}]}"#;
         let herdr = stand_in("0.1.23", "exit 9", machines, "exit 9");
         assert_eq!(
             bring_up("0.1.23", &mut Queue::default(), &Sheepy::default()).await,
@@ -948,7 +948,7 @@ esac"#
     async fn up_to_date_here_and_there_does_nothing() {
         let _home = Home::new();
         let machines =
-            r#"{"machines":[{"name":"devdesk","state":"connected","version":"0.1.23"}]}"#;
+            r#"{"machines":[{"name":"devhost","state":"connected","version":"0.1.23"}]}"#;
         let herdr = stand_in("0.1.23", "exit 9", machines, "exit 9");
         assert_eq!(
             bring_up("0.1.23", &mut Queue::default(), &Sheepy::default()).await,
@@ -969,7 +969,7 @@ esac"#
         let _home = Home::new();
         let refused = r#"echo '{"error":{"kind":"refused","message":"hc 0.2.0 speaks protocol generation 2, this hc 1: apps built for it would stop working","hint":"update the apps that use hc first, then hc update --force"}}' >&2; exit 1"#;
         let machines =
-            r#"{"machines":[{"name":"devdesk","state":"connected","version":"0.1.21"}]}"#;
+            r#"{"machines":[{"name":"devhost","state":"connected","version":"0.1.21"}]}"#;
         let herdr = stand_in("0.1.21", refused, machines, MACHINE_UPDATES);
         let steps = bring_up("0.1.23", &mut Queue::default(), &Sheepy::default()).await;
         assert_eq!(steps.len(), 1, "{steps:?}");
@@ -1085,7 +1085,7 @@ esac"#
         let _home = Home::new();
         let mut queue = Queue::default();
         let away = r#"{"machines":[
-            {"name":"devdesk","state":"needs_login","version":"0.1.21"},
+            {"name":"devhost","state":"needs_login","version":"0.1.21"},
             {"name":"asleep","state":"unreachable","version":null},
             {"name":"stuck","state":"connecting","version":"0.1.21"}]}"#
             .replace('\n', " ");
@@ -1099,11 +1099,11 @@ esac"#
         assert!(queue.pending());
         assert_eq!(
             queue.waiting.iter().collect::<Vec<_>>(),
-            ["asleep", "devdesk", "stuck"]
+            ["asleep", "devhost", "stuck"]
         );
         // Back: updated, and out of the queue.
         let back = r#"{"machines":[
-            {"name":"devdesk","state":"connected","version":"0.1.21"},
+            {"name":"devhost","state":"connected","version":"0.1.21"},
             {"name":"asleep","state":"connected","version":"0.1.23"},
             {"name":"stuck","state":"connected","version":"0.1.21"}]}"#
             .replace('\n', " ");
@@ -1114,7 +1114,7 @@ esac"#
                 .iter()
                 .map(|s| (s.on.as_deref().unwrap(), s.to.as_deref()))
                 .collect::<Vec<_>>(),
-            [("devdesk", Some("0.1.23")), ("stuck", Some("0.1.23"))]
+            [("devhost", Some("0.1.23")), ("stuck", Some("0.1.23"))]
         );
         assert!(!queue.pending(), "{queue:?}");
     }
@@ -1192,7 +1192,7 @@ esac"#
         };
         let n = notices(&[
             step(None, Some("0.1.23"), None),
-            step(Some("devdesk"), Some("0.1.23"), None),
+            step(Some("devhost"), Some("0.1.23"), None),
             step(Some("vps"), Some("0.1.23"), None),
             step(Some("box"), None, Some("disk full")),
         ]);
@@ -1201,7 +1201,7 @@ esac"#
             texts,
             [
                 (
-                    "herdr-core updated to 0.1.23 on this computer, devdesk and vps.",
+                    "herdr-core updated to 0.1.23 on this computer, devhost and vps.",
                     false
                 ),
                 ("Couldn't update herdr-core on box: disk full", true),
@@ -1223,7 +1223,7 @@ esac"#
         let _home = Home::new();
         let mut queue = Queue::default();
         let machines =
-            r#"{"machines":[{"name":"devdesk","state":"connected","version":"0.1.21"}]}"#;
+            r#"{"machines":[{"name":"devhost","state":"connected","version":"0.1.21"}]}"#;
         let fails = |why: &str| {
             format!(
                 r#"echo '{{"error":{{"kind":"install_failed","message":"{why}","hint":""}}}}' >&2; exit 1"#
@@ -1231,7 +1231,7 @@ esac"#
         };
         let try_once = async |queue: &mut Queue, script: &str| {
             let _herdr = stand_in("0.1.23", "exit 9", machines, script);
-            if let Some(r) = queue.retry.get_mut("devdesk") {
+            if let Some(r) = queue.retry.get_mut("devhost") {
                 r.at = Instant::now();
             }
             let steps = bring_up("0.1.23", queue, &Sheepy::default()).await;
@@ -1252,7 +1252,7 @@ esac"#
             1,
             "a new error"
         );
-        assert_eq!(queue.retry["devdesk"].failures, 3);
+        assert_eq!(queue.retry["devhost"].failures, 3);
         assert_eq!(try_once(&mut queue, MACHINE_UPDATES).await, 1, "the update");
         assert!(queue.retry.is_empty());
     }
@@ -1262,8 +1262,8 @@ esac"#
         let _home = Home::new();
         let mut queue = Queue::default();
         let machines =
-            r#"{"machines":[{"name":"devdesk","state":"connected","version":"0.1.21"}]}"#;
-        let same = r#"echo '{"machine":"devdesk","version":"hc 0.1.21"}'"#;
+            r#"{"machines":[{"name":"devhost","state":"connected","version":"0.1.21"}]}"#;
+        let same = r#"echo '{"machine":"devhost","version":"hc 0.1.21"}'"#;
         let _herdr = stand_in("0.1.23", "exit 9", machines, same);
         let steps = bring_up("0.1.23", &mut queue, &Sheepy::default()).await;
         assert_eq!(
@@ -1294,13 +1294,13 @@ esac"#
     async fn an_action_running_there_holds_its_update_till_the_next_look() {
         let _home = Home::new();
         let machines = r#"{"machines":[
-            {"name":"devdesk","state":"connected","version":"0.1.21"},
+            {"name":"devhost","state":"connected","version":"0.1.21"},
             {"name":"vps","state":"connected","version":"0.1.22"}]}"#
             .replace('\n', " ");
         let herdr = stand_in("0.1.23", "exit 9", &machines, MACHINE_UPDATES);
         let mut queue = Queue::default();
         let busy = Sheepy {
-            acting: vec!["devdesk"],
+            acting: vec!["devhost"],
             ..Default::default()
         };
         let steps = bring_up("0.1.23", &mut queue, &busy).await;
@@ -1308,14 +1308,14 @@ esac"#
             steps.iter().map(|s| s.on.as_deref()).collect::<Vec<_>>(),
             [Some("vps")]
         );
-        assert!(!calls(&herdr).contains(&"machine update devdesk --json".to_string()));
-        assert_eq!(queue.waiting(), ["devdesk"], "tried at the next look");
+        assert!(!calls(&herdr).contains(&"machine update devhost --json".to_string()));
+        assert_eq!(queue.waiting(), ["devhost"], "tried at the next look");
         assert!(queue.pending());
         // This computer older, an action on a machine: nothing at all.
         let herdr = stand_in("0.1.21", UPDATES, &machines, MACHINE_UPDATES);
         let mut queue = Queue::default();
         let busy = Sheepy {
-            acting: vec!["devdesk"],
+            acting: vec!["devhost"],
             ..Default::default()
         };
         assert_eq!(bring_up("0.1.23", &mut queue, &busy).await, []);
@@ -1332,7 +1332,7 @@ esac"#
     async fn an_action_begun_while_it_settled_holds_its_update() {
         let _home = Home::new();
         let machines =
-            r#"{"machines":[{"name":"devdesk","state":"connected","version":"0.1.21"}]}"#;
+            r#"{"machines":[{"name":"devhost","state":"connected","version":"0.1.21"}]}"#;
         let herdr = stand_in("0.1.23", "exit 9", machines, MACHINE_UPDATES);
         let mut queue = Queue::default();
         let begins = Sheepy {
@@ -1340,15 +1340,15 @@ esac"#
             ..Default::default()
         };
         assert_eq!(bring_up("0.1.23", &mut queue, &begins).await, []);
-        assert!(!calls(&herdr).contains(&"machine update devdesk --json".to_string()));
+        assert!(!calls(&herdr).contains(&"machine update devhost --json".to_string()));
         assert_eq!(
             begins.updating(),
             [
-                ("devdesk".to_string(), true),
-                ("devdesk".to_string(), false)
+                ("devhost".to_string(), true),
+                ("devhost".to_string(), false)
             ]
         );
-        assert_eq!(queue.waiting(), ["devdesk"], "tried at the next look");
+        assert_eq!(queue.waiting(), ["devhost"], "tried at the next look");
         // Here, the same: nothing updated anywhere.
         let herdr = stand_in("0.1.21", UPDATES, machines, MACHINE_UPDATES);
         let mut queue = Queue::default();
@@ -1436,16 +1436,16 @@ esac"#
     async fn a_machine_not_settled_waits_for_the_next_look() {
         let _home = Home::new();
         let machines =
-            r#"{"machines":[{"name":"devdesk","state":"connected","version":"0.1.21"}]}"#;
+            r#"{"machines":[{"name":"devhost","state":"connected","version":"0.1.21"}]}"#;
         let herdr = stand_in("0.1.23", "exit 9", machines, MACHINE_UPDATES);
         let mut queue = Queue::default();
         let away = Sheepy {
-            unsettled: vec!["devdesk"],
+            unsettled: vec!["devhost"],
             ..Default::default()
         };
         assert_eq!(bring_up("0.1.23", &mut queue, &away).await, []);
         assert_eq!(calls(&herdr), ["--version", "machine ls --json"]);
-        assert_eq!(queue.waiting(), ["devdesk"]);
+        assert_eq!(queue.waiting(), ["devhost"]);
         let herdr = stand_in("0.1.21", UPDATES, machines, MACHINE_UPDATES);
         let here = Sheepy {
             unsettled: vec![""],
@@ -1581,7 +1581,7 @@ esac"#
     async fn a_terminal_lost_here_updates_no_machine() {
         let _home = Home::new();
         let machines =
-            r#"{"machines":[{"name":"devdesk","state":"connected","version":"0.1.21"}]}"#;
+            r#"{"machines":[{"name":"devhost","state":"connected","version":"0.1.21"}]}"#;
         let get = gets(&[(
             "t1",
             Ok(

@@ -8,11 +8,11 @@ const found = [
   { agent: "codex", pid: 301, ancestors: [300, 1], cwd: "/w/cli", session: "c3", log: "/c/c3.jsonl", title: null, status: null, app: "tmux" },
   { agent: "claude", pid: 401, ancestors: [400], cwd: "/w/x", session: "s4", log: null, title: "No messages yet", status: "idle", app: null },
 ];
-const sheepy = [{ address: "devdesk/t1", state: "live", foreground: { pid: 300 } }, { address: "t9", state: "live", foreground: { pid: 100 } }];
+const sheepy = [{ address: "devhost/t1", state: "live", foreground: { pid: 300 } }, { address: "t9", state: "live", foreground: { pid: 100 } }];
 
 test("leaves out Sheepy's own sessions (by machine) and ones with nothing to show", () => {
-  const onDev = elsewhere(found, "devdesk", sheepy);
-  assert.deepEqual(onDev.map((s) => s.pid), [201, 101], "codex 301 is in devdesk/t1; 401 has no log");
+  const onDev = elsewhere(found, "devhost", sheepy);
+  assert.deepEqual(onDev.map((s) => s.pid), [201, 101], "codex 301 is in devhost/t1; 401 has no log");
   const here = elsewhere(found, null, sheepy);
   assert.deepEqual(here.map((s) => s.pid), [201, 301], "here, pid 100 is Sheepy's t9");
 });
@@ -60,6 +60,36 @@ test("a conversation running outside and in Sheepy at once is marked, and listed
     { agent: "codex", pid: 20, ancestors: [19, 1], cwd: "/w", session: "c1", log: "/c/1.jsonl", title: null, status: null, app: "herdr" },
     { agent: "claude", pid: 30, ancestors: [1], cwd: "/x", session: "s3", log: "/l/3.jsonl", title: "Other", status: "busy", app: "iTerm" },
   ];
-  const list = elsewhere(found, "devdesk", [{ address: "devdesk/t2d", state: "live", foreground: { pid: 19 } }]);
+  const list = elsewhere(found, "devhost", [{ address: "devhost/t2d", state: "live", foreground: { pid: 19 } }]);
   assert.deepEqual(list.map((s) => [s.pid, s.duplicate]), [[10, true], [30, false]]);
+});
+
+test("a session just started in a terminal of Sheepy's is Sheepy's from its first moment, before herdr-core shows what's in front", async () => {
+  const { elsewhere } = await import("../src/lib/elsewhere.js");
+  const resumed = { agent: "claude", pid: 701, ancestors: [9, 1], cwd: "/w/shop", session: "s7", log: "/l/s7.jsonl", title: "Fix checkout", status: "idle", app: "herdr" };
+  // Open in terminal, a resume: herdr-core started the agent (its pid), and
+  // hasn't looked at what's in front yet.
+  const starting = [{ address: "vps/t4", state: "live", pid: 701, foreground: null }];
+  assert.deepEqual(elsewhere([resumed], "vps", starting), []);
+  // Under a program the terminal started (a shell running it, the chat's helper).
+  const under = [{ address: "vps/t4", state: "live", pid: 9 }];
+  assert.deepEqual(elsewhere([resumed], "vps", under), []);
+  // Another machine's terminal with that pid, or one that's finished, isn't it.
+  assert.equal(elsewhere([resumed], "vps", [{ address: "t4", state: "live", pid: 701 }]).length, 1);
+  assert.equal(elsewhere([resumed], "vps", [{ address: "vps/t4", state: "finished", pid: 701 }]).length, 1);
+});
+
+test("a process seen in a terminal of Sheepy's stays Sheepy's for that answer once its terminal ends; the next answer says where it runs", async () => {
+  const { elsewhere, oursIn } = await import("../src/lib/elsewhere.js");
+  const answer = [found[0], found[1]];
+  const terminal = [{ address: "t9", state: "live", foreground: { pid: 100 } }];
+  const ours = oursIn(answer, null, terminal);
+  assert.deepEqual([...ours], [101]);
+  assert.deepEqual(elsewhere(answer, null, terminal, ours).map((s) => s.pid), [201]);
+  // Move to chat ended t9: herdr-core no longer lists it, the answer still has 101.
+  assert.deepEqual(elsewhere(answer, null, [], ours).map((s) => s.pid), [201], "not outside: it ended with its terminal");
+  assert.deepEqual([...oursIn(answer, null, [], ours)], [101], "kept for that answer");
+  // A new answer that still lists it, under no terminal of Sheepy's: outside.
+  const next = [{ ...found[0] }, found[1]];
+  assert.deepEqual(elsewhere(next, null, [], oursIn(next, null, [])).map((s) => s.pid).sort(), [101, 201]);
 });

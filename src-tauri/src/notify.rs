@@ -436,7 +436,7 @@ mod tests {
 
     #[test]
     fn threads_group_by_session() {
-        assert_eq!(thread_of(Some("devdesk/t7q")), "session:devdesk/t7q");
+        assert_eq!(thread_of(Some("devhost/t7q")), "session:devhost/t7q");
         assert_eq!(thread_of(Some("")), "sheepy");
         assert_eq!(thread_of(None), "sheepy");
     }
@@ -445,8 +445,8 @@ mod tests {
     fn a_click_finds_its_session() {
         assert_eq!(address_of_thread("session:t3n").as_deref(), Some("t3n"));
         assert_eq!(
-            address_of_thread("session:devdesk/t7q").as_deref(),
-            Some("devdesk/t7q")
+            address_of_thread("session:devhost/t7q").as_deref(),
+            Some("devhost/t7q")
         );
         // Several sessions, a release, or someone else's thread: no session.
         assert_eq!(address_of_thread("sheepy"), None);
@@ -861,8 +861,8 @@ mod tests {
         let (_, center) = native_fake(Fake {
             shown: vec![
                 Delivered {
-                    id: request_id(Some("devdesk/t1"), "devdesk/t1:ask:0"),
-                    thread: thread_of(Some("devdesk/t1")),
+                    id: request_id(Some("devhost/t1"), "devhost/t1:ask:0"),
+                    thread: thread_of(Some("devhost/t1")),
                 },
                 Delivered {
                     id: request_id(None, "a:done:1,b:done:2"),
@@ -879,8 +879,8 @@ mod tests {
             rt.block_on(shown(center)),
             [
                 Shown {
-                    address: Some("devdesk/t1".into()),
-                    id: "devdesk/t1:ask:0".into()
+                    address: Some("devhost/t1".into()),
+                    id: "devhost/t1:ask:0".into()
                 },
                 Shown {
                     address: None,

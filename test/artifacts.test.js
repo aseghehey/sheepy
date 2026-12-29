@@ -139,9 +139,9 @@ test("sizes, keys and how often a file is looked at", () => {
   assert.equal(sizeText(4200), "4.2 KB");
   assert.equal(sizeText(52000), "52 KB");
   assert.equal(sizeText(4_000_001), "4.0 MB");
-  assert.notEqual(fileKey(null, "/a.md"), fileKey("devdesk", "/a.md"));
+  assert.notEqual(fileKey(null, "/a.md"), fileKey("devhost", "/a.md"));
   assert.equal(fileKey(null, "/a.md"), fileKey(null, "/a.md"));
-  assert.ok(pollMs("devdesk") > pollMs(null));
+  assert.ok(pollMs("devhost") > pollMs(null));
   assert.equal(pollMs(null), 2000);
 });
 
