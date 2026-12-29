@@ -296,7 +296,8 @@ Don't build another.
   `listProps` on the menu. With `holdsFocus` the list takes the focus and its
   keys. Without, another control keeps the focus (the message box, its caret
   staying put): call `onKeyDown` from its handler (it says whether it took
-  the key) and spread `ownerProps` on it for `aria-activedescendant`. The
+  the key; Home, End and typing stay the box's) and spread `ownerProps` on
+  it for `aria-activedescendant`. The
   active row is kept scrolled into view.
 - To float, put it in a `BadgePopover`: by a badge, or by the message box
   with `focus={false}`. It shrinks to the popover's height.
