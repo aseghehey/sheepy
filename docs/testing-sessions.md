@@ -24,7 +24,7 @@ looks at every process on the machine, so Sheepy Test never starts a
 second copy of a conversation that runs in the installed Sheepy or a
 terminal.
 
-On the machine (`devdesk` below; `SHEEPY_TEST_MACHINE`), the test core
+On the machine (`devhost` below; `SHEEPY_TEST_MACHINE`), the test core
 reaches its herdr-core through `~/.sheepy-test/bin/sheepy-test-via`, which
 turns herdr-core's `~/.local/bin` into `~/.sheepy-test/bin` and refuses any
 line that still names `.local/bin`: `hc machine update` writes to
@@ -32,8 +32,12 @@ line that still names `.local/bin`: `hc machine update` writes to
 
 ## Setting it up
 
+Name the machine first; the script has no default and stops without one
+(`SHEEPY_TEST_MACHINE=` tries this computer alone):
+
 ```sh
-sh scripts/sheepy-test.sh setup     # herdr-core 0.1.22 here and on devdesk, the cores, the build, the record
+export SHEEPY_TEST_MACHINE=devhost  # ssh's name for your machine
+sh scripts/sheepy-test.sh setup     # herdr-core 0.1.22 here and on devhost, the cores, the build, the record
 sh scripts/sheepy-test.sh open
 ```
 
@@ -44,8 +48,8 @@ lists each machine, its sessions (a fork under its parent) and the
 unfinished actions (`sheepy-sessions show`), one line each:
 
 ```
-machine devdesk: connected
-  devdesk/t4 running idle claude <conversation> Fix the cart
+machine devhost: connected
+  devhost/t4 running idle claude <conversation> Fix the cart
   - closed (closed in Sheepy) claude <conversation> shop
 ```
 
@@ -58,7 +62,7 @@ machine devdesk: connected
 
 After each step: what the window shows, then `sh scripts/sheepy-test.sh check`.
 
-1. **New sessions.** Start one on this computer and one on devdesk. Each
+1. **New sessions.** Start one on this computer and one on devhost. Each
    shows in the sidebar, by its name; `sessions` lists each `running`.
    Until its first message, the chat's Fork is dimmed: "Send a message
    first: there's no conversation to fork yet." After it, `sessions`
@@ -117,14 +121,14 @@ After each step: what the window shows, then `sh scripts/sheepy-test.sh check`.
    in the notice or the chat, brings it back in its folder and group.
 8. **Update herdr-core** with sessions running: `sh scripts/sheepy-test.sh
    update-herdr`. Sheepy Test updates this computer's to 0.1.23, then
-   devdesk's, one at a time; meanwhile the top says "Updating herdr-core…
+   devhost's, one at a time; meanwhile the top says "Updating herdr-core…
    sessions are left alone until it's done." Each waits while an action
    runs there, and after each update every terminal that was running is
    looked up again by its address and start. It says "herdr-core updated
-   to 0.1.23 on this computer and devdesk." The sessions keep running, the
+   to 0.1.23 on this computer and devhost." The sessions keep running, the
    same processes; nothing is reopened or ended. `status` shows 0.1.23 on
-   both, and devdesk's own `~/.local/bin/herdr-core` unchanged. A message
-   sent in the chat while devdesk's core restarts is held, then arrives
+   both, and devhost's own `~/.local/bin/herdr-core` unchanged. A message
+   sent in the chat while devhost's core restarts is held, then arrives
    once.
 9. **Quit Sheepy Test part way** through something (a reopen, a move) and
    open it again: it finishes what was left (`sessions` shows no action
@@ -151,7 +155,7 @@ it tries again).
 sh scripts/sheepy-test.sh teardown
 ```
 
-Quits Sheepy Test, stops its cores here and on devdesk, and removes
+Quits Sheepy Test, stops its cores here and on devhost, and removes
 `~/.sheepy-test` and those cores' state (`~/.local/state/herdr-core/sheepy-test`),
 here and there. Nothing of the installed Sheepy is touched.
 

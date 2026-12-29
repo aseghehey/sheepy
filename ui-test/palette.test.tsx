@@ -12,7 +12,7 @@ const tree: Record<string, string[]> = {
 
 function serveFolders() {
   handlers.list_dirs = ({ folder }: any) => {
-    if (folder === "~/broken/") throw "devdesk is unreachable";
+    if (folder === "~/broken/") throw "devhost is unreachable";
     const dirs = tree[folder];
     if (!dirs) return { state: "missing", path: folder.replace("~", "/home/me"), dirs: [] };
     return { state: "dir", path: folder.replace("~", "/home/me").replace(/\/$/, ""), dirs };
@@ -23,7 +23,7 @@ function open(extra: Partial<Parameters<typeof NewSessionPalette>[0]> = {}) {
   const onDone = vi.fn();
   const onStarted = vi.fn();
   render(
-    <NewSessionPalette hosts={["devdesk"]} initial={{ machine: null, folder: "", group: "" }}
+    <NewSessionPalette hosts={["devhost"]} initial={{ machine: null, folder: "", group: "" }}
       folders={() => ["/srv/recent"]} groups={() => ["Shop"]} onDone={onDone} onStarted={onStarted} {...extra} />,
   );
   const input = screen.getByLabelText("Folder") as HTMLInputElement;
@@ -71,11 +71,11 @@ describe("the new session palette", () => {
 
   it("starts in the folder with the chosen settings", async () => {
     serveFolders();
-    handlers.new_session = () => "devdesk/t9";
-    // The models Claude Code lists on devdesk.
-    handlers.agent_models = ({ machine }: any) => (machine === "devdesk" ? { models: [{ slug: "default", name: "Default", efforts: ["high"] }, { slug: "opus[1m]", name: "Opus (1M context)", efforts: ["high", "xhigh"] }] } : { models: [] });
+    handlers.new_session = () => "devhost/t9";
+    // The models Claude Code lists on devhost.
+    handlers.agent_models = ({ machine }: any) => (machine === "devhost" ? { models: [{ slug: "default", name: "Default", efforts: ["high"] }, { slug: "opus[1m]", name: "Opus (1M context)", efforts: ["high", "xhigh"] }] } : { models: [] });
     const { input, onStarted, onDone } = open();
-    fireEvent.change(screen.getByLabelText("Host"), { target: { value: "devdesk" } });
+    fireEvent.change(screen.getByLabelText("Host"), { target: { value: "devhost" } });
     await within(screen.getByLabelText("Model")).findByText("Opus (1M context)");
     expect([...(screen.getByLabelText("Model") as HTMLSelectElement).options].map((o) => o.value), "the list's own Default isn't a second one").toEqual(["", "opus[1m]"]);
     fireEvent.change(screen.getByLabelText("Model"), { target: { value: "opus[1m]" } });
@@ -88,9 +88,9 @@ describe("the new session palette", () => {
     // Named at random (a cheese and an animal), the name shown at once.
     const { title, ...rest } = callsOf("new_session")[0];
     expect(title).toMatch(/^[A-Z][a-z]+ [A-Z][a-z]+$/);
-    expect(onStarted).toHaveBeenCalledWith("devdesk/t9", title);
-    expect(rest).toEqual({ machine: "devdesk", folder: "~/code/shop", group: null, model: "opus[1m]", effort: "xhigh", create: false, agent: "claude", structured: null });
-    expect(localStorage.getItem("new.folder:devdesk")).toBe("~/code/shop");
+    expect(onStarted).toHaveBeenCalledWith("devhost/t9", title);
+    expect(rest).toEqual({ machine: "devhost", folder: "~/code/shop", group: null, model: "opus[1m]", effort: "xhigh", create: false, agent: "claude", structured: null });
+    expect(localStorage.getItem("new.folder:devhost")).toBe("~/code/shop");
   });
 
 
@@ -107,7 +107,7 @@ describe("the new session palette", () => {
 
   it("shows a failure to start in the palette and stays open", async () => {
     serveFolders();
-    handlers.new_session = () => { throw "couldn't connect devdesk: Permission denied (publickey)"; };
+    handlers.new_session = () => { throw "couldn't connect devhost: Permission denied (publickey)"; };
     const { input, onStarted, onDone } = open();
     await screen.findByText("Start in ~");
     key(input, "Enter", { metaKey: true });
@@ -121,7 +121,7 @@ describe("the new session palette", () => {
     serveFolders();
     const { input } = open();
     type(input, "~/broken/");
-    expect(await screen.findByText(/Couldn't list ~\/broken\/ on this computer: devdesk is unreachable/)).toBeTruthy();
+    expect(await screen.findByText(/Couldn't list ~\/broken\/ on this computer: devhost is unreachable/)).toBeTruthy();
     expect(screen.queryByText(/^Start in/)).toBeNull();
   });
 

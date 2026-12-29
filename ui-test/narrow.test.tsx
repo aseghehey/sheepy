@@ -9,9 +9,9 @@ import { HELPER_VERSION } from "../src/lib/helper.js";
 
 const KEY = "6b133875abcd";
 function serve(state: string) {
-  handlers.terminals = () => ({ terminals: [{ address: "devdesk/t7", state: "live", agent: null, title: "", status: null,
+  handlers.terminals = () => ({ terminals: [{ address: "devhost/t7", state: "live", agent: null, title: "", status: null,
     labels: { "sheepy.helper": KEY, "sheepy.agent": "claude", "sheepy.title": "Fix checkout" }, foreground: { name: "Python", pid: 70, cwd: "/srv/shop" } }] });
-  handlers.machines = () => ({ machines: [{ name: "devdesk", state: "connected" }] });
+  handlers.machines = () => ({ machines: [{ name: "devhost", state: "connected" }] });
   handlers.ssh_hosts = () => [];
   handlers.models = () => [];
   handlers.discover = () => ({ sessions: [] });

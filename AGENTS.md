@@ -212,8 +212,9 @@ they wait until something happens (`test/patience.js`).
 
 This repository is public. Nothing in it, its commits or its pull requests
 may name an employer or its internal tools, hosts, logins, people or paths,
-or carry a real session id, token or home folder. Use made-up ones: the
-machines `vps` and `devdesk`, the folder `/srv/shop`, ids such as
+or carry a real session id, token or home folder. Example machines are
+`devhost` and `vps`, never a real host's name or alias. Use made-up ones
+for the rest too: the folder `/srv/shop`, ids such as
 `11111111-2222-4333-8444-555555555555`. Scan your diff for such names
 before you push. Dependencies come from the public npm registry and
 crates.io.

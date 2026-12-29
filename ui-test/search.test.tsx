@@ -21,9 +21,9 @@ describe("searching sessions", () => {
   it("lists archived sessions, and says a machine that needs a login isn't included", async () => {
     serve({ "": () => ({ sessions: [session("s1", "Fix checkout")], total: 1 }) });
     render(<Palette open tab="archived" onClose={() => {}} machines={[null]}
-      known={[{ name: "devdesk", state: "needs_login" }]} terminals={[]} onOpen={() => {}} />);
+      known={[{ name: "devhost", state: "needs_login" }]} terminals={[]} onOpen={() => {}} />);
     expect(await screen.findByText("Fix checkout")).toBeTruthy();
-    expect(screen.getByText(/devdesk needs a login: refresh your credentials/)).toBeTruthy();
+    expect(screen.getByText(/devhost needs a login: refresh your credentials/)).toBeTruthy();
   });
 
   it("says which machine's answer failed instead of showing nothing", async () => {
@@ -63,21 +63,21 @@ describe("Codex's tasks with the sessions that aren't running", () => {
   it("are listed by Codex's names, apart from running ones, and resume as Codex", async () => {
     serve({ "": () => ({ sessions: [session("s1", "Fix checkout")], total: 1 }) });
     handlers.saved_sessions = ({ agent }: any) => agent !== "codex" ? { sessions: [] } : ({ sessions: [
-      task("01a2-run", "Run Rust tests on Gamma"),
+      task("01a2-run", "Run Rust tests on arm64"),
       task("01a2-live", "Get verifier working", { live: { pid: 4242, ancestors: [] } }),
     ] });
     handlers.resume = () => "t9";
     const onOpen = (t: any) => opened.push(t);
     const opened: any[] = [];
     render(<Palette open tab="archived" onClose={() => {}} machines={[null]} known={[]} terminals={[]} onOpen={onOpen} />);
-    expect(await screen.findByText("Run Rust tests on Gamma")).toBeTruthy();
+    expect(await screen.findByText("Run Rust tests on arm64")).toBeTruthy();
     expect(screen.getByText("Fix checkout")).toBeTruthy();
     expect(screen.queryByText("Get verifier working")).toBeNull();
-    const row = screen.getByText("Run Rust tests on Gamma").closest(".result") as HTMLElement;
+    const row = screen.getByText("Run Rust tests on arm64").closest(".result") as HTMLElement;
     expect(row.querySelector(".chip")!.textContent).toBe("Codex");
     expect(row.textContent).not.toMatch(/Rename/);
     fireEvent.click(row.querySelector("button.link") as HTMLElement);
-    await waitFor(() => expect(callsOf("resume")[0]).toEqual({ machine: null, project: "/home/me/work/verifier", session: "01a2-run", title: "Run Rust tests on Gamma", agent: "codex" }));
+    await waitFor(() => expect(callsOf("resume")[0]).toEqual({ machine: null, project: "/home/me/work/verifier", session: "01a2-run", title: "Run Rust tests on arm64", agent: "codex" }));
     await waitFor(() => expect(opened[0]).toMatchObject({ kind: "session", address: "t9" }));
   });
 
@@ -95,16 +95,16 @@ describe("reconnecting a machine that needs a login", () => {
     serve({ "": () => ({ sessions: [], total: 0 }) });
     handlers.machine_login = ({ machine }: any) => `${machine} is connected again`;
     render(<Palette open tab="archived" onClose={() => {}} machines={[null]}
-      known={[{ name: "devdesk", state: "needs_login" }]} terminals={[]} onOpen={() => {}} />);
+      known={[{ name: "devhost", state: "needs_login" }]} terminals={[]} onOpen={() => {}} />);
     fireEvent.click(await screen.findByText("Reconnect"));
-    expect(await screen.findByText("devdesk is connected again")).toBeTruthy();
+    expect(await screen.findByText("devhost is connected again")).toBeTruthy();
   });
 
   it("says what's still needed when it can't", async () => {
     serve({ "": () => ({ sessions: [], total: 0 }) });
-    handlers.machine_login = () => { throw "devdesk is still asking for a login: run `herdr-core machine login devdesk` in a terminal"; };
+    handlers.machine_login = () => { throw "devhost is still asking for a login: run `herdr-core machine login devhost` in a terminal"; };
     render(<Palette open tab="archived" onClose={() => {}} machines={[null]}
-      known={[{ name: "devdesk", state: "needs_login" }]} terminals={[]} onOpen={() => {}} />);
+      known={[{ name: "devhost", state: "needs_login" }]} terminals={[]} onOpen={() => {}} />);
     fireEvent.click(await screen.findByText("Reconnect"));
     expect(await screen.findByText(/still asking for a login/)).toBeTruthy();
   });
@@ -112,16 +112,16 @@ describe("reconnecting a machine that needs a login", () => {
   it("is offered in the sidebar too, only for a machine that needs a login", async () => {
     const { default: App } = await import("../src/App");
     handlers.terminals = () => ({ terminals: [] });
-    handlers.machines = () => ({ machines: [{ name: "devdesk", state: "needs_login" }, { name: "vps", state: "unreachable" }] });
+    handlers.machines = () => ({ machines: [{ name: "devhost", state: "needs_login" }, { name: "vps", state: "unreachable" }] });
     handlers.ssh_hosts = () => [];
     handlers.models = () => [];
-    handlers.machine_login = () => "devdesk is connected again";
+    handlers.machine_login = () => "devhost is connected again";
     render(<App />);
     // Said under each machine's name in the sidebar.
     expect(await screen.findByText(/Needs a login: refresh your credentials/)).toBeTruthy();
     expect(screen.getByText("Out of reach (unreachable)")).toBeTruthy();
     expect(screen.getAllByText("Reconnect").length).toBe(1);
     fireEvent.click(screen.getByText("Reconnect"));
-    expect(await screen.findByText("devdesk is connected again")).toBeTruthy();
+    expect(await screen.findByText("devhost is connected again")).toBeTruthy();
   });
 });

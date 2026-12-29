@@ -15,14 +15,14 @@ const session = (address: string, title: string) => ({ address, state: "live", a
 let violations: Record<string, any[]> = {};
 
 function serve() {
-  handlers.terminals = () => ({ terminals: [session("t1", "Here"), session("vps/t2", "On vps"), session("devdesk/t3", "On devdesk")] });
-  handlers.machines = () => ({ machines: [{ name: "vps", state: "connected" }, { name: "devdesk", state: "connected" }] });
+  handlers.terminals = () => ({ terminals: [session("t1", "Here"), session("vps/t2", "On vps"), session("devhost/t3", "On devhost")] });
+  handlers.machines = () => ({ machines: [{ name: "vps", state: "connected" }, { name: "devhost", state: "connected" }] });
   handlers.ssh_hosts = () => [];
   handlers.models = () => [];
   handlers.discover = () => ({ sessions: [] });
-  // devdesk still being checked: the window looks at the record every second.
-  handlers.sessions_state = () => ({ acting: false, sessions: [], machines: ["", "vps", "devdesk"].map((machine) => ({ machine,
-    reach: { now: machine === "devdesk" ? "checking" : "live" }, violations: violations[machine] ?? [] })) });
+  // devhost still being checked: the window looks at the record every second.
+  handlers.sessions_state = () => ({ acting: false, sessions: [], machines: ["", "vps", "devhost"].map((machine) => ({ machine,
+    reach: { now: machine === "devhost" ? "checking" : "live" }, violations: violations[machine] ?? [] })) });
 }
 const side = () => within(document.querySelector("aside.sidebar") as HTMLElement);
 const hostOf = (name: string) => (side().getByText(name, { selector: ".host-toggle .label" }).closest(".host") as HTMLElement);
@@ -44,7 +44,7 @@ describe("each machine's check violations, under it", () => {
     };
     serve();
     render(<App />);
-    await side().findByText("On devdesk");
+    await side().findByText("On devhost");
     await waitFor(() => expect(linesUnder("vps")).toHaveLength(5));
     expect(linesUnder("vps")).toEqual([
       "“Fix the build” runs twice here.",
@@ -54,8 +54,8 @@ describe("each machine's check violations, under it", () => {
       "A session's terminal names another parent than Sheepy's record.",
     ]);
     expect(linesUnder("This computer")).toEqual(["Sheepy's check found a problem with “Here”: helper gone twice"]);
-    expect(linesUnder("devdesk")).toEqual([]);
-    expect(within(hostOf("devdesk")).getByText("checking…")).toBeTruthy();
+    expect(linesUnder("devhost")).toEqual([]);
+    expect(within(hostOf("devhost")).getByText("checking…")).toBeTruthy();
     // Its sessions stay listed, as herdr-core has them.
     expect(within(hostOf("vps")).getByText("On vps")).toBeTruthy();
     const text = document.body.textContent ?? "";

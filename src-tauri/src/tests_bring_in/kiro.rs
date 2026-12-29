@@ -1,7 +1,7 @@
 use super::*;
 
 /// The session the stand-in has.
-const KID: &str = "sess_0412402d-2239-43de-b2a4-2e360538da88";
+const KID: &str = "sess_00000000-0000-4000-8000-000000000019";
 
 /// Kiro: `acp` is Sheepy's chat (the Agent Client Protocol: initialize,
 /// session/load of a session whose log is under ~/.kiro/sessions, else its

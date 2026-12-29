@@ -370,16 +370,16 @@ test("after a restart: what Notification Center still shows is taken back if sta
     { address: "b", id: "b:done:5" },          // its session still there
     { address: "gone", id: "gone:failed:7" },  // its session closed
     { address: "c", id: "c:ask:r1" },          // its helper's state not read yet
-    { address: "devdesk/t1", id: "devdesk/t1:ask:9" }, // on a machine not reached yet
+    { address: "devhost/t1", id: "devhost/t1:ask:9" }, // on a machine not reached yet
     { address: null, id: "a:done:1,b:done:2" }, // a fold: nothing to judge it by
   ];
   const terms = [s("a", { state: "waiting", asks: [{ id: "r1", text: "Go?" }] }), s("b"), s("c", { state: null })];
   const got = adoptShown(shown, terms);
   assert.deepEqual(got.stale, [{ address: "a", id: "a:ask:r0" }, { address: "gone", id: "gone:failed:7" }]);
   assert.deepEqual(got.keep, [{ address: "a", id: "a:ask:r1", kind: "needs" }, { address: "b", id: "b:done:5", kind: "done" }]);
-  assert.deepEqual(got.wait, [{ address: "c", id: "c:ask:r1" }, { address: "devdesk/t1", id: "devdesk/t1:ask:9" }]);
-  assert.deepEqual(adoptShown(got.wait, [...terms.slice(0, 2), s("c"), s("devdesk/t1", { state: "waiting", asks: [{ id: 9, text: "?" }] })]),
-    { stale: [{ address: "c", id: "c:ask:r1" }], keep: [{ address: "devdesk/t1", id: "devdesk/t1:ask:9", kind: "needs" }], wait: [] }, "judged once known");
+  assert.deepEqual(got.wait, [{ address: "c", id: "c:ask:r1" }, { address: "devhost/t1", id: "devhost/t1:ask:9" }]);
+  assert.deepEqual(adoptShown(got.wait, [...terms.slice(0, 2), s("c"), s("devhost/t1", { state: "waiting", asks: [{ id: 9, text: "?" }] })]),
+    { stale: [{ address: "c", id: "c:ask:r1" }], keep: [{ address: "devhost/t1", id: "devhost/t1:ask:9", kind: "needs" }], wait: [] }, "judged once known");
   assert.deepEqual(adoptShown([{ address: "a", id: "a:failed:3" }], [s("a")]).keep, [{ address: "a", id: "a:failed:3", kind: "stopped" }]);
 });
 
@@ -445,14 +445,14 @@ const blocked = (address, kind, more = {}) => ({
 const atWork = (address) => ({ ...blocked(address, null), status: { state: "working" } });
 
 test("expired credentials on a machine: one notice for the machine, naming its sessions, not one each", () => {
-  const all = ["vps/t1", "vps/t2", "vps/t3", "vps/t4", "devdesk/t1", "t9"];
+  const all = ["vps/t1", "vps/t2", "vps/t3", "vps/t4", "devhost/t1", "t9"];
   const memo = prime({}, all.map(atWork));
-  const terms = [blocked("vps/t1", "auth"), blocked("vps/t2", "auth"), blocked("vps/t3", "question"), blocked("devdesk/t1", "auth"), blocked("t9", "auth"), atWork("vps/t4")];
+  const terms = [blocked("vps/t1", "auth"), blocked("vps/t2", "auth"), blocked("vps/t3", "question"), blocked("devhost/t1", "auth"), blocked("t9", "auth"), atWork("vps/t4")];
   const got = decide(memo, terms, ctx());
   assert.deepEqual(got.out.map((n) => [n.kind, n.to, n.title, n.body, n.address]), [
     ["needs", "mac", "shop needs you", "It asks a question", "vps/t3"],
     ["needs", "mac", "Sign in again on vps", "2 sessions wait for it", null],
-    ["needs", "mac", "Sign in again on devdesk", "1 session waits for it", null],
+    ["needs", "mac", "Sign in again on devhost", "1 session waits for it", null],
     ["needs", "mac", "Sign in again on this computer", "1 session waits for it", null],
   ], "a question is still the session's own");
   assert.deepEqual(got.out[1].about, ["vps/t1", "vps/t2"]);
@@ -489,7 +489,7 @@ test("expired credentials: in the window when Sheepy is in front, by name; once 
 });
 
 test("expired credentials: the notice stands while any session on its machine waits on a sign-in", () => {
-  const memo = prime({}, ["vps/t1", "vps/t2", "vps/t4", "devdesk/t1"].map(atWork));
+  const memo = prime({}, ["vps/t1", "vps/t2", "vps/t4", "devhost/t1"].map(atWork));
   const terms = [blocked("vps/t1", "auth"), blocked("vps/t2", "auth")];
   const n = decide(memo, terms, ctx()).out[0];
   assert.deepEqual(stillSigningIn(n, terms), ["vps/t1", "vps/t2"]);
@@ -500,7 +500,7 @@ test("expired credentials: the notice stands while any session on its machine wa
   // notice isn't taken back while it waits.
   const later = [atWork("vps/t1"), atWork("vps/t2"), blocked("vps/t4", "auth", { status_ms: T0 + 4000 })];
   assert.deepEqual(stillSigningIn(n, later), ["vps/t4"], "a session blocked later on the same machine");
-  assert.deepEqual(stillSigningIn(n, [blocked("devdesk/t1", "auth")]), [], "another machine's isn't");
+  assert.deepEqual(stillSigningIn(n, [blocked("devhost/t1", "auth")]), [], "another machine's isn't");
   assert.deepEqual(stillSigningIn(n, terms, [muteKey(terms[0])]), ["vps/t2"], "a muted one isn't");
 });
 

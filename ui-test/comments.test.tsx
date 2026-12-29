@@ -29,7 +29,7 @@ function serve({ address = "t1", helper = false }: { address?: string; helper?: 
       foreground: { name: "Python", pid: 70, cwd: "/srv/shop" } }
     : { address, state: "live", agent: "claude", title: "Fix checkout", labels: {}, foreground: { name: "claude", pid: 7, cwd: "/srv/shop" }, status: { state: "idle" } };
   handlers.terminals = () => ({ terminals: [term] });
-  handlers.machines = () => ({ machines: address.includes("/") ? [{ name: "devdesk", state: "connected" }] : [] });
+  handlers.machines = () => ({ machines: address.includes("/") ? [{ name: "devhost", state: "connected" }] : [] });
   handlers.ssh_hosts = () => [];
   handlers.models = () => [];
   handlers.discover = () => ({ sessions: [] });
@@ -171,13 +171,13 @@ describe("commenting on a file in the viewer", () => {
   });
 
   it("sends through the helper for a session Sheepy's helper runs, on its machine", async () => {
-    serve({ address: "devdesk/t7", helper: true });
-    await openPlan({ address: "devdesk/t7" });
+    serve({ address: "devhost/t7", helper: true });
+    await openPlan({ address: "devhost/t7" });
     await comment("ship on Friday", "Monday?");
     fireEvent.click(viewer().getByRole("button", { name: "Publish" }));
     await waitFor(() => expect(callsOf("agent_command").length).toBe(1));
-    expect(callsOf("comments_append")[0].machine).toBe("devdesk");
-    expect(callsOf("agent_command")[0]).toEqual({ machine: "devdesk", key: "6b133875abcd", command: { c: "send", text: expect.stringContaining("Comment c1 on `/srv/shop/PLAN.md`") } });
+    expect(callsOf("comments_append")[0].machine).toBe("devhost");
+    expect(callsOf("agent_command")[0]).toEqual({ machine: "devhost", key: "6b133875abcd", command: { c: "send", text: expect.stringContaining("Comment c1 on `/srv/shop/PLAN.md`") } });
     expect(callsOf("send")).toEqual([]);
   });
 

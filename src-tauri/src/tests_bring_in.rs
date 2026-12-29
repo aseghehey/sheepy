@@ -17,8 +17,8 @@ use std::time::{Duration, Instant};
 mod kiro;
 
 /// The conversations the stand-ins have: Claude Code's, and Codex's thread.
-pub(crate) const SID: &str = "0412402d-2239-43de-b2a4-2e360538da88";
-const TID: &str = "01a23391-ddb5-7183-a25d-c6052d8c7d86";
+pub(crate) const SID: &str = "00000000-0000-4000-8000-000000000019";
+const TID: &str = "01a20000-0000-7000-8000-000000000010";
 
 /// Why Sheepy gave up on each chat it waited for in this test since the
 /// last call, in order. The wait is 120 s here (`ready_watch::SECS`), so a
