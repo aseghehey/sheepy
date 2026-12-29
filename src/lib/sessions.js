@@ -1,6 +1,8 @@
-// Claude Code sessions from herdr-core's terminals, grouped: by the group the
+// Agents' sessions from herdr-core's terminals, grouped: by the group the
 // person put a session in (its "sheepy.group" label), else by the Herdr
 // window (space and tab) it's in. Plain functions, tested in test/sessions.test.js.
+
+import { AGENTS, AGENT_IDS } from "./agents.js";
 
 /** The label that holds a session's group. */
 export const GROUP_LABEL = "sheepy.group";
@@ -10,24 +12,14 @@ export function cleanGroup(name) {
   return String(name ?? "").replace(/\s+/g, " ").trim().slice(0, 60);
 }
 
-/** The agents Sheepy knows: how each is started, and what it's called. */
-export const AGENTS = {
-  claude: { label: "Claude Code", short: "Claude", argv: ["claude", "--dangerously-skip-permissions"] },
-  codex: { label: "Codex", short: "Codex", argv: ["codex"] },
-  kiro: { label: "Kiro", short: "Kiro", argv: ["kiro-cli", "chat"] },
-};
-
-/** Which agent a terminal runs (claude, codex, kiro), or null: its foreground program, else what it reports. */
+/** Which agent a terminal runs (its id in agents.json), or null: its foreground program, else what it reports. */
 export function agentOf(t) {
   if (t?.state !== "live") return null;
   const names = [
     t?.foreground?.name, (t?.foreground?.argv?.[0] ?? "").split("/").pop(),
     t?.agent, typeof t?.status === "object" ? t?.status?.app : null,
   ].map((x) => String(x ?? "").toLowerCase());
-  if (names.some((n) => n === "claude" || n === "claude-code")) return "claude";
-  if (names.some((n) => n === "codex")) return "codex";
-  if (names.some((n) => n === "kiro-cli" || n === "kiro" || n === "kiro-cli-chat" || n === "q")) return "kiro";
-  return null;
+  return AGENT_IDS.find((id) => names.includes(id) || AGENTS[id].processNames.some((n) => names.includes(n))) ?? null;
 }
 
 /** The label of a terminal Sheepy untied from a conversation (lib.rs `untie`): its id. */
@@ -40,11 +32,6 @@ export const LEFT_LABEL = "sheepy.left";
  */
 export function isLeftShell(t) {
   return t?.state === "live" && agentOf(t) === null && Boolean(t?.labels?.[LEFT_LABEL]);
-}
-
-/** The terminal runs one of the agents. */
-export function isClaude(t) {
-  return agentOf(t) === "claude";
 }
 
 /**
@@ -63,6 +50,12 @@ export function activityOf(t) {
   return typeof t?.status === "object" ? (t.status?.msg ?? null) : null;
 }
 
+/** Whether `title` is what an agent titles its terminal while its session has no name yet. */
+function isUntitled(t, title) {
+  const agent = agentOf(t) ?? t?.agent;
+  return (AGENTS[agent] ? [agent] : AGENT_IDS).some((id) => /** @type {string[]} */ (AGENTS[id].untitled).includes(title.toLowerCase()));
+}
+
 /**
  * A session's name: its terminal's title (Claude Code sets it from the
  * session's name), else its folder's last part, else its agent's name.
@@ -75,7 +68,7 @@ export function sessionTitle(t) {
   const cwd0 = String(t?.foreground?.cwd ?? t?.cwd ?? "").split("/").filter(Boolean).pop() ?? "";
   let title = (t?.title ?? "").replace(/^[^\p{L}\p{N}\p{Ps}\p{Pi}~/]+/u, "").trim();
   if (cwd0 && title.endsWith(` | ${cwd0}`)) title = title.slice(0, -(cwd0.length + 3)).trim();
-  if (title && !/^[~/]/.test(title) && title.toLowerCase() !== "claude" && title.toLowerCase() !== "claude code") return title;
+  if (title && !/^[~/]/.test(title) && !isUntitled(t, title)) return title;
   // The name Sheepy started it with (a terminal whose agent hasn't titled it).
   const named = String(t?.labels?.["sheepy.title"] ?? "").trim();
   if (named) return named;
@@ -112,9 +105,9 @@ export function windows(terminals, { byFolder = true } = {}) {
   const groups = new Map();
   for (const t of terminals ?? []) {
     const agent = agentOf(t);
-    // Claude Code and Codex (Kiro comes later), and the shells Sheepy left.
+    // The agents, and the shells Sheepy left.
     const shell = isLeftShell(t);
-    if (agent !== "claude" && agent !== "codex" && !shell) continue;
+    if (!agent && !shell) continue;
     const machine = t.address.includes("/") ? t.address.split("/")[0] : null;
     const host = machine ?? "local";
     // "Ungrouped" was a group's name for none.
@@ -280,15 +273,6 @@ export function visibleSubagents(rows, { open = false, all = false, current = nu
  */
 export function lockedElsewhere(screen) {
   return /conversation is open in another app/i.test(String(screen ?? ""));
-}
-
-/** A conversation's id from its log's name (Claude Code: <id>.jsonl; Codex: rollout-<time>-<id>.jsonl), or null. */
-export function sessionOfLog(file) {
-  const name = String(file ?? "").split("/").pop() ?? "";
-  const codex = /^rollout-.*-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$/i.exec(name);
-  if (codex) return codex[1];
-  const claude = /^([0-9a-f-]{16,})\.jsonl$/i.exec(name);
-  return claude ? claude[1] : null;
 }
 
 /**

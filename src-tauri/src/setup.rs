@@ -4,7 +4,7 @@
 //! release, checksum-checked, into ~/.local/bin. Nothing needs admin rights.
 //! Claude Code and Codex are only looked for: each needs its own sign-in.
 
-use crate::hc;
+use crate::{agent::Agent, hc};
 use serde_json::{Value, json};
 use std::time::Duration;
 
@@ -82,13 +82,15 @@ pub async fn status() -> Value {
         None
     };
     let encontra = find_encontra(None).await;
-    let claude = crate::find_program(None, "claude").await;
-    let codex = crate::find_program(None, "codex").await;
+    let mut agents = serde_json::Map::new();
+    for agent in Agent::ALL {
+        let path = crate::find_program(None, agent.program()).await;
+        agents.insert(agent.id().into(), json!(path));
+    }
     json!({
         "herdr_core": { "installed": core_ok && version.is_some(), "version": version },
         "encontra": { "installed": encontra.is_some(), "path": encontra },
-        "claude": claude,
-        "codex": codex,
+        "agents": agents,
         "arch": std::env::consts::ARCH,
     })
 }
@@ -543,8 +545,7 @@ esac"#,
         let none = json!({
             "herdr_core": { "installed": false, "version": null },
             "encontra": { "installed": false, "path": null },
-            "claude": null,
-            "codex": null,
+            "agents": { "claude": null, "codex": null, "kiro": null },
             "arch": std::env::consts::ARCH,
         });
         assert_eq!(status().await, none, "no herdr-core, nothing installed");
@@ -563,8 +564,7 @@ esac"#,
             json!({
                 "herdr_core": { "installed": true, "version": "hc 0.1.23" },
                 "encontra": { "installed": true, "path": encontra },
-                "claude": claude,
-                "codex": null,
+                "agents": { "claude": claude, "codex": null, "kiro": null },
                 "arch": std::env::consts::ARCH,
             })
         );

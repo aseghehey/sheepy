@@ -276,15 +276,20 @@ herdr-core, and a React window (`src/`) draws the chat in macOS's own WebKit.
 - **Sessions** come from `herdr-core events --json`, which sends every
   terminal (its program, status, labels) whenever anything changes. A
   session's group is its `sheepy.group` label.
+- **Each agent** (Claude Code, Codex, Kiro) is a set of answers to the same
+  questions, in files of its own: [docs/agents.md](docs/agents.md) has the
+  pattern, and how to add one.
 - **A Claude Code session's log** is found from its process
   (`~/.claude/sessions/<pid>.json` names the session; its log is
   `~/.claude/projects/*/<session>.jsonl`), on whichever machine it runs.
 - **A Codex session's log** (`~/.codex/sessions/…/rollout-*.jsonl`) has no
   process id in it, so `src-tauri/src/agents.py` finds it on that machine: a
   resumed session's id from its command line, else the log in the process's
-  folder that began when the process did. The same script lists Codex's
-  models (`codex debug models`) and discovers sessions running outside
-  Sheepy.
+  folder that began when the process did. The same script (with each agent's
+  `agents/<agent>/find.py`) lists the models an agent offers and discovers
+  sessions running outside Sheepy.
+- **A Kiro session's log** (`~/.kiro/sessions/…/<session>/messages.jsonl`)
+  is found by the lease its process holds (`~/.kiro/session-leases`).
 - **Following a log** uses encontra on that machine: the end of the log
   first, then `follow --wait`, which returns as soon as new lines are written
   (a plain `tail` every two seconds without encontra, and for Codex).

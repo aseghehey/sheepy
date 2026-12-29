@@ -14,6 +14,7 @@
 //! its agent's own conversation id: (machine, agent, agent_session_id).
 
 use super::record::{Archived, Fork};
+use crate::agent::Agent;
 use serde::Serialize;
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, HashMap};
@@ -281,19 +282,25 @@ pub fn name_of(title: Option<&str>, cwd: &str) -> Option<String> {
 }
 
 /// The conversation `words` (a command line) resume: `claude --resume <id>`
-/// (`-r`, `--resume=<id>`), `codex resume <id>`. Not a fork of it.
+/// (`-r`, `--resume=<id>`), `codex resume <id>`, `kiro-cli chat --resume-id
+/// <id>`. Not a fork of it.
 pub fn resumed(words: &[&str]) -> Option<String> {
     if words.iter().any(|w| w.starts_with("--fork")) {
         return None;
     }
-    let looks = |s: &str| s.len() >= 8 && s.chars().all(|c| c.is_ascii_hexdigit() || c == '-');
+    let looks = |s: &str| {
+        let s = s.strip_prefix("sess_").unwrap_or(s); // Kiro's
+        s.len() >= 8 && s.chars().all(|c| c.is_ascii_hexdigit() || c == '-')
+    };
     for (i, w) in words.iter().enumerate() {
-        if let Some(id) = w.strip_prefix("--resume=")
+        if let Some(id) = w
+            .strip_prefix("--resume=")
+            .or_else(|| w.strip_prefix("--resume-id="))
             && looks(id)
         {
             return Some(id.to_string());
         }
-        if matches!(*w, "--resume" | "-r" | "resume")
+        if matches!(*w, "--resume" | "-r" | "resume" | "--resume-id")
             && let Some(next) = words.get(i + 1)
             && looks(next)
         {
@@ -309,15 +316,15 @@ fn words(v: &Value) -> Vec<&str> {
         .unwrap_or_default()
 }
 
+/// The agent program `p` is, by its name: its own, one of its builds'
+/// (`claude-2.1.351`), or the agent's as herdr-core reports it.
 pub fn agent_of_program(p: &str) -> Option<&'static str> {
     let base = p.rsplit('/').next().unwrap_or(p);
-    if base == "claude" || base.starts_with("claude-") || base == "claude-code" {
-        Some("claude")
-    } else if base == "codex" || base.starts_with("codex-") {
-        Some("codex")
-    } else {
-        None
-    }
+    let build_of = base.split_once('-').map_or(base, |(name, _)| name);
+    Agent::of_program(base)
+        .or_else(|| Agent::of_program(build_of))
+        .or_else(|| Agent::ALL.into_iter().find(|a| a.id() == base))
+        .map(Agent::id)
 }
 
 /// The helpers' last states, by (machine, key).
@@ -1191,6 +1198,36 @@ pub(crate) mod tests {
             None
         );
         assert_eq!(resumed(&["claude", "-r", "short"]), None);
+        assert_eq!(
+            resumed(&["kiro-cli", "chat", "--resume-id=sess_abcdef12-3"]),
+            Some("sess_abcdef12-3".into())
+        );
+        assert_eq!(
+            resumed(&["kiro-cli", "chat", "--resume-id", "sess_abcdef12-3"]),
+            Some("sess_abcdef12-3".into())
+        );
+    }
+
+    /// Every agent is known by its program, wherever it is, and by the name
+    /// Sheepy gives it; Claude Code and Codex by their builds' too.
+    #[test]
+    fn a_terminals_agent_is_told_by_its_programs_name() {
+        for agent in Agent::ALL {
+            let program = format!("/opt/{}", agent.program());
+            assert_eq!(agent_of_program(&program), Some(agent.id()));
+            assert_eq!(agent_of_program(agent.id()), Some(agent.id()));
+        }
+        for (name, agent) in [
+            ("claude-2.1.351", Some("claude")),
+            ("claude-code", Some("claude")),
+            ("codex-x86_64-apple-darwin", Some("codex")),
+            ("kiro-cli-chat", Some("kiro")),
+            ("claudette", None),
+            ("zsh", None),
+            ("", None),
+        ] {
+            assert_eq!(agent_of_program(name), agent, "{name}");
+        }
         let p = picture(vec![terminal(
             "t1",
             json!({"sheepy.session": "c-old", "sheepy.title": "x"}),

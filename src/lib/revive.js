@@ -15,7 +15,8 @@
 // with it. A session open under one holder and missing under the same one
 // was ended; missing under another, it was lost.
 
-import { agentOf, sessionOfLog } from "./sessions.js";
+import { sessionOfLog } from "./logs.js";
+import { agentOf } from "./sessions.js";
 import { terminalOfLive } from "./palette.js";
 
 /** How long a session is remembered after it was last seen running. */
@@ -34,7 +35,7 @@ export function openSessions(terms, logs = {}, found = {}, now = Date.now()) {
   for (const t of terms ?? []) {
     if (t?.state !== "live") continue;
     const agent = agentOf(t);
-    if (agent !== "claude" && agent !== "codex") continue;
+    if (!agent) continue;
     const machine = machineOf(t.address);
     // A fork before its first message shows the conversation it came from,
     // but isn't that session: kept out until it has its own id.

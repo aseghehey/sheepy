@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { getJson, setJson, getTomlTop, setTomlTop, getSetting, setSetting, COMMON } from "../src/lib/agentSettings.js";
+import { getJson, setJson, getTomlTop, setTomlTop, getSetting, setSetting, settingsOf } from "../src/lib/agentSettings.js";
 
 test("Claude Code's settings.json: read and change keys, dotted ones too, keeping the rest", () => {
   const text = '{\n  "model": "opus",\n  "permissions": { "allow": ["Bash(ls)"], "defaultMode": "plan" },\n  "hooks": {}\n}\n';
@@ -42,6 +42,6 @@ test("config.toml: a value changed where it is, added before the first section, 
 test("each agent's settings go to its own format, and the common ones are there", () => {
   assert.equal(getSetting("claude", setSetting("claude", "{}", "model", "sonnet"), "model"), "sonnet");
   assert.equal(getSetting("codex", setSetting("codex", "", "approval_policy", "never"), "approval_policy"), "never");
-  assert.deepEqual(COMMON.claude.map((f) => f.key), ["model", "permissions.defaultMode", "outputStyle"]);
-  assert.deepEqual(COMMON.codex.map((f) => f.key), ["model", "model_reasoning_effort", "approval_policy", "sandbox_mode"]);
+  assert.deepEqual(settingsOf("claude").map((f) => f.key), ["model", "permissions.defaultMode", "outputStyle"]);
+  assert.deepEqual(settingsOf("codex").map((f) => f.key), ["model", "model_reasoning_effort", "approval_policy", "sandbox_mode"]);
 });

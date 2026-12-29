@@ -4,39 +4,17 @@
 //! stop the agent from starting), with a backup beside the file, and swapped
 //! in whole.
 
-use crate::hc;
+use crate::{agent::Agent, hc};
 use serde_json::{Value, json};
-
-/// The file for an agent, from the home folder.
-fn file_of(agent: &str) -> Result<&'static str, String> {
-    match agent {
-        "claude" => Ok(".claude/settings.json"),
-        "codex" => Ok(".codex/config.toml"),
-        other => Err(format!("Sheepy doesn't edit {other}'s settings")),
-    }
-}
 
 /// Whether `text` is a valid settings file for `agent`: an error to show if not.
 pub fn check(agent: &str, text: &str) -> Result<(), String> {
-    match agent {
-        "claude" => {
-            if text.trim().is_empty() {
-                return Ok(());
-            }
-            match serde_json::from_str::<Value>(text) {
-                Ok(Value::Object(_)) => Ok(()),
-                Ok(_) => Err("settings.json has to be a JSON object ({ … })".into()),
-                Err(e) => Err(format!("not valid JSON: {e}")),
-            }
-        }
-        "codex" => text.parse::<toml::Table>().map(|_| ()).map_err(|e| {
-            format!(
-                "not valid TOML: {}",
-                e.to_string().lines().next().unwrap_or("").trim()
-            )
-        }),
-        other => Err(format!("Sheepy doesn't edit {other}'s settings")),
-    }
+    Agent::parse(Some(agent))?.check_settings(text)
+}
+
+/// The file for an agent, from the home folder.
+fn file_of(agent: &str) -> Result<&'static str, String> {
+    Agent::parse(Some(agent))?.settings_file()
 }
 
 /// Prints $1 (from home) in full, "yes" and the file, or "no" when it isn't there.
@@ -161,7 +139,7 @@ mod tests {
         assert_eq!(herdr.calls(), [read_it.clone(), read_it]);
         assert_eq!(
             read(Some("vps"), "kiro").await.unwrap_err(),
-            "Sheepy doesn't edit kiro's settings"
+            "Sheepy doesn't edit Kiro's settings"
         );
         assert_eq!(herdr.calls().len(), 2, "nothing runs for another agent");
     }
@@ -263,7 +241,7 @@ mod tests {
         );
         assert_eq!(
             write(Some("vps"), "kiro", "{}").await.unwrap_err(),
-            "Sheepy doesn't edit kiro's settings"
+            "Sheepy doesn't edit Kiro's settings"
         );
         assert_eq!(
             herdr.calls(),
@@ -300,7 +278,7 @@ mod tests {
                 .unwrap_err()
                 .starts_with("not valid TOML")
         );
-        assert!(check("kiro", "{}").is_err());
+        assert!(check("aider", "{}").is_err());
     }
 
     fn mode_of(path: &std::path::Path) -> u32 {

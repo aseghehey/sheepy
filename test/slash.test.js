@@ -1,9 +1,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { slashMatches, isSlash, SLASH } from "../src/lib/slash.js";
+import { slashMatches, isSlash, slashOf } from "../src/lib/slash.js";
 
 test("suggests the agent's commands while a name is typed after /", () => {
-  assert.deepEqual(slashMatches("claude", "/").map((c) => c.name), SLASH.claude.map((c) => c.name));
+  assert.deepEqual(slashMatches("claude", "/").map((c) => c.name), slashOf("claude").map((c) => c.name));
   assert.deepEqual(slashMatches("claude", "/mo").map((c) => c.name), ["model", "memory"]);
   assert.deepEqual(slashMatches("claude", "/st").map((c) => c.name), ["status", "cost", "output-style"]);
   assert.deepEqual(slashMatches("codex", "/per").map((c) => c.name), ["permissions"]);
@@ -39,7 +39,7 @@ test("half a command isn't sent: the agent would complete it to one of its own",
   assert.equal(unfinishedSlash("claude", "fix it"), null);
 });
 
-import { withMcp, CODEX_IN_CHAT } from "../src/lib/slash.js";
+import { withMcp, inChatOf } from "../src/lib/slash.js";
 test("in the chat, /mcp is Sheepy's: added to the agent's own commands, once", () => {
   const own = [{ name: "compact", help: "x" }, { name: "mcp", help: "theirs" }];
   const got = withMcp(own);
@@ -47,7 +47,8 @@ test("in the chat, /mcp is Sheepy's: added to the agent's own commands, once", (
   assert.equal(got.find((c) => c.name === "mcp").help, "Show its MCP servers and reconnect them");
   assert.deepEqual(withMcp([{ name: "compact", help: "x" }]).map((c) => c.name), ["compact", "mcp"]);
   assert.equal(withMcp(null), null);
-  assert.ok(CODEX_IN_CHAT.some((c) => c.name === "mcp"));
+  assert.equal(withMcp(own, "kiro").at(-1).help, "Show its MCP servers", "it can't reconnect them");
+  assert.ok(inChatOf("codex").some((c) => c.name === "mcp"));
 });
 
 test("the command with the very name typed comes first, before longer ones starting the same", () => {

@@ -4,18 +4,19 @@
 // in test/helper.test.js.
 import { readDoing, NO_DOING } from "./doing.js";
 
+import { agentId } from "./agents.js";
+
 const KEY = "sheepy.helper";
 
 /** The helper this Sheepy comes with (sheepy_agent.py VERSION): older ones are restarted on it. */
-export const HELPER_VERSION = 11;
+export const HELPER_VERSION = 12;
 const AGENT = "sheepy.agent";
 
 /** A helper's terminal: { key, agent }, or null for any other. */
 export function helperOf(t) {
   const key = t?.labels?.[KEY];
   if (!key || !/^[0-9a-f]{8,48}$/.test(key)) return null;
-  const agent = t.labels[AGENT] === "codex" ? "codex" : "claude";
-  return { key, agent };
+  return { key, agent: agentId(t.labels[AGENT]) };
 }
 
 /** What helper state `s` says of `key`, as `read` makes it; undefined when it doesn't say. */
@@ -89,7 +90,7 @@ export function readEvents(prev, events) {
     doing: prev?.doing ?? NO_DOING, notice: prev?.notice ?? null };
   for (const e of events ?? []) {
     if (!e || typeof e !== "object") continue;
-    if (e.t === "ask") { if (!s.asks.some((a) => a.id === e.id)) s.asks.push({ id: e.id, tool: e.tool, kind: e.kind ?? null, input: e.input ?? {}, suggestions: e.suggestions ?? [], reason: e.reason ?? null }); }
+    if (e.t === "ask") { if (!s.asks.some((a) => a.id === e.id)) s.asks.push({ id: e.id, tool: e.tool, kind: e.kind ?? null, input: e.input ?? {}, suggestions: e.suggestions ?? [], reason: e.reason ?? null, plain: e.plain === true }); }
     else if (e.t === "asked") s.asks = s.asks.filter((a) => a.id !== e.id);
     else if (e.t === "commands") s.commands = (e.commands ?? []).filter((c) => c?.name).map((c) => ({ name: c.name, help: c.help ?? "", args: c.args || undefined }));
     else if (e.t === "queue") { s.queue = e.texts ?? []; if (!s.queue.length) s.notice = null; }

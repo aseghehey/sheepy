@@ -13,6 +13,9 @@ use crate::hc::fake::{self, Herdr, Home};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+/// Kiro's: how its running sessions are found, and moved.
+mod kiro;
+
 /// The conversations the stand-ins have: Claude Code's, and Codex's thread.
 pub(crate) const SID: &str = "0412402d-2239-43de-b2a4-2e360538da88";
 const TID: &str = "01a23391-ddb5-7183-a25d-c6052d8c7d86";
@@ -54,7 +57,7 @@ try:
     does = open(os.path.join(home, "agent-does")).read().split()
 except OSError:
     does = []
-if args in (["--version"], ["auth", "status"], ["login", "status"]):
+if args in (["--version"], ["auth", "status"], ["login", "status"], ["whoami", "--format", "json"]):
     with open(os.path.join(home, "agent-checks"), "a") as f:
         f.write(json.dumps([name] + args) + "\n")
     # The person typed in the copy a move readies a chat for: its record
@@ -93,6 +96,8 @@ if args in (["--version"], ["auth", "status"], ["login", "status"]):
     signed_in = "signed-out" not in does
     if args[0] == "auth":
         print(json.dumps({"loggedIn": signed_in, "authMethod": "claude.ai" if signed_in else "none"}))
+    elif args[0] == "whoami":
+        print(json.dumps({"account": "me" if signed_in else None}))
     else:
         print("Logged in using ChatGPT" if signed_in else "Not logged in")
     sys.exit(0 if signed_in else 1)
@@ -225,12 +230,16 @@ pub(crate) fn python3() -> PathBuf {
         .expect("python3 for the stand-in agents")
 }
 
-/// A machine (or this computer) with Claude Code and Codex in `home`'s
+/// A machine (or this computer) with Claude Code, Codex and Kiro in `home`'s
 /// `bin`, a project folder `w`, Claude Code's log of SID and Codex's
 /// rollout of TID.
 pub(crate) fn agents_in(home: &Path) {
     std::fs::create_dir_all(home.join("bin")).unwrap();
-    for (name, body) in [("claude", CLAUDE), ("codex", CODEX)] {
+    for (name, body) in [
+        ("claude", CLAUDE),
+        ("codex", CODEX),
+        ("kiro-cli", kiro::KIRO),
+    ] {
         fake::write_program(
             &home.join("bin").join(name),
             &format!("#!{} -I\n{AGENT_COMMON}{body}", python3().display()),
@@ -2130,7 +2139,7 @@ async fn a_terminal_that_cant_be_closed_starts_nothing_else() {
             None,
             Start::Resume,
             None,
-            (None, None),
+            &RunsWith::default(),
         )
         .await
         .unwrap();
@@ -2242,7 +2251,7 @@ async fn a_helper_restarted_whose_chat_cant_start_goes_on_in_a_terminal() {
         None,
         Start::Resume,
         None,
-        (None, None),
+        &RunsWith::default(),
     )
     .await
     .unwrap();
@@ -2361,7 +2370,7 @@ async fn moved_once(moved: &str) {
         None,
         Start::Resume,
         None,
-        (None, None),
+        &RunsWith::default(),
     )
     .await
     .unwrap();
@@ -3318,7 +3327,7 @@ async fn a_restart_whose_fallback_cant_untie_a_leftover_says_what_to_do() {
         None,
         Start::Resume,
         None,
-        (None, None),
+        &RunsWith::default(),
     )
     .await
     .unwrap();

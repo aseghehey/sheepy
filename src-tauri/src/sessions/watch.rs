@@ -1212,6 +1212,33 @@ mod tests {
     use super::*;
     use crate::sessions::act::tests::{Fake, NOW, chat};
     use crate::sessions::record::tests::tempdir;
+    use std::time::Instant;
+
+    /// The lock at `path`, let go of here: a program another test is
+    /// starting has it too, for the moment between its fork and its exec.
+    fn once_free(path: &Path) -> File {
+        let until = Instant::now() + Duration::from_secs(15);
+        loop {
+            match try_lock(path).unwrap() {
+                Some(f) => return f,
+                None if Instant::now() > until => panic!("still locked"),
+                None => std::thread::sleep(Duration::from_millis(5)),
+            }
+        }
+    }
+
+    /// What the window is told once the lock in `dir` is let go of. It waits
+    /// as once_free does, but only looks.
+    fn once_let_go(dir: &Path) -> Loops {
+        let until = Instant::now() + Duration::from_secs(15);
+        loop {
+            let now = loops(dir);
+            if !now.held || Instant::now() > until {
+                return now;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
 
     #[test]
     fn dev_builds_run_the_loops_only_when_asked() {
@@ -1248,7 +1275,7 @@ mod tests {
             "no Sheepy has run its loops here"
         );
         // Another Sheepy holds it, and acts.
-        let mut other = try_lock(&path).unwrap().expect("free");
+        let mut other = once_free(&path);
         other.write_all(ACTS.as_bytes()).unwrap();
         assert_eq!(
             loops(&dir),
@@ -1275,10 +1302,10 @@ mod tests {
         // It ended without a word: what it wrote doesn't count once the lock is free.
         std::fs::write(&path, ACTS).unwrap();
         drop(other);
-        assert_eq!(loops(&dir), Loops::default(), "a lock nobody holds");
+        assert_eq!(once_let_go(&dir), Loops::default(), "a lock nobody holds");
         // This process's loops wait for it, then hold it; it's said in the lock.
         std::fs::write(&path, WATCHES).unwrap();
-        let blocker = try_lock(&path).unwrap().expect("free");
+        let blocker = once_free(&path);
         let mut mine = Holding::waits(&dir);
         assert_eq!(
             loops(&dir),
@@ -1290,7 +1317,7 @@ mod tests {
             }
         );
         drop(blocker);
-        let mut f = try_lock(&path).unwrap().expect("free");
+        let mut f = once_free(&path);
         mine.got(&mut f, true);
         assert_eq!(
             std::fs::read_to_string(&path).unwrap(),
@@ -1316,7 +1343,7 @@ mod tests {
         drop(mine);
         drop(f);
         assert_eq!(
-            loops(&dir),
+            once_let_go(&dir),
             Loops::default(),
             "let go of once the loops end"
         );
@@ -1332,15 +1359,7 @@ mod tests {
         let first = try_lock(&path).unwrap().expect("free");
         assert!(try_lock(&path).unwrap().is_none(), "held");
         drop(first);
-        // Another test's child, between its fork and its exec, may share
-        // the file a moment (as any program Sheepy starts may): not for long.
-        let free = (0..100).any(|_| {
-            try_lock(&path).unwrap().is_some() || {
-                std::thread::sleep(Duration::from_millis(10));
-                false
-            }
-        });
-        assert!(free, "let go");
+        once_free(&path);
     }
 
     #[test]

@@ -57,7 +57,7 @@ describe("a draft typed in the terminal, shown in the chat as a note", () => {
     serve(listed);
     render(<App />);
     fireEvent.click(await side().findByText("Tune cache"));
-    return (await screen.findByPlaceholderText(/Message (Claude|Codex)/)) as HTMLTextAreaElement;
+    return (await screen.findByPlaceholderText(/Message (Claude|Codex|Kiro)/)) as HTMLTextAreaElement;
   }
   const type = (input: HTMLTextAreaElement, value: string) => fireEvent.change(input, { target: { value } });
   // The terminal opened (the n-th time) and drawn.
@@ -574,7 +574,7 @@ describe("a draft typed in the terminal, shown in the chat as a note", () => {
       await settled();
       expect(reads()).toBe(0);
       expect(callsOf("keys")).toEqual([]);
-      expect((screen.getByPlaceholderText(/Message (Claude|Codex)/) as HTMLTextAreaElement).value).toBe("");
+      expect((screen.getByPlaceholderText(/Message (Claude|Codex|Kiro)/) as HTMLTextAreaElement).value).toBe("");
       expect(note()).toBeNull();
     });
 

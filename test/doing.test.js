@@ -81,6 +81,10 @@ test("quiet, and whether it's longer than a working agent would be (each limit a
 test("how full a context is, and how near where it compacts", () => {
   assert.equal(contextLevel(null), null);
   assert.equal(contextLevel({ used: null }), null);
+  // Told only as a share (Kiro's log): no tokens, no point where it compacts.
+  assert.deepEqual(contextLevel({ percent: 41.7 }, "kiro"), { used: null, max: null, threshold: null, pct: 42, level: "ok" });
+  assert.equal(contextLevel({ percent: 97 }, "kiro").level, "high");
+  assert.equal(contextLevel({ percent: 100 }, "kiro").level, "full");
   // As recorded with Claude Code 2.1.358: a 400k window, compacting at 367k, so a 33k buffer.
   const claude = (used) => contextLevel({ used, max: 400000, threshold: 367000 });
   assert.deepEqual(claude(19391), { used: 19391, max: 400000, threshold: 367000, pct: 5, level: "ok" });
@@ -152,4 +156,29 @@ test("why a message waits, and whether Send now can send it at once", () => {
   const stuck = waitingWhy(bash, QUIET_IN_STEP_MS + 1, "claude", "Claude");
   assert.deepEqual(stuck, { text: "Claude has said nothing for 1:30: it may be stuck. Your message goes when it's ready, or stop it.", now: false, stuck: true });
   assert.equal(waitingWhy(bash, QUIET_IN_STEP_MS + 1, "codex", "Codex").stuck, false, "Codex's limit is its stream's");
+});
+
+// Each agent is told by its features, never its name: a new agent's
+// quietness, context and Send now follow from agents.json alone.
+import { readFileSync } from "node:fs";
+import { AGENT_IDS, can } from "../src/lib/agents.js";
+
+test("what an agent's quietness, context and Send now are follows from its features, not its name", () => {
+  for (const id of AGENT_IDS) {
+    // A long Bash step, quiet for longer than three heartbeats but less than the stream's watchdog.
+    const quiet = quietness(doing([step("Bash", "make", 0)], 0), QUIET_IN_STEP_MS + 1, id);
+    assert.equal(quiet.stuck, can(id, "beatsDuringSteps"), `${id}: stuck after three missed heartbeats`);
+    const ctx = contextLevel({ used: 10, max: 950 }, id);
+    assert.equal(ctx.threshold, can(id, "compactsNearWindow") ? Math.floor(950 * CODEX_COMPACTS_AT) : null, `${id}: where it compacts`);
+    const why = waitingWhy(doing([], 0), 1, id, "It");
+    assert.equal(why.now, can(id, "steersTurn"), `${id}: Send now with no step running`);
+    const during = waitingWhy(doing([step("Bash", "make", 0)], 0), 1, id, "It");
+    assert.equal(during.now, can(id, "steersTurn") || can(id, "takesMidTurn"), `${id}: Send now while a step runs`);
+    const ends = !can(id, "steersTurn") && !can(id, "takesMidTurn");
+    assert.equal(/goes when its turn ends/.test(during.text), ends || can(id, "steersTurn"), `${id}: ${during.text}`);
+  }
+  for (const file of ["src/lib/doing.js", "src/components/Chat.tsx", "src/lib/badges.ts", "src/lib/badges/activity.ts", "src/lib/badges/context.ts"]) {
+    const text = readFileSync(new URL(`../${file}`, import.meta.url), "utf8");
+    assert.doesNotMatch(text, /agent\s*===\s*"(claude|codex|kiro)"/, `${file} asks which agent, not what it can do`);
+  }
 });

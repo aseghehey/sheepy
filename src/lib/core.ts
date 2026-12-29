@@ -1,4 +1,6 @@
 // The window's side of Sheepy's Rust commands (src-tauri/src/lib.rs).
+import { DEFAULT_AGENT } from "./agents.js";
+import type { AgentId } from "./agents.js";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { loopsOf } from "./reconciler.js";
@@ -52,6 +54,9 @@ function moved(machine: string | null, ended: number | null, address: string) {
   return address;
 }
 
+/** A model an agent offers: its efforts, and the one it starts with. */
+export interface AgentModel { slug: string; name: string; efforts: string[]; effort: string | null }
+
 export const core = {
   terminals: () => invoke<Facts>("terminals"),
   terminal: (address: string) => invoke<Terminal>("terminal", { address }),
@@ -71,7 +76,7 @@ export const core = {
   machines: () => invoke<{ machines: Machine[] }>("machines"),
   setupStatus: () => invoke<any>("setup_status"),
   setupInstall: (item: "herdr-core" | "encontra", machine: string | null) => invoke<string>("setup_install", { item, machine }),
-  agentSettingsRead: (machine: string | null, agent: "claude" | "codex") =>
+  agentSettingsRead: (machine: string | null, agent: AgentId) =>
     invoke<{ path: string; text: string; exists: boolean }>("agent_settings_read", { machine, agent }),
   readFile: (machine: string | null, path: string, known: { size: number; mtime: number } | null = null, binary = false) =>
     invoke<FileRead>("read_file", { machine, path, known, binary }),
@@ -89,14 +94,15 @@ export const core = {
   commentsAppend: (machine: string | null, name: string, records: Record<string, unknown>[]) =>
     invoke<string>("comments_append", { machine, name, records }),
   userName: () => invoke<string | null>("user_name"),
-  agentSettingsWrite: (machine: string | null, agent: "claude" | "codex", text: string) =>
+  agentSettingsWrite: (machine: string | null, agent: AgentId, text: string) =>
     invoke<string>("agent_settings_write", { machine, agent, text }),
   updateCheck: () => invoke<{ current: string; latest: string | null; newer: boolean; notes?: string | null }>("update_check"),
   updateInstall: () => invoke<void>("update_install"),
   prewarm: (machine: string | null) => invoke<string[]>("prewarm", { machine }),
   ensureEncontra: (machine: string | null) => invoke<string | null>("ensure_encontra", { machine }),
-  codexModels: (machine: string | null) =>
-    invoke<{ models: { slug: string; name: string; efforts: string[]; effort: string | null }[]; default?: string | null }>("codex_models", { machine }),
+  // The models an agent offers there, asked of its program (feature "asksForModels").
+  agentModels: (machine: string | null, agent: AgentId) =>
+    invoke<{ models: AgentModel[]; default?: string | null }>("agent_models", { machine, agent }),
   discover: (machine: string | null) => invoke<{ sessions: any[]; note?: string }>("discover", { machine }),
   // `clear`, and a refusal by a helper nothing shows, as for `resume`: the
   // window offers to end that helper and move it (`take`: what to move).
@@ -110,8 +116,9 @@ export const core = {
     invoke<string>("end_outside", { machine, pid, agent, session }),
   machineLogin: (machine: string) => invoke<string>("machine_login", { machine }),
   machineAdd: (target: string, name?: string) => invoke<unknown>("machine_add", { target, name: name ?? null }),
-  codexTasks: (machine: string | null) => invoke<{ sessions: any[] }>("codex_tasks", { machine }),
-  // `agent`: the conversation's ("claude", "codex"); Sheepy says it can't for any other.
+  // The conversations an agent keeps a list of itself (feature "keepsSavedList"); the rest are encontra's to find.
+  savedSessions: (machine: string | null, agent: AgentId) => invoke<{ sessions: any[] }>("saved_sessions", { machine, agent }),
+  // `agent`: the conversation's (an id in agents.json); Sheepy says it can't for any other.
   // `clear`: the key of a helper that holds the conversation though nothing
   // shows it (errors.js `holderOf`), to end before resuming.
   // Refused because a helper nothing shows holds it, wherever the resume
@@ -127,7 +134,7 @@ export const core = {
     invoke<{ pid: number; model: string | null; effort: string | null; at: string | null }[]>("models", { machine, pids }),
   machineStats: (machine: string | null) => invoke<string>("machine_stats", { machine }),
   setGroup: (address: string, group: string) => invoke<void>("set_group", { address, group }),
-  newSession: (machine: string | null, folder: string | null, group: string | null, model: string | null = null, effort: string | null = null, create = false, agent: "claude" | "codex" = "claude", structured: boolean | null = null, title: string | null = null) =>
+  newSession: (machine: string | null, folder: string | null, group: string | null, model: string | null = null, effort: string | null = null, create = false, agent: AgentId = DEFAULT_AGENT, structured: boolean | null = null, title: string | null = null) =>
     invoke<string>("new_session", { machine, folder, group, model, effort, create, agent, structured, title }),
   // Sessions run through the agent's own protocol (src-tauri/src/agentd.rs).
   agentCommand: (machine: string | null, key: string, command: Record<string, unknown>) => invoke<void>("agent_command", { machine, key, command }),
