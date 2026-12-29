@@ -204,7 +204,7 @@ shows badges: what the agent is doing now, and whatever else a chat should
 show at a glance. Each kind of badge comes from a **provider**: a file in
 `src/lib/badges/` whose default export is a pure function from the chat's
 view (`ChatView` in `src/lib/badges.ts`: its agent, model, effort, state,
-activity, usage) to a list of `BadgeSpec`s. Adding a kind is adding that
+activity, usage, what its helper says it's doing, the time) to a list of `BadgeSpec`s. Adding a kind is adding that
 file, nothing else: the providers are found by their files, run in name
 order, and their badges sorted by `order` (`ORDER` in `badges.ts`: who it is,
 then what it's doing, then its context). A provider that throws gives no
@@ -224,13 +224,33 @@ export default function effort(view: ChatView): BadgeSpec[] {
   theme's colours so they follow every theme). A new tone sets its three the
   same way; a tone without them is drawn as neutral.
 - `icon` is the name of an icon in `src/components/icons.tsx`
-  (`"TerminalIcon"`); when the row is too narrow, badges with an icon show it
-  alone, with their label in the tooltip.
-- `action` makes it a button; the chat's `onAction` is told the action's name.
+  (`"TerminalIcon"`); when the row is short of room, a badge with an icon can
+  show it alone, with its label in the tooltip.
+- `priority`, 0 to 100 (default 50), says what gives way when the row is short
+  of room, apart from where a badge sits (`order`): higher keeps its full form
+  longer. Lowest first, the row shrinks badges to their icons, then folds them
+  into a "+N" button that lists them (on hover, or pressed), then truncates
+  labels with an ellipsis (the whole label in the tooltip). Equal priorities
+  give way in the reverse of `order`. A `danger` badge is never folded. As set
+  now: activity 90, context 80 at warn or danger and 25 else, background 40
+  while a task runs and 10 once all are done. The fitting is a pure function,
+  `fitBadges` in `src/lib/badgeFit.ts`, tested on its own; a label is never
+  wider than 24em, and nothing in the row clips (it's fitted instead).
+- `action` makes it a button; the chat's `onAction` is told the action's name,
+  the spec and the badge's element (for one folded into "+N", that button), to
+  anchor a popover to: `BadgePopover` (`src/components/badges/`) floats above
+  it (below when there's no room), closes on Escape and a press outside, and
+  takes the focus and gives it back. Each badge's root has `data-badge-id`.
+- `<Badge size="sm">` is the same badge smaller, for tags in a list (the
+  sidebar's rows): the same tones and behaviour.
 - `busy` draws a spinner (a dot with reduced motion), and what busy badges say
   is told to screen readers as it changes.
 
-Test a provider as a function, and the row in `ui-test/badges.test.tsx`.
+Test a provider as a function, and the row in `ui-test/badges.test.tsx`
+(its fitting in `ui-test/badge-fit.test.tsx`).
+What the agent is doing comes from its helper's `doing` events, read and
+worded in `src/lib/doing.js`; the chat draws the row through
+`src/components/Busy.tsx`, which ticks its clocks once a second.
 
 ## Screenshots
 

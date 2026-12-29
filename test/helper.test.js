@@ -82,6 +82,25 @@ test("events: questions waiting until answered, commands, the queue, the latest 
   assert.deepEqual(readEvents(NO_EVENTS, [null, "x", { t: "nope" }]), NO_EVENTS);
 });
 
+test("events: what it's doing, the latest of it, gone once it exits; the helper's notices until the next status", () => {
+  const doing = { t: "doing", at: 5, heard: 4, steps: [{ id: "u1", tool: "Bash", what: "Run the tests", since: 1 }], tasks: [], context: { used: 10 } };
+  let s = readEvents(NO_EVENTS, [doing]);
+  assert.deepEqual(s.doing, { steps: doing.steps, tasks: [], context: { used: 10 }, heard: 4, at: 5 });
+  s = readEvents(s, [{ ...doing, steps: [], heard: 9, at: 9 }]);
+  assert.deepEqual(s.doing.steps, [], "the latest says it all");
+  assert.equal(s.doing.heard, 9);
+  assert.deepEqual(readEvents(s, [{ t: "exit", code: 0 }]).doing, NO_EVENTS.doing, "nothing runs once it has ended");
+  // Only the helper's own notices: an agent's message isn't one.
+  s = readEvents(NO_EVENTS, [{ t: "queue", texts: ["a"] }, { t: "notice", text: "from the agent" }]);
+  assert.equal(s.notice, null);
+  s = readEvents(s, [{ t: "notice", from: "helper", text: "no turn to go into", at: 7 }]);
+  assert.deepEqual(s.notice, { text: "no turn to go into", at: 7 });
+  assert.deepEqual(readEvents(s, [{ t: "doing", steps: [] }]).notice, s.notice, "it stays while nothing new is said");
+  assert.equal(readEvents(s, [{ t: "status", state: "idle" }]).notice, null, "the next status is news of its own");
+  assert.equal(readEvents(s, [{ t: "queue", texts: [] }]).notice, null, "nothing left waiting: nothing to say");
+  assert.deepEqual(readEvents(s, [{ t: "queue", texts: ["a", "b"] }]).notice, s.notice, "still waiting: still so");
+});
+
 test("answers as the helper passes them on: Claude Code's and Codex's", () => {
   const bash = { id: "r1", tool: "Bash", kind: null, input: { command: "ls" }, suggestions: [{ type: "addRules", rules: [] }] };
   assert.deepEqual(answerFor(bash, "allow"), { id: "r1", behavior: "allow" });
@@ -113,13 +132,13 @@ test("a session on an older helper is moved to this one only when a restart woul
     t("old, unused", { version: 6, turns: 0 }), t("old, used", { version: 6 }), t("unversioned", { version: null, turns: 0 }),
   ];
   assert.deepEqual(outdatedHelpers(next, 8).map((x) => x.address), ["idle", "old, unused"]);
-  // This version (9: commands taken are remembered across a restart, its
-  // folder is the person's alone): 8's and 7's sessions, as they are when
-  // this Sheepy is installed, moved once each is idle with nothing running,
-  // and 6's only before their first turn.
-  assert.equal(HELPER_VERSION, 9);
-  assert.deepEqual(outdatedHelpers([t("8, idle", { version: 8 }), t("8, working", { version: 8, state: "working" }), t("7, idle"), t("7, working", { state: "working" }), t("old, unused", { version: 6, turns: 0 }), t("old, used", { version: 6 }), t("this", { version: 9 })]).map((x) => x.address),
-    ["8, idle", "7, idle", "old, unused"]);
+  // This version (10: says what the agent is doing, its background tasks
+  // and how full its context is, and steers Codex): 9's, 8's and 7's
+  // sessions, as they are when this Sheepy is installed, moved once each is
+  // idle with nothing running, and 6's only before their first turn.
+  assert.equal(HELPER_VERSION, 10);
+  assert.deepEqual(outdatedHelpers([t("9, idle", { version: 9 }), t("9, working", { version: 9, state: "working" }), t("8, idle", { version: 8 }), t("8, working", { version: 8, state: "working" }), t("7, idle"), t("7, working", { state: "working" }), t("old, unused", { version: 6, turns: 0 }), t("old, used", { version: 6 }), t("this", { version: 10 })]).map((x) => x.address),
+    ["9, idle", "8, idle", "7, idle", "old, unused"]);
 });
 
 test("Codex's questions are answered by each question's id; an MCP server's request accepted or declined", () => {

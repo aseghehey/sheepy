@@ -628,6 +628,11 @@ const note = (method, params) => ({ jsonrpc: "2.0", method, params });
 const SESSION = "0412402d-2239-43de-b2a4-2e360538da88";
 const init = sys("init", { session_id: SESSION, model: "claude-test", permissionMode: "default" });
 
+// The control requests a test looks at: not the helper's asks for how full the
+// context is (get_context_usage, when it's ready and as each turn ends), which
+// helper-chat.test.js tests.
+const ourAsk = (r) => r.type === "control_request" && r.request.subtype !== "get_context_usage";
+
 /**
  * Runs the helper on a stand-in playing `scripts` (one per message), sends
  * `commands` (each after `gap` ms, and once the state matches its `when`,
@@ -880,7 +885,7 @@ test("Claude Code: the person stopping it, as recorded: stopped until their next
   assert.deepEqual(settled(states.find((s) => s.stopped && s.state === "idle")), idle(1, { stopped: true }));
   assert.deepEqual(states.filter((s) => s.failed), [], "a turn the person stopped isn't a failed one");
   assert.deepEqual(settled(states.at(-1)), idle(2), "a new message is new work");
-  assert.deepEqual(requests.filter((r) => r.type === "control_request").map((r) => r.request.subtype), ["initialize", "mcp_status", "interrupt"]);
+  assert.deepEqual(requests.filter(ourAsk).map((r) => r.request.subtype), ["initialize", "mcp_status", "interrupt"]);
 });
 
 test("Claude Code: a turn that ends for an error when the person didn't stop it is one", async () => {
@@ -925,7 +930,7 @@ test("Claude Code: a Stop between turns, while a sub-agent runs, isn't a Stop of
   assert.deepEqual(settled(states.find((s) => s.stopped)), { ...idle(0), state: "working", background: ["agent"], stopped: true });
   assert.deepEqual(trail(events), ["status idle", "status working", "error API Error: 500", "status idle"], "its own turn's error is shown");
   assert.deepEqual(settled(states.at(-1)), idle(1), "not stopped: the person didn't stop that turn");
-  assert.deepEqual(requests.filter((r) => r.type === "control_request").map((r) => r.request.subtype), ["initialize", "mcp_status", "interrupt"]);
+  assert.deepEqual(requests.filter(ourAsk).map((r) => r.request.subtype), ["initialize", "mcp_status", "interrupt"]);
 });
 
 test("Claude Code: a Stop as its turn ends well is over with that turn: the next turn it starts itself shows its error, and isn't stopped", async () => {
@@ -954,7 +959,7 @@ test("Claude Code: the person stopping it while a question is open: no error, an
   assert.deepEqual(trail(after.events), ["status idle", "status working", "ask r1", "status waiting", "status idle", "asked r1 cancelled"]);
   for (const [how, { states, requests }] of [["before", before], ["after", after]]) {
     assert.deepEqual(settled(states.at(-1)), idle(1, { stopped: true }), `${how}: idle, not working, once the question goes`);
-    assert.deepEqual(requests.filter((r) => r.type === "control_request").map((r) => r.request.subtype), ["initialize", "mcp_status", "interrupt"], how);
+    assert.deepEqual(requests.filter(ourAsk).map((r) => r.request.subtype), ["initialize", "mcp_status", "interrupt"], how);
   }
 });
 
