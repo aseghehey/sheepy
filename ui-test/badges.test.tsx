@@ -1,7 +1,7 @@
 // The badges above the message box: the providers' registry (lib/badges.ts),
 // one badge (components/badges/Badge.tsx), the row (BadgeRow.tsx), the
 // tones' colours in styles.css, and the row in a working session's chat.
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { render, screen, fireEvent, within } from "@testing-library/react";
 // @ts-expect-error no @types/node here (as in vite.config.ts and shortcuts.test.tsx)
 import { readFileSync } from "node:fs";
@@ -84,7 +84,7 @@ describe("the activity provider", () => {
   });
 
   it("without its helper: what herdr-core says it's doing, else that it works, as a busy badge", () => {
-    expect(activity({ ...view, state: "working" })).toEqual([{ id: "activity", tone: "warn", label: "Working…", title: "The agent is working", busy: true, order: ORDER.doing }]);
+    expect(activity({ ...view, state: "working" })).toEqual([{ id: "activity", tone: "warn", label: "Working…", title: "The agent is working", busy: true, order: ORDER.doing, priority: 90 }]);
     expect(activity({ ...working, activity: "  Running tests " })[0]).toMatchObject({ label: "Running tests", title: "Claude is working: Running tests" });
     expect(activity({ ...working, activity: "   " })[0].label).toBe("Working…");
     // Thinking, between steps.
@@ -93,7 +93,7 @@ describe("the activity provider", () => {
 
   it("the step it's on, how long it has run, and the others beside it in the tooltip", () => {
     const one = activity({ ...working, doing: doing([step("Bash", "Run the tests", NOW - 65_000)]) });
-    expect(one).toEqual([{ id: "activity", tone: "warn", label: "Run the tests · 1:05", title: "Claude is running:\nRun the tests: 1:05", busy: true, order: ORDER.doing }]);
+    expect(one).toEqual([{ id: "activity", tone: "warn", label: "Run the tests · 1:05", title: "Claude is running:\nRun the tests: 1:05", busy: true, order: ORDER.doing, priority: 90 }]);
     const two = activity({ ...working, doing: doing([step("Bash", "Run the tests", NOW - 65_000), step("Read", "/srv/shop/parse.js", NOW - 2000)]) })[0];
     expect(two.label).toBe("Reading parse.js +1 · 2s");
     expect(two.title).toBe("Claude is running:\nRun the tests: 1:05\nReading parse.js: 2s");
@@ -104,7 +104,7 @@ describe("the activity provider", () => {
     const bash = doing([step("Bash", "Run the tests", NOW - 200_000)], [], NOW - 90_000);
     expect(activity({ ...working, doing: bash })[0].tone).toBe("warn");
     const quiet = activity({ ...working, doing: { ...bash, heard: NOW - 90_001 } })[0];
-    expect(quiet).toMatchObject({ tone: "danger", label: "May be stuck · quiet 1:30", action: "stop" });
+    expect(quiet).toMatchObject({ tone: "danger", label: "May be stuck · quiet 1:30", action: "stop", priority: 90 });
     expect(quiet.busy).toBeFalsy();
     expect(quiet.title).toMatch(/^Claude has said nothing for 1:30/);
     // Codex says nothing while a command runs: its stream's limit only.
@@ -121,12 +121,12 @@ describe("the background provider", () => {
 
   it("how many still run, each in the tooltip with its state, and a button that lists them", () => {
     const [b] = background({ ...view, now: NOW, doing: doing([], [task("a", "running"), task("b", "done", { kind: "agent" }), task("c", "failed")]) });
-    expect(b).toEqual({ id: "background", tone: "accent", label: "1 in background", busy: true, action: "tasks", order: ORDER.doing + 10,
+    expect(b).toEqual({ id: "background", tone: "accent", label: "1 in background", busy: true, action: "tasks", order: ORDER.doing + 10, priority: 40,
       title: "Task a: running 40s\nTask b: done in 30s\nTask c: failed after 30s" });
   });
 
   it("all done: how many, quiet", () => {
-    expect(background({ ...view, now: NOW, doing: doing([], [task("a", "done")]) })[0]).toMatchObject({ tone: "neutral", label: "1 background task done", busy: false });
+    expect(background({ ...view, now: NOW, doing: doing([], [task("a", "done")]) })[0]).toMatchObject({ tone: "neutral", label: "1 background task done", busy: false, priority: 10 });
     expect(background({ ...view, now: NOW, doing: doing([], [task("a", "done"), task("b", "stopped")]) })[0].label).toBe("2 background tasks done");
   });
 });
@@ -140,10 +140,10 @@ describe("the context provider", () => {
   it("its share of the window, the tokens and where it compacts in the tooltip; warn near it, danger at it", () => {
     // Claude Code's own numbers, as recorded: a 400k window, compacting at 367k.
     const at = (used: number) => context({ ...view, agentName: "Claude", usage: { used, max: 400000, threshold: 367000 } })[0];
-    expect(at(19391)).toEqual({ id: "context", tone: "neutral", label: "5% context", order: ORDER.context,
+    expect(at(19391)).toEqual({ id: "context", tone: "neutral", label: "5% context", order: ORDER.context, priority: 25,
       title: "19,391 of 400,000 tokens of context used (5%)\nClaude compacts the conversation at 367,000 (92%)" });
-    expect(at(334000).tone).toBe("warn");
-    expect(at(367000)).toMatchObject({ tone: "danger", label: "92% context" });
+    expect(at(334000)).toMatchObject({ tone: "warn", priority: 80 });
+    expect(at(367000)).toMatchObject({ tone: "danger", label: "92% context", priority: 80 });
     expect(at(367000).title).toMatch(/Claude compacts the conversation now: it's past 367,000$/);
   });
 
@@ -216,21 +216,6 @@ describe("a badge", () => {
 });
 
 describe("the row of badges", () => {
-  // jsdom lays nothing out: the row is 300 px wide, and its badges take 120 px
-  // each at full size, 30 px compact.
-  const layOut = () => {
-    const proto = HTMLElement.prototype as any;
-    const was = [Object.getOwnPropertyDescriptor(proto, "scrollWidth"), Object.getOwnPropertyDescriptor(proto, "clientWidth")];
-    Object.defineProperty(proto, "clientWidth", { configurable: true, get() { return this.classList.contains("badge-row") ? (globalThis as any).__rowWidth ?? 300 : 0; } });
-    Object.defineProperty(proto, "scrollWidth", { configurable: true, get() {
-      if (!this.classList.contains("badge-row")) return 0;
-      return [...this.querySelectorAll(".badge")].reduce((n: number, b: Element) => n + (b.classList.contains("compact") ? 30 : 120), 0);
-    } });
-    return () => { Object.defineProperty(proto, "scrollWidth", was[0] ?? { configurable: true, value: 0 }); Object.defineProperty(proto, "clientWidth", was[1] ?? { configurable: true, value: 0 }); };
-  };
-  let restore: (() => void) | null = null;
-  afterEach(() => { restore?.(); restore = null; delete (globalThis as any).__rowWidth; });
-
   it("draws nothing without badges", () => {
     const { container } = render(<BadgeRow specs={[]} />);
     expect(container.innerHTML).toBe("");
@@ -238,22 +223,10 @@ describe("the row of badges", () => {
 
   it("shows the badges in the order given, each with its icon from icons.tsx by name", () => {
     render(<BadgeRow specs={[spec("agent", 0, { label: "Claude Code", icon: "TerminalIcon" }), spec("ctx", 200, { label: "12% context", icon: "NoSuchIcon" })]} />);
-    const badges = [...document.querySelectorAll(".badge-row .badge")];
+    const badges = [...document.querySelectorAll(".badge-fit .badge")];
     expect(badges.map((b) => b.textContent)).toEqual(["Claude Code", "12% context"]);
     expect(badges[0].querySelector(".badge-icon svg")).toBeTruthy();
     expect(badges[1].querySelector(".badge-icon")).toBeNull();
-  });
-
-  it("fits: when its badges don't, those with icons go compact, and open up again when there's room", () => {
-    restore = layOut();
-    const specs = [spec("a", 0, { label: "Claude Code", icon: "TerminalIcon" }), spec("b", 1, { label: "Opus 5.5", icon: "SlidersIcon" }), spec("c", 2, { label: "High", icon: "CheckIcon" })];
-    const { rerender } = render(<BadgeRow specs={specs} />);
-    const compact = () => [...document.querySelectorAll(".badge-row .badge")].map((b) => b.classList.contains("compact"));
-    expect(compact()).toEqual([true, true, true]);
-    expect(screen.getByRole("img", { name: "Opus 5.5" })).toBeTruthy();
-    rerender(<BadgeRow specs={specs.slice(0, 2)} />);
-    expect(compact()).toEqual([false, false]);
-    expect(screen.getByText("Opus 5.5")).toBeTruthy();
   });
 
   it("hands a badge's action to the chat when it's pressed; one without an action, or with no one to hand it to, is no button", () => {
@@ -262,7 +235,7 @@ describe("the row of badges", () => {
     const { rerender } = render(<BadgeRow specs={specs} onAction={onAction} />);
     expect(screen.getAllByRole("button").map((b) => b.textContent)).toEqual(["Opus 5.5"]);
     fireEvent.click(screen.getByRole("button", { name: "Opus 5.5" }));
-    expect(onAction).toHaveBeenCalledWith("pick-model", specs[0]);
+    expect(onAction).toHaveBeenCalledWith("pick-model", specs[0], screen.getByRole("button", { name: "Opus 5.5" }));
     rerender(<BadgeRow specs={specs} />);
     expect(screen.queryByRole("button")).toBeNull();
   });

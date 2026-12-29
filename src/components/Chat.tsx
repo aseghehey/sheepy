@@ -42,6 +42,7 @@ import { useDraftMirror } from "./draftMirror";
 import { notYet } from "../lib/elsewhere.js";
 import { type ChatView } from "../lib/badges";
 import { ChatBadges, TasksCard, WaitingWhy } from "./Busy";
+import { BadgePopover } from "./badges/BadgePopover";
 
 type Entry = any;
 
@@ -753,7 +754,6 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
   // that may be stuck, the model and effort picker and the list to switch
   // to another agent of its own, those two above the badge (pressed again,
   // they close).
-  const pressedBadge = useRef<HTMLElement | null>(null);
   const badgeActions: Record<string, (badge: HTMLElement | null) => void> = {
     tasks: () => setTasksOpen((o) => !o),
     stop: stopAgent,
@@ -1021,10 +1021,18 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
             <AgentIcon size={14} />
           </button>
         )}
-        {switchOpen && canSwitch && (
-          <AgentList anchor={switchFrom ? { current: switchFrom } : switchAnchor} above={Boolean(switchFrom)} machine={machine} folder={cwdHere || "~"} place={machine ?? "this computer"} value={runsAs}
+        {/* From the header's pill, under it; from a badge, a card above the badge. */}
+        {switchOpen && canSwitch && !switchFrom && (
+          <AgentList anchor={switchAnchor} machine={machine} folder={cwdHere || "~"} place={machine ?? "this computer"} value={runsAs}
             title="Switch to…" align="left" onPick={askSwitch}
-            onClose={(back) => { setSwitchOpen(false); if (back) (switchFrom ?? switchAnchor.current)?.focus(); }} />
+            onClose={(back) => { setSwitchOpen(false); if (back) switchAnchor.current?.focus(); }} />
+        )}
+        {switchOpen && canSwitch && switchFrom && (
+          <BadgePopover anchor={switchFrom} label="Switch to…" className="switch-pop" onClose={() => setSwitchOpen(false)}>
+            <AgentList inside anchor={{ current: switchFrom }} machine={machine} folder={cwdHere || "~"} place={machine ?? "this computer"} value={runsAs}
+              title="Switch to…" onPick={askSwitch}
+              onClose={(back) => { setSwitchOpen(false); if (back) switchFrom.focus(); }} />
+          </BadgePopover>
         )}
                 <button className={`head-btn ${finding ? "on" : ""}`} title={`Find in this conversation${hint.find}`} onClick={() => { setFinding(!finding); setTimeout(() => findBox.current?.focus(), 0); }}>
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round"><circle cx="11" cy="11" r="7" /><path d="m20 20-3.5-3.5" /></svg>
@@ -1190,10 +1198,7 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
       </div>)}
       {docked && terminal && (
         <div className="dock" ref={dock}>
-          {/* The badge pressed, which what it opens is anchored to: BadgeRow tells its action only. */}
-          <div className="badge-hold" onClickCapture={(e) => { pressedBadge.current = (e.target as Element).closest<HTMLElement>(".badge"); }}>
-            <ChatBadges view={badgeView} onAction={(action) => badgeActions[action]?.(pressedBadge.current)} />
-          </div>
+          <ChatBadges view={badgeView} onAction={(action, _spec, el) => badgeActions[action]?.(el)} />
           {tasksOpen && <TasksCard tasks={doing?.tasks ?? []} agentName={agentName} onClose={() => setTasksOpen(false)} />}
           {helper ? (helped.asks[0] && <AskCard key={String(helped.asks[0].id)} ask={helped.asks[0]} agentName={agentName}
             onAnswer={(a) => tell({ c: "answer", ...a })} />)

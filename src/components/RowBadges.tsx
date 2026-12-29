@@ -17,12 +17,11 @@ function iconOf(name: string) {
 export function RowBadges({ row }: { row: RowView }) {
   const specs = rowBadges(row).filter((s) => iconOf(s.icon) !== undefined);
   if (!specs.length) return null;
-  // TODO(badges-fit): Badge's size="sm"; until it's here, .row-badges sizes them (styles.css).
   return (
     <span className="row-badges">
       {specs.map((s) => (
         <span key={s.id} className={`row-badge${s.priority < NARROW_KEEPS ? " gives-way" : ""}`} data-row-badge={s.id}>
-          <Badge tone={s.tone} icon={iconOf(s.icon)} label={s.label} title={s.title} compact />
+          <Badge size="sm" id={s.id} tone={s.tone} icon={iconOf(s.icon)} label={s.label} title={s.title} compact />
         </span>
       ))}
     </span>

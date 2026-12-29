@@ -2,7 +2,7 @@ import { useState } from "react";
 import type { AgentId } from "../lib/agents.js";
 import { NO_EFFORT } from "../lib/models.js";
 import { useOffers } from "./ModelMenu";
-import { Popover } from "./Popover";
+import { BadgePopover } from "./badges/BadgePopover";
 
 type Pick = "model" | "effort";
 type Choice = { id: string; label: string; note?: string };
@@ -53,7 +53,10 @@ export function PickCard({ what, agent, machine, current, efforts = null, onPick
       </div>
     </>
   );
-  if (anchor) return <Popover key={what} anchor={anchor} label={label} onClose={onClose} className="pick-pop">{body}</Popover>;
+  // Opened once its choices are read: BadgePopover places itself as it
+  // opens, by its size then, so it opens at its whole size, above the badge.
+  if (anchor) return asking && !choices.length ? null
+    : <BadgePopover key={what} anchor={anchor} label={label} onClose={onClose} className="pick-pop">{body}</BadgePopover>;
   return (
     <div className="question pick-card" role="dialog" aria-label={label}
       onKeyDown={(e) => { if (e.key === "Escape") { e.preventDefault(); onClose(); } }}>

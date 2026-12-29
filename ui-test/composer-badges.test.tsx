@@ -6,9 +6,9 @@
 // dark, wide and narrow. And each agent's tone, which the sidebar's icon is
 // drawn in.
 import { afterEach, describe, expect, it } from "vitest";
-import { render, screen, fireEvent, waitFor, within, cleanup } from "@testing-library/react";
+import { act, render, screen, fireEvent, waitFor, within, cleanup } from "@testing-library/react";
 import App from "../src/App";
-import { handlers, callsOf } from "./tauri";
+import { handlers, callsOf, emit } from "./tauri";
 import { HELPER_VERSION } from "../src/lib/helper.js";
 import { composerBadges, type ChatView } from "../src/lib/badges";
 import modelBadge from "../src/lib/badges/model";
@@ -58,9 +58,16 @@ async function open() {
     return row;
   });
 }
-const badges = (row: HTMLElement) => [...row.querySelectorAll(".badge")] as HTMLElement[];
+// The row's badges as drawn (not BadgeRow's copies to measure).
+const badges = (row: HTMLElement) => [...row.querySelectorAll(".badge-fit [data-badge-id]")] as HTMLElement[];
 const labels = (row: HTMLElement) => badges(row).map((b) => b.querySelector(".badge-label")?.textContent ?? b.getAttribute("aria-label"));
 const iconHtml = (name: string) => render(<>{(Icons as any)[name]({ size: 12 })}</>, { container: document.createElement("div") }).container.querySelector("svg")!.innerHTML;
+// Puts back HTMLElement's getBoundingClientRect after a test's own: its
+// own again if it had one, else Element's, by not shadowing it.
+const unmeasure = (was: unknown) => {
+  if (was === Element.prototype.getBoundingClientRect) delete (HTMLElement.prototype as any).getBoundingClientRect;
+  else HTMLElement.prototype.getBoundingClientRect = was as () => DOMRect;
+};
 const toneOfBadge = (b: HTMLElement) => /--badge-([a-z-]+)-fg/.exec(b.style.getPropertyValue("--b-fg"))?.[1];
 
 afterEach(() => { delete document.documentElement.dataset.theme; delete (globalThis as any).__rowWidth; });
@@ -185,14 +192,17 @@ describe("a badge's card", () => {
   const at = (el: HTMLElement, left: number, top: number) => {
     el.getBoundingClientRect = () => ({ left, top, right: left + 100, bottom: top + 22, width: 100, height: 22, x: left, y: top, toJSON() {} }) as DOMRect;
   };
-  function wide(pop: number) {
-    const was = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "offsetWidth");
-    Object.defineProperty(HTMLElement.prototype, "offsetWidth", { configurable: true, get() { return this.classList.contains("badge-pop") ? pop : 0; } });
-    return () => Object.defineProperty(HTMLElement.prototype, "offsetWidth", was ?? { configurable: true, value: 0 });
+  // jsdom lays nothing out: a card (badges/BadgePopover.tsx) is `width` by `height`.
+  function sized(width: number, height: number) {
+    const was = HTMLElement.prototype.getBoundingClientRect;
+    HTMLElement.prototype.getBoundingClientRect = function (this: HTMLElement) {
+      return this.classList.contains("badge-popover") ? ({ left: 0, top: 0, right: width, bottom: height, width, height, x: 0, y: 0, toJSON() {} }) as DOMRect : was.call(this);
+    };
+    return () => { unmeasure(was); };
   }
 
   it("the model's: above the badge, over the chat; kept on the window; the focus in it, Escape back to the badge", async () => {
-    const restore = wide(280);
+    const restore = sized(280, 200);
     try {
       serve("kiro", { model: "deep-model", effort: "low", efforts: ["low", "high"] });
       const row = await open();
@@ -203,12 +213,12 @@ describe("a badge's card", () => {
       fireEvent.click(model);
       const card = await screen.findByRole("dialog", { name: "Choose the model" });
       expect(card.parentElement, "over the chat, not in the dock").toBe(document.body);
-      expect(card.classList.contains("badge-pop")).toBe(true);
+      expect(card.classList.contains("badge-popover")).toBe(true);
+      expect(card.classList.contains("below")).toBe(false);
       expect(document.querySelector(".dock .pick-card"), "nothing between the row and the box").toBeNull();
-      // Its bottom 6 px above the badge's top; its left edge moved in to keep it on the window; no taller than the room above.
-      expect(card.style.bottom).toBe(`${innerHeight - 500 + 6}px`);
+      // Its bottom 6 px above the badge's top; its left edge moved in to keep it on the window.
+      expect(card.style.top).toBe(`${500 - 6 - 200}px`);
       expect(card.style.left).toBe(`${innerWidth - 280 - 8}px`);
-      expect(card.style.maxHeight).toBe("486px");
       expect(card.contains(document.activeElement), "the focus in it").toBe(true);
       fireEvent.keyDown(document.activeElement!, { key: "Escape" });
       expect(screen.queryByRole("dialog", { name: "Choose the model" })).toBeNull();
@@ -218,6 +228,36 @@ describe("a badge's card", () => {
       fireEvent.click(model);
       expect((await screen.findByRole("dialog", { name: "Choose the model" })).style.left).toBe("40px");
     } finally { restore(); }
+  });
+
+  it("the model's: opened once its models are read, at its whole size above the badge", async () => {
+    // A card 40 px tall, and 50 more for each model in it.
+    const was = HTMLElement.prototype.getBoundingClientRect;
+    HTMLElement.prototype.getBoundingClientRect = function (this: HTMLElement) {
+      if (!this.classList.contains("badge-popover")) return was.call(this);
+      const height = 40 + 50 * this.querySelectorAll(".choice").length;
+      return ({ left: 0, top: 0, right: 280, bottom: height, width: 280, height, x: 0, y: 0, toJSON() {} }) as DOMRect;
+    };
+    try {
+      serve("kiro", { model: "deep-model", effort: "low", efforts: ["low", "high"] });
+      // On a machine of its own: its models are asked once while Sheepy runs (ModelMenu.tsx).
+      const terms = handlers.terminals;
+      handlers.terminals = (a: any) => ({ terminals: terms(a).terminals.map((t: any) => ({ ...t, address: "slowbox/t7" })) });
+      handlers.machines = () => ({ machines: [{ name: "slowbox", state: "connected" }] });
+      let answer: (v: unknown) => void = () => {};
+      const models = handlers.agent_models;
+      handlers.agent_models = (args: any) => new Promise((ok) => { answer = () => ok(models(args)); });
+      const row = await open();
+      const model = within(row).getByRole("button", { name: "deep-model · low" });
+      at(model, 300, 500);
+      fireEvent.click(model);
+      await waitFor(() => expect(callsOf("agent_models").length).toBeGreaterThan(0));
+      expect(screen.queryByRole("dialog", { name: "Choose the model" }), "not yet: its size isn't known").toBeNull();
+      answer(null);
+      const card = await screen.findByRole("dialog", { name: "Choose the model" });
+      expect(card.querySelectorAll(".choice").length).toBe(2);
+      expect(card.style.top).toBe(`${500 - 6 - 140}px`);
+    } finally { unmeasure(was); }
   });
 
   it("the model's: a press outside closes it, a press inside doesn't; pressed again, the badge closes it", async () => {
@@ -237,35 +277,105 @@ describe("a badge's card", () => {
   });
 
   it("the model's: its effort opens in its place, above the same badge", async () => {
-    serve("kiro", { model: "deep-model", effort: "low", efforts: ["low", "high"] });
-    const row = await open();
-    const model = within(row).getByRole("button", { name: "deep-model · low" });
-    at(model, 300, 500);
-    fireEvent.click(model);
-    fireEvent.click(within(await screen.findByRole("dialog", { name: "Choose the model" })).getByRole("button", { name: "Effort…" }));
-    const efforts = await screen.findByRole("dialog", { name: "Choose the effort" });
-    expect(efforts.parentElement).toBe(document.body);
-    expect(efforts.style.bottom).toBe(`${innerHeight - 500 + 6}px`);
-    expect(screen.queryByRole("dialog", { name: "Choose the model" })).toBeNull();
+    const restore = sized(280, 120);
+    try {
+      serve("kiro", { model: "deep-model", effort: "low", efforts: ["low", "high"] });
+      const row = await open();
+      const model = within(row).getByRole("button", { name: "deep-model · low" });
+      at(model, 300, 500);
+      fireEvent.click(model);
+      fireEvent.click(within(await screen.findByRole("dialog", { name: "Choose the model" })).getByRole("button", { name: "Effort…" }));
+      const efforts = await screen.findByRole("dialog", { name: "Choose the effort" });
+      expect(efforts.parentElement).toBe(document.body);
+      expect(efforts.style.top).toBe(`${500 - 6 - 120}px`);
+      expect(screen.queryByRole("dialog", { name: "Choose the model" })).toBeNull();
+    } finally { restore(); }
   });
 
-  it("the agent's it runs as: Switch to…, above the badge; Escape back to it", async () => {
-    serve("claude", { model: "claude-opus-5-5", effort: "high", agent_name: "oncall" });
-    handlers.claude_agents = () => ({ agents: [{ name: "oncall", description: "On call", source: "user" }], skipped: [], partial: false });
-    const row = await open();
-    const as = within(row).getByRole("button", { name: "oncall" });
-    at(as, 200, 520);
-    as.focus();
-    fireEvent.click(as);
-    const list = await screen.findByRole("dialog", { name: "Switch to…" });
-    expect(list.parentElement).toBe(document.body);
-    expect(list.classList.contains("above")).toBe(true);
-    expect(list.style.bottom).toBe(`${innerHeight - 520 + 6}px`);
-    expect(list.style.top).toBe("");
-    expect(list.style.maxHeight).toBe("380px");
-    fireEvent.keyDown(document.activeElement!, { key: "Escape" });
-    expect(screen.queryByRole("dialog", { name: "Switch to…" })).toBeNull();
-    expect(document.activeElement).toBe(as);
+  it("the agent's it runs as: Switch to…, in a card above the badge, placed again as its list grows; Escape back to it", async () => {
+    // A card 60 px tall and 40 more for each agent in it; its size watched as a browser would.
+    const was = HTMLElement.prototype.getBoundingClientRect;
+    HTMLElement.prototype.getBoundingClientRect = function (this: HTMLElement) {
+      if (!this.classList.contains("badge-popover")) return was.call(this);
+      const height = 60 + 40 * this.querySelectorAll(".agent-row").length;
+      return ({ left: 0, top: 0, right: 360, bottom: height, width: 360, height, x: 0, y: 0, toJSON() {} }) as DOMRect;
+    };
+    const seen: (() => void)[] = [];
+    const RO = (globalThis as any).ResizeObserver;
+    (globalThis as any).ResizeObserver = class { constructor(f: () => void) { seen.push(f); } observe() {} disconnect() {} };
+    try {
+      serve("claude", { model: "claude-opus-5-5", effort: "high", agent_name: "oncall" });
+      let answer: () => void = () => {};
+      handlers.claude_agents = () => new Promise((ok) => { answer = () => ok({ agents: [{ name: "oncall", description: "On call", source: "user" }, { name: "reviewer", description: "Reviews", source: "user" }], skipped: [], partial: false }); });
+      const row = await open();
+      const as = within(row).getByRole("button", { name: "oncall" });
+      at(as, 200, 520);
+      as.focus();
+      fireEvent.click(as);
+      const card = await screen.findByRole("dialog", { name: "Switch to…" });
+      expect(card.parentElement).toBe(document.body);
+      expect(card.classList.contains("badge-popover")).toBe(true);
+      expect(within(card).getByText("Switch to…")).toBeTruthy();
+      // While it looks: None alone.
+      expect(card.style.top).toBe(`${520 - 6 - 100}px`);
+      answer();
+      await waitFor(() => expect(card.querySelectorAll(".agent-row").length).toBe(3));
+      act(() => seen.forEach((f) => f()));
+      expect(card.style.top).toBe(`${520 - 6 - 180}px`);
+      expect(card.contains(document.activeElement), "the focus in it").toBe(true);
+      fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+      expect(screen.queryByRole("dialog", { name: "Switch to…" })).toBeNull();
+      expect(document.activeElement).toBe(as);
+    } finally { unmeasure(was); (globalThis as any).ResizeObserver = RO; }
+  });
+});
+
+// At the smallest window with the sidebar open the row has about 240 px:
+// the activity in full, the rest behind "+N". The model's badge is still
+// there to press, from the "+N" list, and its picker opens from "+N".
+describe("a row of 240 px", () => {
+  it("keeps the model's picker one press away, through +N", async () => {
+    // jsdom lays nothing out: a row 240 px wide, each badge as wide as its words (as ui-test/badge-fit.test.tsx).
+    const letters = (el: Element) => (el.getAttribute("data-label") ?? el.textContent ?? "").length * 6;
+    const wide = (el: Element): number => {
+      if (el.classList.contains("badge-fit")) return 240;
+      if (el.classList.contains("badge-floor")) return 56;
+      if (el.classList.contains("badge-more")) return 30;
+      if (el.classList.contains("badge-label")) return Math.min(276, letters(el));
+      const b = el.matches("[data-ghost], [data-ghost-compact]") ? el.firstElementChild : el.classList.contains("badge") ? el : null;
+      if (!b) return 0;
+      if (b.classList.contains("compact")) return 28;
+      const label = b.querySelector(".badge-label");
+      return 18 + (b.querySelector(".badge-icon") ? 17 : 0) + (b.querySelector(".badge-busy") ? 14 : 0) + (label ? wide(label) : 0);
+    };
+    const proto = Element.prototype as any;
+    const was = proto.getBoundingClientRect;
+    proto.getBoundingClientRect = function (this: Element) {
+      const width = wide(this);
+      return { left: 0, right: width, width, top: 500, bottom: 522, height: 22, x: 0, y: 500, toJSON() {} } as DOMRect;
+    };
+    try {
+      serve("claude", { model: "claude-opus-5-5", effort: "high", agent_name: "oncall", state: "working" });
+      const row = await open();
+      await waitFor(() => expect(callsOf("follow").some((f) => f.id === `agent:vps:${KEY}`)).toBe(true));
+      emit("log", { id: `agent:vps:${KEY}`, first: false, from: 0, to: 2, lines: [
+        { at: 0, line: JSON.stringify({ t: "status", state: "working" }) },
+        { at: 1, line: JSON.stringify({ t: "doing", heard: Date.now(), steps: [{ id: "u1", tool: "Bash", what: "Run the tests", since: Date.now() - 5000 }],
+          tasks: [{ id: "b1", kind: "command", what: "npm run dev", state: "running", since: Date.now() - 60000 }], context: { used: 30000, max: 200000 } }) },
+      ] });
+      const more = await waitFor(() => { const m = row.querySelector(".badge-fit .badge-more") as HTMLButtonElement | null; expect(m).toBeTruthy(); return m!; }, { timeout: 5000 });
+      expect(row.querySelector('.badge-fit [data-badge-id="model"]'), "the model's is behind +N").toBeNull();
+      expect(more.getAttribute("aria-label")).toContain("Opus 5.5 · high");
+      fireEvent.click(more);
+      const list = await screen.findByRole("dialog", { name: /more about this session/ });
+      fireEvent.click(within(list).getByRole("button", { name: "Opus 5.5 · high" }));
+      const card = await screen.findByRole("dialog", { name: "Choose the model" });
+      expect(card.classList.contains("badge-popover")).toBe(true);
+      expect(card.contains(document.activeElement), "the focus in it").toBe(true);
+      fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+      expect(screen.queryByRole("dialog", { name: "Choose the model" })).toBeNull();
+      expect(document.activeElement, "back to +N, which it opened from").toBe(more);
+    } finally { proto.getBoundingClientRect = was; }
   });
 });
 
@@ -290,47 +400,6 @@ describe("a long model's name", () => {
     expect(model.querySelector(".badge-label")!.textContent).toMatch(/^Opus 5\.5.* · high$/);
     expect(model.title).toContain("Model: claude-opus-5-5[1m]");
     expect(model.querySelector(".badge-icon svg")!.innerHTML).toBe(iconHtml("ModelIcon"));
-  });
-});
-
-describe("narrow", () => {
-  // jsdom lays nothing out: the row is as wide as __rowWidth, each badge 120 px wide, 30 px compact.
-  function layOut(width: number) {
-    (globalThis as any).__rowWidth = width;
-    const proto = HTMLElement.prototype as any;
-    const was = [Object.getOwnPropertyDescriptor(proto, "scrollWidth"), Object.getOwnPropertyDescriptor(proto, "clientWidth")];
-    Object.defineProperty(proto, "clientWidth", { configurable: true, get() { return this.classList.contains("badge-row") ? (globalThis as any).__rowWidth : 0; } });
-    Object.defineProperty(proto, "scrollWidth", { configurable: true, get() {
-      if (!this.classList.contains("badge-row")) return 0;
-      return [...this.querySelectorAll(".badge")].reduce((n: number, b: Element) => n + (b.classList.contains("compact") ? 30 : 120), 0);
-    } });
-    return () => { Object.defineProperty(proto, "scrollWidth", was[0] ?? { configurable: true, value: 0 }); Object.defineProperty(proto, "clientWidth", was[1] ?? { configurable: true, value: 0 }); };
-  }
-
-  it("shows the model and the agent it runs as by their icons alone, their names on hover and to assistive tech", async () => {
-    const restore = layOut(200);
-    try {
-      serve("claude", { model: "fast-model", effort: null, agent_name: "oncall" });
-      const row = await open();
-      // To its chip: its name to assistive tech and on hover, still pressed to change it.
-      const model = await within(row).findByRole("button", { name: "fast-model" });
-      expect(model.querySelector(".badge-label")).toBeNull();
-      expect(model.querySelector(".badge-icon svg")!.innerHTML).toBe(iconHtml("ModelIcon"));
-      expect(model.title.split("\n")[0]).toBe("fast-model");
-      const as = within(row).getByRole("button", { name: "oncall" });
-      expect(as.querySelector(".badge-label")).toBeNull();
-      expect(as.title.split("\n")[0]).toBe("oncall");
-    } finally { restore(); }
-  });
-
-  it("with room again, their words come back", async () => {
-    const restore = layOut(600);
-    try {
-      serve("claude", { model: "claude-opus-5-5", effort: "high", agent_name: "oncall" });
-      const row = await open();
-      expect(labels(row)).toEqual(["Opus 5.5 · high", "oncall"]);
-      expect(badges(row).some((b) => b.classList.contains("compact"))).toBe(false);
-    } finally { restore(); }
   });
 });
 

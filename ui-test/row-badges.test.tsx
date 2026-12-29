@@ -116,8 +116,9 @@ describe("a row's badges, drawn", () => {
     const narrow = /@container sidebar \(max-width: 250px\) \{ \.row-badge\.gives-way \{ display: none; \} \}/;
     expect(css).toMatch(narrow);
     expect(css).not.toMatch(/\.row-tag/);
-    // One size for each: the box, not the icon's own.
-    expect(css).toMatch(/\.row-badges \.badge, \.row-badges \.badge\.compact \{ width: 18px; height: 18px; padding: 0;/);
+    // One size for each: the shared Badge's small size, each with its id.
+    expect([...document.querySelectorAll(".row-badges .badge")].map((b) => [b.classList.contains("sm"), b.getAttribute("data-badge-id")]))
+      .toEqual([[true, "agent"], [true, "forked"], [true, "shell"]]);
     // The title gives way, the badges right after it, the rest of the row pushed on.
     expect(css).toMatch(/\.label\.with-badges \{ flex: 0 1 auto; \}/);
     expect(css).toMatch(/\.row-badges \{ flex: none;[^}]*margin: 0 auto 0 -4px;/);
