@@ -5,6 +5,10 @@ import { modelName, shownModel, modelLabel, validModel } from "../src/lib/models
 test("model ids as people say them", () => {
   assert.equal(modelName("global.anthropic.claude-opus-5-5"), "Opus 5.5");
   assert.equal(modelName("claude-opus-5-5"), "Opus 5.5");
+  // Kiro's ids put a dot in the version.
+  assert.equal(modelName("claude-opus-5.5"), "Opus 5.5");
+  assert.equal(modelName("claude-sonnet-4.6"), "Sonnet 4.6");
+  assert.equal(modelName("fast-model"), "fast-model", "one it doesn't know, as it is");
   assert.equal(modelName("claude-sonnet-4-6[1m]"), "Sonnet 4.6 (1M)");
   assert.equal(modelName("global.anthropic.claude-opus-5-5[1m]"), "Opus 5.5 (1M)");
   assert.equal(modelName("claude-haiku-4-5-20251001"), "Haiku 4.5");

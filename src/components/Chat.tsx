@@ -507,9 +507,6 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
     }, 140);
   }, [scroller, stopSettling]);
   const status = terminal ? statusOf(terminal) : "idle";
-  // The badges above the message box (lib/badges.ts): one row, from every provider.
-  const badges = useMemo(() => composerBadges({ agent, model: model.model, effort: model.effort, state: status, activity: activityOf(terminal) }),
-    [agent, model.model, model.effort, status, activityOf(terminal)]);
   const title = isSub ? target.title : (transcript?.title ?? target.title);
 
   // Find in the conversation (⌘F): every entry with all the words; Enter goes
@@ -824,6 +821,13 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
   const noEffort = Array.isArray(helper?.efforts) && helper!.efforts!.length === 0;
   const shown = helper && !model.model ? { model: helper.model, effort: helper.effort } : { model: model.id ?? model.model, effort: model.effort };
   const shownNow = noEffort ? { ...shown, effort: null } : shown;
+  // The badges above the message box (lib/badges.ts): one row, from every
+  // provider. The model's opens its picker, where Sheepy's chat has one.
+  const badges = useMemo(() => composerBadges({ agent, model: shownNow.model, effort: shownNow.effort, state: status, activity: activityOf(terminal),
+    runsAs, efforts: helper?.efforts ?? null, pickModel: Boolean(helper) }),
+  [agent, shownNow.model, shownNow.effort, status, activityOf(terminal), runsAs, helper?.efforts, Boolean(helper)]);
+  // What a badge's press does, by its action.
+  const badgeActions: Record<string, () => void> = { "pick-model": () => { setStatusOpen(false); setPicking("model"); } };
   const localCommand = (text: string) => {
     const t = text.trim();
     if (t === "/status") { setSwitchOpen(false); setStatusOpen(true); return true; }
@@ -1140,7 +1144,7 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
       </div>)}
       {docked && terminal && (
         <div className="dock" ref={dock}>
-          <BadgeRow specs={badges} />
+          <BadgeRow specs={badges} onAction={(action) => badgeActions[action]?.()} />
           {helper ? (helped.asks[0] && <AskCard key={String(helped.asks[0].id)} ask={helped.asks[0]} agentName={agentName}
             onAnswer={(a) => tell({ c: "answer", ...a })} />)
             : (status === "blocked" || menuOpen) && <QuestionCard address={target.address} transcript={transcript} version={version}
@@ -1160,7 +1164,7 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
             onReconnect={(name) => tell({ c: "mcp_reconnect", name }).catch((e) => setRenameError(plainError(e)))}
             onClose={() => setMcpOpen(false)} />}
           <AnnotationTray {...notes} />
-          <Composer agent={agent} agentName={agentName} runsAs={runsAs} address={target.address} narrow={narrow} note={mirror.note} onDismissNote={mirror.dismiss}
+          <Composer agent={agent} agentName={agentName} address={target.address} narrow={narrow} note={mirror.note} onDismissNote={mirror.dismiss}
             sendVia={helper ? (text, images) => tell(images.length ? { c: "send", text, images } : { c: "send", text }) : undefined}
             stopVia={helper ? () => tell({ c: "interrupt" }) : undefined}
             commands={helper ? (helped.commands ? withAgent(withMcp(helped.commands, agent), agent) : inChatOf(agent)) : null}

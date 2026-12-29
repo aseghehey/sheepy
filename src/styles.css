@@ -508,19 +508,16 @@ textarea { overflow-y: auto; scrollbar-width: thin; }
 .agent-again:hover { background: var(--selected); }
 .agent-dot { display: inline-block; width: 6px; height: 6px; margin: 0 8px 1px 0; border-radius: 50%; background: var(--dim); animation: pulse 1.2s ease-in-out infinite; }
 .agent-foot { flex: none; display: flex; flex-wrap: wrap; gap: 2px 12px; margin-top: 4px; padding: 6px 8px 2px; border-top: 1px solid var(--border); font-size: 11px; color: var(--dim); }
-/* The Claude Code agent a session runs as: one accent-tinted pill, alike in
-   the header and on the message box: the tint and its
-   ring and icon from the theme's accent, the name in its text colour, so it
-   reads in every theme, a pale accent too (test/agent-pill.test.js checks
-   the contrast). */
+/* The Claude Code agent a session runs as: an accent-tinted pill in the
+   header (above the message box it's a badge, lib/badges/runs-as.ts): the
+   tint and its ring and icon from the theme's accent, the name in its text
+   colour, so it reads in every theme, a pale accent too
+   (test/agent-pill.test.js checks the contrast). */
 :root { --agent-fg: color-mix(in srgb, var(--accent) 70%, var(--fg)); --agent-bg: color-mix(in srgb, var(--accent) 14%, transparent); --agent-line: color-mix(in srgb, var(--accent) 32%, transparent); }
-.agent-pill, .composer-as { display: inline-flex; align-items: center; gap: 4px; min-width: 0; white-space: nowrap; color: var(--fg); background: var(--agent-bg); box-shadow: inset 0 0 0 1px var(--agent-line); font-weight: 600; }
+.agent-pill { display: inline-flex; align-items: center; gap: 4px; flex: 0 1 auto; min-width: 0; max-width: 220px; height: 22px; padding: 0 9px 0 7px; border-radius: 11px; white-space: nowrap; color: var(--fg); background: var(--agent-bg); box-shadow: inset 0 0 0 1px var(--agent-line); font-size: 12px; font-weight: 600; }
 .agent-pill-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
-.agent-pill svg, .composer-as svg { flex: none; color: var(--agent-fg); }
-.agent-pill { flex: 0 1 auto; max-width: 220px; height: 22px; padding: 0 9px 0 7px; border-radius: 11px; font-size: 12px; }
+.agent-pill svg { flex: none; color: var(--agent-fg); }
 .agent-pill:hover { box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 60%, transparent); }
-.composer-as { display: flex; width: fit-content; position: relative; z-index: 1; max-width: 60%; height: 20px; margin: 0 0 -10px 16px; padding: 0 8px 0 6px; border-radius: 10px; font-size: 11.5px; background: color-mix(in srgb, var(--accent) 14%, var(--card)); }
-.composer.as-agent { box-shadow: var(--shadow), inset 0 0 0 1px var(--agent-line); }
 .runs-as-note { margin: 4px auto 10px; }
 .runs-as-note b { color: var(--muted); font-weight: 600; }
 /* A session switched to another agent: where the conversation it took over ends. */

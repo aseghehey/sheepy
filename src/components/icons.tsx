@@ -24,3 +24,10 @@ export const BellOffIcon = ({ size = 14 }: P) => svg(size, <><path d="M8.2 6.3A6
 // A Claude Code agent a session runs as (`claude --agent`): a persona.
 export const AgentIcon = ({ size = 13 }: P) => svg(size, <><circle cx="12" cy="8.5" r="3.5" /><path d="M5 20a7 7 0 0 1 14 0" /><path d="M18.5 3.5v3M17 5h3" /></>, 2);
 export const TerminalIcon = ({ size = 14 }: P) => svg(size, <><rect x="3" y="4.5" width="18" height="15" rx="2.5" /><path d="m7.5 9.5 3 2.5-3 2.5M13 15h3.5" /></>, 2);
+// The agents' own icons, for the badge that says which runs a session
+// (agents.json `badge.icon`): simple marks of Sheepy's, not the programs'
+// logos. Kiro: a kite. Claude Code: code's brackets.
+// Codex: an open book (a codex).
+export const KiroIcon = ({ size = 14 }: P) => svg(size, <><path d="M12 3 18.5 10 12 16.5 5.5 10z" /><path d="M12 16.5 10.5 21M12 3v13.5M5.5 10h13" /></>, 1.8);
+export const ClaudeCodeIcon = ({ size = 14 }: P) => svg(size, <path d="M7.5 7 3 12l4.5 5M16.5 7 21 12l-4.5 5M13.5 5.5l-3 13" />, 1.9);
+export const CodexIcon = ({ size = 14 }: P) => svg(size, <><path d="M12 6.5C10.3 5 7.8 4.5 4 4.8v13.4c3.8-.3 6.3.2 8 1.8 1.7-1.6 4.2-2.1 8-1.8V4.8c-3.8-.3-6.3.2-8 1.7z" /><path d="M12 6.5V20" /></>, 1.8);

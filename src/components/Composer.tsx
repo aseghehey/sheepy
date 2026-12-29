@@ -2,7 +2,6 @@ import { DEFAULT_AGENT, agentNamed } from "../lib/agents.js";
 import type { AgentId } from "../lib/agents.js";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { placeholder } from "../lib/placeholder.js";
-import { AgentIcon } from "./icons";
 import { core, machineOf } from "../lib/core";
 import { annotationMessage } from "../lib/anno.js";
 import { parsePrompt, freeTextOption, toFreeText } from "../lib/prompt.js";
@@ -36,10 +35,9 @@ export type PastedImage = { ext: string; data: string };
 // interruptions through it; `commands`: that agent's own slash commands.
 // `local`: commands Sheepy answers itself (in its chat, /status and the
 // like): true when it took the text.
-export function Composer({ agent = DEFAULT_AGENT, agentName = agentNamed(agent).short, runsAs = null, address, working, blocked = false, annos = [], onSentAnnos, onSent, sendVia, stopVia, commands = null, local, narrow = false, note, onDismissNote }: {
+export function Composer({ agent = DEFAULT_AGENT, agentName = agentNamed(agent).short, address, working, blocked = false, annos = [], onSentAnnos, onSent, sendVia, stopVia, commands = null, local, narrow = false, note, onDismissNote }: {
   agent?: AgentId; agentName?: string;
-  /** The agent of its own the session runs as (Claude Code's `claude --agent`), shown on the box; none for the agent's default. */
-  runsAs?: string | null; address: string; working: boolean; blocked?: boolean; annos?: Anno[];
+  address: string; working: boolean; blocked?: boolean; annos?: Anno[];
   onSentAnnos?: () => void; onSent?: (text: string, working: boolean) => void;
   sendVia?: (text: string, images: PastedImage[]) => Promise<void>; stopVia?: () => Promise<void>; commands?: { name: string; help: string; args?: string }[] | null;
   local?: (text: string) => boolean; narrow?: boolean;
@@ -212,12 +210,7 @@ export function Composer({ agent = DEFAULT_AGENT, agentName = agentNamed(agent).
           ))}
         </div>
       )}
-      {runsAs && (
-        <div className="composer-as" title={`Runs as Claude Code's ${runsAs} agent`}>
-          <AgentIcon size={11} /><span className="agent-pill-name">{runsAs}</span>
-        </div>
-      )}
-      <div className={`composer ${runsAs ? "as-agent" : ""}`}>
+      <div className="composer">
         <textarea
           ref={box}
           value={text}

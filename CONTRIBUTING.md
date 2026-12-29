@@ -230,7 +230,13 @@ export default function effort(view: ChatView): BadgeSpec[] {
 - `busy` draws a spinner (a dot with reduced motion), and what busy badges say
   is told to screen readers as it changes.
 
-Test a provider as a function, and the row in `ui-test/badges.test.tsx`.
+An agent's own badge, its model's and the agent of its own it runs as are
+providers too (`agent.ts`, `model.ts`, `runs-as.ts`); each agent's colour and
+icon are its data (`badge` in `src/lib/agents.json`, see
+[docs/agents.md](docs/agents.md)).
+
+Test a provider as a function, and the row in `ui-test/badges.test.tsx`
+(the agent, model and agent-name badges in `ui-test/composer-badges.test.tsx`).
 
 ## Screenshots
 

@@ -477,15 +477,16 @@ describe("the agent a session runs as", () => {
     expect((document.querySelector(".chat-head .chat-sub") as HTMLElement).textContent).toBe("devdesk · shop");
   });
 
-  it("is on the message box, which says who you're messaging, and atop the conversation", async () => {
+  it("is a badge above the message box, which says who you're messaging, and atop the conversation", async () => {
     serveApp("oncall");
     const box = await openChat();
     expect((box as HTMLTextAreaElement).placeholder).toBe("Message oncall");
-    const on = await one(".composer-wrap .composer-as");
+    const row = await one(".dock .badge-row");
+    const on = within(row).getByTitle("Runs as Claude Code's oncall agent");
     expect(on.textContent).toBe("oncall");
-    expect(on.title).toBe("Runs as Claude Code's oncall agent");
     expect(on.querySelector("svg")).toBeTruthy();
-    expect(document.querySelector(".composer.as-agent")).toBeTruthy();
+    // Once: not on the box's edge as well.
+    expect(document.querySelectorAll(".composer-wrap [title^='Runs as'], .dock [title^='Runs as']").length).toBe(1);
     const note = await one(".runs-as-note");
     expect(note.textContent).toBe("Running as Claude Code's oncall agent");
     // /status, typed, has it too.
@@ -509,7 +510,7 @@ describe("the agent a session runs as", () => {
     serveApp(null);
     const box = await openChat();
     expect((box as HTMLTextAreaElement).placeholder).toBe("Message Claude");
-    for (const sel of [".agent-pill", ".composer-as", ".composer.as-agent", ".runs-as-note"]) expect(document.querySelector(sel), sel).toBeNull();
+    for (const sel of [".agent-pill", ".runs-as-note", ".badge[title^='Runs as']"]) expect(document.querySelector(sel), sel).toBeNull();
     fireEvent.change(box, { target: { value: "/status" } });
     fireEvent.keyDown(box, { key: "Escape" });
     fireEvent.keyDown(box, { key: "Enter" });
@@ -521,14 +522,14 @@ describe("the agent a session runs as", () => {
     serveApp("oncall", "codex");
     const box = await openChat("codex");
     expect((box as HTMLTextAreaElement).placeholder).toBe("Message Codex");
-    for (const sel of [".agent-pill", ".composer-as", ".runs-as-note"]) expect(document.querySelector(sel), sel).toBeNull();
+    for (const sel of [".agent-pill", ".runs-as-note", ".badge[title^='Runs as']"]) expect(document.querySelector(sel), sel).toBeNull();
   });
 
   it("reads in light and dark from the theme's colours, and has no sidebar rule", () => {
     const css = readFileSync("src/styles.css", "utf8");
     expect(css).not.toMatch(/row-agent/);
-    const pills = css.split("\n").filter((l: string) => /^(\.agent-pill|\.composer-as|\.composer\.as-agent|\.runs-as-note|:root \{ --agent-)/.test(l));
-    expect(pills.length).toBeGreaterThan(8);
+    const pills = css.split("\n").filter((l: string) => /^(\.agent-pill|\.runs-as-note|:root \{ --agent-)/.test(l));
+    expect(pills.length).toBeGreaterThan(5);
     for (const rule of pills) expect(rule).not.toMatch(/#[0-9a-f]{3,8}\b|rgba?\(|hsl/i);
   });
 });

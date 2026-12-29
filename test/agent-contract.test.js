@@ -2,6 +2,7 @@
 // is. A new agent passes these before anything else is written for it.
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { AGENTS, AGENT_IDS, DEFAULT_AGENT, agentId, agentNamed, agentNames, can, isAgent, otherAgent } from "../src/lib/agents.js";
 import { SETTINGS_AGENTS, getSetting, setSetting, settingsOf } from "../src/lib/agentSettings.js";
 import { helperOf } from "../src/lib/helper.js";
@@ -9,6 +10,7 @@ import { logReader, sessionOfLog } from "../src/lib/logs.js";
 import { agentOf, sessionTitle, windows } from "../src/lib/sessions.js";
 import { inChatOf, slashOf } from "../src/lib/slash.js";
 
+const icons = readFileSync(new URL("../src/components/icons.tsx", import.meta.url), "utf8");
 const U = "0412402d-2239-43de-b2a4-2e360538da88";
 
 // Each agent's log of one short conversation: where it is, the session it
@@ -50,7 +52,14 @@ test("the manifest says the same things of every agent", () => {
     assert.ok(a.processNames.includes(a.program), id);
     assert.ok(a.resume.includes("{session}"), id);
     assert.ok(a.install.command && a.install.signIn && a.install.docs.startsWith("https://"), id);
+    // Its badge above the message box (lib/badges/agent.ts): an icon of
+    // components/icons.tsx, its own, and its hue for light and dark themes,
+    // or none to be drawn in the theme's text colour.
+    assert.match(a.badge.icon, /^[A-Z]\w*Icon$/, id);
+    assert.match(icons, new RegExp(`^export const ${a.badge.icon} = `, "m"), `${id}'s icon is in icons.tsx`);
+    assert.ok(a.badge.hue === null || (/^#[0-9a-f]{6}$/i.test(a.badge.hue.light) && /^#[0-9a-f]{6}$/i.test(a.badge.hue.dark)), id);
   }
+  assert.equal(new Set(AGENT_IDS.map((id) => AGENTS[id].badge.icon)).size, AGENT_IDS.length, "an icon each");
 });
 
 for (const id of AGENT_IDS) {

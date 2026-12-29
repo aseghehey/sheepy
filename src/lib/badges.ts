@@ -24,6 +24,12 @@ export type ChatView = {
   usage?: { used: number; window: number | null } | null;
   /** Now, in ms since the epoch: for anything that counts time. */
   now?: number;
+  /** The agent of its own it runs as (Claude Code's `--agent`), when it runs as one. */
+  runsAs?: string | null;
+  /** The efforts its model takes, as its session says: [] for a model with no effort setting; null when not said. */
+  efforts?: string[] | null;
+  /** Whether the chat can open its model and effort picker (`pick-model`). */
+  pickModel?: boolean;
 };
 
 /**

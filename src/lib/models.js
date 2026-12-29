@@ -25,7 +25,8 @@ const cap = (s) => s.charAt(0).toUpperCase() + s.slice(1);
 /**
  * A model id as people say it: "global.anthropic.claude-opus-5-5" → "Opus 5.5",
  * "claude-sonnet-4-6[1m]" → "Sonnet 4.6 (1M)", "claude-3-5-haiku-20241022" →
- * "Haiku 3.5", "opus" → "Opus". Anything else as it is; null when empty.
+ * "Haiku 3.5", "opus" → "Opus", "claude-opus-5.5" (Kiro's) → "Opus 5.5".
+ * Anything else as it is; null when empty.
  */
 export function modelName(id) {
   let s = String(id ?? "").trim();
@@ -37,7 +38,7 @@ export function modelName(id) {
   // Codex's: "openai.gpt-5.6-sol" → "GPT-5.6 Sol", "gpt-6" → "GPT-6".
   const gpt = /^(?:openai\.)?gpt-([\d.]+)(?:-([a-z][\w-]*))?$/i.exec(s);
   if (gpt) return `GPT-${gpt[1]}${gpt[2] ? ` ${gpt[2].split("-").map(cap).join(" ")}` : ""}${long ? " (1M)" : ""}`;
-  const m = /^(opus|sonnet|haiku|fable)(?:-(\d+))?(?:-(\d{1,2}))?(?:-\d{8})?$/i.exec(s);
+  const m = /^(opus|sonnet|haiku|fable)(?:-(\d+))?(?:[-.](\d{1,2}))?(?:-\d{8})?$/i.exec(s);
   const old = /^(\d+)(?:-(\d))?-(opus|sonnet|haiku)(?:-\d{8})?$/i.exec(s);
   if (m) name = cap(m[1].toLowerCase()) + (m[2] ? ` ${m[2]}${m[3] ? `.${m[3]}` : ""}` : "");
   else if (old) name = `${cap(old[3].toLowerCase())} ${old[1]}${old[2] ? `.${old[2]}` : ""}`;

@@ -2,7 +2,7 @@
 // one badge (components/badges/Badge.tsx), the row (BadgeRow.tsx), the
 // tones' colours in styles.css, and the row in a working session's chat.
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { render, screen, fireEvent, within } from "@testing-library/react";
+import { render, screen, fireEvent, waitFor, within } from "@testing-library/react";
 // @ts-expect-error no @types/node here (as in vite.config.ts and shortcuts.test.tsx)
 import { readFileSync } from "node:fs";
 // @ts-expect-error the same
@@ -281,11 +281,13 @@ describe("in a chat", () => {
     expect(row.querySelector(".badge.busy")).toBeTruthy();
   });
 
-  it("an idle session has no row", async () => {
+  it("an idle session's row says only what it is: nothing busy", async () => {
     serve("idle");
     render(<App />);
     fireEvent.click(await within(document.querySelector("aside.sidebar") as HTMLElement).findByText("Fix checkout"));
     await screen.findByPlaceholderText(/Message Claude/);
-    expect(document.querySelector(".badge-row")).toBeNull();
+    const row = await waitFor(() => document.querySelector(".badge-row") as HTMLElement);
+    expect(row.querySelector(".badge.busy")).toBeNull();
+    expect(row.querySelector(".badge-label")?.textContent).toBe("Claude Code");
   });
 });
