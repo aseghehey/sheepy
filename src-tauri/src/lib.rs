@@ -5301,12 +5301,14 @@ fn helper_labels(key: &str, agent: Agent) -> Vec<String> {
 /// Claude Code and Codex configs, over 41 starts there: half were ready in
 /// 7.2 s, nine in ten in 17.9 s; the agent itself took up to 17.5 s of it
 /// (the helper's "agent" time); 12 more were given up on at 20 to 23 s, 6
-/// of them at once among others that took 17 to 18 s, with the computer's
-/// load at 100 to 200. The helper's own parts before its agent: its limit
-/// on the person's shell (sheepy_agent.py `shell_env`, 10 s) and Python
-/// itself, up to 5.2 s at a load of 330 (measured with a bare Claude Code
-/// and Codex, which were ready within 5.4 s then: the slowness is the
-/// agents' configs and the load, not the helper). Those parts at their
+/// of them at once among others that took 17 to 18 s. Sheepy's log keeps
+/// no load average for those; the last one given up on came with the load
+/// at 100 to 200. The helper's own parts before its agent: its limit on
+/// the person's shell (sheepy_agent.py `shell_env`, 10 s) and Python
+/// itself, up to 5.2 s at a load average of 314 (measured with a bare
+/// Claude Code and Codex in a temporary HOME: ready within 0.5 s at a load
+/// of 77, within 5.4 s at loads of 160 to 320; the slowness is the agents'
+/// configs and the load, not the helper). Those parts at their
 /// slowest add up to 32.7 s, under this limit too. A longer limit costs
 /// only where a helper hangs without a word: one that fails or ends says
 /// so, and Sheepy gives up at once (`wait_ready`); a limit that's short
