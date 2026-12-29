@@ -29,7 +29,8 @@ Everything Sheepy does, part by part. For a first look, see the [README](../READ
   into the turn. Answer its questions in the card, or type your own answer.
   Stop with Esc. Above the message box, badges show what the agent is doing
   (the command, file or sub-agent, and for how long), its background tasks
-  (press for the list), how full its context is (the tokens and where it
+  (press for the list, which opens over the chat and scrolls when it's
+  long; Esc or a click elsewhere closes it), how full its context is (the tokens and where it
   compacts in the tooltip), and that it may be stuck once it has been quiet
   for longer than it would while working (press to stop it). ⌘F finds in the
   conversation; select text to quote it with a comment. The header shows the

@@ -39,7 +39,9 @@ import { TerminalView } from "./TerminalView";
 import { useDraftMirror } from "./draftMirror";
 import { notYet } from "../lib/elsewhere.js";
 import { type ChatView } from "../lib/badges";
-import { ChatBadges, TasksCard, WaitingWhy } from "./Busy";
+import { ChatBadges, BackgroundTasks, WaitingWhy } from "./Busy";
+import { BadgePopover, badgeAnchor } from "./badges/BadgePopover";
+import type { BadgeSpec } from "../lib/badges";
 
 type Entry = any;
 
@@ -490,8 +492,12 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
   const usage = doing?.context ?? transcript?.context ?? null;
   const badgeView: ChatView = useMemo(() => ({ agent, agentName, model: model.model, effort: model.effort, state: status, activity: activityOf(terminal), doing, usage }),
     [agent, agentName, model.model, model.effort, status, activityOf(terminal), doing, usage?.used, usage?.max, usage?.window, usage?.threshold, usage?.percent]);
-  const [tasksOpen, setTasksOpen] = useState(false);
-  useEffect(() => { setTasksOpen(false); }, [target.address]);
+  // The background tasks' popover: which badge opened it, and the element
+  // it's anchored to (the badge, or the "+N" button it's folded into).
+  const [tasksAt, setTasksAt] = useState<{ id: string; el: HTMLElement } | null>(null);
+  const tasksWas = useRef<HTMLElement | null>(null);
+  if (tasksAt) tasksWas.current = tasksAt.el;
+  useEffect(() => { setTasksAt(null); }, [target.address]);
   const title = isSub ? target.title : (transcript?.title ?? target.title);
 
   // Find in the conversation (⌘F): every entry with all the words; Enter goes
@@ -724,7 +730,15 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
   const stopAgent = () => { (helper ? tell({ c: "interrupt" }) : core.interrupt(target.address)).catch((e) => setRenameError(plainError(e))); };
   // What a badge's button does, by its `action` (lib/badges.ts BadgeSpec):
   // the background tasks' list, and Stop for an agent that may be stuck.
-  const badgeActions: Record<string, () => void> = { tasks: () => setTasksOpen((o) => !o), stop: stopAgent };
+  const badgeActions: Record<string, (spec: BadgeSpec, el: HTMLElement) => void> = {
+    tasks: (spec, el) => setTasksAt((was) => (was ? null : { id: spec.id, el })), stop: stopAgent };
+  // As the row refits (a badge folds into "+N" or comes back out), the
+  // popover follows it to where it is now; it closes once the badge is gone.
+  useLayoutEffect(() => {
+    if (!tasksAt) return;
+    const el = badgeAnchor(dock.current, tasksAt.id);
+    if (el !== tasksAt.el) setTasksAt(el ? { id: tasksAt.id, el } : null);
+  });
   // Send what waits at once (lib/doing.js waitingWhy): Claude Code takes it as
   // the step that runs is stopped; Codex's helper steers it into the turn.
   const sendNow = helper ? () => { tell(can(agent, "steersTurn") ? { c: "steer" } : { c: "interrupt" }).catch((e) => setRenameError(plainError(e))); } : undefined;
@@ -1045,8 +1059,13 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
       </div>)}
       {docked && terminal && (
         <div className="dock" ref={dock}>
-          <ChatBadges view={badgeView} onAction={(action) => badgeActions[action]?.()} />
-          {tasksOpen && <TasksCard tasks={doing?.tasks ?? []} agentName={agentName} onClose={() => setTasksOpen(false)} />}
+          <ChatBadges view={badgeView} onAction={(action, spec, el) => badgeActions[action]?.(spec, el)} />
+          {tasksWas.current && (
+            <BadgePopover open={tasksAt != null} anchor={tasksAt?.el ?? tasksWas.current} label="Background tasks" className="tasks-pop"
+              onClose={() => setTasksAt(null)}>
+              <BackgroundTasks tasks={doing?.tasks ?? []} agentName={agentName} />
+            </BadgePopover>
+          )}
           {helper ? (helped.asks[0] && <AskCard key={String(helped.asks[0].id)} ask={helped.asks[0]} agentName={agentName}
             onAnswer={(a) => tell({ c: "answer", ...a })} />)
             : (status === "blocked" || menuOpen) && <QuestionCard address={target.address} transcript={transcript} version={version}
