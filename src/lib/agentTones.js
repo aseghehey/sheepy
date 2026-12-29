@@ -27,8 +27,28 @@ export function hueOf(/** @type {string} */ id, /** @type {boolean} */ dark) {
 
 const hueVar = (id) => `--agent-${id}-hue`;
 
-/** The hues for light or dark: `--agent-<id>-hue: …;` each. */
-const hues = (dark) => AGENT_IDS.map((id) => `${hueVar(id)}: ${hueOf(id, dark) ?? "var(--fg)"};`).join(" ");
+/**
+ * Whether an agent's logo shows in its own colours in a theme ("light",
+ * "dark" or a colour theme's id): those agents.json names for it
+ * (`badge.logo.colourOn`), where its colours read 3:1 on its badge's tint
+ * over every row it's on (ui-test/composer-badges.test.tsx). In the others
+ * it's in its tone.
+ */
+export function logoInColour(/** @type {string} */ id, /** @type {string} */ theme) {
+  const on = /** @type {any} */ (AGENTS)[id]?.badge?.logo?.colourOn ?? [];
+  return on.includes(theme);
+}
+
+/** A theme's hues (light or dark): `--agent-<id>-hue: …;` each, and which of its logo's two shows. */
+const hues = (/** @type {boolean} */ dark, /** @type {string} */ theme) =>
+  AGENT_IDS.map((id) => `${hueVar(id)}: ${hueOf(id, dark) ?? "var(--fg)"}; ${logoVars(id, theme)}`).join(" ");
+const logoVars = (/** @type {string} */ id, /** @type {string} */ theme) => {
+  const colour = logoInColour(id, theme);
+  return `--agent-${id}-logo-colour: ${colour ? "inline" : "none"}; --agent-${id}-logo-mono: ${colour ? "none" : "inline"};`;
+};
+
+/** Each agent's logo (components/icons.tsx `logo`): the one of its two its theme shows. */
+const logos = () => AGENT_IDS.map((id) => `.agent-logo[data-logo="${id}"] > .logo-colour { display: var(--agent-${id}-logo-colour, none); } .agent-logo[data-logo="${id}"] > .logo-mono { display: var(--agent-${id}-logo-mono, inline); }`).join("\n");
 
 /**
  * The CSS for every agent's tone: its hue for Sheepy's light and dark (and
@@ -43,10 +63,11 @@ export function agentToneCss() {
     return `--badge-${tone}-fg: color-mix(in srgb, ${hue} ${fg}%, var(--fg)); --badge-${tone}-bg: color-mix(in srgb, ${hue} ${bg}%, transparent); --badge-${tone}-border: color-mix(in srgb, ${hue} ${border}%, transparent);`;
   }).join(" ");
   return [
-    `:root, [data-theme-preview="light"], [data-theme-preview="dark"] { ${hues(false)} }`,
-    `@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) { ${hues(true)} } }`,
-    `:root[data-theme="dark"], [data-theme-preview="dark"] { ${hues(true)} }`,
-    ...PALETTES.map((p) => `:root[data-theme="${p.id}"], [data-theme-preview="${p.id}"] { ${hues(p.dark)} }`),
+    `:root, [data-theme-preview="light"], [data-theme-preview="dark"] { ${hues(false, "light")} }`,
+    `@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) { ${hues(true, "dark")} } }`,
+    `:root[data-theme="dark"], [data-theme-preview="dark"] { ${hues(true, "dark")} }`,
+    ...PALETTES.map((p) => `:root[data-theme="${p.id}"], [data-theme-preview="${p.id}"] { ${hues(p.dark, p.id)} }`),
     `:root, [data-theme-preview] { ${tones} }`,
+    logos(),
   ].join("\n");
 }

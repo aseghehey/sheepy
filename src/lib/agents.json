@@ -2,7 +2,7 @@
   "claude": {
     "label": "Claude Code",
     "short": "Claude",
-    "badge": { "icon": "ClaudeCodeIcon", "hue": { "light": "#c2410c", "dark": "#f0916a" } },
+    "badge": { "icon": "ClaudeCodeIcon", "hue": { "light": "#c2410c", "dark": "#f0916a" }, "logo": { "colourOn": ["dark", "tokyo-night", "tokyo-night-storm", "rose-pine", "github-dark", "night-owl", "ayu-mirage", "ayu-dark", "kanagawa"], "outer": ["#d97757"] } },
     "program": "claude",
     "processNames": ["claude", "claude-code"],
     "untitled": ["claude", "claude code"],
@@ -40,7 +40,7 @@
   "codex": {
     "label": "Codex",
     "short": "Codex",
-    "badge": { "icon": "CodexIcon", "hue": null },
+    "badge": { "icon": "CodexIcon", "hue": null, "logo": { "colourOn": ["dark", "frappe", "macchiato", "mocha", "nord", "gruvbox", "solarized-dark", "tokyo-night", "tokyo-night-storm", "rose-pine", "rose-pine-moon", "dracula", "one-dark", "github-dark", "monokai", "night-owl", "ayu-mirage", "ayu-dark", "everforest", "kanagawa"], "outer": ["#ffffff"] } },
     "program": "codex",
     "processNames": ["codex"],
     "untitled": [],
@@ -78,7 +78,7 @@
   "kiro": {
     "label": "Kiro",
     "short": "Kiro",
-    "badge": { "icon": "KiroIcon", "hue": { "light": "#7c3aed", "dark": "#a78bfa" } },
+    "badge": { "icon": "KiroIcon", "hue": { "light": "#7c3aed", "dark": "#a78bfa" }, "logo": { "colourOn": ["light", "github-light"], "outer": ["#9046ff"] } },
     "program": "kiro-cli",
     "processNames": ["kiro-cli", "kiro-cli-chat"],
     "untitled": ["kiro", "kiro cli", "kiro-cli"],

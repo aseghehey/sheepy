@@ -16,7 +16,7 @@ import runsAsBadge from "../src/lib/badges/runs-as";
 import { AGENTS, AGENT_IDS } from "../src/lib/agents.js";
 import { NO_EFFORT } from "../src/lib/models.js";
 import * as Icons from "../src/components/icons";
-import { agentToneCss } from "../src/lib/agentTones.js";
+import { agentToneCss, logoInColour } from "../src/lib/agentTones.js";
 import { PALETTES, paletteVars } from "../src/lib/themes.js";
 // @ts-expect-error type error without @types/node package (as in vite.config.ts)
 import { readFileSync } from "node:fs";
@@ -484,6 +484,39 @@ describe("each agent's tone", () => {
         }
       }
     }
+  });
+
+  // An agent's logo (components/icons.tsx): in its own colours in the
+  // themes agents.json names (`badge.logo.colourOn`), each one where its
+  // colours that meet the badge's tint (`outer`) read 3:1 on it over every
+  // row it's on, and every such theme named; in the others in its tone, as
+  // the test above checks.
+  it("shows an agent's logo in its own colours just where they read 3:1, in its tone elsewhere", () => {
+    const sel = styles.indexOf("--sel:");
+    const look = { ...varsOf(styles.slice(styles.lastIndexOf(":root {", sel), styles.indexOf("}", sel))), ...varsOf(block(styles, ":root, [data-theme-preview]")) };
+    const shown = new Set<string>();
+    for (const [name, theme] of themes) {
+      const t = { ...look, ...theme };
+      const sidebar = colour(t["--sidebar"], t), card = colour(t["--card"], t);
+      const unders: Rgba[] = [sidebar, over(colour(t["--hov"], t), sidebar), over(colour(t["--sel"], t), sidebar), card, over(colour(t["--hover"], t), card)];
+      for (const id of AGENT_IDS) {
+        const inColour = logoInColour(id, name);
+        // The window's CSS for that theme shows that one of its two.
+        expect(theme[`--agent-${id}-logo-colour`], `${id} in ${name}`).toBe(inColour ? "inline" : "none");
+        expect(theme[`--agent-${id}-logo-mono`], `${id} in ${name}`).toBe(inColour ? "none" : "inline");
+        const least = Math.min(...unders.flatMap((under) => {
+          const tint = over(colour(t[`--badge-agent-${id}-bg`] ?? all[`--badge-agent-${id}-bg`], t), under);
+          return (AGENTS as any)[id].badge.logo.outer.map((outer: string) => contrast(hex(outer), tint));
+        }));
+        if (inColour) {
+          shown.add(id);
+          expect(least, `${id}'s logo in ${name}`).toBeGreaterThanOrEqual(3);
+        } else expect(least, `${id}'s logo reads in ${name}: name it in colourOn`).toBeLessThan(3);
+      }
+    }
+    // Every agent's shows in its own colours in some theme.
+    expect([...shown].sort()).toEqual([...AGENT_IDS].sort());
+    expect(tones).toContain('.agent-logo[data-logo="kiro"] > .logo-colour { display: var(--agent-kiro-logo-colour, none); }');
   });
 
   it("is quiet: a soft tint, its text near the theme's own", () => {

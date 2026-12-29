@@ -9,6 +9,7 @@ import { helperOf } from "../src/lib/helper.js";
 import { logReader, sessionOfLog } from "../src/lib/logs.js";
 import { agentOf, sessionTitle, windows } from "../src/lib/sessions.js";
 import { inChatOf, slashOf } from "../src/lib/slash.js";
+import { PALETTES } from "../src/lib/themes.js";
 
 const icons = readFileSync(new URL("../src/components/icons.tsx", import.meta.url), "utf8");
 const U = "0412402d-2239-43de-b2a4-2e360538da88";
@@ -58,6 +59,15 @@ test("the manifest says the same things of every agent", () => {
     assert.match(a.badge.icon, /^[A-Z]\w*Icon$/, id);
     assert.match(icons, new RegExp(`^export const ${a.badge.icon} = `, "m"), `${id}'s icon is in icons.tsx`);
     assert.ok(a.badge.hue === null || (/^#[0-9a-f]{6}$/i.test(a.badge.hue.light) && /^#[0-9a-f]{6}$/i.test(a.badge.hue.dark)), id);
+    // Its logo: drawn as the agent's (`logo("<id>", …)`), shown in its own
+    // colours in the themes `colourOn` names ("light", "dark", a colour
+    // theme's id) and else in its tone; `outer` its colours where they meet
+    // the badge's tint, which the tone tests check read 3:1 just there
+    // (ui-test/composer-badges.test.tsx).
+    assert.match(icons, new RegExp(`^export const ${a.badge.icon} = \\([^)]*\\) => logo\\("${id}", `, "m"), `${id}'s icon is its logo`);
+    const themes = ["light", "dark", ...PALETTES.map((p) => p.id)];
+    assert.ok(Array.isArray(a.badge.logo.colourOn) && a.badge.logo.colourOn.every((t) => themes.includes(t)), id);
+    assert.ok(a.badge.logo.outer.length && a.badge.logo.outer.every((c) => /^#[0-9a-f]{6}$/.test(c)), id);
   }
   assert.equal(new Set(AGENT_IDS.map((id) => AGENTS[id].badge.icon)).size, AGENT_IDS.length, "an icon each");
 });

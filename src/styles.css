@@ -190,6 +190,9 @@ button.badge-more:hover, button.badge-more[aria-expanded="true"] { background: c
 .badge-popover:focus { outline: none; }
 .badge-more-list { display: flex; flex-wrap: wrap; gap: var(--badge-gap, 6px); }
 .badge-icon { display: inline-flex; flex: none; }
+/* An agent's logo (icons.tsx): its mono drawing until its theme says (lib/agentTones.js). */
+.agent-logo { display: inline-flex; }
+.agent-logo > .logo-colour { display: none; }
 button.badge:hover { background: color-mix(in srgb, var(--b-fg) 12%, var(--b-bg)); }
 button.badge:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .badge-said { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }

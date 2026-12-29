@@ -137,6 +137,39 @@ function serve(outside: any[] = []) {
   handlers.locate = () => null;
   handlers.discover = () => ({ sessions: outside });
 }
+// Each agent's icon is its logo (components/icons.tsx `logo`, from Lobe
+// Icons): its own colours and its mono drawing in the tone, 24×24 drawn at
+// the row's 12 px, the theme showing one (lib/agentTones.js).
+describe("each agent's logo", () => {
+  it("is drawn twice, in its colours and in its tone, at the row's size", () => {
+    for (const id of AGENT_IDS) {
+      const { container } = render(<>{(Icons as any)[(AGENTS as any)[id].badge.icon]({ size: 12 })}</>, { container: document.createElement("div") });
+      const logo = container.querySelector(".agent-logo") as HTMLElement;
+      expect(logo.dataset.logo, id).toBe(id);
+      const [colour, mono] = [logo.querySelector(":scope > svg.logo-colour")!, logo.querySelector(":scope > svg.logo-mono")!];
+      for (const svg of [colour, mono]) {
+        expect([svg.getAttribute("viewBox"), svg.getAttribute("width"), svg.getAttribute("height"), svg.getAttribute("aria-hidden")], id).toEqual(["0 0 24 24", "12", "12", "true"]);
+        expect(svg.querySelectorAll("path").length, id).toBeGreaterThan(0);
+      }
+      // The mono one is all the tone (currentColor); the colour one its own, outer colours among them.
+      expect(mono.getAttribute("fill"), id).toBe("currentColor");
+      expect([...mono.querySelectorAll("path")].every((p) => !p.getAttribute("fill")), id).toBe(true);
+      const fills = [...colour.querySelectorAll("path")].map((p) => p.getAttribute("fill")!.toLowerCase().replace(/^#fff$/, "#ffffff"));
+      for (const outer of (AGENTS as any)[id].badge.logo.outer) expect(fills, id).toContain(outer);
+    }
+  });
+
+  it("has what its colours need once in the window: Codex's gradient", async () => {
+    serve();
+    render(<App />);
+    await side().findByText(TITLES.codex, { selector: ".row .label" });
+    const codex = document.querySelector('.agent-logo[data-logo="codex"] .logo-colour path[fill^="url("]')!;
+    const id = /^url\(#(.+)\)$/.exec(codex.getAttribute("fill")!)![1];
+    expect(document.querySelectorAll(`linearGradient#${id}`)).toHaveLength(1);
+    expect(document.getElementById(id)!.closest("svg")!.getAttribute("width")).toBe("0");
+  });
+});
+
 const side = () => within(document.querySelector("aside.sidebar") as HTMLElement);
 const after = (label: HTMLElement) => label.nextElementSibling as HTMLElement;
 

@@ -64,18 +64,27 @@ log, never the agent's screen.
    `badge`: the small badge right after each of its sessions' titles, in
    the sidebar (Sheepy's sessions and those outside Sheepy) and in Archived,
    that says which agent it is (`src/lib/rowBadges/agent.ts`, a row badge:
-   see [CONTRIBUTING.md](../CONTRIBUTING.md)). `icon` names an icon of its
-   own in `src/components/icons.tsx`: a single-colour glyph drawn for Sheepy
-   that brings the agent to mind (Claude Code's a spark, Kiro's a ghost,
-   Codex's a cloud with a prompt). These are Sheepy's own drawings, not the
-   programs' official logos; draw a new agent's the same way, never copy its
-   logo. The badge is that icon alone, its name on hover and to assistive
-   tech. `hue` is its colour, `{ "light": "#rrggbb", "dark": "#rrggbb" }`,
-   or `null` for the theme's own text colour. Its tone
+   see [CONTRIBUTING.md](../CONTRIBUTING.md)). `icon` names its logo in
+   `src/components/icons.tsx`, drawn with `logo("<id>", …)` twice: in its
+   own colours, and in one, the agent's tone. The logos are their owners'
+   trademarks (Claude Code's Anthropic's, Codex's OpenAI's, Kiro's
+   Amazon's), used only to show which agent a session runs; their SVGs are
+   from [Lobe Icons](https://github.com/lobehub/lobe-icons) under the MIT
+   licence (see [THIRD_PARTY_NOTICES](../THIRD_PARTY_NOTICES)). Claude
+   Code's is its own mark, the pixel figure its terminal greets you with,
+   not Claude's spark. Add a new agent's the same way, from its owner's
+   published logo or Lobe Icons, with its source in THIRD_PARTY_NOTICES.
+   The badge is that logo alone, its name on hover and to assistive tech.
+   `hue` is its colour, `{ "light": "#rrggbb", "dark": "#rrggbb" }`, or
+   `null` for the theme's own text colour. Its tone
    (`--badge-agent-<id>-fg`, `-bg`, `-border`) is made from that hue and
    each theme's colours (`src/lib/agentTones.js`), and the tests check it
-   reads, the icon 3:1 on its tint over every row it's on, in every theme:
-   pick a hue that passes in all of them.
+   reads, the mono logo 3:1 on its tint over every row it's on, in every
+   theme: pick a hue that passes in all of them. `logo.outer` lists the
+   logo's own colours where it meets that tint (a tile's colour, or the
+   mark's), and `logo.colourOn` the themes (`"light"`, `"dark"`, a colour
+   theme's id) where it's drawn in them: just those where they read 3:1,
+   which the tests check both ways. In the rest it's in the tone.
 2. Add it to `enum Agent` (`agent.rs`) and write `agent/<agent>.rs`. Its
    `conversation_of` tells its logs from the others' (which log is whose,
    by its path), and `Agent::of_log` asks every agent in `Agent::ALL`, so
