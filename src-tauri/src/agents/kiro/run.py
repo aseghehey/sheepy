@@ -168,24 +168,35 @@ class KiroRunner(AcpRunner):
             self.request("_kiro.dev/commands/execute", {"sessionId": self.session, "command": command}, ("v2", setting, value, what))
         return True
 
+    def refusal(self, message):
+        """Whether the v2 engine's answer refuses: an error, or {"success":
+        false}; then what it says, else ""."""
+        result = message.get("result")
+        if "error" not in message and not (isinstance(result, dict) and result.get("success") is False):
+            return None
+        said = acp_error(message.get("error")) or (result.get("message") if isinstance(result, dict) else None)
+        return said if isinstance(said, str) else ""
+
     def answered(self, what, message):
         if what == "mcp":
-            return self.answered_mcp(message.get("result") or {})
+            return self.answered_mcp(message)
         if not (isinstance(what, tuple) and what[0] == "v2"):
             return super().answered(what, message)
         _, setting, value, why = what
-        result = message.get("result")
-        if "error" in message or (isinstance(result, dict) and result.get("success") is False):
-            said = acp_error(message.get("error")) or (result or {}).get("message")
-            self.h.emit("error", text=said or "%s refused that %s: %s" % (self.NAME, setting, value))
-        elif setting == "model":
-            # Which efforts it takes comes with its next metadata.
-            self.efforts = None
-            self.h.set(model=value, efforts=None)
-        else:
-            self.h.set(**{setting: value})
-        if why == "wanted":
-            self.settle()
+        try:
+            refused = self.refusal(message)
+            if refused is not None:
+                self.h.emit("error", text=refused or "%s refused that %s: %s" % (self.NAME, setting, value))
+            elif setting == "model":
+                # Which efforts it takes comes with its next metadata.
+                self.efforts = None
+                self.h.set(model=value, efforts=None)
+            else:
+                self.h.set(**{setting: value})
+        finally:
+            # Opening goes on, whatever the answer was.
+            if why == "wanted":
+                self.settle()
 
     def turn_over(self, result, error):
         super().turn_over(result, error)
@@ -235,13 +246,22 @@ class KiroRunner(AcpRunner):
         else:
             self.h.emit("mcp", servers=self.servers)
 
-    def answered_mcp(self, result):
-        """The v2 engine's /mcp: its servers, each with its state and how many tools it has."""
-        servers = [{"name": s["name"], "status": KIRO_V2_MCP_STATES.get(s.get("status")) or MCP_STATES.get(s.get("status"), s.get("status") or "unknown"),
-                    "scope": None, "tools": s.get("toolCount") or 0, "error": s.get("error") or None}
-                   for s in ((result.get("data") or {}).get("servers") or []) if isinstance(s, dict) and s.get("name")]
-        self.servers = servers
-        self.h.emit("mcp", servers=servers)
+    def answered_mcp(self, message):
+        """The v2 engine's /mcp: its servers, each with its state and how many
+        tools it has. Refused, or an answer it can't read, is said, and the
+        servers it said last stay listed."""
+        refused = self.refusal(message)
+        result = message.get("result")
+        data = result.get("data") if isinstance(result, dict) else None
+        listed = (data.get("servers") if isinstance(data, dict) else data) or []
+        if refused is not None or not isinstance(listed, list):
+            self.h.emit("error", text="%s couldn't list its MCP servers%s" % (self.NAME, ": " + refused if refused else ""))
+            self.h.emit("mcp", servers=self.servers)
+            return
+        self.servers = [{"name": s["name"], "status": KIRO_V2_MCP_STATES.get(s.get("status")) or MCP_STATES.get(s.get("status"), s.get("status") or "unknown"),
+                         "scope": None, "tools": s.get("toolCount") or 0, "error": s.get("error") or None}
+                        for s in listed if isinstance(s, dict) and s.get("name")]
+        self.h.emit("mcp", servers=self.servers)
 
     # ---- its own questions
 

@@ -176,6 +176,23 @@ const SEND_AGAIN: std::time::Duration = if cfg!(test) {
 } else {
     std::time::Duration::from_secs(2)
 };
+/// How long one try at a command on a machine may take (`command`).
+const SEND_SECS: u64 = 30;
+
+/// The longest a command takes to reach a machine's helper (`command`): held
+/// for `SEND_HOLD`, then one last try.
+pub fn reach() -> std::time::Duration {
+    SEND_HOLD + std::time::Duration::from_secs(SEND_SECS)
+}
+
+/// How long a held helper waits for begin or stop, from when it says it's
+/// held, before it ends on its own: its `HOLD_SECS` (sheepy_agent.py `hold`).
+pub fn hold() -> Option<std::time::Duration> {
+    HELPER.lines().find_map(|l| {
+        let secs = l.strip_prefix("HOLD_SECS = ")?.trim().parse().ok()?;
+        Some(std::time::Duration::from_secs(secs))
+    })
+}
 
 /// Whether herdr-core's error `e` for a command means it couldn't carry it
 /// now, the line being down or restarting, and it may be tried again: its
@@ -214,7 +231,7 @@ pub async fn command(machine: Option<&str>, key: &str, cmd: &Value) -> Result<()
                     m,
                     &["sh", "-c", SEND, "sh", key, &name],
                     input.as_bytes(),
-                    30,
+                    SEND_SECS,
                 )
                 .await
                 {
@@ -439,6 +456,9 @@ async fn wait_for(
     let until = std::time::Instant::now() + hc::patience(std::time::Duration::from_secs(secs));
     let mut failed = None;
     while std::time::Instant::now() < until {
+        // Its state read again after a pause: what's waited for is the
+        // state, and on a machine each read is itself a round trip; the
+        // pause only keeps reads from following each other at once.
         tokio::time::sleep(std::time::Duration::from_millis(150)).await;
         let out = match hc::sh(machine, STATE_OF, &[key], 10).await {
             Ok(o) => o,
@@ -593,6 +613,18 @@ fn said_of(out: &str, of: ReadsState) -> Said {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What a move reads of the helper it starts held: its own wait for
+    /// begin, so how long ending the old copy may take is the helper's to say.
+    #[test]
+    fn the_hold_is_the_helpers_own() {
+        assert_eq!(hold(), Some(std::time::Duration::from_secs(300)));
+        assert_eq!(
+            reach(),
+            std::time::Duration::from_secs(32),
+            "2 s held in tests, then 30 s"
+        );
+    }
     use hc::fake::command as local;
     use serde_json::json;
     use std::io::Write;

@@ -14,7 +14,7 @@ use serde::Deserialize;
 use std::collections::HashMap;
 use std::sync::LazyLock;
 
-pub(crate) use kiro::kiro_leases;
+pub(crate) use kiro::{kiro_chains, kiro_leases};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Agent {
@@ -117,6 +117,13 @@ trait Behaviour: Sync {
         false
     }
 
+    /// The scripts a JavaScript runtime runs for it as processes of its own
+    /// below its program, by file name (Kiro's engine): it's quitting while
+    /// they are, and they're never ended outright (lib.rs `STOP`'s `selves`).
+    fn own_scripts(&self) -> &'static [&'static str] {
+        &[]
+    }
+
     /// Its settings file, from the home folder, when Sheepy edits it.
     fn settings_file(&self) -> Option<&'static str> {
         None
@@ -211,6 +218,12 @@ impl Agent {
         Self::ALL.into_iter().find(|a| a.is_program(name))
     }
 
+    /// What its process is called (agents.json's `processNames`).
+    #[cfg(test)]
+    pub(crate) fn process_names(self) -> &'static [String] {
+        &self.about().process_names
+    }
+
     pub(crate) fn is_program(self, name: &str) -> bool {
         self.behaviour()
             .is_program(name, &self.about().process_names)
@@ -267,6 +280,10 @@ impl Agent {
 
     pub(crate) fn trusts_all(self, args: &[&str]) -> bool {
         self.behaviour().trusts_all(args)
+    }
+
+    pub(crate) fn own_scripts(self) -> &'static [&'static str] {
+        self.behaviour().own_scripts()
     }
 
     pub(crate) fn settings_file(self) -> Result<&'static str, String> {
@@ -513,6 +530,29 @@ mod tests {
             ("kiro-cli chat", false),
             ("kiro-cli chat why does ls -a fail", false),
             ("kiro-cli chat --model -a", false),
+            // Where its options end: `--`, and what it isn't known to take
+            // (that may take a value), with v2's command lines among them.
+            ("kiro-cli chat -- -a is what I typed", false),
+            ("kiro-cli chat --v2 -- -a", false),
+            (
+                "kiro-cli chat --v2 --resume-id 0b0e7a52-3f0c-4d0e-9f5e-2f6f0a4f6f10 -- -a",
+                false,
+            ),
+            ("kiro-cli chat --new-thing -a", false),
+            ("kiro-cli chat --v2 --new-thing=1 -a", false),
+            ("kiro-cli chat --v2=yes -a", false),
+            ("kiro-cli chat --trust-all-tools=false", false),
+            ("kiro-cli chat -x -a", false),
+            ("kiro-cli chat -fa", false),
+            ("kiro-cli chat -w -a", false),
+            ("kiro-cli chat -f json -a", true),
+            ("kiro-cli chat -fjson -a", true),
+            ("kiro-cli chat --v2 -a", true),
+            ("kiro-cli chat --v3 -va", true),
+            ("kiro-cli --v2 --resume chat --legacy-ui -a", true),
+            ("kiro-cli chat --agent-engine=v2 --mode spec -a", true),
+            ("kiro-cli chat --trust-tools= -a", true),
+            ("kiro-cli chat - -a", false),
         ] {
             let words: Vec<&str> = line.split(' ').collect();
             assert_eq!(Agent::Kiro.trusts_all(&words), trusts, "{line}");
