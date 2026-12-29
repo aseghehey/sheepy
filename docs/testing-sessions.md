@@ -32,7 +32,11 @@ line that still names `.local/bin`: `hc machine update` writes to
 
 ## Setting it up
 
+Name the machine first; the script has no default and stops without one
+(`SHEEPY_TEST_MACHINE=` tries this computer alone):
+
 ```sh
+export SHEEPY_TEST_MACHINE=devhost  # ssh's name for your machine
 sh scripts/sheepy-test.sh setup     # herdr-core 0.1.22 here and on devhost, the cores, the build, the record
 sh scripts/sheepy-test.sh open
 ```

@@ -27,14 +27,13 @@
 #   sh scripts/sheepy-test.sh hc ARGS...  the test core's hc (hc ls, hc run …)
 #   sh scripts/sheepy-test.sh teardown   quit it, stop its cores, remove it
 #
-# The machine is $SHEEPY_TEST_MACHINE (ssh's name for it; default
-# devhost), or none with SHEEPY_TEST_MACHINE=.
+# The machine is $SHEEPY_TEST_MACHINE (ssh's name for it), which must be
+# set: SHEEPY_TEST_MACHINE= for none, this computer alone.
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
 T=$HOME/.sheepy-test
 SESSION=sheepy-test
 VERSION=${SHEEPY_TEST_HC_VERSION:-0.1.22}
-MACHINE=${SHEEPY_TEST_MACHINE-devhost}
 HC=$T/bin/herdr-core
 APP="$T/Sheepy Test.app"
 INSTALLER=https://releases.herdr.dev/core/install.sh
@@ -42,6 +41,12 @@ NODE=${SHEEPY_TEST_NODE:-/opt/homebrew/opt/node@22/bin}
 
 say() { printf '%s\n' "$*"; }
 fail() { say "sheepy-test: $*" >&2; exit 1; }
+# The machine, named on purpose: there's no default, so it never reaches a
+# machine no one asked for.
+if [ $# -gt 0 ] && [ -z "${SHEEPY_TEST_MACHINE+set}" ]; then
+  fail "SHEEPY_TEST_MACHINE isn't set: set it to the machine to try it on (ssh's name for it), e.g. SHEEPY_TEST_MACHINE=devhost, or to nothing for this computer alone (SHEEPY_TEST_MACHINE=)"
+fi
+MACHINE=${SHEEPY_TEST_MACHINE-}
 # None of the HC_ variables of the terminal this runs in (its core's
 # socket, scope and terminal): the test core, never another.
 clean() {
