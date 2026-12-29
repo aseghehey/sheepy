@@ -138,10 +138,35 @@ test("answers as the helper passes them on: Claude Code's and Codex's", () => {
 });
 
 import { readFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
 import { HELPER_VERSION, outdatedHelpers } from "../src/lib/helper.js";
 test("the helper's version is the one Sheepy expects", () => {
   const py = readFileSync(new URL("../src-tauri/src/sheepy_agent.py", import.meta.url), "utf8");
   assert.equal(Number(/^VERSION = (\d+)$/m.exec(py)[1]), HELPER_VERSION);
+});
+
+// Sheepy restarts only the helpers older than its own version
+// (outdatedHelpers), so a branch that changes the helper since it last met
+// main is numbered above main's, now (AGENTS.md, "The helper's Python"):
+// else the helpers already running on main's number are never restarted
+// onto it. What makes the helper: the files agentd.rs joins into HELPER,
+// its boot, and agentd.rs. Checked against origin/main where the clone has
+// it; a shallow one (CI's checkout) hasn't, and the test says so.
+test("a helper changed since the branch met main is numbered above main's", (t) => {
+  const root = new URL("..", import.meta.url).pathname;
+  const git = (...args) => spawnSync("git", args, { cwd: root, encoding: "utf8" });
+  const base = git("merge-base", "origin/main", "HEAD");
+  const main = git("show", "origin/main:src-tauri/src/sheepy_agent.py");
+  if (base.status !== 0 || main.status !== 0) { t.skip("no origin/main in this clone: compare the helper's VERSION with main's by hand"); return; }
+  const agentd = readFileSync(new URL("../src-tauri/src/agentd.rs", import.meta.url), "utf8");
+  const joined = /const HELPER: &str = concat!\(([^;]*)\);/.exec(agentd);
+  assert.ok(joined, "agentd.rs joins HELPER with concat!");
+  const parts = [...joined[1].matchAll(/include_str!\("([^"]+)"\)/g)].map(([, p]) => `src-tauri/src/${p}`);
+  assert.ok(parts.includes("src-tauri/src/sheepy_agent.py"), parts.join(" "));
+  const changed = git("diff", "--quiet", base.stdout.trim(), "--", ...parts, "src-tauri/src/helper_boot.py", "src-tauri/src/agentd.rs").status !== 0;
+  const mains = Number(/^VERSION = (\d+)$/m.exec(main.stdout)[1]);
+  if (changed) assert.ok(HELPER_VERSION > mains, `the helper changed since this branch met main: its VERSION (${HELPER_VERSION}) must be main's plus one, ${mains + 1}`);
+  else assert.ok(HELPER_VERSION >= mains, `never below main's (${mains}): ${HELPER_VERSION}`);
 });
 
 test("a session on an older helper is moved to this one only when a restart would end nothing", () => {
