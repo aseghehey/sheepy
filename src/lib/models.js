@@ -4,37 +4,14 @@
 
 import { can } from "./agents.js";
 
-export const EFFORTS = ["low", "medium", "high", "xhigh", "max"];
-
-// What /model takes: Claude Code's aliases, newest of each family.
-export const MODEL_CHOICES = [
-  { id: "default", label: "Default" },
-  { id: "opus", label: "Opus" },
-  { id: "opus[1m]", label: "Opus (1M context)" },
-  { id: "fable", label: "Fable" },
-  { id: "sonnet", label: "Sonnet" },
-  { id: "sonnet[1m]", label: "Sonnet (1M context)" },
-  { id: "haiku", label: "Haiku" },
-];
-
 export const OUTPUT_STYLES = ["default", "Explanatory", "Learning"];
 
 /**
  * Whether Sheepy offers a model menu for `agent`: one its program lists
- * (feature "asksForModels"), or Claude Code's aliases ("modelAliases").
- * An agent with neither has no model or effort menu.
+ * (feature "asksForModels", lib/modelSource.js). An agent without has no
+ * model or effort menu.
  */
-export const hasModelMenu = (agent) => can(agent, "asksForModels") || can(agent, "modelAliases");
-
-/**
- * The models and efforts Sheepy offers `agent` without asking its program:
- * Claude Code's aliases and every effort for one with "modelAliases",
- * none for another (an agent that "asksForModels" is asked instead).
- */
-export function knownModels(agent) {
-  if (!can(agent, "modelAliases")) return { models: [], efforts: [] };
-  return { models: MODEL_CHOICES.filter((m) => m.id !== "default").map((m) => ({ id: m.id, label: m.label })), efforts: EFFORTS };
-}
+export const hasModelMenu = (agent) => can(agent, "asksForModels");
 
 const cap = (s) => s.charAt(0).toUpperCase() + s.slice(1);
 

@@ -1803,12 +1803,18 @@ async fn ensure_encontra(machine: Option<String>) -> Result<Option<String>, Stri
     setup::ensure_encontra(machine.as_deref()).await
 }
 
-/// The models an agent offers on a machine, for picking one.
+/// The models an agent offers on a machine, for picking one; with `stamp`,
+/// the one its list is kept under, only whether its version is still that
+/// (logs::agent_models).
 #[tauri::command]
-async fn agent_models(machine: Option<String>, agent: String) -> Result<Value, String> {
+async fn agent_models(
+    machine: Option<String>,
+    agent: String,
+    stamp: Option<String>,
+) -> Result<Value, String> {
     let agent = Agent::parse(Some(&agent))?;
     let argv = agent_argv(machine.as_deref(), agent).await;
-    logs::agent_models(machine.as_deref(), agent, &argv[0]).await
+    logs::agent_models(machine.as_deref(), agent, &argv[0], stamp.as_deref()).await
 }
 
 /// Ends a session running outside Sheepy (it and everything it started),
@@ -14993,7 +14999,7 @@ esac
             ),
         ]);
         assert_eq!(
-            agent_models(Some("cm".into()), "codex".into()).await,
+            agent_models(Some("cm".into()), "codex".into(), None).await,
             Ok(serde_json::from_str::<Value>(models_).unwrap())
         );
         let mut look = look_for("cm", "codex");
@@ -16279,7 +16285,7 @@ while :; do sleep 1 & wait $!; done"#,
     #[tokio::test]
     async fn codex_models_asks_only_a_codex_in_the_fake_home() {
         let home = hc::fake::Home::new();
-        let none = agent_models(None, "codex".into()).await.unwrap();
+        let none = agent_models(None, "codex".into(), None).await.unwrap();
         assert_eq!(none["models"], serde_json::json!([]));
         let codex = home.join("bin/codex");
         std::fs::create_dir_all(codex.parent().unwrap()).unwrap();
@@ -16289,7 +16295,7 @@ while :; do sleep 1 & wait $!; done"#,
 echo '{"models": [{"slug": "fake-1", "display_name": "Fake", "visibility": "list"}]}'
 "#,
         );
-        let found = agent_models(None, "codex".into()).await.unwrap();
+        let found = agent_models(None, "codex".into(), None).await.unwrap();
         assert_eq!(found["models"][0]["slug"], "fake-1");
     }
 
@@ -16374,7 +16380,7 @@ echo '{"models": [{"slug": "fake-1", "display_name": "Fake", "visibility": "list
         )
         .unwrap();
         assert_eq!(find_program(Some("vps"), "codex").await, None);
-        let models = agent_models(Some("vps".into()), "codex".into()).await;
+        let models = agent_models(Some("vps".into()), "codex".into(), None).await;
         assert!(!ran.exists(), "it ran: {models:?}");
     }
 

@@ -25,6 +25,7 @@ function serve(state = "waiting") {
   handlers.agent_states = () => [{ key: KEY, state, session: "s1", log: LOG, model: "claude-opus-5-5", effort: "high", version: HELPER_VERSION }];
   handlers.agent_events = () => `/h/.sheepy/agents/${KEY}/events.jsonl`;
   handlers.agent_command = () => null;
+  handlers.agent_models = () => ({ models: [{ slug: "opus", name: "Opus", efforts: ["low", "high"], resolved: "claude-opus-5-5" }, { slug: "sonnet", name: "Sonnet", efforts: ["low", "high"] }], default: "claude-opus-5-5" });
 }
 const side = () => within(document.querySelector("aside.sidebar") as HTMLElement);
 const events = (...es: any[]) => emit("log", { id: `agent:devhost:${KEY}`, first: true, from: 0, to: 10, lines: es.map((e, i) => ({ at: i, line: JSON.stringify(e) })) });
