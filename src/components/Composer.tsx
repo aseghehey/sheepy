@@ -1,3 +1,5 @@
+import { DEFAULT_AGENT, agentNamed } from "../lib/agents.js";
+import type { AgentId } from "../lib/agents.js";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { placeholder } from "../lib/placeholder.js";
 import { core, machineOf } from "../lib/core";
@@ -33,8 +35,8 @@ export type PastedImage = { ext: string; data: string };
 // interruptions through it; `commands`: that agent's own slash commands.
 // `local`: commands Sheepy answers itself (in its chat, /status and the
 // like): true when it took the text.
-export function Composer({ agent = "claude", agentName = "Claude", address, working, blocked = false, annos = [], onSentAnnos, onSent, sendVia, stopVia, commands = null, local, narrow = false, note, onDismissNote }: {
-  agent?: "claude" | "codex"; agentName?: string; address: string; working: boolean; blocked?: boolean; annos?: Anno[];
+export function Composer({ agent = DEFAULT_AGENT, agentName = agentNamed(agent).short, address, working, blocked = false, annos = [], onSentAnnos, onSent, sendVia, stopVia, commands = null, local, narrow = false, note, onDismissNote }: {
+  agent?: AgentId; agentName?: string; address: string; working: boolean; blocked?: boolean; annos?: Anno[];
   onSentAnnos?: () => void; onSent?: (text: string, working: boolean) => void;
   sendVia?: (text: string, images: PastedImage[]) => Promise<void>; stopVia?: () => Promise<void>; commands?: { name: string; help: string; args?: string }[] | null;
   local?: (text: string) => boolean; narrow?: boolean;

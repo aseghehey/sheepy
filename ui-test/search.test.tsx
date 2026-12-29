@@ -62,7 +62,7 @@ describe("Codex's tasks with the sessions that aren't running", () => {
 
   it("are listed by Codex's names, apart from running ones, and resume as Codex", async () => {
     serve({ "": () => ({ sessions: [session("s1", "Fix checkout")], total: 1 }) });
-    handlers.codex_tasks = () => ({ sessions: [
+    handlers.saved_sessions = ({ agent }: any) => agent !== "codex" ? { sessions: [] } : ({ sessions: [
       task("01a2-run", "Run Rust tests on Gamma"),
       task("01a2-live", "Get verifier working", { live: { pid: 4242, ancestors: [] } }),
     ] });
@@ -83,7 +83,7 @@ describe("Codex's tasks with the sessions that aren't running", () => {
 
   it("are listed even when encontra can't answer, and a machine without Codex just has none", async () => {
     serve({ "": () => { throw "encontra isn't installed"; }, vps: () => ({ sessions: [session("s2", "Tune cache")], total: 1 }) });
-    handlers.codex_tasks = ({ machine }: any) => { if (machine) throw "no codex"; return { sessions: [task("01a2-x", "Investigate build failure")] }; };
+    handlers.saved_sessions = ({ machine, agent }: any) => { if (machine || agent !== "codex") throw "no codex"; return { sessions: [task("01a2-x", "Investigate build failure")] }; };
     render(<Palette open tab="archived" onClose={() => {}} machines={[null, "vps"]} known={[]} terminals={[]} onOpen={() => {}} />);
     expect(await screen.findByText("Investigate build failure")).toBeTruthy();
     expect(screen.getByText("Tune cache")).toBeTruthy();

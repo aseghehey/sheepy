@@ -1,13 +1,13 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { Transcript } from "../src/lib/parse.js";
+import { logReader } from "../src/lib/logs.js";
 
 const line = (o) => JSON.stringify(o);
 const user = (text, extra = {}) => line({ type: "user", message: { role: "user", content: text }, ...extra });
 const assistant = (content, extra = {}) => line({ type: "assistant", message: { id: extra.id ?? "m1", model: "claude-x", content, usage: { input_tokens: 10, output_tokens: 5 } } });
 
 function feed(lines) {
-  const t = new Transcript("claude");
+  const t = logReader("claude");
   let at = 0;
   for (const l of lines) { t.feed(l, at); at += Buffer.byteLength(l) + 1; }
   return t;
@@ -81,24 +81,24 @@ test("a sub-agent's own log: its side-chain lines are its conversation", () => {
     JSON.stringify({ type: "user", isSidechain: true, agentId: "a1", message: { role: "user", content: "Inventory the reviews" } }),
     JSON.stringify({ type: "assistant", isSidechain: true, message: { id: "m1", model: "claude-x", content: [{ type: "text", text: "Found 3." }] } }),
   ];
-  const main = new Transcript("claude");
-  const sub = new Transcript("claude", { sidechain: true });
+  const main = logReader("claude");
+  const sub = logReader("claude", { sidechain: true });
   lines.forEach((l, i) => { main.feed(l, i); sub.feed(l, i); });
   assert.equal(main.entries.length, 0, "a session's log leaves side chains out");
   assert.deepEqual(sub.entries.map((e) => [e.kind, e.text]), [["user", "Inventory the reviews"], ["assistant", "Found 3."]]);
 });
 
 test("a long paste shows as what was pasted, without its wrapper tag", () => {
-  const t = new Transcript("claude");
+  const t = logReader("claude");
   t.feed(JSON.stringify({ type: "user", message: { role: "user", content: '\n\n<pasted_content id="0ca9">\nThe doc has been updated.\n</pasted_content id="0ca9">\n\nPlease review' } }), 0);
   const u = t.entries.find((e) => e.kind === "user");
   assert.equal(u.text, "The doc has been updated.\n\n\nPlease review");
   assert.doesNotMatch(u.text, /pasted_content/);
 });
 
-import { codexError } from "../src/lib/parse.js";
+import { codexError } from "../src/lib/agents/codex/log.js";
 test("a Codex turn that failed shows its error, without the URL and request id", () => {
-  const t = new Transcript("codex");
+  const t = logReader("codex");
   const msg = "unexpected status 404 Not Found: The model 'openai.gpt-6.2-sol' does not exist, url: https://example.test/v1/responses, request id: req_abc";
   t.feed(JSON.stringify({ type: "event_msg", payload: { type: "task_complete", last_agent_message: null, error: { message: msg } } }), 0);
   const e = t.entries.at(-1);
@@ -122,7 +122,7 @@ test("a tool call keeps its whole command, Claude Code's and Codex's, for permis
   assert.equal(item.command, multi);
   assert.equal(item.summary, "Loop");
 
-  const codex = new Transcript("codex");
+  const codex = logReader("codex");
   const cmd = 'for spec in a:1; do f=${spec%%:*}; echo "$f"; done';
   codex.feed(line({ type: "response_item", payload: { type: "function_call", name: "exec_command", call_id: "c1", arguments: JSON.stringify({ cmd, justification: "Write files" }) } }), 0);
   assert.equal(codex.entries[0].items[0].command, cmd);
@@ -154,4 +154,13 @@ test("an image Claude Code took from a pasted path: the picture, without its [Im
     user("the text [Image #4] stays without a picture"),
   ]);
   assert.deepEqual(t.entries.map((e) => [e.text, e.images.length]), [["what's this?", 1], ["", 1], ["the text [Image #4] stays without a picture", 0]]);
+});
+
+test("a picture pasted in Codex: shown without its [Image #1] too", () => {
+  const t = logReader("codex");
+  const sent = (...content) => t.feed(JSON.stringify({ type: "response_item", payload: { type: "message", role: "user", content } }));
+  const picture = { type: "input_image", image_url: "data:image/png;base64,aGk=" };
+  sent({ type: "input_text", text: "[Image #1] what is this?" }, picture);
+  sent({ type: "input_text", text: "[Image #1]" }, picture);
+  assert.deepEqual(t.entries.map((e) => [e.text, e.images.length]), [["what is this?", 1], ["", 1]]);
 });

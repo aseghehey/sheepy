@@ -10,7 +10,7 @@ function base() {
   handlers.ssh_hosts = () => [];
   handlers.models = () => [];
   handlers.discover = () => ({ sessions: [] });
-  handlers.setup_status = () => ({ herdr_core: { installed: true, version: "hc" }, encontra: { installed: true, path: "/e" }, claude: "/c", codex: null, arch: "aarch64" });
+  handlers.setup_status = () => ({ herdr_core: { installed: true, version: "hc" }, encontra: { installed: true, path: "/e" }, agents: { claude: "/c", codex: null, kiro: null }, arch: "aarch64" });
 }
 
 describe("updates", () => {

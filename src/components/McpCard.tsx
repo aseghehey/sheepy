@@ -1,4 +1,6 @@
 import { useState } from "react";
+import { agentNamed, can } from "../lib/agents.js";
+import type { AgentId } from "../lib/agents.js";
 
 /** A server as the helper tells it (sheepy_agent.py: mcp_claude, mcp_codex). */
 export interface McpServer { name: string; status: string; scope?: string | null; tools: number; error?: string | null }
@@ -6,9 +8,9 @@ export interface McpServer { name: string; status: string; scope?: string | null
 // /mcp in Sheepy's chat (the agents' own /mcp is a screen they draw only in
 // a terminal): the session's MCP servers as its helper reads them (each one's
 // state, tools and error), and reconnecting them. Claude Code reconnects one
-// server at a time; Codex reloads them all together.
+// server at a time; Codex reloads them all together; Kiro only lists them.
 export function McpCard({ agent, servers, error, refreshing = false, onRefresh, onReconnect, onClose }: {
-  agent: "claude" | "codex";
+  agent: AgentId;
   refreshing?: boolean;
   servers: McpServer[] | null;
   error: string | null;
@@ -26,7 +28,7 @@ export function McpCard({ agent, servers, error, refreshing = false, onRefresh, 
     <div className="question status-card mcp-card" role="dialog" aria-label="MCP servers"
       onKeyDown={(e) => { if (e.key === "Escape") { e.preventDefault(); onClose(); } }}>
       <div className="question-head"><span>MCP servers</span>{refreshing && servers !== null && <span className="mcp-refreshing" role="status">Refreshing…</span>}</div>
-      {servers === null && !error && <div className="hint">Asking {agent === "codex" ? "Codex" : "Claude Code"}…</div>}
+      {servers === null && !error && <div className="hint">Asking {agentNamed(agent).label}…</div>}
       {servers && servers.length === 0 && <div className="hint">No MCP servers.</div>}
       {servers && servers.length > 0 && (
         <ul className="mcp-list">
@@ -35,7 +37,7 @@ export function McpCard({ agent, servers, error, refreshing = false, onRefresh, 
               <span className={`mcp-dot ${s.status}`} aria-hidden="true" />
               <span className="mcp-name" title={s.name}>{s.name}</span>
               <span className="mcp-meta">{[STATES[s.status] ?? s.status, s.status === "connected" ? `${s.tools} tool${s.tools === 1 ? "" : "s"}` : null, s.scope].filter(Boolean).join(" · ")}</span>
-              {agent === "claude" && s.status !== "disabled" && (
+              {can(agent, "reconnectsMcp") && s.status !== "disabled" && (
                 <button disabled={busy !== null} aria-label={`Reconnect ${s.name}`} onClick={() => reconnect(s.name)}>
                   {busy === s.name ? "Reconnecting…" : "Reconnect"}
                 </button>
@@ -47,7 +49,7 @@ export function McpCard({ agent, servers, error, refreshing = false, onRefresh, 
       )}
       {error && <div className="mcp-error" role="alert">{error}</div>}
       <div className="question-keys">
-        {agent === "codex" && servers && servers.length > 0 && (
+        {can(agent, "reloadsMcp") && servers && servers.length > 0 && (
           <button disabled={busy !== null} onClick={() => reconnect(null)}>{busy ? "Reloading…" : "Reload all"}</button>
         )}
         <button disabled={busy !== null} onClick={() => { setBusy(null); onRefresh(); }}>Refresh</button>

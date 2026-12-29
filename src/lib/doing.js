@@ -4,6 +4,8 @@
 // (src-tauri/src/sheepy_agent.py, class Doing). Plain functions, tested in
 // test/doing.test.js.
 
+import { can } from "./agents.js";
+
 // Claude Code says a tool still runs every 30 s (a tool_progress heartbeat;
 // measured with Claude Code 2.1.358 during a 100 s command: at 30, 60 and
 // 90 s). Three missed in a row, and it isn't running as it says.
@@ -19,7 +21,8 @@ export const QUIET_IN_STEP_MS = 3 * CLAUDE_HEARTBEAT_MS;
 // CLAUDE_ASYNC_AGENT_STALL_TIMEOUT_MS).
 export const STREAM_IDLE_MS = 5 * 60_000;
 export const QUIET_MS = 2 * STREAM_IDLE_MS;
-// The tools whose steps Claude Code beats for (seen in its stream: Bash).
+// The tools whose steps an agent that beats (feature "beatsDuringSteps":
+// Claude Code) beats for (seen in its stream: Bash).
 const BEATS = new Set(["Bash"]);
 
 /** Nothing known yet. */
@@ -88,14 +91,15 @@ export function currentStep(doing) {
  * Whether the agent has gone quiet while it works: how long it hasn't said
  * anything (`for`), and whether that's longer than it would be silent while
  * still running (`stuck`; QUIET_IN_STEP_MS while a step it beats for runs,
- * else QUIET_MS). Null when nothing's known of when it last said anything.
+ * for an agent that "beatsDuringSteps", else QUIET_MS). Null when nothing's
+ * known of when it last said anything.
  */
 export function quietness(doing, now, agent = "claude") {
   if (!Number.isFinite(doing?.heard)) return null;
   const quiet = Math.max(0, now - doing.heard);
   const steps = doing.steps ?? [];
-  // Codex says nothing while a command it runs is silent: only the stream's own watchdog counts.
-  const beating = agent === "claude" && steps.length > 0 && steps.every((s) => BEATS.has(s.tool));
+  // Another (Codex) says nothing while a command it runs is silent: only the stream's own watchdog counts.
+  const beating = can(agent, "beatsDuringSteps") && steps.length > 0 && steps.every((s) => BEATS.has(s.tool));
   return { for: quiet, stuck: quiet > (beating ? QUIET_IN_STEP_MS : QUIET_MS) };
 }
 
@@ -111,13 +115,21 @@ export const CODEX_COMPACTS_AT = 90 / 95;
  * "full" at or past where the agent compacts (or its whole window when it
  * doesn't), "high" within one compaction buffer of it (the room the agent
  * keeps free past that point: max − threshold, 33k tokens of Claude Code's
- * 400k as recorded), else "ok". Null when it isn't known.
+ * 400k as recorded), else "ok". An agent that doesn't say where it
+ * compacts but "compactsNearWindow" (Codex) compacts at CODEX_COMPACTS_AT of
+ * its window. A context told only as a share (`percent`, Kiro's log) has
+ * no tokens and no known point where it compacts: "high" from
+ * SHARE_HIGH_PCT, "full" when it's all used. Null when it isn't known.
  */
 export function contextLevel(ctx, agent = "claude") {
+  if (ctx && !Number.isFinite(ctx.used) && Number.isFinite(ctx.percent)) {
+    const pct = Math.max(0, Math.min(100, Math.round(ctx.percent)));
+    return { used: null, max: null, threshold: null, pct, level: pct >= 100 ? "full" : pct >= SHARE_HIGH_PCT ? "high" : "ok" };
+  }
   if (!ctx || !Number.isFinite(ctx.used)) return null;
   const max = Number.isFinite(ctx.max) && ctx.max > 0 ? ctx.max : Number.isFinite(ctx.window) && ctx.window > 0 ? ctx.window : null;
   let threshold = Number.isFinite(ctx.threshold) ? ctx.threshold : null;
-  if (threshold == null && agent === "codex" && max && ctx.threshold !== null) threshold = Math.floor(max * CODEX_COMPACTS_AT);
+  if (threshold == null && can(agent, "compactsNearWindow") && max && ctx.threshold !== null) threshold = Math.floor(max * CODEX_COMPACTS_AT);
   const pct = max ? Math.min(100, Math.round((100 * ctx.used) / max)) : null;
   let level = "ok";
   if (max && threshold != null && threshold < max) {
@@ -126,6 +138,10 @@ export function contextLevel(ctx, agent = "claude") {
   } else if (max && ctx.used >= max) level = "full";
   return { used: ctx.used, max, threshold, pct, level };
 }
+
+// Where a context told only as a share is said to be near full: Kiro says
+// neither its window nor where it compacts.
+export const SHARE_HIGH_PCT = 90;
 
 /** "12.3k": a count of tokens, short. */
 export function tokens(n) {
@@ -157,22 +173,30 @@ export function taskText(t) {
 /**
  * Why a message sent while the agent works waits, in a line, and whether
  * "Send now" can send it at once:
- * - Claude Code takes a message sent mid-turn at its next step (measured:
+ * - An agent that "takesMidTurn" (Claude Code) takes a message sent
+ *   mid-turn at its next step (measured:
  *   sent during a 30 s command, it went into the turn the moment the command
  *   ended, and the reply heeded it). While a step runs, Send now stops that
  *   step (interrupt): Claude Code then runs the message at once, as its next
  *   turn (measured: under a second after the Stop).
- * - Codex's helper holds messages until the turn ends; Send now puts them
- *   into the turn that runs (turn/steer), taken at its next step.
+ * - An agent that "steersTurn" (Codex): its helper holds messages until the
+ *   turn ends; Send now puts them into the turn that runs (turn/steer, the
+ *   helper's `steer`), taken at its next step.
+ * - Any other (Kiro) takes the next message only once its turn ends, and
+ *   has no Send now.
  * `doing`: as readDoing keeps it; `name`: the agent's ("Claude").
  */
 export function waitingWhy(doing, now, agent, name) {
   const step = currentStep(doing);
   const q = quietness(doing, now, agent);
   if (q?.stuck) return { text: `${name} has said nothing for ${clock(q.for)}: it may be stuck. Your message goes when it's ready, or stop it.`, now: false, stuck: true };
-  if (agent === "codex") {
+  if (can(agent, "steersTurn")) {
     const what = step ? ` running ${quote(stepText(step))} (${clock(now - step.since)})` : "";
     return { text: `${name} is busy${what}; your message goes when its turn ends.`, now: true, stuck: false, how: "Send now: into the turn that runs, taken at its next step" };
+  }
+  if (!can(agent, "takesMidTurn")) {
+    const what = step ? ` running ${quote(stepText(step))} (${clock(now - step.since)})` : "";
+    return { text: `${name} is busy${what}; your message goes when its turn ends.`, now: false, stuck: false };
   }
   if (step) {
     return { text: `${name} is busy running ${quote(stepText(step))} (${clock(now - step.since)}); your message goes in when that step ends.`, now: true, stuck: false,

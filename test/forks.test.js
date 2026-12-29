@@ -3,11 +3,11 @@
 // (lib/forks.js).
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { Transcript } from "../src/lib/parse.js";
+import { logReader } from "../src/lib/logs.js";
 import { newLinks, forkOf, forkedAddresses, forkParents, nestForks, parentAddress, sessionOf, linksOf, recordsIn } from "../src/lib/forks.js";
 
 const feed = (kind, records) => {
-  const t = new Transcript(kind);
+  const t = logReader(kind);
   records.forEach((r) => t.feed(JSON.stringify(r)));
   return t;
 };

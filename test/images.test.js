@@ -6,6 +6,7 @@ import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { imageExt, imageFiles, fromDataUrl, fitWithin, withImagePaths, savedImages } from "../src/lib/images.js";
+import { HELPER } from "./python.js";
 import { scratch } from "./scratch.js";
 
 test("only the pictures the agents take: png, jpeg, gif, webp", () => {
@@ -50,14 +51,13 @@ test("for an agent in a terminal: the saved images' paths after the message", ()
 });
 
 test("the helper saves Codex's images in the session's folder, with a picture's extension only", () => {
-  const helper = new URL("../src-tauri/src/sheepy_agent.py", import.meta.url).pathname;
   const folder = scratch("sheepy-images-");
   const code = `
 import importlib.util, json, sys
 spec = importlib.util.spec_from_file_location("helper", sys.argv[1])
 h = importlib.util.module_from_spec(spec); spec.loader.exec_module(h)
 print(json.dumps(h.save_images(sys.argv[2], [{"ext": "png", "data": "aGVsbG8="}, {"ext": "../sh", "data": "aGk="}])))`;
-  const paths = JSON.parse(execFileSync("python3", ["-c", code, helper, folder], { encoding: "utf8" }));
+  const paths = JSON.parse(execFileSync("python3", ["-c", code, HELPER, folder], { encoding: "utf8" }));
   assert.equal(paths.length, 2);
   assert.ok(paths[0].endsWith(".png") && paths[1].endsWith(".png"));
   for (const p of paths) assert.equal(dirname(p), join(folder, "images"));

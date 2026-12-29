@@ -1,10 +1,13 @@
 // What setting Sheepy up still needs, from what your computer has. Plain
 // functions, tested in test/setup.test.js.
 
+/** @typedef {import("./agents.js").AgentId} AgentId */
+
 /**
  * @typedef {{ herdr_core: { installed: boolean, version: string | null },
  *   encontra: { installed: boolean, path: string | null },
- *   claude: string | null, codex: string | null, arch: string }} SetupStatus
+ *   agents: Partial<Record<AgentId, string | null>>, arch: string }} SetupStatus
+ * `agents`: where each agent's program is, by its id.
  */
 
 /**
@@ -19,7 +22,7 @@ export function setupNeeds(s) {
   const install = [];
   if (!s.herdr_core?.installed) install.push("herdr-core");
   if (!s.encontra?.installed) install.push("encontra");
-  const agent = Boolean(s.claude || s.codex);
+  const agent = Object.values(s.agents ?? {}).some(Boolean);
   return {
     install,
     ready: Boolean(s.herdr_core?.installed) && agent,
