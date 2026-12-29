@@ -25,7 +25,8 @@ export type ChatView = {
    * of `max` (or `window`), compacting at `threshold` (null: it doesn't on
    * its own; absent: not said). See lib/doing.js contextLevel.
    */
-  usage?: { used: number; window?: number | null; max?: number | null; threshold?: number | null } | null;
+  /** How full its context is: tokens (`used`, of `max` or `window`), or only a share (`percent`: Kiro's log). */
+  usage?: { used?: number | null; window?: number | null; max?: number | null; threshold?: number | null; percent?: number | null } | null;
   /** Now, in ms since the epoch: for anything that counts time. */
   now?: number;
   /** The agent of its own it runs as (Claude Code's `--agent`), when it runs as one. */

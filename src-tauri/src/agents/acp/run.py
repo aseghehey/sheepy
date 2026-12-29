@@ -6,9 +6,11 @@
 
 ACP_VERSION = 1
 # The tool each kind of ACP tool call is shown as: the names the window's
-# cards know. Any other is shown by its title.
+# cards know. Any other is shown plain: its title (else its kind) and its
+# whole input. A title is the agent's (an MCP server's) own words, so it's
+# never taken for a card's name.
 ACP_TOOLS = {"execute": "Bash", "edit": "Edit", "read": "Read", "fetch": "WebFetch"}
-# What a card of each of those shows: without it, the call is shown by its title.
+# What a card of each of those shows: without it, the call is shown plain.
 ACP_SHOWN = {"Bash": "command", "Edit": "file_path", "Read": "file_path", "WebFetch": "url"}
 # A choice of a permission request, by what the person pressed: the kinds
 # that fit, the best first. An answer for this once never picks one for good.
@@ -109,17 +111,19 @@ class AcpRunner(RpcRunner):
         return None
 
     def tool_of(self, call):
-        """A tool call as the window shows it: (tool, input). By its kind where
-        its input has what that card shows (the command, the file); else by
-        its title, so a question about it never shows a card with nothing on it."""
+        """A tool call as the window shows it: (tool, input, plain). By its
+        kind's card where its input has what that card shows (the command,
+        the file); else plain, by its title (else its kind) with its whole
+        input, so a question about it never shows a card with nothing on it,
+        nor one a title names (a tool titled ExitPlanMode isn't a plan)."""
         inp = call.get("rawInput")
         inp = dict(inp) if isinstance(inp, dict) else {}
         if inp.get("path") and "file_path" not in inp:
             inp["file_path"] = inp.pop("path")
-        tool, title = ACP_TOOLS.get(call.get("kind")), call.get("title")
-        if tool and title and not inp.get(ACP_SHOWN[tool]):
-            tool = None
-        return tool or title or "a tool", inp
+        tool = ACP_TOOLS.get(call.get("kind"))
+        if tool and inp.get(ACP_SHOWN[tool]):
+            return tool, inp, False
+        return call.get("title") or call.get("kind") or "a tool", inp, True
 
     def rename(self, name):
         """Gives the session `name`, where the agent keeps one."""
@@ -439,7 +443,7 @@ class AcpRunner(RpcRunner):
             return False
         call = dict(self.tools.get((params.get("toolCall") or {}).get("toolCallId"), {}))
         call.update({k: v for k, v in (params.get("toolCall") or {}).items() if v is not None})
-        tool, inp = self.tool_of(call)
+        tool, inp, plain = self.tool_of(call)
         options = params.get("options") or []
         trusted = self.option_for("trusted", options) if self.plan.trust else None
         if trusted and not self.stopping():
@@ -449,7 +453,7 @@ class AcpRunner(RpcRunner):
         # where there's one. Of several ("Always allow ls", "Trust every
         # command"), the card can't say which it would be, so it offers none.
         always = [{"option": o.get("optionId"), "name": o.get("name")} for o in options if o.get("kind") == "allow_always"]
-        self.ask(rid, tool, inp, about=AcpAsk(options, tool), suggestions=always if len(always) == 1 else [])
+        self.ask(rid, tool, inp, about=AcpAsk(options, tool), plain=plain, suggestions=always if len(always) == 1 else [])
         return True
 
     def ask(self, rid, tool, inp, about, **more):

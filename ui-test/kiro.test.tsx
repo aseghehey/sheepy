@@ -100,6 +100,8 @@ describe("Kiro sessions", () => {
 
   it("say their status in Sheepy's chat, the context as a share", async () => {
     await openInChat();
+    // The badge above the message box, from the share alone.
+    expect(await screen.findByText("42% context")).toBeTruthy();
     await run("/status");
     const card = await screen.findByRole("dialog", { name: "Session status" });
     expect(within(card).getByText("42%")).toBeTruthy();

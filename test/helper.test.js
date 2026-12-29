@@ -81,6 +81,8 @@ test("events: questions waiting until answered, commands, the queue, the latest 
     { t: "error", text: "rate limited" },
   ]);
   assert.deepEqual(s.asks.map((a) => a.id), ["r1", "r2"]);
+  assert.deepEqual(s.asks.map((a) => a.plain), [false, false]);
+  assert.equal(readEvents(NO_EVENTS, [{ t: "ask", id: 1, tool: "ExitPlanMode", input: {}, plain: true }]).asks[0].plain, true, "a name only to show, kept as that");
   assert.deepEqual(s.commands, [{ name: "model", help: "Set the model", args: undefined }]);
   assert.equal(s.session, "s1");
   assert.equal(s.log, "/l/s1.jsonl");

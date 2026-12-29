@@ -583,6 +583,9 @@ mod tests {
             ("kiro-cli chat - -a", false),
             ("kiro-cli chat --unknown -a", false),
             ("kiro-cli chat --unknown=1 -a", false),
+            ("kiro-cli chat -xa", false),
+            ("kiro-cli chat -ax", false),
+            ("kiro-cli chat -ar", true),
             ("kiro-cli chat --model=m-1 -a", true),
             ("kiro-cli chat --no-interactive --resume -a", true),
         ] {

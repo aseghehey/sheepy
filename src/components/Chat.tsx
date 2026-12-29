@@ -768,7 +768,7 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
   };
   // Send what waits at once (lib/doing.js waitingWhy): Claude Code takes it as
   // the step that runs is stopped; Codex's helper steers it into the turn.
-  const sendNow = helper ? () => { tell(agent === "codex" ? { c: "steer" } : { c: "interrupt" }).catch((e) => setRenameError(plainError(e))); } : undefined;
+  const sendNow = helper ? () => { tell(can(agent, "steersTurn") ? { c: "steer" } : { c: "interrupt" }).catch((e) => setRenameError(plainError(e))); } : undefined;
   const rename = async () => {
     const name = newName.replace(/\s+/g, " ").trim();
     setRenaming(false);
@@ -920,7 +920,7 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
   // agent of its own it runs as, the list to switch.
   const badgeView: ChatView = useMemo(() => ({ agent, agentName, model: shownNow.model, effort: shownNow.effort, state: status, activity: activityOf(terminal), doing, usage,
     runsAs, efforts: noEffort ? [] : helper?.efforts ?? null, pickModel: Boolean(helper), switchAgent: canSwitch && !switching }),
-  [agent, agentName, shownNow.model, shownNow.effort, status, activityOf(terminal), doing, usage?.used, usage?.max, usage?.window, usage?.threshold,
+  [agent, agentName, shownNow.model, shownNow.effort, status, activityOf(terminal), doing, usage?.used, usage?.max, usage?.window, usage?.threshold, usage?.percent,
     runsAs, helper?.efforts, noEffort, Boolean(helper), canSwitch, Boolean(switching)]);
   const askSwitch = (to: string | null) => {
     setSwitchOpen(false);

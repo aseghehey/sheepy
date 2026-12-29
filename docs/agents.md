@@ -54,7 +54,13 @@ log, never the agent's screen.
 
 1. Describe it in `src/lib/agents.json`, with every feature false. It then
    has no model or effort menu: an agent gets one by listing its models
-   (`asksForModels`); `modelAliases` is Claude Code's own list. Give it its
+   (`asksForModels`); `modelAliases` is Claude Code's own list. How the
+   chat reads it while it works is said there too, never by its name: it
+   says a step still runs every 30 s (`beatsDuringSteps`), it compacts near
+   its window without saying where (`compactsNearWindow`), it takes a
+   message sent mid-turn at its next step (`takesMidTurn`), or its helper
+   can put one into the turn that runs (`steersTurn`). With none, a message
+   sent while it works waits for its turn to end. Give it its
    `badge`: the small badge right after each of its sessions' titles, in
    the sidebar (Sheepy's sessions and those outside Sheepy) and in Archived,
    that says which agent it is (`src/lib/rowBadges/agent.ts`, a row badge:

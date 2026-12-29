@@ -449,7 +449,11 @@ lib.rs). A journaled one refuses while another action runs on the session:
   kept terminal of its own (`resume_in_terminal`), in its folder and
   group, with its title and conversation labels and `where=Resumed /
   <name>` (`resumed_name`: its title, else its folder, else its agent).
-  Once it runs, its archive row goes.
+  Once it runs, its archive row goes. A chat's helper, new or resumed,
+  that doesn't take messages within 60 s (lib.rs `READY_SECS`, twice the
+  slowest start measured; its derivation is there) is stopped and the
+  session starts in a terminal; one that fails or ends says so and is
+  given up on at once.
 - **Restart in the chat** with another model or effort: through its
   helper, never into a plain terminal (lib.rs `restart_in_helper`,
   journaled as the person's `move_helper`). A restart and a helper move
