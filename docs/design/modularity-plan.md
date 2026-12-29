@@ -20,7 +20,8 @@ are from the `fn` line to its closing brace.
 ### Files over the 800-line budget
 
 27 of the 311 code files, listed in `test/file-size.test.js`'s
-`OVER_BUDGET`:
+`OVER_BUDGET`, and `test/helper-kiro.test.js`, which PR #129 took to 810
+lines (b7b31af) as this went in:
 
 | File | Lines | Production / tests | What's wrong |
 |---|---:|---|---|
@@ -42,6 +43,7 @@ are from the `fn` line to its closing brace.
 | `src-tauri/src/pty.rs` | 1,289 | 540 / 749 | |
 | `src-tauri/src/sessions/view.rs` | 1,285 | 713 / 572 | `session_of` 118 lines |
 | `test/helper-chat.test.js` | 1,258 | tests | |
+| `test/helper-kiro.test.js` | 810 | tests | `composer-badges` takes it to about 1,070 |
 | `src-tauri/src/hc.rs` | 1,201 | 692 / 509 | |
 | `src-tauri/src/sessions/act.rs` | 1,144 | 1,143 / (in `act/tests.rs`) | `carry_out` 306 lines, `finish` 133 |
 | `src/components/Chat.tsx` | 1,143 | | `Chat` is one 822-line component: 42 `useState`, 24 `useEffect`, 19 `useRef` |
@@ -233,7 +235,7 @@ A and B don't wait for that.
 | C7 | `lib.rs`: `resume.rs`, `start.rs`, `restart.rs`, `images.rs` | Medium: what `composer-badges` changed most |
 | C8 | `lib.rs`: `picture.rs`, `send.rs`, `hands.rs`, `terminal_moves.rs`; `lib.rs` is the commands and `run` and comes off the list | Low |
 | C9 | `tests_bring_in.rs` and `sessions/scenarios.rs` split by topic; `agentd.rs`'s tests out, `retire` to `agentd/retire.rs` | Low |
-| C10 | `test/agents.test.js` (by agent), `test/helper-chat.test.js` | Low |
+| C10 | `test/agents.test.js` (by agent), `test/helper-chat.test.js`, `test/helper-kiro.test.js` (by topic) | Low |
 | C11 | `styles.css` into `src/styles/` by screen, imported in today's order | Medium: the cascade is order-sensitive; screenshots must match |
 | C12 | `App.tsx`: its state into hooks in `src/app/` (the picture and machines, back and forward, updates, sessions outside, reopening after a restart, the record, forks, read and unread, shortcuts); `App` draws the layout | Medium: effects' order; the screen tests and screenshots hold it |
 
