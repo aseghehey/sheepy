@@ -65,7 +65,7 @@ Everything Sheepy does, part by part. For a first look, see the [README](../READ
     being cut off, with *Attach again*. It says the terminal ended only
     when herdr-core says so, with why (its program exited, it was stopped).
     Each end is in Sheepy's log (*Show logs*): how the view ended, after how
-    long, and the last line it showed.
+    long, and herdr-core's note on it (never what the agent's screen showed).
   - ⌃\ does nothing in a session's terminal. It's herdr-core's key to
     detach, so the agent would never get it: it would only cut off Sheepy's
     view. Use *Chat* to leave the terminal. In the bottom panel's shell, ⌃\

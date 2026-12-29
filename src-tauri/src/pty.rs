@@ -4,14 +4,15 @@
 //! view only detaches: the session goes on in its herdr-core terminal.
 //!
 //! Each view's attach is logged as it starts and as it ends: how it ended
-//! (its exit code, or the signal that ended it), how long it ran, and its
-//! last words. herdr-core's attach writes its errors and its own notes
-//! ("[lost the core; it keeps t7 running: hc attach t7]", "[detached from
-//! t7]") on the terminal, so they're the last line it showed: its stderr
-//! and its stdout are the one pseudo-terminal. An end the window didn't ask
-//! for is told to it with those (`{ id, exit, code, signal, said }`): the
-//! window then asks herdr-core whether the terminal still runs, and attaches
-//! again (TerminalView.tsx, src/lib/attach.js).
+//! (its exit code, or the signal that ended it), how long it ran, and
+//! herdr-core's last note. herdr-core's attach writes its errors and its
+//! own notes ("[lost the core; it keeps t7 running: hc attach t7]",
+//! "[detached from t7]") on the terminal: its stderr and its stdout are the
+//! one pseudo-terminal. Only those notes are kept (`core_note`), never
+//! another line of the agent's screen. An end the window didn't ask for is
+//! told to it with them (`{ id, exit, code, signal, said }`): the window
+//! then asks herdr-core whether the terminal still runs, and attaches again
+//! (TerminalView.tsx, src/lib/attach.js).
 //!
 //! Ctrl+\ is attach's key to detach. In a view it's never sent: leaving the
 //! view (Chat, another session) is how a person detaches there, and a view
@@ -24,7 +25,7 @@
 
 use crate::hc;
 use base64::Engine as _;
-use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
+use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use serde_json::json;
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -36,9 +37,11 @@ use tauri::{AppHandle, Emitter, Runtime, State};
 pub struct Pty {
     writer: Box<dyn Write + Send>,
     master: Box<dyn MasterPty + Send>,
-    /// Ends its program; the program itself is its reader's, which waits for
-    /// it to learn how it ended.
-    killer: Box<dyn ChildKiller + Send + Sync>,
+    /// Its program, shared with its reader, which learns how it ended
+    /// (`ended`) once it has shown everything. Ending it and learning how it
+    /// ended are each done holding it, so a pid is signalled only while it
+    /// is still this program's (`end`).
+    child: Arc<Mutex<Box<dyn Child + Send + Sync>>>,
     /// The terminal a view attaches to; None for a shell.
     attach: Option<String>,
     /// Set once Sheepy ends it (the window closed it, or opened another
@@ -47,10 +50,35 @@ pub struct Pty {
 }
 
 impl Pty {
-    /// Ends its program, its end Sheepy's own.
-    fn end(&mut self) {
+    /// Ends its program, its end Sheepy's own: SIGHUP, then SIGKILL if it's
+    /// still there about 250 ms later (portable-pty's `Child::kill`), so a
+    /// program that ignores SIGHUP ends too. Nothing is sent once its end
+    /// has been seen: its pid is free by then and may be another
+    /// program's. Whether it sent anything.
+    fn end(&mut self) -> bool {
         self.closed.store(true, Ordering::SeqCst);
-        let _ = self.killer.kill();
+        let mut child = self.child.lock().unwrap();
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            return false;
+        }
+        let _ = child.kill();
+        true
+    }
+}
+
+/// How often a reader whose program has closed its side of the terminal
+/// looks for its end (portable-pty's own `kill` looks as often). Looking,
+/// not waiting, leaves the program free to be ended meanwhile (`end`).
+const END_LOOK: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// How `child` ended, once it has: looked for every `END_LOOK`, holding it
+/// only to look.
+fn ended(child: &Mutex<Box<dyn Child + Send + Sync>>) -> std::io::Result<portable_pty::ExitStatus> {
+    loop {
+        if let Some(status) = child.lock().unwrap().try_wait()? {
+            return Ok(status);
+        }
+        std::thread::sleep(END_LOOK);
     }
 }
 
@@ -207,7 +235,8 @@ fn to_window<R: Runtime>(app: AppHandle<R>) -> impl Fn(serde_json::Value) + Send
 /// Runs `cmd` in a new pseudo-terminal kept as `id` (replacing one there),
 /// its output given to `emit` ({ id, data }, base64) until it ends ({ id,
 /// exit, code, signal, said, closed }: its exit code, the signal that ended
-/// it or null, its last line, and whether Sheepy ended it). `attach`: the
+/// it or null, herdr-core's last note (`core_note`), and whether Sheepy
+/// ended it). `attach`: the
 /// terminal a view attaches to, whose end is logged.
 fn start(
     emit: impl Fn(serde_json::Value) + Send + 'static,
@@ -221,14 +250,15 @@ fn start(
     let pair = native_pty_system()
         .openpty(size(cols, rows))
         .map_err(|e| e.to_string())?;
-    let mut child = pair.slave.spawn_command(cmd).map_err(|e| e.to_string())?;
+    let child = pair.slave.spawn_command(cmd).map_err(|e| e.to_string())?;
     drop(pair.slave);
     let mut reader = pair.master.try_clone_reader().map_err(|e| e.to_string())?;
     let writer = pair.master.take_writer().map_err(|e| e.to_string())?;
-    let killer = child.clone_killer();
-    let closed = Arc::new(AtomicBool::new(false));
-    let (tid, ended_by_sheepy, what) = (id.clone(), closed.clone(), attach.clone());
     let pid = child.process_id();
+    let child = Arc::new(Mutex::new(child));
+    let closed = Arc::new(AtomicBool::new(false));
+    let (tid, ended_by_sheepy, what, own) =
+        (id.clone(), closed.clone(), attach.clone(), child.clone());
     std::thread::spawn(move || {
         let began = std::time::Instant::now();
         let mut bytes = 0usize;
@@ -237,9 +267,13 @@ fn start(
             let data = base64::engine::general_purpose::STANDARD.encode(data);
             emit(json!({ "id": tid, "data": data }));
         });
-        let status = child.wait();
+        let status = ended(&own);
         let closed = ended_by_sheepy.load(Ordering::SeqCst);
-        let said = last_words(&tail);
+        let said = if what.is_some() {
+            core_note(&tail)
+        } else {
+            String::new()
+        };
         if let Some(address) = &what {
             let how = status
                 .as_ref()
@@ -264,16 +298,17 @@ fn start(
             json!({ "id": tid, "exit": true, "code": code, "signal": signal, "said": said, "closed": closed }),
         );
     });
-    let mut all = ptys.0.lock().unwrap();
-    if let Some(mut old) = all.remove(&id) {
+    let old = ptys.0.lock().unwrap().remove(&id);
+    if let Some(mut old) = old {
         old.end();
     }
+    let mut all = ptys.0.lock().unwrap();
     all.insert(
         id,
         Pty {
             writer,
             master: pair.master,
-            killer,
+            child,
             attach,
             closed,
         },
@@ -281,7 +316,8 @@ fn start(
     Ok(())
 }
 
-/// How much of what a program showed last is kept for its last words.
+/// How much of what a program showed last is kept to find herdr-core's
+/// last note in.
 const TAIL: usize = 4096;
 
 /// Reads `reader` to its end, giving each read to `got`. A read a signal
@@ -308,9 +344,12 @@ fn pump(reader: &mut dyn Read, mut got: impl FnMut(&[u8])) -> Vec<u8> {
     tail
 }
 
-/// The last line `shown` has, as words: without the terminal's control
-/// sequences (colours, titles, modes), at most 300 characters.
-fn last_words(shown: &[u8]) -> String {
+/// The last of herdr-core's own notes that `shown` has (`is_core_note`), as
+/// words: without the terminal's control sequences (colours, titles,
+/// modes), at most 300 characters; "" when there's none. Only those: any
+/// other line is the agent's screen, which may show a token or private
+/// code, and this goes into logs people share.
+fn core_note(shown: &[u8]) -> String {
     let text = String::from_utf8_lossy(shown);
     let mut plain = String::new();
     let mut chars = text.chars().peekable();
@@ -347,9 +386,30 @@ fn last_words(shown: &[u8]) -> String {
     let line = plain
         .lines()
         .map(str::trim)
-        .rfind(|l| !l.is_empty())
+        .rfind(|l| is_core_note(l))
         .unwrap_or("");
     line.chars().take(300).collect()
+}
+
+/// Whether `line` is one of the notes herdr-core's attach writes as it ends
+/// (herdr-core 0.1.23, seen): "[lost the core; it keeps t1 running: hc
+/// attach t1]", "[detached from t1]", "[t2 finished: killed]", and its
+/// errors ("error: no terminal \"t9\"").
+fn is_core_note(line: &str) -> bool {
+    let bracketed = |inner: &str| {
+        line.strip_prefix('[')
+            .and_then(|l| l.strip_suffix(']'))
+            .is_some_and(|l| l.starts_with(inner))
+    };
+    bracketed("lost the core")
+        || bracketed("detached from ")
+        || line
+            .strip_prefix('[')
+            .and_then(|l| l.split_once(' '))
+            .is_some_and(|(address, rest)| {
+                valid_address(address) && rest.starts_with("finished") && line.ends_with(']')
+            })
+        || line.starts_with("error: ")
 }
 
 /// The signal that ended a program, by its name, or null.
@@ -469,7 +529,9 @@ pub fn terminal_close(ptys: State<'_, Ptys>, id: String) {
 }
 
 fn close(ptys: &Ptys, id: &str) {
-    if let Some(mut pty) = ptys.0.lock().unwrap().remove(id) {
+    // Ended without holding the others: ending may take 250 ms.
+    let pty = ptys.0.lock().unwrap().remove(id);
+    if let Some(mut pty) = pty {
         pty.end();
     }
 }
@@ -737,12 +799,13 @@ while IFS= read -r line; do
   case "$line" in
     lose) printf '\033[=0;1u\033[>4;0m\0337\0338\033[0 q\033]104\033\\\033]22;\033\\\r\n[lost the core; it keeps %s running: hc attach %s]\r\n' "$2" "$2"; exit 0 ;;
     fail) printf 'error: no terminal "%s"\nhint: see `hc ls --all`\n' "$2"; exit 3 ;;
+    quiet) printf 'export TOKEN=sk-private-1234\n'; exit 1 ;;
     *) printf 'typed %s\n' "$line" ;;
   esac
 done"#;
 
     #[test]
-    fn a_view_whose_attach_ends_by_itself_says_how_and_its_last_words() {
+    fn a_view_whose_attach_ends_by_itself_says_how_and_herdr_cores_note() {
         let _home = hc::fake::Home::new();
         let ends = hc::fake::EndsOnPanic::default();
         let herdr = hc::fake::Herdr::new(ATTACH_LOSES);
@@ -752,7 +815,9 @@ done"#;
                 0,
                 "[lost the core; it keeps t7 running: hc attach t7]",
             ),
-            ("fail", 3, "hint: see `hc ls --all`"),
+            ("fail", 3, "error: no terminal \"t7\""),
+            // Ended without a note: the screen's last line isn't kept.
+            ("quiet", 1, ""),
         ] {
             let ptys = Ptys::default();
             let (emit, events) = events();
@@ -776,7 +841,7 @@ done"#;
             );
             close(&ptys, "v1");
         }
-        assert_eq!(herdr.calls().len(), 2);
+        assert_eq!(herdr.calls().len(), 3);
     }
 
     /// Ctrl+\ detaches herdr-core's attach: a view never types it. A
@@ -829,18 +894,96 @@ done"#;
         assert_eq!(herdr.calls().len(), 2);
     }
 
-    /// A program's last words, without the terminal's control sequences.
+    /// herdr-core's last note, without the terminal's control sequences;
+    /// nothing else shown.
     #[test]
-    fn last_words_are_the_last_line_shown_in_plain_text() {
+    fn only_herdr_cores_own_last_note_is_kept_in_plain_text() {
         // herdr-core 0.1.23's attach, as it lost its core (measured).
         let shown = b"Tue Dec 29 10:08:27 2026\r\n\x1b[=0;1u\x1b[=0;1u\x1b[>4;0m\x1b7\x1b8\x1b[0 q\x1b]104\x1b\\\x1b]110\x1b\\\x1b]22;\x1b\\\r\n[lost the core; it keeps t1 running: hc attach t1]\r\n";
         assert_eq!(
-            last_words(shown),
+            core_note(shown),
             "[lost the core; it keeps t1 running: hc attach t1]"
         );
-        assert_eq!(last_words(b"\x1b]0;title\x07\x1b(Bdone\r\n\r\n  "), "done");
-        assert_eq!(last_words(b""), "");
-        assert_eq!(last_words("é".repeat(400).as_bytes()).chars().count(), 300);
+        for note in [
+            "[detached from t1]",
+            "[t2 finished: killed]",
+            "[vps/t9 finished: exited 0]",
+            "error: no terminal \"t9\"",
+        ] {
+            assert_eq!(
+                core_note(
+                    format!("\x1b[1m{note}\x1b[0m\r\nhint: see `hc ls --all`\r\n").as_bytes()
+                ),
+                note
+            );
+        }
+        // The agent's screen: none of it.
+        assert_eq!(
+            core_note(b"\x1b]0;title\x07\x1b(Bexport TOKEN=sk-private\r\n\r\n  "),
+            ""
+        );
+        for line in [
+            "[ ] a task",
+            "[lost",
+            "[t2 finished",
+            "[detached]",
+            "the error: x",
+            "[x] finished: y]",
+        ] {
+            assert_eq!(core_note(line.as_bytes()), "", "{line}");
+        }
+        assert_eq!(core_note(b""), "");
+        let long = format!("error: {}", "é".repeat(400));
+        assert_eq!(core_note(long.as_bytes()).chars().count(), 300);
+    }
+
+    /// A program that ignores SIGHUP: in front, the pid it said.
+    const DEAF: &str = "trap '' HUP; echo \"deaf $$\"; exec sleep 600";
+
+    /// A program run as a shell is (`None`: no attach).
+    fn run_sh(ptys: &Ptys, id: &str, script: &str) -> Events {
+        let mut cmd = terminal_command("/bin/sh");
+        cmd.args(["-c", script]);
+        let (emit, events) = events();
+        start(emit, ptys, id.into(), cmd, None, 80, 24).unwrap();
+        events
+    }
+
+    #[test]
+    fn a_program_that_ignores_sighup_is_ended_all_the_same() {
+        let _home = hc::fake::Home::new();
+        let ends = hc::fake::EndsOnPanic::default();
+        let ptys = Ptys::default();
+        let shell = run_sh(&ptys, "s1", DEAF);
+        let shown = shell.shown_until("s1", "\r\n");
+        ends.add(shown.trim().strip_prefix("deaf ").expect("its pid"));
+        close(&ptys, "s1");
+        let end = shell.end("s1");
+        assert_eq!(end["closed"], true);
+        assert!(
+            end["signal"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("Killed")),
+            "{end}"
+        );
+    }
+
+    #[test]
+    fn a_program_seen_to_end_is_sent_nothing_when_its_view_closes() {
+        let _home = hc::fake::Home::new();
+        let ptys = Ptys::default();
+        let shell = run_sh(&ptys, "s1", "echo bye");
+        let end = shell.end("s1");
+        assert_eq!((&end["code"], &end["closed"]), (&json!(0), &json!(false)));
+        // Its pid is free now: the view closing sends it nothing.
+        let mut pty = ptys.0.lock().unwrap().remove("s1").unwrap();
+        assert!(!pty.end(), "it signalled a pid that's free");
+        // One still running is ended.
+        let shell = run_sh(&ptys, "s2", "echo up; exec sleep 600");
+        shell.shown_until("s2", "up\r\n");
+        let mut pty = ptys.0.lock().unwrap().remove("s2").unwrap();
+        assert!(pty.end());
+        assert_eq!(shell.end("s2")["closed"], true);
     }
 
     /// A reader that says "interrupted" (a signal came) before each part.

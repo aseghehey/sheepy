@@ -154,7 +154,7 @@ export const core = {
   terminalClose: (id: string) => invoke<void>("terminal_close", { id }),
   // A shell in the bottom panel: here (machine null) or ssh to a machine.
   shellOpen: (id: string, machine: string | null, cwd: string | null, cols: number, rows: number) => invoke<void>("shell_open", { id, machine, cwd, cols, rows }),
-  // An end comes with its exit code, the signal that ended it, its last line, and whether Sheepy ended it.
+  // An end comes with its exit code, the signal that ended it, herdr-core's last note (never the agent's screen), and whether Sheepy ended it.
   onPty: (fn: (e: { id: string; data?: string; exit?: boolean; code?: number | null; signal?: string | null; said?: string; closed?: boolean }) => void): Promise<UnlistenFn> =>
     listen<any>("pty", (e) => fn(e.payload)),
 };

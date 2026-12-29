@@ -40,8 +40,8 @@ export function endedWhy(t) {
  * What a view does once its attach ended by itself. `look`: herdr-core's
  * answer about the terminal now: `{ terminal }` (its `get`), or `{ error }`
  * when it couldn't be asked (its words; a "not_found" error is a terminal
- * herdr-core no longer has). `exit`: pty.rs's end event (`said`: its last
- * line). `tries`: when the view attached again before (ms). `now`: ms.
+ * herdr-core no longer has). `exit`: pty.rs's end event (`said`:
+ * herdr-core's last note, never the agent's screen). `tries`: when the view attached again before (ms). `now`: ms.
  * `{ again: true }` to attach again; else `{ again: false, text, retry }`:
  * what the view says, and whether to offer to attach again.
  * @param {{ terminal?: any, error?: string }} look
