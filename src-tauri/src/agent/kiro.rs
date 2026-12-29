@@ -250,11 +250,15 @@ impl Behaviour for Kiro {
                 continue;
             }
             if let Some(letters) = option.strip_prefix('-') {
+                // A letter it isn't known to take first: one may take a value
+                // (`-xa`: `a` may be x's), so its chat asks.
+                if letters.is_empty()
+                    || !letters.chars().all(|c| c == 'a' || SHORT_FLAGS.contains(c))
+                {
+                    return false;
+                }
                 if letters.contains('a') {
                     return true;
-                }
-                if letters.is_empty() || !letters.chars().all(|c| SHORT_FLAGS.contains(c)) {
-                    return false;
                 }
                 continue;
             }
