@@ -28,13 +28,13 @@
 #   sh scripts/sheepy-test.sh teardown   quit it, stop its cores, remove it
 #
 # The machine is $SHEEPY_TEST_MACHINE (ssh's name for it; default
-# devdesk), or none with SHEEPY_TEST_MACHINE=.
+# devhost), or none with SHEEPY_TEST_MACHINE=.
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
 T=$HOME/.sheepy-test
 SESSION=sheepy-test
 VERSION=${SHEEPY_TEST_HC_VERSION:-0.1.22}
-MACHINE=${SHEEPY_TEST_MACHINE-devdesk}
+MACHINE=${SHEEPY_TEST_MACHINE-devhost}
 HC=$T/bin/herdr-core
 APP="$T/Sheepy Test.app"
 INSTALLER=https://releases.herdr.dev/core/install.sh

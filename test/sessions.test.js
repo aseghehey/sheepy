@@ -135,7 +135,7 @@ test("a move shows at once and is dropped once herdr-core has it", () => {
 });
 
 test("a session that has just started (status still null) doesn't break the sidebar", () => {
-  const fresh = { address: "devdesk/t20", agent: "claude", status: null, labels: {}, foreground: { cwd: "/w" } };
+  const fresh = { address: "devhost/t20", agent: "claude", status: null, labels: {}, foreground: { cwd: "/w" } };
   assert.equal(activityOf(fresh), null);
   assert.equal(activityOf({ status: { msg: "Reading files" } }), "Reading files");
   assert.equal(activityOf({}), null);

@@ -106,7 +106,7 @@ fn terminal_command(program: impl AsRef<std::ffi::OsStr>) -> CommandBuilder {
 #[derive(Default)]
 pub struct Ptys(pub Mutex<HashMap<String, Pty>>);
 
-/// A terminal's address as herdr-core gives them (`t7`, `devdesk/t7`).
+/// A terminal's address as herdr-core gives them (`t7`, `devhost/t7`).
 pub fn valid_address(a: &str) -> bool {
     !a.is_empty()
         && a.len() <= 80
@@ -545,7 +545,7 @@ mod tests {
     #[test]
     fn only_terminal_addresses() {
         assert!(valid_address("t7"));
-        assert!(valid_address("devdesk/t2m"));
+        assert!(valid_address("devhost/t2m"));
         assert!(!valid_address("-rf"));
         assert!(!valid_address("t7; rm -rf /"));
         assert!(!valid_address(""));
@@ -554,15 +554,15 @@ mod tests {
     #[test]
     fn a_machines_ssh_target_from_herdr_core() {
         let list = json!({ "machines": [
-            { "name": "devdesk", "target": "me@devdesk.example.com" },
+            { "name": "devhost", "target": "me@devhost.example.com" },
             { "name": "odd", "target": "-oProxyCommand=evil" },
             { "name": "spaced", "target": "a b" },
             { "name": "none" },
             { "name": "hosted", "host": "box.example.com" },
         ]});
         assert_eq!(
-            target_of(&list, "devdesk").as_deref(),
-            Some("me@devdesk.example.com")
+            target_of(&list, "devhost").as_deref(),
+            Some("me@devhost.example.com")
         );
         assert_eq!(target_of(&list, "odd"), None);
         assert_eq!(target_of(&list, "spaced"), None);
@@ -572,19 +572,19 @@ mod tests {
             Some("box.example.com")
         );
         assert_eq!(target_of(&list, "elsewhere"), None);
-        assert_eq!(target_of(&json!({}), "devdesk"), None);
+        assert_eq!(target_of(&json!({}), "devhost"), None);
     }
 
     #[test]
     fn ssh_to_a_machine_and_its_folder() {
-        assert_eq!(ssh_args("devdesk", None), ["-t", "--", "devdesk"]);
+        assert_eq!(ssh_args("devhost", None), ["-t", "--", "devhost"]);
         assert_eq!(
             ssh_args("me@box:2222", None),
             ["-t", "-p", "2222", "--", "me@box"]
         );
         assert_eq!(ssh_args("me@box:", None), ["-t", "--", "me@box:"]);
-        let a = ssh_args("devdesk", Some("/home/me/it's here"));
-        assert_eq!(a[..3], ["-t", "--", "devdesk"]);
+        let a = ssh_args("devhost", Some("/home/me/it's here"));
+        assert_eq!(a[..3], ["-t", "--", "devhost"]);
         assert_eq!(
             a[3],
             r#"cd -- '/home/me/it'\''s here' 2>/dev/null; exec "${SHELL:-sh}" -l"#
@@ -711,19 +711,19 @@ while IFS= read -r line; do printf 'typed %s\n' "$line"; done"#;
         let herdr = hc::fake::Herdr::new(ATTACH);
         let ptys = Ptys::default();
         let (emit, events) = events();
-        let cmd = attach_command("devdesk/t7").unwrap();
+        let cmd = attach_command("devhost/t7").unwrap();
         start(
             emit,
             &ptys,
             "v1".into(),
             cmd,
-            Some("devdesk/t7".into()),
+            Some("devhost/t7".into()),
             80,
             24,
         )
         .unwrap();
-        attached(&events, "v1", "devdesk/t7", &ends);
-        assert_eq!(herdr.calls(), calls(&[&["attach", "devdesk/t7"]]));
+        attached(&events, "v1", "devhost/t7", &ends);
+        assert_eq!(herdr.calls(), calls(&[&["attach", "devhost/t7"]]));
         input(&ptys, "v1", "hello\r").unwrap();
         // The terminal echoes what's typed, then the program answers.
         assert_eq!(
@@ -1110,13 +1110,13 @@ done"#;
     #[test]
     fn a_view_attaches_only_to_a_terminal_address() {
         let herdr = hc::fake::Herdr::new("");
-        let cmd = attach_command("devdesk/t7").unwrap();
+        let cmd = attach_command("devhost/t7").unwrap();
         assert_eq!(
             cmd.get_argv(),
             &[
                 herdr.dir().join("herdr-core").into_os_string(),
                 "attach".into(),
-                "devdesk/t7".into()
+                "devhost/t7".into()
             ]
         );
         assert_eq!(cmd.get_env("TERM"), Some("xterm-256color".as_ref()));
@@ -1132,15 +1132,15 @@ done"#;
     /// `machine ls --json` as herdr-core answers it (its schema's MachineView).
     fn machines_answer() -> serde_json::Value {
         json!({ "machines": [
-            { "name": "devdesk", "target": "me@devdesk.example.com:2222", "id": "m1",
-              "host": "devdesk.example.com", "version": "0.1.21", "state": "connected" },
+            { "name": "devhost", "target": "me@devhost.example.com:2222", "id": "m1",
+              "host": "devhost.example.com", "version": "0.1.21", "state": "connected" },
         ]})
     }
 
     #[tokio::test]
     async fn a_shell_on_a_machine_is_ssh_to_the_target_herdr_core_keeps() {
         let herdr = hc::fake::Herdr::answering(&Answer::ok(&machines_answer()));
-        let cmd = shell_command(Some("devdesk"), Some("/srv/my api".into()))
+        let cmd = shell_command(Some("devhost"), Some("/srv/my api".into()))
             .await
             .unwrap();
         assert_eq!(
@@ -1151,7 +1151,7 @@ done"#;
                 "-p",
                 "2222",
                 "--",
-                "me@devdesk.example.com",
+                "me@devhost.example.com",
                 r#"cd -- '/srv/my api' 2>/dev/null; exec "${SHELL:-sh}" -l"#
             ]
             .map(std::ffi::OsString::from)
@@ -1159,12 +1159,12 @@ done"#;
         assert_eq!(cmd.get_env("TERM"), Some("xterm-256color".as_ref()));
         assert_eq!(cmd.get_env("COLORTERM"), Some("truecolor".as_ref()));
         // A folder that isn't an absolute path is left out: its home.
-        let home = shell_command(Some("devdesk"), Some("srv".into()))
+        let home = shell_command(Some("devhost"), Some("srv".into()))
             .await
             .unwrap();
         assert_eq!(
             home.get_argv(),
-            &["ssh", "-t", "-p", "2222", "--", "me@devdesk.example.com"]
+            &["ssh", "-t", "-p", "2222", "--", "me@devhost.example.com"]
                 .map(std::ffi::OsString::from)
         );
         assert_eq!(
@@ -1187,7 +1187,7 @@ done"#;
                 "core did not stop or start within 15 s",
                 "check the core log in the state directory",
             ));
-            let err = shell_command(Some("devdesk"), None).await.err();
+            let err = shell_command(Some("devhost"), None).await.err();
             assert_eq!(
                 err.as_deref(),
                 Some(

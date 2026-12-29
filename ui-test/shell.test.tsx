@@ -7,9 +7,9 @@ import { handlers, emit, callsOf } from "./tauri";
 function serve() {
   handlers.terminals = () => ({ terminals: [
     { address: "t1", state: "live", agent: "claude", title: "Tune cache", labels: {}, foreground: { name: "claude", pid: 7, cwd: "/srv/api" }, status: { state: "idle" } },
-    { address: "devdesk/t2", state: "live", agent: "claude", title: "Fix build", labels: {}, foreground: { name: "claude", pid: 8, cwd: "/home/me/ws" }, status: { state: "idle" } },
+    { address: "devhost/t2", state: "live", agent: "claude", title: "Fix build", labels: {}, foreground: { name: "claude", pid: 8, cwd: "/home/me/ws" }, status: { state: "idle" } },
   ] });
-  handlers.machines = () => ({ machines: [{ name: "devdesk", state: "connected", target: "me@devdesk" }] });
+  handlers.machines = () => ({ machines: [{ name: "devhost", state: "connected", target: "me@devhost" }] });
   handlers.ssh_hosts = () => [];
   handlers.models = () => [];
   handlers.discover = () => ({ sessions: [] });
@@ -50,8 +50,8 @@ describe("the terminal panel", () => {
     window.dispatchEvent(new Event("sheepy:toggle-shell"));
     await waitFor(() => expect(callsOf("shell_open")).toHaveLength(1));
     fireEvent.click(await side().findByText("Fix build"));
-    await waitFor(() => expect(callsOf("shell_open")[1]).toMatchObject({ machine: "devdesk", cwd: "/home/me/ws" }));
-    expect(within(panel()!).getByText("ssh devdesk")).toBeTruthy();
+    await waitFor(() => expect(callsOf("shell_open")[1]).toMatchObject({ machine: "devhost", cwd: "/home/me/ws" }));
+    expect(within(panel()!).getByText("ssh devhost")).toBeTruthy();
     expect(callsOf("terminal_close")).toEqual([]);
   });
 

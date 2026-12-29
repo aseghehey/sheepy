@@ -154,7 +154,7 @@ describe("Kiro's choices and lists", () => {
     expect(screen.getByText("Reading the models…")).toBeTruthy();
     expect(await screen.findByText("This model has no efforts to choose from.")).toBeTruthy();
     handlers.agent_models = () => { throw "kiro-cli isn't installed there"; };
-    rerender(<PickCard {...props} what="model" machine="devdesk" current={{ model: null, effort: null }} />);
+    rerender(<PickCard {...props} what="model" machine="devhost" current={{ model: null, effort: null }} />);
     expect(await screen.findByText("Its models couldn't be read.")).toBeTruthy();
   });
 

@@ -101,26 +101,26 @@ const term = (address, helper, extra = {}) => ({ address, state: "live", foregro
 
 test("a fork's link is kept once it has its own id, with its parent's name", () => {
   const terms = [
-    term("devdesk/t1", { agent: "claude", fork: "p1", forkAt: "a3", session: "f1" }),
-    term("devdesk/t2", { agent: "claude", fork: "p1", session: null }),
-    term("devdesk/t3", { agent: "claude", fork: "p1", session: "p1" }),
+    term("devhost/t1", { agent: "claude", fork: "p1", forkAt: "a3", session: "f1" }),
+    term("devhost/t2", { agent: "claude", fork: "p1", session: null }),
+    term("devhost/t3", { agent: "claude", fork: "p1", session: "p1" }),
     term("t4", { agent: "codex", fork: "p2", session: "f2" }),
     term("t5", { agent: "claude", session: "s5" }),
     term("t6", null),
   ];
   const links = newLinks(terms, { f2: { session: "f2" } }, { p1: { title: "Brie Otter" } });
-  assert.deepEqual(links, [{ session: "f1", machine: "devdesk", parent: "p1", at: "a3", agent: "claude", cwd: "/srv/shop", title: "Brie Otter" }],
+  assert.deepEqual(links, [{ session: "f1", machine: "devhost", parent: "p1", at: "a3", agent: "claude", cwd: "/srv/shop", title: "Brie Otter" }],
     "not one without its own id yet, nor one already kept");
   assert.deepEqual(newLinks(null), []);
 });
 
 test("what a session was forked from: as kept, else as its helper says", () => {
-  const forks = { f1: { session: "f1", parent: "p1", at: "a3", title: "Old name", machine: "devdesk", cwd: "/srv/shop", agent: "claude" } };
+  const forks = { f1: { session: "f1", parent: "p1", at: "a3", title: "Old name", machine: "devhost", cwd: "/srv/shop", agent: "claude" } };
   assert.deepEqual(forkOf("f1", null, forks, { p1: { title: "Brie Otter" } }),
-    { parent: "p1", at: "a3", title: "Brie Otter", machine: "devdesk", cwd: "/srv/shop", agent: "claude" }, "the parent's name now");
+    { parent: "p1", at: "a3", title: "Brie Otter", machine: "devhost", cwd: "/srv/shop", agent: "claude" }, "the parent's name now");
   assert.equal(forkOf("f1", null, forks).title, "Old name", "else its name when forked");
-  const t = term("devdesk/t2", { agent: "codex", fork: "p2", forkAt: "T1", session: null });
-  assert.deepEqual(forkOf(null, t, forks), { parent: "p2", at: "T1", title: null, machine: "devdesk", cwd: "/srv/shop", agent: "codex" });
+  const t = term("devhost/t2", { agent: "codex", fork: "p2", forkAt: "T1", session: null });
+  assert.deepEqual(forkOf(null, t, forks), { parent: "p2", at: "T1", title: null, machine: "devhost", cwd: "/srv/shop", agent: "codex" });
   assert.equal(forkOf("s5", term("t5", { agent: "claude", session: "s5" }), forks), null);
   assert.equal(forkOf(null, null), null);
 });
@@ -140,8 +140,8 @@ test("forks' sidebar rows: by their helper, or a kept link to their session", ()
 });
 
 test("a fork's parent, where it's open on the fork's machine", () => {
-  const open = { p1: { address: "devdesk/t9", machine: "devdesk" }, p2: { address: "t8", machine: null } };
-  assert.equal(parentAddress({ parent: "p1", machine: "devdesk" }, open), "devdesk/t9");
+  const open = { p1: { address: "devhost/t9", machine: "devhost" }, p2: { address: "t8", machine: null } };
+  assert.equal(parentAddress({ parent: "p1", machine: "devhost" }, open), "devhost/t9");
   assert.equal(parentAddress({ parent: "p2", machine: null }, open), "t8");
   assert.equal(parentAddress({ parent: "p1", machine: null }, open), null, "the same id on another machine isn't it");
   assert.equal(parentAddress({ parent: "p3", machine: null }, open), null);
@@ -150,16 +150,16 @@ test("a fork's parent, where it's open on the fork's machine", () => {
 
 test("each open fork's parent, where it's open on the fork's machine", () => {
   const terms = [
-    term("devdesk/t1", { session: "p1" }),
-    term("devdesk/t2", { fork: "p1", session: null }),
-    term("devdesk/t3", { session: "f3" }),
+    term("devhost/t1", { session: "p1" }),
+    term("devhost/t2", { fork: "p1", session: null }),
+    term("devhost/t3", { session: "f3" }),
     term("t4", { fork: "p1", session: null }),
-    term("devdesk/t5", { fork: "gone", session: null }),
-    term("devdesk/t6", { session: "s6" }),
+    term("devhost/t5", { fork: "gone", session: null }),
+    term("devhost/t6", { session: "s6" }),
   ];
-  const open = { p1: { address: "devdesk/t1", machine: "devdesk" }, f2: { address: "devdesk/t2", machine: "devdesk" } };
-  const got = forkParents(terms, {}, { f3: { parent: "f2", machine: "devdesk" } }, open);
-  assert.deepEqual([...got], [["devdesk/t2", "devdesk/t1"], ["devdesk/t3", "devdesk/t2"]],
+  const open = { p1: { address: "devhost/t1", machine: "devhost" }, f2: { address: "devhost/t2", machine: "devhost" } };
+  const got = forkParents(terms, {}, { f3: { parent: "f2", machine: "devhost" } }, open);
+  assert.deepEqual([...got], [["devhost/t2", "devhost/t1"], ["devhost/t3", "devhost/t2"]],
     "a fork of a fork: its parent is the fork; another machine's or a closed parent: none");
   assert.deepEqual([...forkParents(null)], []);
   const self = forkParents([term("t7", { fork: "p7", session: null })], {}, {}, { p7: { address: "t7", machine: null } });

@@ -487,7 +487,7 @@ mod tests {
     fn fork(session: &str, parent: &str) -> Fork {
         Fork {
             session: session.into(),
-            machine: Some("devdesk".into()),
+            machine: Some("devhost".into()),
             parent: parent.into(),
             at: Some("a1".into()),
             agent: Some("claude".into()),
@@ -537,9 +537,9 @@ mod tests {
     fn rec(session: &str, state: &str) -> Record {
         Record {
             session: session.into(),
-            machine: Some("devdesk".into()),
+            machine: Some("devhost".into()),
             agent: Some("claude".into()),
-            address: Some("devdesk/t1".into()),
+            address: Some("devhost/t1".into()),
             cwd: Some("/srv/shop".into()),
             title: Some("Brie Otter".into()),
             group: None,
@@ -570,7 +570,7 @@ mod tests {
         )
         .unwrap();
         let mut later = rec("s1", "open");
-        later.address = Some("devdesk/t9".into());
+        later.address = Some("devhost/t9".into());
         apply(
             &mut c,
             &[Change {
@@ -581,7 +581,7 @@ mod tests {
         )
         .unwrap();
         let mut gone = rec("s1", "quit");
-        gone.address = Some("devdesk/t9".into());
+        gone.address = Some("devhost/t9".into());
         gone.why = Some("ended while herdr-core kept running".into());
         apply(
             &mut c,
@@ -595,7 +595,7 @@ mod tests {
         let got = load(&c).unwrap();
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].state, "quit");
-        assert_eq!(got[0].address.as_deref(), Some("devdesk/t9"));
+        assert_eq!(got[0].address.as_deref(), Some("devhost/t9"));
         assert_eq!(got[0].changed, 300, "when its state last changed");
         let ev = events(&c, Some("s1"), 10).unwrap();
         assert_eq!(ev.len(), 2, "the address change isn't a change of state");
@@ -830,7 +830,7 @@ mod tests {
         let event = |at: i64, from: Option<&str>, to: &str| Event {
             at,
             session: "s1".into(),
-            machine: Some("devdesk".into()),
+            machine: Some("devhost".into()),
             from: from.map(String::from),
             to: to.into(),
             why: None,
@@ -893,12 +893,12 @@ mod tests {
     fn timings_are_kept_with_their_steps_and_read_back_since_a_time() {
         let c = mem();
         add_timing(&c, &timing("new", None, 10, 3000, true)).unwrap();
-        add_timing(&c, &timing("new", Some("devdesk"), 20, 1600, true)).unwrap();
+        add_timing(&c, &timing("new", Some("devhost"), 20, 1600, true)).unwrap();
         add_timing(&c, &timing("fork", None, 30, 20000, false)).unwrap();
         let all = timings(&c, 0).unwrap();
         assert_eq!(all.len(), 3);
         assert_eq!(all[0].machine, None, "this computer: no machine");
-        assert_eq!(all[1].machine.as_deref(), Some("devdesk"));
+        assert_eq!(all[1].machine.as_deref(), Some("devhost"));
         assert_eq!(
             all[0].steps,
             vec![("start".to_string(), 100), ("ready".to_string(), 2900)]

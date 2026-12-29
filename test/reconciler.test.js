@@ -13,12 +13,12 @@ test("nothing when the reconciler doesn't act", () => {
 
 test("an action running, and one waiting after a failure, with when it's tried again", () => {
   const lines = reconcilerLines({ acting: true, beat: { app: "sheepy 0.2.1", pid: 7, beat: now - 1000 }, actions: [
-    { kind: "reopen", state: "running", machine: "devdesk", session: "shop", attempts: 0 },
+    { kind: "reopen", state: "running", machine: "devhost", session: "shop", attempts: 0 },
     { kind: "move_helper", state: "waiting", machine: "", session: "docs", attempts: 2, error: "it didn't start.", retry_at: new Date(2026, 11, 22, 12, 5).getTime() },
     { kind: "stop_copy", state: "waiting", machine: "vps", session: "api", attempts: 0, error: "16 execs are running already" },
   ] }, now);
   assert.deepEqual(lines.map((l) => [l.text, l.failed]), [
-    ["Reopening “shop” on devdesk…", false],
+    ["Reopening “shop” on devhost…", false],
     ["Couldn't move “docs” on this computer: it didn't start. Tried again at 12:05.", true],
     ["Couldn't stop a second copy of “api” on vps: 16 execs are running already", false],
   ]);
@@ -55,8 +55,8 @@ test("a herdr-core update, and a reconciler that stopped answering", () => {
   assert.equal(lines[0].text, "The Sheepy keeping sessions (sheepy 0.2.1) hasn't answered since 11:58.", "no process id");
   assert.equal(lines[0].failed, true);
   assert.equal(lines[1].text, "Updating herdr-core… sessions are left alone until it's done.");
-  const waiting = reconcilerLines({ acting: true, actions: [{ kind: "core_update", state: "waiting", machine: "", error: "devdesk: disk full", retry_at: now }] }, now);
-  assert.match(waiting[0].text, /^herdr-core isn't up to date everywhere yet: devdesk: disk full \(tried again at 12:00\)$/);
+  const waiting = reconcilerLines({ acting: true, actions: [{ kind: "core_update", state: "waiting", machine: "", error: "devhost: disk full", retry_at: now }] }, now);
+  assert.match(waiting[0].text, /^herdr-core isn't up to date everywhere yet: devhost: disk full \(tried again at 12:00\)$/);
   assert.equal(waiting[0].failed, true);
 });
 
@@ -71,10 +71,10 @@ test("each machine's reach, by name; checking while any is", () => {
   const state = { machines: [
     { machine: "", reach: { now: "live" } },
     { machine: "vps", reach: { now: "down", why: "vps didn't answer within 30 s", retry_at: now } },
-    { machine: "devdesk", reach: { now: "checking" } },
+    { machine: "devhost", reach: { now: "checking" } },
     { machine: 7, reach: { now: "live" } }, null,
   ] };
-  assert.deepEqual(reachOf(state), { "": { now: "live" }, vps: { now: "down", why: "vps didn't answer within 30 s", retry_at: now }, devdesk: { now: "checking" } });
+  assert.deepEqual(reachOf(state), { "": { now: "live" }, vps: { now: "down", why: "vps didn't answer within 30 s", retry_at: now }, devhost: { now: "checking" } });
   assert.equal(checking(state), true);
   assert.equal(checking({ machines: [{ machine: "", reach: { now: "live" } }] }), false);
   assert.deepEqual(reachOf(null), {});
@@ -88,7 +88,7 @@ test("each machine's check violations, by name: kind and session's name only; a 
     { machine: "", violations: [{ kind: "two_copies", session: "Fix the build", about: "t1,t2", conversation: ID }] },
     { machine: "vps", violations: [{ kind: "lost", session: null }, { kind: "action_stuck", session: "  docs " }, { kind: "fork_mismatch", session: "  " },
       { kind: "closed_running", session: 7 }, null, 3, { kind: 7 }, { kind: "" }, { session: "Fix the build" }] },
-    { machine: "devdesk", violations: [] },
+    { machine: "devhost", violations: [] },
     { machine: "box" },
     { machine: "old", violations: "two_copies" },
     { machine: 7, violations: [{ kind: "lost", session: null }] }, null,
@@ -97,7 +97,7 @@ test("each machine's check violations, by name: kind and session's name only; a 
     "": [{ kind: "two_copies", session: "Fix the build" }],
     vps: [{ kind: "lost", session: null }, { kind: "action_stuck", session: "docs" }, { kind: "fork_mismatch", session: null },
       { kind: "closed_running", session: null }],
-    devdesk: [],
+    devhost: [],
   });
   assert.deepEqual(violationsOf(null), {});
   assert.deepEqual(violationsOf({ acting: false }), {});
@@ -144,7 +144,7 @@ test("a conversation the record has as ended: from its archive row, only while i
   assert.equal(endedIn(state({ ...row, closed: true, why: "closed in Sheepy" }), "vps", "c1").state, "closed");
   assert.equal(endedIn(state(row, { ...row, address: "vps/t9", now: "running" }), "vps", "c1"), null, "running again");
   assert.equal(endedIn(state({ ...row, address: "vps/t1", now: "ended", reason: "exited" }), "vps", "c1"), null, "not decided yet");
-  assert.equal(endedIn(state(row), "devdesk", "c1"), null, "another machine's");
+  assert.equal(endedIn(state(row), "devhost", "c1"), null, "another machine's");
   assert.equal(endedIn(state(row), "vps", null), null);
   assert.equal(endedIn(null, "vps", "c1"), null);
 });

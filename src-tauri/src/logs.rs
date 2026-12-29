@@ -1094,7 +1094,7 @@ con.commit()
     #[tokio::test]
     async fn codex_logs_gone_or_odd_are_passed_over() {
         let home = crate::hc::fake::Home::new();
-        let tid = "01a23391-ddb5-7183-a25d-c6052d8c7d86";
+        let tid = "01a20000-0000-7000-8000-000000000010";
         let day = ".codex/sessions/2026/12/18";
         let log = home.write(
             &format!("{day}/rollout-2026-12-18T10-00-00-{tid}.jsonl"),
@@ -1111,7 +1111,7 @@ con.commit()
 
         home.write(
             &format!(
-                "{day}/rollout-2026-12-18T11-00-00-01a23391-ddb5-7183-a25d-c6052d8c7d87.jsonl"
+                "{day}/rollout-2026-12-18T11-00-00-01a20000-0000-7000-8000-000000000011.jsonl"
             ),
             "{\"type\":\"session_meta\",\"payload\":\"not a record\"}\n",
         );

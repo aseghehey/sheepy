@@ -1366,13 +1366,13 @@ mod tests {
     fn a_connection_begins_when_its_first_seen_connected() {
         let listed = json!({"machines": [
             {"name": "vps", "state": "connected"},
-            {"name": "devdesk", "state": "unreachable", "since_ms": 5, "why": "no route to host"},
+            {"name": "devhost", "state": "unreachable", "since_ms": 5, "why": "no route to host"},
         ]});
         let first = machines_now(&BTreeMap::new(), &listed, Ok(()), 100);
         assert_eq!(first[""].since, Some(100));
         assert_eq!(first["vps"].since, Some(100));
-        assert_eq!(first["devdesk"].since, None);
-        assert_eq!(first["devdesk"].why.as_deref(), Some("no route to host"));
+        assert_eq!(first["devhost"].since, None);
+        assert_eq!(first["devhost"].why.as_deref(), Some("no route to host"));
         let mut with_helpers = first.clone();
         with_helpers.get_mut("vps").unwrap().helpers_at = Some(150);
         let later = machines_now(&with_helpers, &listed, Ok(()), 200);
@@ -1599,7 +1599,7 @@ mod tests {
         let other = begin(
             &mut r,
             Some("c5"),
-            "devdesk",
+            "devhost",
             act::RETRY,
             &nobodys,
             long_ago,
@@ -1881,13 +1881,13 @@ mod tests {
         p.apply(&json!({"seq": 1, "terminals": [
             chat("vps/t1", Some(ID), None), untitled, in_folder, here,
             // Its id is on vps's lost one: another machine's isn't it.
-            chat("devdesk/t1", Some(GONE), None),
+            chat("devhost/t1", Some(GONE), None),
         ]}));
         let known = own();
         {
             let mut k = lock(known);
             k.picture = p;
-            for name in ["", "vps", "devdesk"] {
+            for name in ["", "vps", "devhost"] {
                 k.machines.insert(name.into(), settled(name));
             }
             k.violations.insert(
@@ -1924,7 +1924,7 @@ mod tests {
             here,
             json!([{"kind": "two_copies", "session": "Write the docs"}])
         );
-        assert_eq!(violations_in_state(known, "devdesk"), json!([]));
+        assert_eq!(violations_in_state(known, "devhost"), json!([]));
         let text = format!("{vps}{here}");
         for leak in [
             ID, UNTITLED, IN_FOLDER, GONE, HERE, "vps/t", "t1,t2", "action 4", "label x",
@@ -2076,10 +2076,10 @@ mod tests {
         );
         let listed = json!({"machines": [
             {"name": "vps", "state": "unreachable", "why": "ssh: connection refused"},
-            {"name": "devdesk", "state": "needs_login"}]});
+            {"name": "devhost", "state": "needs_login"}]});
         k.machines = machines_now(&k.machines, &listed, Ok(()), 30);
         assert_eq!(
-            [reach(&k, "vps"), reach(&k, "devdesk"), reach(&k, "")],
+            [reach(&k, "vps"), reach(&k, "devhost"), reach(&k, "")],
             [
                 Reach::Down {
                     why: "ssh: connection refused".into(),
@@ -2120,7 +2120,7 @@ mod tests {
 
     /// One machine stalls (herdr-core takes 5 s to say its command ran out
     /// of time): this computer and vps are live meanwhile, with their
-    /// helpers' states; then devdesk's sessions carry its error, and
+    /// helpers' states; then devhost's sessions carry its error, and
     /// theirs stay live.
     #[tokio::test]
     async fn a_stalled_machine_holds_up_no_other_and_its_error_is_on_its_sessions() {
@@ -2134,10 +2134,10 @@ mod tests {
         );
         let _herdr = Herdr::new(&format!(
             r#"case "$1" in
-  machine) printf '%s\n' '{{"machines":[{{"name":"vps","state":"connected"}},{{"name":"devdesk","state":"connected"}}]}}' ;;
+  machine) printf '%s\n' '{{"machines":[{{"name":"vps","state":"connected"}},{{"name":"devhost","state":"connected"}}]}}' ;;
   exec) case "$4" in
     vps) {} ;;
-    devdesk) sleep 5; {} ;;
+    devhost) sleep 5; {} ;;
   esac ;;
 esac"#,
             vps.answer().script(),
@@ -2154,7 +2154,7 @@ esac"#,
             &json!({"seq": 1, "terminals": [
                 terminal("t1", "aaaa1111"),
                 terminal("vps/t1", "bbbb2222"),
-                terminal("devdesk/t1", "cccc3333"),
+                terminal("devhost/t1", "cccc3333"),
             ]}),
         );
         let dir = crate::hc::sheepy_dir().unwrap();
@@ -2162,17 +2162,17 @@ esac"#,
         let watching = tokio::spawn(watch(dir, "test".into(), |_| {}, known));
         let reaches = || {
             let k = lock(known);
-            ["", "vps", "devdesk"].map(|m| reach(&k, m))
+            ["", "vps", "devhost"].map(|m| reach(&k, m))
         };
         loop {
-            let [here, vps, devdesk] = reaches();
+            let [here, vps, devhost] = reaches();
             if here == Reach::Live && vps == Reach::Live {
-                assert_eq!(devdesk, Reach::Checking, "devdesk's look still runs");
+                assert_eq!(devhost, Reach::Checking, "devhost's look still runs");
                 break;
             }
             assert!(
                 started.elapsed() < Duration::from_secs(5),
-                "live before devdesk's look ends: {:?}",
+                "live before devhost's look ends: {:?}",
                 reaches()
             );
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -2195,11 +2195,11 @@ esac"#,
         };
         assert_eq!(on(""), [(None, Reach::Live)]);
         assert_eq!(on("vps"), [(Some("idle".into()), Reach::Live)]);
-        let devdesk = on("devdesk");
+        let devhost = on("devhost");
         assert!(
-            matches!(&devdesk[..], [(None, Reach::Down { why, retry_at: Some(_) })]
-                if why == "took longer than 20s on devdesk"),
-            "{devdesk:?}"
+            matches!(&devhost[..], [(None, Reach::Down { why, retry_at: Some(_) })]
+                if why == "took longer than 20s on devhost"),
+            "{devhost:?}"
         );
         watching.abort();
     }
@@ -2211,10 +2211,10 @@ esac"#,
     fn a_busy_machine_is_looked_at_again_soon_and_a_failure_later() {
         let mut m = MachineNow::default();
         let mut failures = 0;
-        let busy = "16 execs are running already on devdesk".to_string();
+        let busy = "16 execs are running already on devhost".to_string();
         let wait = looked_and_failed(Some(&mut m), &mut failures, busy, 1_000);
         assert_eq!((wait, failures, &m.error), (BUSY_AGAIN, 0, &None));
-        let down = || "cannot reach devdesk: timed out".to_string();
+        let down = || "cannot reach devhost: timed out".to_string();
         let wait = looked_and_failed(Some(&mut m), &mut failures, down(), 1_000);
         assert_eq!(
             (wait, failures, m.error.as_deref(), m.retry_at),
@@ -2239,8 +2239,8 @@ esac"#,
         let _impatient = fake::impatient();
         let started = std::time::Instant::now();
         assert_eq!(
-            read_helpers("devdesk", Duration::from_secs(1)).await,
-            Err("devdesk didn't answer within 1 s".to_string())
+            read_helpers("devhost", Duration::from_secs(1)).await,
+            Err("devhost didn't answer within 1 s".to_string())
         );
         assert!(started.elapsed() < Duration::from_secs(10));
     }

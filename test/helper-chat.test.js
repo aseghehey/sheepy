@@ -1013,6 +1013,13 @@ test("herdr-core: a report herdr-core would refuse isn't sent (it would take bac
 // background sub-agent, runs two steps at once and ends while both still run;
 // a 100 s command with its heartbeats; a message sent mid-turn; a Stop.
 const recorded = (name) => JSON.parse(readFileSync(new URL(`./fixtures/stream/claude-${name}.json`, import.meta.url), "utf8"));
+
+test("the recorded streams keep none of their runs' own ids: each one is the tests' session or a made-up one", () => {
+  const ids = ["background", "heartbeat", "interrupt", "midturn"]
+    .flatMap((name) => JSON.stringify(recorded(name)).match(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi) ?? []);
+  assert.ok(ids.length > 0);
+  assert.deepEqual(ids.filter((id) => id !== SESSION && !/^00000000-0000-4000-8000-\d{12}$/.test(id)), []);
+});
 // Claude Code's get_context_usage answers as recorded (2.1.358), the fields the helper reads.
 const CONTEXT = { totalTokens: 19391, maxTokens: 400000, rawMaxTokens: 400000, autoCompactThreshold: 367000, isAutoCompactEnabled: true, percentage: 5, autocompactSource: "experiment", model: "claude-sonnet-5-6" };
 const doings = (s) => s.events("doing");

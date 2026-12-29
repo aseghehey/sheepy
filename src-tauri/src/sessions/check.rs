@@ -227,7 +227,7 @@ mod tests {
             t("vps/t1", "c1", "live", 1),
             t("vps/t2", "c1", "live", 2),
             t("vps/t3", "c3", "live", 3),
-            t("devdesk/t1", "c1", "live", 1),
+            t("devhost/t1", "c1", "live", 1),
         ]);
         let v = check(
             "vps",
@@ -388,7 +388,7 @@ mod tests {
         // Another machine's: its own check's.
         assert_eq!(
             check(
-                "devdesk",
+                "devhost",
                 &p,
                 &Helpers::new(),
                 &[],
