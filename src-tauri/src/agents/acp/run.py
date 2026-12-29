@@ -8,11 +8,12 @@ ACP_VERSION = 1
 # The tool each kind of ACP tool call is shown as: the names the window's
 # cards know. Any other is shown by its title.
 ACP_TOOLS = {"execute": "Bash", "edit": "Edit", "read": "Read", "fetch": "WebFetch"}
+# What a card of each of those shows: without it, the call is shown by its title.
+ACP_SHOWN = {"Bash": "command", "Edit": "file_path", "Read": "file_path", "WebFetch": "url"}
 # A choice of a permission request, by what the person pressed: the kinds
 # that fit, the best first. An answer for this once never picks one for good.
 # "trusted": told beforehand to run anything (--trust).
-ACP_CHOICES = {"allow": ("allow_once",), "always": ("allow_always", "allow_once"), "deny": ("reject_once",),
-               "trusted": ("allow_once", "allow_always")}
+ACP_CHOICES = {"allow": ("allow_once",), "deny": ("reject_once",), "trusted": ("allow_once", "allow_always")}
 # Why a turn ended (its stopReason), where it isn't done and the person didn't stop it.
 ACP_CUT_SHORT = {"refusal": "%s wouldn't answer that",
                  "max_tokens": "%s stopped: its answer reached the longest it can be",
@@ -108,15 +109,31 @@ class AcpRunner(RpcRunner):
         return None
 
     def tool_of(self, call):
-        """A tool call as the window shows it: (tool, input)."""
+        """A tool call as the window shows it: (tool, input). By its kind where
+        its input has what that card shows (the command, the file); else by
+        its title, so a question about it never shows a card with nothing on it."""
         inp = call.get("rawInput")
         inp = dict(inp) if isinstance(inp, dict) else {}
         if inp.get("path") and "file_path" not in inp:
             inp["file_path"] = inp.pop("path")
-        return ACP_TOOLS.get(call.get("kind")) or call.get("title") or "a tool", inp
+        tool, title = ACP_TOOLS.get(call.get("kind")), call.get("title")
+        if tool and title and not inp.get(ACP_SHOWN[tool]):
+            tool = None
+        return tool or title or "a tool", inp
 
     def rename(self, name):
         """Gives the session `name`, where the agent keeps one."""
+
+    def ask_mcp(self):
+        """Its MCP servers, where it says them: ACP has no way to ask, so by
+        default it's said that it doesn't (the window shows that for /mcp)."""
+        self.h.emit("mcp", error="%s doesn't say which MCP servers it runs" % self.NAME)
+
+    @classmethod
+    def signed_in(cls, program, cwd):
+        """ACP has no way to ask before a session starts: "unknown" by default,
+        and a held start goes on (it's told at the first message)."""
+        return "unknown"
 
     # ---- the session
 
@@ -428,9 +445,11 @@ class AcpRunner(RpcRunner):
         if trusted and not self.stopping():
             self.respond(rid, self.picked(trusted))
             return True
-        # The choice that stops it asking again, as the window's "always".
+        # The choice that stops it asking again, as the window's "always": only
+        # where there's one. Of several ("Always allow ls", "Trust every
+        # command"), the card can't say which it would be, so it offers none.
         always = [{"option": o.get("optionId"), "name": o.get("name")} for o in options if o.get("kind") == "allow_always"]
-        self.ask(rid, tool, inp, about=AcpAsk(options, tool), suggestions=always)
+        self.ask(rid, tool, inp, about=AcpAsk(options, tool), suggestions=always if len(always) == 1 else [])
         return True
 
     def ask(self, rid, tool, inp, about, **more):
@@ -454,11 +473,18 @@ class AcpRunner(RpcRunner):
             self.respond(rid, self.cancelled(about))
 
     def reply(self, rid, ask, cmd):
-        choice = "deny" if cmd.get("behavior") != "allow" else "always" if cmd.get("updatedPermissions") else "allow"
+        if cmd.get("behavior") == "allow" and cmd.get("updatedPermissions"):
+            # The one it was offered, by its id: never another of that kind.
+            named = {p.get("option") for p in cmd["updatedPermissions"] if isinstance(p, dict)}
+            always = [o for o in ask.about.options if o.get("kind") == "allow_always"]
+            if len(always) == 1 and always[0].get("optionId") in named:
+                self.respond(rid, self.picked(always[0]))
+                return
+        choice = "allow" if cmd.get("behavior") == "allow" else "deny"
         self.respond(rid, self.chosen(choice, ask.about))
 
     def chosen(self, choice, about):
-        """The answer that picks the option for `choice` ("allow", "always" or "deny")."""
+        """The answer that picks the option for `choice` ("allow" or "deny")."""
         option = self.option_for(choice, about.options)
         return self.picked(option) if option else self.cancelled(about)
 

@@ -9,7 +9,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdirSync, writeFileSync, readFileSync, readdirSync, renameSync, statSync, chmodSync, existsSync, openSync, closeSync } from "node:fs";
+import { mkdirSync, writeFileSync, readFileSync, readdirSync, renameSync, rmSync, statSync, chmodSync, existsSync, openSync, closeSync } from "node:fs";
 import { join } from "node:path";
 import { scratch } from "./scratch.js";
 import { HELPER, HELPER_PARTS } from "./python.js";
@@ -185,7 +185,8 @@ for line in lines:
 // its scripts, a Stop it refuses during a compaction is answered once the
 // compaction's script has said its turn ended, and a "stashed" step waits
 // until it has refused one so. "stops:<n>" waits until it
-// has read n Stops (turn/interrupt), answered or not. A Stop Codex takes
+// has read n Stops (turn/interrupt), answered or not; "stopRefused" waits
+// until it has refused one for its turn id. A Stop Codex takes
 // while the compaction's turn runs stops it: a message after it isn't
 // refused or dropped for the compaction.
 // "replaced:<X>:<C>" is the compaction C replacing it (spawn_task's
@@ -230,7 +231,7 @@ def turn_of(script):
 # the turn/starts refused but not yet answered ("lateRefuse"), how many it
 # has refused as not steerable, and the "steer" steps still to play.
 now = threading.Condition()
-thread = {"answered": set(), "compaction": None, "turn": None, "core": False, "probe": None, "steers": [], "interrupts": 0, "refused": [], "refusals": 0, "stops": [], "stops_read": 0, "taken": 0,
+thread = {"answered": set(), "compaction": None, "turn": None, "core": False, "probe": None, "steers": [], "interrupts": 0, "refused": [], "refusals": 0, "stops": [], "stops_read": 0, "stops_refused": 0, "taken": 0,
           "steer_left": sum(1 for s in scripts for step in s if isinstance(step, str) and (step == "steer" or step.startswith("steer:")))}
 answers = queue.Queue()
 requests = queue.Queue()
@@ -291,6 +292,8 @@ def dispatching():
                     thread["stops"].append((rid, words))
                 else:
                     refuse(rid, -32600, words)
+                    thread["stops_refused"] += 1
+                    now.notify_all()
                 continue
             if method == "turn/interrupt":
                 answer({"jsonrpc": "2.0", "id": rid, "result": {}})
@@ -376,6 +379,9 @@ def play(m, script):
         elif isinstance(step, str) and step.startswith("stops:"):
             with now:
                 now.wait_for(lambda: thread["stops_read"] >= int(step[len("stops:"):]), timeout=${GATE_SECONDS})
+        elif step == "stopRefused":
+            with now:
+                now.wait_for(lambda: thread["stops_refused"] > 0, timeout=${GATE_SECONDS})
         elif step == "taken":
             with now:
                 now.wait_for(lambda: thread["taken"] > 0, timeout=${GATE_SECONDS})
@@ -608,6 +614,11 @@ const note = (method, params) => ({ jsonrpc: "2.0", method, params });
 const SESSION = "0412402d-2239-43de-b2a4-2e360538da88";
 const init = sys("init", { session_id: SESSION, model: "claude-test", permissionMode: "default" });
 
+// The control requests a test looks at: not the helper's asks for how full the
+// context is (get_context_usage, when it's ready and as each turn ends), which
+// helper-chat.test.js tests.
+const ourAsk = (r) => r.type === "control_request" && r.request.subtype !== "get_context_usage";
+
 /**
  * Runs the helper on a stand-in playing `scripts` (one per message), sends
  * `commands` (each after `gap` ms, and once the state matches its `when`,
@@ -671,9 +682,17 @@ async function run(agent, scripts, commands, { gap = 300, settle = 600, gates = 
     await until(() => states.at(-1)?.state === "idle");
     let n = 0;
     const inbox = join(home, "inbox");
-    const taken = () => readdirSync(inbox).filter((f) => f.endsWith(".json")).length === 0;
+    // A broken inbox (`fail` below) holds nothing to take.
+    const taken = () => { try { return readdirSync(inbox).filter((f) => f.endsWith(".json")).length === 0; } catch { return true; } };
     for (const c of commands) {
       if (c.when) await until(() => c.when.length > 1 ? c.when(states.at(-1) ?? {}, logged()) : states.some(c.when));
+      // The helper failing itself, out of its loop: its inbox can't be read
+      // any more (a file where the folder was). A command that fails doesn't.
+      if (c.fail) {
+        rmSync(inbox, { recursive: true, force: true });
+        writeFileSync(inbox, "");
+        continue;
+      }
       // Whole before it's named .json, as Sheepy writes it (agentd.rs SEND): the helper never reads half a command.
       const file = join(inbox, `${String(++n).padStart(4, "0")}.json`);
       writeFileSync(`${file}.part`, JSON.stringify(c));
@@ -860,7 +879,7 @@ test("Claude Code: the person stopping it, as recorded: stopped until their next
   assert.deepEqual(settled(states.find((s) => s.stopped && s.state === "idle")), idle(1, { stopped: true }));
   assert.deepEqual(states.filter((s) => s.failed), [], "a turn the person stopped isn't a failed one");
   assert.deepEqual(settled(states.at(-1)), idle(2), "a new message is new work");
-  assert.deepEqual(requests.filter((r) => r.type === "control_request").map((r) => r.request.subtype), ["initialize", "mcp_status", "interrupt"]);
+  assert.deepEqual(requests.filter(ourAsk).map((r) => r.request.subtype), ["initialize", "mcp_status", "interrupt"]);
 });
 
 test("Claude Code: a turn that ends for an error when the person didn't stop it is one", async () => {
@@ -905,7 +924,7 @@ test("Claude Code: a Stop between turns, while a sub-agent runs, isn't a Stop of
   assert.deepEqual(settled(states.find((s) => s.stopped)), { ...idle(0), state: "working", background: ["agent"], stopped: true });
   assert.deepEqual(trail(events), ["status idle", "status working", "error API Error: 500", "status idle"], "its own turn's error is shown");
   assert.deepEqual(settled(states.at(-1)), idle(1), "not stopped: the person didn't stop that turn");
-  assert.deepEqual(requests.filter((r) => r.type === "control_request").map((r) => r.request.subtype), ["initialize", "mcp_status", "interrupt"]);
+  assert.deepEqual(requests.filter(ourAsk).map((r) => r.request.subtype), ["initialize", "mcp_status", "interrupt"]);
 });
 
 test("Claude Code: a Stop as its turn ends well is over with that turn: the next turn it starts itself shows its error, and isn't stopped", async () => {
@@ -934,7 +953,7 @@ test("Claude Code: the person stopping it while a question is open: no error, an
   assert.deepEqual(trail(after.events), ["status idle", "status working", "ask r1", "status waiting", "status idle", "asked r1 cancelled"]);
   for (const [how, { states, requests }] of [["before", before], ["after", after]]) {
     assert.deepEqual(settled(states.at(-1)), idle(1, { stopped: true }), `${how}: idle, not working, once the question goes`);
-    assert.deepEqual(requests.filter((r) => r.type === "control_request").map((r) => r.request.subtype), ["initialize", "mcp_status", "interrupt"], how);
+    assert.deepEqual(requests.filter(ourAsk).map((r) => r.request.subtype), ["initialize", "mcp_status", "interrupt"], how);
   }
 });
 
@@ -1257,10 +1276,10 @@ test("Codex: once it has quit or been stopped, its state has no questions, sub-a
 });
 
 test("the helper failing itself leaves no questions or background work in its state", async () => {
-  const { states, events } = await run("claude", [[state("running"), tasks("local_bash"), bash("r1", "make deploy")]],
-    [send(), { c: "send", text: "look", images: [{}], when: (s) => s.state === "waiting" && s.background.length === 1 }]);
+  const { states, events, dir } = await run("claude", [[state("running"), tasks("local_bash"), bash("r1", "make deploy")]],
+    [send(), { fail: true, when: (s) => s.state === "waiting" && s.background.length === 1 }]);
   assert.deepEqual(settled(states.at(-1)), gone);
-  assert.deepEqual(trail(events).slice(-2), ["error the helper stopped: 'data'", "status exited"]);
+  assert.deepEqual(trail(events).slice(-2), [`error the helper stopped: [Errno 20] Not a directory: '${join(dir, "agent", "inbox")}'`, "status exited"]);
 });
 
 test("Codex: a message queued before the person stopped the turn is new work when it starts", async () => {
@@ -1900,9 +1919,11 @@ test("Codex: on a Codex that reads a Stop's turn id, a Stop it refuses because t
       [send("go"), { c: "interrupt", when: (s) => s.title === "Busy" }], { gates: { stopped: (s) => s.stopped }, done: (s) => s.turns === 1 }),
     ["T1"], ["error no active turn to interrupt"]],
     // A message's turn Codex has ended, unsaid, and a turn of its own runs:
-    // the Stop for it isn't sent on, since it settled no /compact.
-    ["a Stop for a message's turn that has ended while another runs", run("codex", [["idcheck", "own:T1:X2", busy, gate("stopped"), turn("main", "T1", "completed")]],
-      [send("go"), { c: "interrupt", when: (s) => s.title === "Busy" }], { gates: { stopped: (s) => s.stopped }, done: (s) => s.turns === 1 }),
+    // the Stop for it isn't sent on, since it settled no /compact. The state
+    // says stopped before the Stop is sent, so the turn ends only once Codex
+    // has refused the Stop: ended sooner, there'd be no turn to name.
+    ["a Stop for a message's turn that has ended while another runs", run("codex", [["idcheck", "own:T1:X2", busy, "stopRefused", turn("main", "T1", "completed")]],
+      [send("go"), { c: "interrupt", when: (s) => s.title === "Busy" }], { done: (s) => s.turns === 1 }),
     ["T1"], ["error expected active turn id T1 but found X2"]],
   ].map(async ([how, r, interrupts, errors]) => [how, await r, interrupts, errors]));
   for (const [how, { states, events, requests }, interrupts, errors] of runs) {

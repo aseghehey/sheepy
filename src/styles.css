@@ -417,6 +417,14 @@ button.badge:focus-visible { outline: 2px solid var(--accent); outline-offset: 1
 .bubble.queued { background: transparent; color: var(--fg); border: 1.5px dashed var(--mine); }
 .bubble.queued.sending { opacity: 0.7; }
 .queued-tag { margin-top: 4px; font-size: 11px; font-weight: 600; color: var(--mine); text-align: right; }
+/* Why they wait, under them: Send now, or Stop when it may be stuck */
+.waiting-why { display: flex; justify-content: flex-end; align-items: baseline; gap: 8px; font-size: 11.5px; color: var(--muted); text-align: right; }
+.waiting-why .link { flex: none; font-size: 11.5px; }
+.waiting-why.stuck { color: var(--badge-danger-fg, var(--blocked)); }
+/* The agent's background tasks */
+.tasks-card .status-row dt { width: auto; flex: 1; min-width: 0; color: var(--fg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tasks-card .status-row dd { flex: none; color: var(--muted); }
+.tasks-card .task-failed dd { color: var(--badge-danger-fg, var(--blocked)); }
 
 /* Copying a whole message */
 .msg-row.mine { flex-direction: column; align-items: flex-end; }

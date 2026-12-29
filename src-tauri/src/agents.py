@@ -22,7 +22,7 @@
 #   python3 agents.py handoff <log> <session> <was> <to> [cap]
 #                                       -> {"text", "messages", "left_out", "end"}: the first
 #                                          message of a conversation that takes over this one
-import functools, glob, json, math, os, re, subprocess, sys, time
+import abc, functools, glob, json, math, os, re, subprocess, sys, time
 from datetime import datetime, timezone
 
 # ps gives a process's age in whole seconds, and some filesystems keep a file's
@@ -260,25 +260,27 @@ def app_of(chain, procs):
     return None
 
 
-class Finder:
+class Finder(abc.ABC):
     """Finds one agent's sessions on this machine. What it's asked is the
     same for every agent and is here; how each agent answers is in its own
-    class (agents/<agent>/find.py; docs/agents.md says how to add one)."""
+    class (agents/<agent>/find.py; docs/agents.md says how to add one). The
+    steps without a body are abstract: a class that leaves one out can't be
+    made (agent-runners.test.js)."""
 
+    @abc.abstractmethod
     def runs(self, words):
         """Whether a command line runs this agent as its own program (not a
         wrapper that runs one: npm's node, or a shell script named for it)."""
-        raise NotImplementedError
 
+    @abc.abstractmethod
     def running(self):
         """Its sessions running here, wherever they were started: each as
         `session` makes it."""
-        raise NotImplementedError
 
+    @abc.abstractmethod
     def log_of(self, pid, pids):
         """The log of its process `pid`, the outermost agent of the processes
         `pids` (a terminal's), or None until which one it is can be told."""
-        raise NotImplementedError
 
     def latest(self, log):
         """The (model, effort, time) of a log's latest turn, or None."""

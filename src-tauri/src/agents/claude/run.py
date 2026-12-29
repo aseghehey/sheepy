@@ -7,6 +7,15 @@
 AGENT_TASKS = ("local_agent", "local_workflow", "remote_agent", "in_process_teammate")
 
 
+# How Claude Code says a task ended (task_notification's status, or
+# task_updated's patch), as the chat says it.
+TASK_ENDS = {"completed": "done", "failed": "failed", "killed": "stopped", "stopped": "stopped", "cancelled": "stopped"}
+
+
+def task_kind(t):
+    return "agent" if t.get("task_type") in AGENT_TASKS else "command"
+
+
 def background_of(tasks):
     return [{"kind": "agent" if t.get("task_type") in AGENT_TASKS else "command",
              "since": t.get("start_time") or int(time.time() * 1000)} for t in tasks or [] if isinstance(t, dict)]
@@ -208,6 +217,15 @@ class ClaudeRunner(Runner):
         # The session's title: whether it's the person's, one has been asked
         # for, and none is looked for any more.
         self.named = self.title_asked = self.titled = False
+        # What it's doing, for the chat (Doing). How full its context is comes
+        # from Claude Code itself (get_context_usage, the numbers its /context
+        # shows: tokens used, its window, where it compacts), asked when it's
+        # ready, as each turn ends and after a compaction: it takes a few seconds
+        # (about 4 s, measured with Claude Code 2.1.358), so not at every step.
+        # Between those, each reply's usage says how much it has used.
+        self.doing = Doing(h)
+        self.context_asked = False  # one ask at a time: a turn's end and a compaction come together
+        self.context_seq = 0  # its own numbers, so the person's requests' ids don't depend on when it asked
 
     @classmethod
     def signed_in(cls, program, cwd):
@@ -276,6 +294,14 @@ class ClaudeRunner(Runner):
         self.write({"type": "control_request", "request_id": rid, "request": dict(fields, subtype=subtype)})
         return rid
 
+    def ask_context(self):
+        if not self.context_asked:
+            self.context_asked = True
+            self.context_seq += 1
+            rid = "sheepy-context-%d" % self.context_seq
+            self.pending[rid] = ("context", None)
+            self.write({"type": "control_request", "request_id": rid, "request": {"subtype": "get_context_usage"}})
+
     def after_ask(self):
         """Waiting while there are any questions, working again once the last one goes."""
         if self.waiting():
@@ -327,11 +353,23 @@ class ClaudeRunner(Runner):
         elif kind == "control_cancel_request":
             self.withdraw(message.get("request_id"))
         elif kind in ("assistant", "user", "stream_event"):
+            content = (message.get("message") or {}).get("content")
+            blocks = [b for b in content if isinstance(b, dict)] if isinstance(content, list) else []
             if kind == "assistant" and not message.get("parent_tool_use_id"):
-                words = [b.get("text") for b in (message.get("message") or {}).get("content") or []
-                         if isinstance(b, dict) and b.get("type") == "text" and b.get("text")]
+                words = [b.get("text") for b in blocks if b.get("type") == "text" and b.get("text")]
                 if words:
                     self.said_last = words[-1]
+                for b in blocks:
+                    if b.get("type") == "tool_use":
+                        self.doing.step(b.get("id"), b.get("name"), what_of(b.get("name"), b.get("input")))
+                # How much of its context it has used: what this reply was sent.
+                u = (message.get("message") or {}).get("usage")
+                if isinstance(u, dict):
+                    self.doing.set_context(used=sum(u.get(k) or 0 for k in ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")))
+            elif kind == "user" and not message.get("parent_tool_use_id"):
+                for b in blocks:
+                    if b.get("type") == "tool_result":
+                        self.doing.done(b.get("tool_use_id"))
             if self.h.state["state"] not in ("working", "waiting"):
                 self.h.set(state="working")
         elif kind == "result":
@@ -355,6 +393,36 @@ class ClaudeRunner(Runner):
             # is the person's to answer here.
         elif subtype == "background_tasks_changed":
             h.set(background=background_of(message.get("tasks")))
+            self.doing.running({x.get("task_id"): (task_kind(x), x.get("description"), x.get("start_time"))
+                                for x in message.get("tasks") or [] if isinstance(x, dict) and x.get("task_id")})
+        elif subtype == "task_started":
+            # A task of the session's own sent to the background (a
+            # sub-agent's own tasks and the turn's foreground ones are its steps').
+            if message.get("is_backgrounded") and not message.get("owned_by_subagent") and message.get("task_id"):
+                self.doing.task(message["task_id"], task_kind(message), message.get("description"))
+        elif subtype == "task_progress":
+            # What a sub-agent is doing now: its task's, or the step that runs it.
+            self.doing.task_now(message.get("task_id"), message.get("description"))
+            self.doing.step_now(message.get("tool_use_id"), message.get("description"))
+        elif subtype in ("task_updated", "task_notification"):
+            status = message.get("status") or (message.get("patch") or {}).get("status")
+            if status in TASK_ENDS:
+                self.doing.task_end(message.get("task_id"), TASK_ENDS[status], (message.get("patch") or {}).get("end_time"))
+        elif subtype == "status":
+            # Compacting (/compact, or on its own as its context fills): a
+            # step of its own while it lasts.
+            if message.get("status") == "compacting":
+                self.doing.step("compacting", "Compact", None)
+            else:
+                self.doing.done("compacting")
+        elif subtype == "compact_boundary":
+            # Compacted: as full as what it kept (post_tokens, as
+            # recorded), at once; then Claude Code's own count.
+            self.doing.done("compacting")
+            kept = (message.get("compact_metadata") or {}).get("post_tokens")
+            if isinstance(kept, int):
+                self.doing.set_context(used=kept)
+            self.ask_context()
 
     def turn_began(self, message):
         h = self.h
@@ -378,6 +446,8 @@ class ClaudeRunner(Runner):
 
     def turn_ended(self, message):
         h = self.h
+        self.doing.turn_over()
+        self.ask_context()
         stop_asked = self.interrupting and message.get("subtype") == "error_during_execution"
         self.interrupting = False
         self.in_turn = False
@@ -402,7 +472,15 @@ class ClaudeRunner(Runner):
         """Claude Code's answer to one of our requests."""
         h, ok = self.h, r.get("subtype") == "success"
         what, about = self.pending.pop(r.get("request_id"), (None, None))
-        if what == "model":
+        if what == "context":
+            self.context_asked = False
+            # Older Claude Code has no get_context_usage: then only the
+            # replies' usage says how full it is.
+            c = r.get("response") or {}
+            if ok and isinstance(c.get("totalTokens"), int):
+                self.doing.set_context(used=c["totalTokens"], max=c.get("maxTokens") or c.get("rawMaxTokens"),
+                                       threshold=c.get("autoCompactThreshold") if c.get("isAutoCompactEnabled") else None)
+        elif what == "model":
             # The session's model once Claude Code has taken it; a refused one isn't.
             if ok:
                 h.set(model=about)
@@ -439,6 +517,7 @@ class ClaudeRunner(Runner):
         h.emit("commands", commands=[{"name": c.get("name"), "help": c.get("description"), "args": c.get("argumentHint")}
                                      for c in response.get("commands") or []])
         self.do_mcp(None)
+        self.ask_context()
 
     def asked_to(self, rid, r):
         """Claude Code's requests: leave to use a tool, or a question for the person."""
@@ -476,6 +555,7 @@ class ClaudeRunner(Runner):
         # is over once the person goes on.
         self.interrupting = False
         self.in_turn = True
+        self.doing.forget_finished()
         with self.asks_lock:
             self.h.set(state="waiting" if self.asks else "working", input_at=now_ms(), stopped=False, failed=None)
         self.write({"type": "user", "message": {"role": "user", "content": content}})

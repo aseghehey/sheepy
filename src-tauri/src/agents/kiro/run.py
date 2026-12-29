@@ -248,15 +248,14 @@ class KiroRunner(AcpRunner):
 
     def answered_mcp(self, message):
         """The v2 engine's /mcp: its servers, each with its state and how many
-        tools it has. Refused, or an answer it can't read, is said, and the
-        servers it said last stay listed."""
+        tools it has. Refused, or an answer it can't read, is said as the
+        list's error: the window keeps the servers it said last."""
         refused = self.refusal(message)
         result = message.get("result")
         data = result.get("data") if isinstance(result, dict) else None
         listed = (data.get("servers") if isinstance(data, dict) else data) or []
         if refused is not None or not isinstance(listed, list):
-            self.h.emit("error", text="%s couldn't list its MCP servers%s" % (self.NAME, ": " + refused if refused else ""))
-            self.h.emit("mcp", servers=self.servers)
+            self.h.emit("mcp", error="%s couldn't list its MCP servers%s" % (self.NAME, ": " + refused if refused else ""))
             return
         self.servers = [{"name": s["name"], "status": KIRO_V2_MCP_STATES.get(s.get("status")) or MCP_STATES.get(s.get("status"), s.get("status") or "unknown"),
                          "scope": None, "tools": s.get("toolCount") or 0, "error": s.get("error") or None}

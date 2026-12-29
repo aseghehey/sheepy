@@ -8,6 +8,11 @@ pub(super) struct Claude;
 const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 
 impl Behaviour for Claude {
+    /// Its record of each process says (`status`, lib.rs `Held::status`).
+    fn doing(&self) -> Option<&'static str> {
+        None
+    }
+
     /// It skips permission prompts (the person asked for that), and says
     /// what it asks where Sheepy reads it (asks.rs).
     fn start_flags(&self) -> Vec<String> {

@@ -151,7 +151,7 @@ describe("the badge of the agent it runs as", () => {
     expect(runsAsBadge({ agent: "claude", state: "idle", runsAs: null })).toEqual([]);
     expect(runsAsBadge({ agent: "claude", state: "idle" })).toEqual([]);
     const all = composerBadges({ agent: "claude", state: "working", model: "claude-opus-5-5", effort: "high", runsAs: "oncall" });
-    expect(all.map((b) => b.id)).toEqual(["model", "runs-as", "working"]);
+    expect(all.map((b) => b.id)).toEqual(["model", "runs-as", "activity"]);
   });
 
   it("in a Claude Code chat as an agent: after the model's, not on the box's edge; the header pill and the box's words as they were", async () => {

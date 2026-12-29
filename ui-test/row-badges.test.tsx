@@ -154,7 +154,7 @@ describe("the agent's badge on a session's row", () => {
 
   it("is the program's, never the Claude Code agent a session runs as", async () => {
     serve();
-    handlers.agent_states = () => [{ key: "6b133875abcd", state: "idle", session: "s1", log: "/h/l.jsonl", title: "Fix checkout", agent_name: "oncall", version: 11 }];
+    handlers.agent_states = () => [{ key: "6b133875abcd", state: "idle", session: "s1", log: "/h/l.jsonl", title: "Fix checkout", agent_name: "oncall", version: 12 }];
     handlers.terminals = () => ({ terminals: [{ address: "t7", state: "live", agent: null, title: "", status: null,
       labels: { "sheepy.helper": "6b133875abcd", "sheepy.agent": "claude", "sheepy.title": "Fix checkout" }, foreground: { name: "Python", pid: 70, cwd: "/srv/shop" } }] });
     render(<App />);

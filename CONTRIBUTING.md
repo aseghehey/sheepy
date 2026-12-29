@@ -204,7 +204,7 @@ shows badges: what the agent is doing now, and whatever else a chat should
 show at a glance. Each kind of badge comes from a **provider**: a file in
 `src/lib/badges/` whose default export is a pure function from the chat's
 view (`ChatView` in `src/lib/badges.ts`: its agent, model, effort, state,
-activity, usage) to a list of `BadgeSpec`s. Adding a kind is adding that
+activity, usage, what its helper says it's doing, the time) to a list of `BadgeSpec`s. Adding a kind is adding that
 file, nothing else: the providers are found by their files, run in name
 order, and their badges sorted by `order` (`ORDER` in `badges.ts`: who it is,
 then what it's doing, then its context). A provider that throws gives no
@@ -236,6 +236,9 @@ the sidebar's row badge says it (below).
 
 Test a provider as a function, and the row in `ui-test/badges.test.tsx`
 (the model and agent-name badges in `ui-test/composer-badges.test.tsx`).
+What the agent is doing comes from its helper's `doing` events, read and
+worded in `src/lib/doing.js`; the chat draws the row through
+`src/components/Busy.tsx`, which ticks its clocks once a second.
 
 ## Badges after a session's title: add a row badge
 

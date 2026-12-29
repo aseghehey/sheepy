@@ -47,7 +47,14 @@ agent's own start with its name (`kiro_leases`).
 
 ## Adding an agent
 
-1. Describe it in `src/lib/agents.json`, with every feature false, and its
+Sheepy can take an agent on only if it writes each conversation to a log
+file Sheepy can read (on the agent's machine, as it goes), and names the
+conversation in it: the chat, the sidebar, restart and fork all read that
+log, never the agent's screen.
+
+1. Describe it in `src/lib/agents.json`, with every feature false. It then
+   has no model or effort menu: an agent gets one by listing its models
+   (`asksForModels`); `modelAliases` is Claude Code's own list. Give it its
    `badge`: the small badge right after each of its sessions' titles, in
    the sidebar (Sheepy's sessions and those outside Sheepy) and in Archived,
    that says which agent it is (`src/lib/rowBadges/agent.ts`, a row badge:
@@ -63,15 +70,25 @@ agent's own start with its name (`kiro_leases`).
    each theme's colours (`src/lib/agentTones.js`), and the tests check it
    reads, the icon 3:1 on its tint over every row it's on, in every theme:
    pick a hue that passes in all of them.
-2. Add it to `enum Agent` (`agent.rs`) and write `agent/<agent>.rs`.
-3. Write its `Runner` and `Finder`, and add them to `RUNNERS`, `FINDERS`,
+2. Add it to `enum Agent` (`agent.rs`) and write `agent/<agent>.rs`. Its
+   `conversation_of` tells its logs from the others' (which log is whose,
+   by its path), and `Agent::of_log` asks every agent in `Agent::ALL`, so
+   it needs no list of its own; `agent.rs`'s tests want a sample log path
+   of it (`a_log_of`).
+3. Teach `lib.rs`'s look for what runs a conversation about it (see below):
+   its evidence in `RESUMERS`, how `copies_in` tells which of its processes
+   runs the conversation (each agent is named there, and clippy refuses a
+   `_`), and, if its command line resumes a conversation in words
+   `resumes` doesn't know yet, those words.
+4. Write its `Runner` and `Finder`, and add them to `RUNNERS`, `FINDERS`,
    `HELPER` and `AGENTS_PY`.
-4. Write its log reader and slash commands, and add them to `logs.js` and
+5. Write its log reader and slash commands, and add them to `logs.js` and
    `slash.js`; its settings, if Sheepy edits them, to `agentSettings.js`.
-5. Give `test/agent-contract.test.js` a short log of it, and run the tests.
-   The contract tests (that file, `agent.rs`, `test/agents.test.js`) ask the
-   same of every agent, and name what a new one lacks.
-6. Turn on each feature as it works.
+6. Give `test/agent-contract.test.js` a short log of it, and run the tests.
+   The contract tests (that file, `agent.rs`, `test/agents.test.js`,
+   `test/agent-runners.test.js`) ask the same of every agent, and name what
+   a new one lacks.
+7. Turn on each feature as it works.
 
 The look for what runs a conversation (`RESUMERS` in `lib.rs`) is one shell
 script for all of them, since it has to read a machine's processes once. An

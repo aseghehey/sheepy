@@ -2,6 +2,8 @@
 // (every reply records them), or as just changed from here. Plain functions,
 // tested in test/models.test.js.
 
+import { can } from "./agents.js";
+
 export const EFFORTS = ["low", "medium", "high", "xhigh", "max"];
 
 /** Why a model's effort can't be chosen or shown: it has none. */
@@ -19,6 +21,23 @@ export const MODEL_CHOICES = [
 ];
 
 export const OUTPUT_STYLES = ["default", "Explanatory", "Learning"];
+
+/**
+ * Whether Sheepy offers a model menu for `agent`: one its program lists
+ * (feature "asksForModels"), or Claude Code's aliases ("modelAliases").
+ * An agent with neither has no model or effort menu.
+ */
+export const hasModelMenu = (agent) => can(agent, "asksForModels") || can(agent, "modelAliases");
+
+/**
+ * The models and efforts Sheepy offers `agent` without asking its program:
+ * Claude Code's aliases and every effort for one with "modelAliases",
+ * none for another (an agent that "asksForModels" is asked instead).
+ */
+export function knownModels(agent) {
+  if (!can(agent, "modelAliases")) return { models: [], efforts: [] };
+  return { models: MODEL_CHOICES.filter((m) => m.id !== "default").map((m) => ({ id: m.id, label: m.label })), efforts: EFFORTS };
+}
 
 const cap = (s) => s.charAt(0).toUpperCase() + s.slice(1);
 

@@ -4,7 +4,7 @@ import type { AgentModel } from "../lib/core";
 import { DEFAULT_AGENT, agentNamed, can } from "../lib/agents.js";
 import type { AgentId } from "../lib/agents.js";
 import { agentOf } from "../lib/sessions.js";
-import { EFFORTS, MODEL_CHOICES, shownModel } from "../lib/models.js";
+import { hasModelMenu, knownModels, shownModel } from "../lib/models.js";
 
 export type ModelLog = { model: string | null; effort: string | null; at: string | null };
 export type ModelChange = { model?: string; effort?: string; at: number };
@@ -83,6 +83,8 @@ export function ModelMenu({ address, machine = null, agent = DEFAULT_AGENT, stat
   const efforts = effortsOf(shown.id ?? null);
   // An effort set only as the agent starts: the session is restarted for it.
   const restarts = can(agent, "restartsForEffort") && !apply;
+  // An agent with no models known has no menu.
+  if (!hasModelMenu(agent)) return null;
   return (
     <div className={`model-picker ${shown.pending ? "pending" : ""}`} title={busyNote}>
       <select aria-label="Model" value={current} disabled={!ready}
@@ -107,7 +109,8 @@ export function ModelMenu({ address, machine = null, agent = DEFAULT_AGENT, stat
 
 /**
  * The models and efforts to offer for an agent on a machine: what its
- * program offers there, or Claude Code's aliases. `effortsOf(model)`: the
+ * program offers there, or what Sheepy knows of it (`knownModels`: Claude
+ * Code's aliases, none for an agent with neither). `effortsOf(model)`: the
  * efforts a model takes (every one there is, for a model that isn't listed).
  * `asking`: its program hasn't answered yet.
  */
@@ -121,7 +124,10 @@ export function useOffers(agent: AgentId, machine: string | null) {
     modelsOf(agent, machine).then((m) => { if (alive) setOffered(m); }).catch(() => { if (alive) setOffered([]); });
     return () => { alive = false; };
   }, [agent, asks, machine]);
-  if (!asks) return { models: ALIASES, effortsOf: () => EFFORTS, asking: false };
+  if (!asks) {
+    const known = knownModels(agent);
+    return { models: known.models, effortsOf: () => known.efforts, asking: false };
+  }
   const list = offered ?? [];
   return {
     models: list.map((m) => ({ id: m.slug, label: m.name })),
@@ -129,8 +135,6 @@ export function useOffers(agent: AgentId, machine: string | null) {
     asking: offered === null,
   };
 }
-
-const ALIASES = MODEL_CHOICES.filter((m) => m.id !== "default").map((m) => ({ id: m.id, label: m.label }));
 
 /** An agent's models on a machine, asked once while Sheepy runs. */
 const asked = new Map<string, Promise<AgentModel[]>>();

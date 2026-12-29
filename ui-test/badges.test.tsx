@@ -10,7 +10,9 @@ import { dirname, join } from "node:path";
 // @ts-expect-error the same
 import { fileURLToPath } from "node:url";
 import { composerBadges, PROVIDERS, ORDER, type BadgeSpec, type ChatView, type Registered } from "../src/lib/badges";
-import working from "../src/lib/badges/working";
+import activity from "../src/lib/badges/activity";
+import background from "../src/lib/badges/background";
+import context from "../src/lib/badges/context";
 import { Badge, toneStyle } from "../src/components/badges/Badge";
 import { BadgeRow } from "../src/components/badges/BadgeRow";
 import { PALETTES, paletteVars } from "../src/lib/themes.js";
@@ -65,21 +67,91 @@ describe("the badges' registry", () => {
 
   it("finds its providers by their files in src/lib/badges, sorted by name", () => {
     const names = PROVIDERS.map((p) => p.name);
-    expect(names).toContain("working");
-    expect(names).toEqual([...names].sort());
-    expect(composerBadges({ ...view, state: "working" }).map((s) => s.id)).toContain("working");
+    expect(names).toEqual(["activity", "background", "context", "model", "runs-as"]);
+    expect(composerBadges({ ...view, state: "working", usage: { used: 10, max: 100 } }).map((s) => s.id)).toEqual(["model", "activity", "context"]);
   });
 });
 
-describe("the working provider", () => {
+// What the helper says it's doing (lib/doing.js readDoing), at NOW.
+const NOW = 1_000_000;
+const doing = (steps: any[] = [], tasks: any[] = [], heard = NOW) => ({ steps, tasks, heard, context: null, at: NOW });
+const step = (tool: string, what: string | null, since: number) => ({ id: `${tool}${since}`, tool, what, since, now: null });
+
+describe("the activity provider", () => {
+  const working: ChatView = { ...view, state: "working", now: NOW, agentName: "Claude" };
   it("says nothing unless the agent works", () => {
-    for (const state of ["idle", "blocked", "exited"]) expect(working({ ...view, state })).toEqual([]);
+    for (const state of ["idle", "blocked", "exited"]) expect(activity({ ...working, state, doing: doing([step("Bash", "x", 0)]) })).toEqual([]);
   });
 
-  it("says what it's doing when known, else that it's working, as a busy badge", () => {
-    expect(working({ ...view, state: "working" })).toEqual([{ id: "working", tone: "warn", label: "Working…", title: "The agent is working", busy: true, order: ORDER.doing }]);
-    expect(working({ ...view, state: "working", activity: "  Running tests " })[0]).toMatchObject({ label: "Running tests", title: "The agent is working: Running tests" });
-    expect(working({ ...view, state: "working", activity: "   " })[0].label).toBe("Working…");
+  it("without its helper: what herdr-core says it's doing, else that it works, as a busy badge", () => {
+    expect(activity({ ...view, state: "working" })).toEqual([{ id: "activity", tone: "warn", label: "Working…", title: "The agent is working", busy: true, order: ORDER.doing }]);
+    expect(activity({ ...working, activity: "  Running tests " })[0]).toMatchObject({ label: "Running tests", title: "Claude is working: Running tests" });
+    expect(activity({ ...working, activity: "   " })[0].label).toBe("Working…");
+    // Thinking, between steps.
+    expect(activity({ ...working, doing: doing() })[0].label).toBe("Working…");
+  });
+
+  it("the step it's on, how long it has run, and the others beside it in the tooltip", () => {
+    const one = activity({ ...working, doing: doing([step("Bash", "Run the tests", NOW - 65_000)]) });
+    expect(one).toEqual([{ id: "activity", tone: "warn", label: "Run the tests · 1:05", title: "Claude is running:\nRun the tests: 1:05", busy: true, order: ORDER.doing }]);
+    const two = activity({ ...working, doing: doing([step("Bash", "Run the tests", NOW - 65_000), step("Read", "/srv/shop/parse.js", NOW - 2000)]) })[0];
+    expect(two.label).toBe("Reading parse.js +1 · 2s");
+    expect(two.title).toBe("Claude is running:\nRun the tests: 1:05\nReading parse.js: 2s");
+  });
+
+  it("once it's quieter than it would be while working: that it may be stuck, as a button that stops it", () => {
+    // Bash beats every 30 s: past three missed, and past 10 minutes otherwise (lib/doing.js).
+    const bash = doing([step("Bash", "Run the tests", NOW - 200_000)], [], NOW - 90_000);
+    expect(activity({ ...working, doing: bash })[0].tone).toBe("warn");
+    const quiet = activity({ ...working, doing: { ...bash, heard: NOW - 90_001 } })[0];
+    expect(quiet).toMatchObject({ tone: "danger", label: "May be stuck · quiet 1:30", action: "stop" });
+    expect(quiet.busy).toBeFalsy();
+    expect(quiet.title).toMatch(/^Claude has said nothing for 1:30/);
+    // Codex says nothing while a command runs: its stream's limit only.
+    expect(activity({ ...working, agent: "codex", agentName: "Codex", doing: { ...bash, heard: NOW - 90_001 } })[0].tone).toBe("warn");
+  });
+});
+
+describe("the background provider", () => {
+  const task = (id: string, state: string, more: any = {}) => ({ id, kind: "command", what: `Task ${id}`, state, since: NOW - 40_000, ended: state === "running" ? null : NOW - 10_000, now: null, ...more });
+  it("nothing without tasks", () => {
+    expect(background(view)).toEqual([]);
+    expect(background({ ...view, doing: doing() })).toEqual([]);
+  });
+
+  it("how many still run, each in the tooltip with its state, and a button that lists them", () => {
+    const [b] = background({ ...view, now: NOW, doing: doing([], [task("a", "running"), task("b", "done", { kind: "agent" }), task("c", "failed")]) });
+    expect(b).toEqual({ id: "background", tone: "accent", label: "1 in background", busy: true, action: "tasks", order: ORDER.doing + 10,
+      title: "Task a: running 40s\nTask b: done in 30s\nTask c: failed after 30s" });
+  });
+
+  it("all done: how many, quiet", () => {
+    expect(background({ ...view, now: NOW, doing: doing([], [task("a", "done")]) })[0]).toMatchObject({ tone: "neutral", label: "1 background task done", busy: false });
+    expect(background({ ...view, now: NOW, doing: doing([], [task("a", "done"), task("b", "stopped")]) })[0].label).toBe("2 background tasks done");
+  });
+});
+
+describe("the context provider", () => {
+  it("nothing when it isn't known", () => {
+    expect(context(view)).toEqual([]);
+    expect(context({ ...view, usage: null })).toEqual([]);
+  });
+
+  it("its share of the window, the tokens and where it compacts in the tooltip; warn near it, danger at it", () => {
+    // Claude Code's own numbers, as recorded: a 400k window, compacting at 367k.
+    const at = (used: number) => context({ ...view, agentName: "Claude", usage: { used, max: 400000, threshold: 367000 } })[0];
+    expect(at(19391)).toEqual({ id: "context", tone: "neutral", label: "5% context", order: ORDER.context,
+      title: "19,391 of 400,000 tokens of context used (5%)\nClaude compacts the conversation at 367,000 (92%)" });
+    expect(at(334000).tone).toBe("warn");
+    expect(at(367000)).toMatchObject({ tone: "danger", label: "92% context" });
+    expect(at(367000).title).toMatch(/Claude compacts the conversation now: it's past 367,000$/);
+  });
+
+  it("Codex's: where it compacts from its window; a log's: its window only; else tokens", () => {
+    expect(context({ ...view, agent: "codex", agentName: "Codex", usage: { used: 100000, max: 258400 } })[0].title).toBe(
+      "100,000 of 258,400 tokens of context used (39%)\nCodex compacts the conversation at 244,800 (95%)");
+    expect(context({ ...view, usage: { used: 50000, window: 200000 } })[0]).toMatchObject({ label: "25% context", title: "50,000 of 200,000 tokens of context used (25%)" });
+    expect(context({ ...view, usage: { used: 60 } })[0]).toMatchObject({ label: "60 tokens", title: "60 tokens of context used" });
   });
 });
 
