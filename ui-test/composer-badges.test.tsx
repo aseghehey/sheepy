@@ -26,9 +26,9 @@ import { dirname, join } from "node:path";
 
 const KEY = "6b133875abcd";
 const LOGS: Record<string, string> = {
-  claude: "/h/.claude/projects/-srv-shop/0412402d-2239-43de-b2a4-2e360538da88.jsonl",
+  claude: "/h/.claude/projects/-srv-shop/00000000-0000-4000-8000-000000000019.jsonl",
   codex: "/h/.codex/sessions/2026/12/01/rollout-2026-12-01T15-45-27-01a20000-0000-7000-8000-000000000010.jsonl",
-  kiro: "/h/.kiro/sessions/9f86d081884c7d65/sess_0412402d-2239-43de-b2a4-2e360538da88/messages.jsonl",
+  kiro: "/h/.kiro/sessions/9f86d081884c7d65/sess_00000000-0000-4000-8000-000000000019/messages.jsonl",
 };
 
 /** A chat Sheepy's helper runs for `agent`, its state `state` as the helper writes it. */

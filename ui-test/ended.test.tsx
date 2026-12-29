@@ -8,7 +8,7 @@ import { handlers, emit, callsOf } from "./tauri";
 import { HELPER_VERSION } from "../src/lib/helper.js";
 import { WAIT } from "./patience";
 
-const ID = "0412402d-2239-43de-b2a4-2e360538da88";
+const ID = "00000000-0000-4000-8000-000000000019";
 const LOG = `/h/.claude/projects/-srv-shop/${ID}.jsonl`;
 const KEY = "6b133875abcd";
 const conversation = { machine: "vps", agent: "claude", agent_session_id: ID, cwd: "/srv/shop", title: "Fix the build", grp: "Shop" };

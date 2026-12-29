@@ -1040,8 +1040,8 @@ con.commit()
         let home = crate::hc::fake::Home::new();
         let session = Running::start();
         let me = session.pid();
-        let kept = "0412402d-2239-43de-b2a4-2e360538da01";
-        let lost = "0412402d-2239-43de-b2a4-2e360538da02";
+        let kept = "00000000-0000-4000-8000-000000000011";
+        let lost = "00000000-0000-4000-8000-000000000012";
         let record = |sid: &str, pid: u32| {
             format!(r#"{{"pid":{pid},"sessionId":"{sid}","cwd":"/w","kind":"interactive"}}"#)
         };
@@ -1052,7 +1052,7 @@ con.commit()
         let ended = ended_pid();
         home.write(
             &format!(".claude/sessions/{ended}.json"),
-            &record("0412402d-2239-43de-b2a4-2e360538da03", ended),
+            &record("00000000-0000-4000-8000-000000000013", ended),
         );
         let log = home.write(&format!(".claude/projects/-w/{kept}.jsonl"), "{}\n");
         std::os::unix::fs::symlink(
@@ -1087,7 +1087,7 @@ con.commit()
         let herdr = crate::hc::fake::Herdr::machine("");
         let session = Running::start();
         let me = session.pid();
-        let sid = "0412402d-2239-43de-b2a4-2e360538da04";
+        let sid = "00000000-0000-4000-8000-000000000014";
         let record = herdr.home().join(format!(".claude/sessions/{me}.json"));
         std::fs::create_dir_all(record.parent().unwrap()).unwrap();
         std::fs::write(
@@ -1152,7 +1152,7 @@ con.commit()
     #[tokio::test]
     async fn codex_logs_gone_or_odd_are_passed_over() {
         let home = crate::hc::fake::Home::new();
-        let tid = "01a23391-ddb5-7183-a25d-c6052d8c7d86";
+        let tid = "01a20000-0000-7000-8000-000000000010";
         let day = ".codex/sessions/2026/12/18";
         let log = home.write(
             &format!("{day}/rollout-2026-12-18T10-00-00-{tid}.jsonl"),
@@ -1169,7 +1169,7 @@ con.commit()
 
         home.write(
             &format!(
-                "{day}/rollout-2026-12-18T11-00-00-01a23391-ddb5-7183-a25d-c6052d8c7d87.jsonl"
+                "{day}/rollout-2026-12-18T11-00-00-01a20000-0000-7000-8000-000000000011.jsonl"
             ),
             "{\"type\":\"session_meta\",\"payload\":\"not a record\"}\n",
         );

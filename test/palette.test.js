@@ -67,7 +67,7 @@ test("archived: what was said counts too, running sessions only counted", () => 
   const lists = [{ machine: "vps", answer: { sessions: [
     { session: "a", name: "Library work", project: "/w/dms", last_ts: 5 },
     { session: "b", title: "Deploy fix", project: "/w/infra", last_ts: 9 },
-    { session: "c", name: "ConfigService follow ups", live: { pid: 3 }, last_ts: 99 },
+    { session: "c", name: "Billing service follow ups", live: { pid: 3 }, last_ts: 99 },
   ] } }];
   const results = [
     { machine: "vps", session: "b", last_ts: 9, hits: [{ snippet: "Created REVIEW-4242", highlights: [] }] },
@@ -82,9 +82,9 @@ test("archived: what was said counts too, running sessions only counted", () => 
 
 import { searchNotes } from "../src/lib/palette.js";
 test("search says which machines it couldn't include, and why", () => {
-  const known = [{ name: "devdesk", state: "needs_login" }, { name: "build", state: "unreachable" }, { name: "ok", state: "connected" }, { name: "new", state: "connecting" }];
+  const known = [{ name: "devhost", state: "needs_login" }, { name: "build", state: "unreachable" }, { name: "ok", state: "connected" }, { name: "new", state: "connecting" }];
   assert.deepEqual(searchNotes(known), [
-    { text: "devdesk needs a login: refresh your credentials, or run herdr-core machine login devdesk. Its sessions aren't included.", reconnect: "devdesk" },
+    { text: "devhost needs a login: refresh your credentials, or run herdr-core machine login devhost. Its sessions aren't included.", reconnect: "devhost" },
     { text: "build can't be reached. Its sessions aren't included.", reconnect: null },
     { text: "new is still connecting. Its sessions aren't included.", reconnect: null },
   ]);
@@ -98,5 +98,5 @@ test("search says which machines' answers failed, once per machine", () => {
     "vps: sh took longer than 60s. Its sessions aren't included.",
   ]);
   // A machine already said to be out of reach isn't said twice.
-  assert.equal(searchNotes([{ name: "devdesk", state: "needs_login" }], { devdesk: "needs a login typed by a person" }).length, 1);
+  assert.equal(searchNotes([{ name: "devhost", state: "needs_login" }], { devhost: "needs a login typed by a person" }).length, 1);
 });

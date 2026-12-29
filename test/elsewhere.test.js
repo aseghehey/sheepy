@@ -8,11 +8,11 @@ const found = [
   { agent: "codex", pid: 301, ancestors: [300, 1], cwd: "/w/cli", session: "c3", log: "/c/c3.jsonl", title: null, status: null, app: "tmux" },
   { agent: "claude", pid: 401, ancestors: [400], cwd: "/w/x", session: "s4", log: null, title: "No messages yet", status: "idle", app: null },
 ];
-const sheepy = [{ address: "devdesk/t1", state: "live", foreground: { pid: 300 } }, { address: "t9", state: "live", foreground: { pid: 100 } }];
+const sheepy = [{ address: "devhost/t1", state: "live", foreground: { pid: 300 } }, { address: "t9", state: "live", foreground: { pid: 100 } }];
 
 test("leaves out Sheepy's own sessions (by machine) and ones with nothing to show", () => {
-  const onDev = elsewhere(found, "devdesk", sheepy);
-  assert.deepEqual(onDev.map((s) => s.pid), [201, 101], "codex 301 is in devdesk/t1; 401 has no log");
+  const onDev = elsewhere(found, "devhost", sheepy);
+  assert.deepEqual(onDev.map((s) => s.pid), [201, 101], "codex 301 is in devhost/t1; 401 has no log");
   const here = elsewhere(found, null, sheepy);
   assert.deepEqual(here.map((s) => s.pid), [201, 301], "here, pid 100 is Sheepy's t9");
 });
@@ -60,7 +60,7 @@ test("a conversation running outside and in Sheepy at once is marked, and listed
     { agent: "codex", pid: 20, ancestors: [19, 1], cwd: "/w", session: "c1", log: "/c/1.jsonl", title: null, status: null, app: "herdr" },
     { agent: "claude", pid: 30, ancestors: [1], cwd: "/x", session: "s3", log: "/l/3.jsonl", title: "Other", status: "busy", app: "iTerm" },
   ];
-  const list = elsewhere(found, "devdesk", [{ address: "devdesk/t2d", state: "live", foreground: { pid: 19 } }]);
+  const list = elsewhere(found, "devhost", [{ address: "devhost/t2d", state: "live", foreground: { pid: 19 } }]);
   assert.deepEqual(list.map((s) => [s.pid, s.duplicate]), [[10, true], [30, false]]);
 });
 

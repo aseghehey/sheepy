@@ -7864,7 +7864,7 @@ echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --
 
     #[tokio::test]
     async fn the_machines_are_herdr_cores_list() {
-        let list = machine_list(&["devdesk", "vps"]);
+        let list = machine_list(&["devhost", "vps"]);
         let herdr = Herdr::answering(&Answer::ok(&list));
         assert_eq!(machines().await.unwrap(), list);
         assert_eq!(herdr.calls(), calls(&[&["machine", "ls", "--json"]]));
@@ -7883,7 +7883,7 @@ echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --
             added
         );
         assert_eq!(
-            machine_add("devdesk".into(), Some("  ".into()))
+            machine_add("devhost".into(), Some("  ".into()))
                 .await
                 .unwrap(),
             added
@@ -7900,7 +7900,7 @@ echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --
                     "--name",
                     "box"
                 ],
-                &["machine", "add", "devdesk", "--json", "--install"]
+                &["machine", "add", "devhost", "--json", "--install"]
             ])
         );
     }
@@ -7970,7 +7970,7 @@ echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --
     #[tokio::test]
     async fn a_machines_health_is_the_stats_scripts_answer_there() {
         let herdr = Herdr::new(&format!(
-            r#"case "$*" in *"--on devdesk "*) {} ;; *) {} ;; esac"#,
+            r#"case "$*" in *"--on devhost "*) {} ;; *) {} ;; esac"#,
             Exec::exited(0, "uptime=360\nncpu=8\n", "")
                 .answer()
                 .script(),
@@ -7979,7 +7979,7 @@ echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --
                 .script(),
         ));
         assert_eq!(
-            machine_stats(Some("devdesk".into())).await.unwrap(),
+            machine_stats(Some("devhost".into())).await.unwrap(),
             "uptime=360\nncpu=8\n"
         );
         assert_eq!(
@@ -7990,7 +7990,7 @@ echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --
             "exec",
             "--json",
             "--on",
-            "devdesk",
+            "devhost",
             "--timeout",
             "20",
             "--",
@@ -8880,8 +8880,8 @@ echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --
     }
 
     const CLAUDE_LOG: &str =
-        "/home/me/.claude/projects/-srv-shop/0412402d-2239-43de-b2a4-2e360538da88.jsonl";
-    const CLAUDE_SESSION: &str = "0412402d-2239-43de-b2a4-2e360538da88";
+        "/home/me/.claude/projects/-srv-shop/00000000-0000-4000-8000-000000000019.jsonl";
+    const CLAUDE_SESSION: &str = "00000000-0000-4000-8000-000000000019";
 
     /// Its labels go with it: what places it in Herdr, and Sheepy's own
     /// that say what the session is (its name, group and fork link). Its
@@ -9095,7 +9095,7 @@ echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --
     /// agents.py's handoff, as the stand-in answers it (its text is
     /// agents.py's own, tested in test/handoff.test.js).
     const READS_THE_HANDOFF: &str = r#"*" handoff /"*"#;
-    const HANDED_OFF: &str = "<sheepy-handoff from=\"0412402d-2239-43de-b2a4-2e360538da88\" was=\"reviewer\" to=\"oncall\" end=\"900\">\nYou: fix the build\n</sheepy-handoff>";
+    const HANDED_OFF: &str = "<sheepy-handoff from=\"00000000-0000-4000-8000-000000000019\" was=\"reviewer\" to=\"oncall\" end=\"900\">\nYou: fix the build\n</sheepy-handoff>";
 
     /// The stand-in for a switch of sw/t1 (helper abc12345, idle as
     /// `reviewer` on CLAUDE_SESSION, `more` in its state too): at the first
@@ -10112,7 +10112,7 @@ echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --
             (r#""run "*"#, started_as("rc/t5")),
         ]);
         let herdr = core_answering(&cases);
-        let codex_id = "01a23391-ddb5-7183-a25d-c6052d8c7d86";
+        let codex_id = "01a20000-0000-7000-8000-000000000010";
         let r = resume_timed(
             &mut timing::Clock::new(),
             Some("rc".into()),
@@ -10546,7 +10546,7 @@ echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --
             "check the program name and cwd",
         )
         .script();
-        let codex_id = "01a23391-ddb5-7183-a25d-c6052d8c7d86";
+        let codex_id = "01a20000-0000-7000-8000-000000000010";
         let mut cases = nothing_open_but(5150, Agent::Codex, codex_id);
         cases.extend([
             (CHECKS_A_FOLDER, folder_is("dir", "/srv/api")),
@@ -14986,7 +14986,7 @@ echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --
         std::fs::write(
             home.join(".ssh/config"),
             format!(
-                "Host devdesk build-box\n  User me\nhost *.corp !bastion ?x\nInclude conf.d/work ~/dots/tilde {} conf.d/*\nHOST gh\n  HostName github.com\n",
+                "Host devhost build-box\n  User me\nhost *.corp !bastion ?x\nInclude conf.d/work ~/dots/tilde {} conf.d/*\nHOST gh\n  HostName github.com\n",
                 absolute.display()
             ),
         )
@@ -15003,7 +15003,7 @@ echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --
             [
                 "abs-box",
                 "build-box",
-                "devdesk",
+                "devhost",
                 "gh",
                 "tilde-box",
                 "work-vm"
@@ -15441,7 +15441,7 @@ echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --
 
     #[tokio::test]
     async fn taking_over_ends_the_agent_there_then_resumes_it_in_sheepys_chat() {
-        let codex_id = "01a23391-ddb5-7183-a25d-c6052d8c7d86";
+        let codex_id = "01a20000-0000-7000-8000-000000000010";
         let mut cases = nothing_open_but(5150, Agent::Codex, codex_id);
         cases.extend([
             (CHECKS_A_FOLDER, folder_is("dir", "/srv/api")),
@@ -15781,7 +15781,7 @@ echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --
         let home = hc::fake::Home::new();
         home.write(
             ".ssh/config",
-            "Host devdesk\n  HostName devdesk.example.com\n  User me\nHost github.com\n  User git\nHost code\n  HostName gitlab.example.com\n",
+            "Host devhost\n  HostName devhost.example.com\n  User me\nHost github.com\n  User git\nHost code\n  HostName gitlab.example.com\n",
         );
         let ssh = ["/usr/bin/ssh"]
             .iter()
@@ -15789,9 +15789,9 @@ echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --
         assert_eq!(
             ssh_hosts().await,
             if ssh {
-                vec!["devdesk"]
+                vec!["devhost"]
             } else {
-                vec!["code", "devdesk"]
+                vec!["code", "devhost"]
             },
             "github.com by its name; code by its HostName, which ssh -G gives"
         );
@@ -15806,14 +15806,14 @@ echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --
         let home = hc::fake::Home::new();
         home.write(
             ".ssh/config",
-            "Host devdesk\nHost repo\nHost code\nHost lost\n",
+            "Host devhost\nHost repo\nHost code\nHost lost\n",
         );
         hc::fake::write_program(
             &home.join(".harness/bin/ssh"),
             r#"#!/bin/sh
 printf '%s\n' "$*" >> "$HOME/ssh-calls"
 case $3 in
-  devdesk) printf 'user me\nhostname devdesk.example.com\nport 22\n' ;;
+  devhost) printf 'user me\nhostname devhost.example.com\nport 22\n' ;;
   repo) printf 'user git\nhostname 10.0.0.5\nport 22\n' ;;
   code) printf 'user me\nhostname gitlab.example.com\nport 22\n' ;;
   *) printf 'user git\n'; echo "ssh: Could not resolve hostname $3" >&2; exit 255 ;;
@@ -15822,7 +15822,7 @@ esac
         );
         assert_eq!(
             ssh_hosts().await,
-            ["devdesk", "lost"],
+            ["devhost", "lost"],
             "repo logs in as git and code is at gitlab, by ssh -G; lost's ssh -G failed"
         );
         let mut calls: Vec<String> = std::fs::read_to_string(home.join("ssh-calls"))
@@ -15833,7 +15833,7 @@ esac
         calls.sort();
         assert_eq!(
             calls,
-            ["-G -- code", "-G -- devdesk", "-G -- lost", "-G -- repo"]
+            ["-G -- code", "-G -- devhost", "-G -- lost", "-G -- repo"]
         );
     }
 
@@ -15882,8 +15882,8 @@ esac
 
     #[tokio::test]
     async fn sessions_outside_sheepy_and_codexs_tasks_come_from_the_machine() {
-        let found = r#"{"sessions":[{"agent":"codex","pid":5150,"cwd":"/srv/api","session":"01a23391-ddb5-7183-a25d-c6052d8c7d86"}]}"#;
-        let tasks = r#"{"sessions":[{"id":"01a23391-ddb5-7183-a25d-c6052d8c7d86","name":"Fix the build"}]}"#;
+        let found = r#"{"sessions":[{"agent":"codex","pid":5150,"cwd":"/srv/api","session":"01a20000-0000-7000-8000-000000000010"}]}"#;
+        let tasks = r#"{"sessions":[{"id":"01a20000-0000-7000-8000-000000000010","name":"Fix the build"}]}"#;
         let herdr = core_answering(&[
             (
                 r#"*" discover""#,
@@ -16087,8 +16087,8 @@ esac
 
     #[tokio::test]
     async fn a_sessions_model_sub_agents_log_and_place_in_it_come_from_its_machine() {
-        let log = "/home/me/.claude/projects/-srv-shop/0412402d-2239-43de-b2a4-2e360538da88.jsonl";
-        let sub = "/home/me/.claude/projects/-srv-shop/0412402d-2239-43de-b2a4-2e360538da88/subagents/agent-a1b2.jsonl";
+        let log = "/home/me/.claude/projects/-srv-shop/00000000-0000-4000-8000-000000000019.jsonl";
+        let sub = "/home/me/.claude/projects/-srv-shop/00000000-0000-4000-8000-000000000019/subagents/agent-a1b2.jsonl";
         let herdr = core_answering(&[
             (
                 r#"*"requestedModel"*" sh 4242""#,
@@ -17461,7 +17461,7 @@ echo '{"models": [{"slug": "fake-1", "display_name": "Fake", "visibility": "list
 
     #[test]
     fn machine_names_herdr_core_takes() {
-        assert!(valid_machine_name("devdesk"));
+        assert!(valid_machine_name("devhost"));
         assert!(valid_machine_name("build-box_2.lan"));
         assert!(!valid_machine_name(""));
         assert!(!valid_machine_name("--help"));
@@ -17472,24 +17472,24 @@ echo '{"models": [{"slug": "fake-1", "display_name": "Fake", "visibility": "list
     #[test]
     fn login_answers_read() {
         assert_eq!(
-            login_answer("noise\nlogged in to devdesk: connected\n", "devdesk").unwrap(),
-            "devdesk is connected again"
+            login_answer("noise\nlogged in to devhost: connected\n", "devhost").unwrap(),
+            "devhost is connected again"
         );
         assert!(
-            login_answer("logged in to devdesk: needs_login\n", "devdesk")
+            login_answer("logged in to devhost: needs_login\n", "devhost")
                 .unwrap_err()
                 .contains("needs_login")
         );
         let e = login_answer(
             r#"{"error":{"kind":"usage","message":"logging in needs a terminal"}}"#,
-            "devdesk",
+            "devhost",
         )
         .unwrap_err();
-        assert_eq!(e, "devdesk: logging in needs a terminal");
+        assert_eq!(e, "devhost: logging in needs a terminal");
         assert!(
-            login_answer("", "devdesk")
+            login_answer("", "devhost")
                 .unwrap_err()
-                .contains("herdr-core machine login devdesk")
+                .contains("herdr-core machine login devhost")
         );
     }
 
@@ -17515,7 +17515,7 @@ echo '{"models": [{"slug": "fake-1", "display_name": "Fake", "visibility": "list
         assert!(is_git_host("GitLab", None, None));
         assert!(is_git_host("repo", Some("me"), Some("ssh.dev.azure.com")));
         assert!(!is_git_host(
-            "devdesk",
+            "devhost",
             Some("me"),
             Some("dev-box-1.example.com")
         ));
@@ -17525,7 +17525,7 @@ echo '{"models": [{"slug": "fake-1", "display_name": "Fake", "visibility": "list
             "git inside a word isn't a git server"
         );
         assert!(
-            !is_git_host("devdesk", None, None),
+            !is_git_host("devhost", None, None),
             "ssh couldn't say: kept"
         );
     }
@@ -17533,7 +17533,7 @@ echo '{"models": [{"slug": "fake-1", "display_name": "Fake", "visibility": "list
     #[test]
     fn ssh_g_answers_read() {
         let (u, h) =
-            ssh_user_and_hostname("host devdesk\nuser me\nhostname dev.example.com\nport 22\n");
+            ssh_user_and_hostname("host devhost\nuser me\nhostname dev.example.com\nport 22\n");
         assert_eq!(u.as_deref(), Some("me"));
         assert_eq!(h.as_deref(), Some("dev.example.com"));
         assert_eq!(ssh_user_and_hostname(""), (None, None));
@@ -18190,10 +18190,10 @@ mod real_acting {
         let here = std::fs::read(var("SHEEPY_REAL_HERE_BIN")).unwrap();
         let _herdr = Herdr::new(&format!("exec '{hc}' \"$@\""));
         assert!(!installed.exists(), "nothing there before");
-        let added = super::machine_add("devdesk".into(), None).await;
+        let added = super::machine_add("devhost".into(), None).await;
         println!("added: {added:?}");
         let added = added.expect("added");
-        assert_eq!(added["name"], "devdesk", "{added}");
+        assert_eq!(added["name"], "devhost", "{added}");
         let says = crate::hc::fake::command(&installed)
             .arg("--version")
             .output()
@@ -18215,22 +18215,22 @@ mod real_acting {
         }
         let listed = crate::hc::run(&["machine", "ls", "--json"]).await.unwrap();
         let machines: serde_json::Value = serde_json::from_str(listed.stdout.trim()).unwrap();
-        let devdesk = machines["machines"]
+        let devhost = machines["machines"]
             .as_array()
             .unwrap()
             .iter()
-            .find(|m| m["name"] == "devdesk")
+            .find(|m| m["name"] == "devhost")
             .cloned()
             .unwrap_or_default();
-        assert_eq!(devdesk["state"], "connected", "{machines}");
+        assert_eq!(devhost["state"], "connected", "{machines}");
         assert_eq!(
-            devdesk["version"]
+            devhost["version"]
                 .as_str()
                 .map(|v| v.trim_start_matches("hc ")),
             Some(to.as_str()),
             "{machines}"
         );
-        let ran = crate::hc::sh(Some("devdesk"), "echo ran there", &[], 20)
+        let ran = crate::hc::sh(Some("devhost"), "echo ran there", &[], 20)
             .await
             .unwrap();
         assert_eq!(ran.stdout.trim(), "ran there");

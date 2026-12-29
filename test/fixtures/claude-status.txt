@@ -5,7 +5,7 @@
 
   Version:                    2.1.330
   Session name:               /rename to add a name
-  Session ID:                 74eace74-982f-40a4-84a3-86cb005e2d29
+  Session ID:                 00000000-0000-4000-8000-000000000002
   Session kind:               interactive
   Peer address:               uds:/tmp/cc-socks/70899.sock
   cwd:                        /private/tmp/sheepy-slash

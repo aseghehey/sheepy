@@ -574,7 +574,7 @@ pub(crate) mod tests {
         m.state = "disconnected".into();
         assert!(w.plans_on(&m, NOW).is_empty());
         // Another machine's terminals are its own loop's.
-        assert!(w.plans_on(&machine("devdesk"), NOW).is_empty());
+        assert!(w.plans_on(&machine("devhost"), NOW).is_empty());
     }
 
     #[test]

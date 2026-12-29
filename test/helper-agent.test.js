@@ -46,7 +46,7 @@ for line in sys.stdin:
     print(json.dumps({"type": "control_response", "response": {"subtype": "success", "request_id": m["request_id"], "response": body}}), flush=True)
 `;
 
-const SESSION = "0412402d-2239-43de-b2a4-2e360538da88";
+const SESSION = "00000000-0000-4000-8000-000000000019";
 const PARENT = "5b0a4e1c-9d1e-4f6a-8c2b-3e7f9a1d2c4b";
 // herdr-core's terminal: the helper reports how to start it again only there.
 const TOKEN = "a-terminal-token";

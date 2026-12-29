@@ -98,7 +98,7 @@ mod tests {
         )
     }
 
-    const REQ: &str = r#"{"session_id":"6a6d8ac6-009a-430d-bd94-aa7632dcbd1f","hook_event_name":"PermissionRequest","tool_name":"Bash","tool_input":{"command":"for spec in a:1; do f=${spec%%:*}; echo \"$f\"; done","description":"Loop"},"permission_suggestions":[]}"#;
+    const REQ: &str = r#"{"session_id":"00000000-0000-4000-8000-000000000001","hook_event_name":"PermissionRequest","tool_name":"Bash","tool_input":{"command":"for spec in a:1; do f=${spec%%:*}; echo \"$f\"; done","description":"Loop"},"permission_suggestions":[]}"#;
 
     #[test]
     fn the_hook_files_the_request_and_decides_nothing() {
@@ -106,7 +106,7 @@ mod tests {
         let (code, said) = hook(REQ, None);
         assert_eq!((code, said.as_str()), (0, ""));
         let text = std::fs::read_to_string(
-            h.join(".sheepy/asks/6a6d8ac6-009a-430d-bd94-aa7632dcbd1f.jsonl"),
+            h.join(".sheepy/asks/00000000-0000-4000-8000-000000000001.jsonl"),
         )
         .unwrap();
         let got = parse(&text);
@@ -126,7 +126,7 @@ mod tests {
             hook(&pretty, None);
         }
         let text = std::fs::read_to_string(
-            h.join(".sheepy/asks/6a6d8ac6-009a-430d-bd94-aa7632dcbd1f.jsonl"),
+            h.join(".sheepy/asks/00000000-0000-4000-8000-000000000001.jsonl"),
         )
         .unwrap();
         assert_eq!(text.lines().count(), 20);
@@ -136,7 +136,7 @@ mod tests {
     #[test]
     fn the_hook_falls_back_to_the_environment_and_never_writes_outside_its_folder() {
         let h = crate::hc::fake::Home::new();
-        let odd = REQ.replace("6a6d8ac6-009a-430d-bd94-aa7632dcbd1f", "../../escape");
+        let odd = REQ.replace("00000000-0000-4000-8000-000000000001", "../../escape");
         hook(&odd, None);
         assert!(
             !h.join(".sheepy/asks").exists()
@@ -157,17 +157,17 @@ mod tests {
 
     #[test]
     fn session_ids_are_checked() {
-        assert!(valid_session("6a6d8ac6-009a-430d-bd94-aa7632dcbd1f"));
+        assert!(valid_session("00000000-0000-4000-8000-000000000001"));
         assert!(!valid_session("../etc/passwd"));
         assert!(!valid_session("short"));
-        assert!(!valid_session("6a6d8ac6 009a"));
+        assert!(!valid_session("00000000 009a"));
     }
 
     #[tokio::test]
     async fn requests_are_read_from_the_sessions_machine() {
         let herdr = crate::hc::fake::Herdr::machine("");
         let h = herdr.home();
-        let id = "6a6d8ac6-009a-430d-bd94-aa7632dcbd1f";
+        let id = "00000000-0000-4000-8000-000000000001";
         std::fs::create_dir_all(h.join(".sheepy/asks")).unwrap();
         std::fs::write(
             h.join(format!(".sheepy/asks/{id}.jsonl")),

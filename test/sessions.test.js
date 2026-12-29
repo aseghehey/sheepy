@@ -135,7 +135,7 @@ test("a move shows at once and is dropped once herdr-core has it", () => {
 });
 
 test("a session that has just started (status still null) doesn't break the sidebar", () => {
-  const fresh = { address: "devdesk/t20", agent: "claude", status: null, labels: {}, foreground: { cwd: "/w" } };
+  const fresh = { address: "devhost/t20", agent: "claude", status: null, labels: {}, foreground: { cwd: "/w" } };
   assert.equal(activityOf(fresh), null);
   assert.equal(activityOf({ status: { msg: "Reading files" } }), "Reading files");
   assert.equal(activityOf({}), null);
@@ -180,7 +180,7 @@ test("Codex sessions are listed with Claude Code's; other programs aren't", () =
 
 test("a shell Sheepy left is listed as one, in its group; nothing else without an agent is", () => {
   const live = (address, extra) => ({ address, state: "live", labels: {}, ...extra });
-  const left = { "sheepy.left": "0412402d-2239-43de-b2a4-2e360538da88", "sheepy.title": "API work" };
+  const left = { "sheepy.left": "00000000-0000-4000-8000-000000000019", "sheepy.title": "API work" };
   const ws = windows([
     live("t1", { foreground: { name: "claude", cwd: "/w" } }),
     live("t2", { foreground: { name: "sh", cwd: "/w" }, labels: left }),
@@ -210,7 +210,7 @@ test("a conversation locked to another copy is recognized on the screen", () => 
 
 test("a conversation's id from its log's name", () => {
   assert.equal(sessionOfLog("/h/.codex/sessions/2026/12/02/rollout-2026-12-02T06-10-41-01a2355f-9596-7920-932d-3f9cfaed69bd.jsonl"), "01a2355f-9596-7920-932d-3f9cfaed69bd");
-  assert.equal(sessionOfLog("/h/.claude/projects/-w/0412402d-2239-43de-b2a4-2e360538da88.jsonl"), "0412402d-2239-43de-b2a4-2e360538da88");
+  assert.equal(sessionOfLog("/h/.claude/projects/-w/00000000-0000-4000-8000-000000000019.jsonl"), "00000000-0000-4000-8000-000000000019");
   assert.equal(sessionOfLog("/tmp/notes.txt"), null);
   assert.equal(sessionOfLog(null), null);
 });

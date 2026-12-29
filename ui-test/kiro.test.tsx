@@ -11,7 +11,7 @@ import { HELPER_VERSION } from "../src/lib/helper.js";
 import { NO_EFFORT } from "../src/lib/models.js";
 import { handlers, emit, callsOf } from "./tauri";
 
-const ID = "sess_0412402d-2239-43de-b2a4-2e360538da88";
+const ID = "sess_00000000-0000-4000-8000-000000000019";
 const LOG = `/home/me/.kiro/sessions/0123456789abcdef/${ID}/messages.jsonl`;
 const KEY = "6b133875abcd";
 const kiroTerm = { address: "t2", state: "live", title: "kiro-cli", labels: {},
@@ -272,7 +272,7 @@ describe("Kiro's choices and lists", () => {
     expect(screen.getByText("Reading the models…")).toBeTruthy();
     expect(await screen.findByText(NO_EFFORT)).toBeTruthy();
     handlers.agent_models = () => { throw "kiro-cli isn't installed there"; };
-    rerender(<PickCard {...props} what="model" machine="devdesk" current={{ model: null, effort: null }} />);
+    rerender(<PickCard {...props} what="model" machine="devhost" current={{ model: null, effort: null }} />);
     expect(await screen.findByText(/^Its models couldn't be read\. Type \/model and a model's id/)).toBeTruthy();
   });
 

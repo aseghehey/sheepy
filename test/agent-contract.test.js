@@ -12,7 +12,7 @@ import { CHAT_RUNS, GROUPS, registryOf } from "../src/lib/slash.js";
 import { PALETTES } from "../src/lib/themes.js";
 
 const icons = readFileSync(new URL("../src/components/icons.tsx", import.meta.url), "utf8");
-const U = "0412402d-2239-43de-b2a4-2e360538da88";
+const U = "00000000-0000-4000-8000-000000000019";
 
 // Each agent's log of one short conversation: where it is, the session it
 // is, and its lines: "Add a health check" → a command → "Added /health.".

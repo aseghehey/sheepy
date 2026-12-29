@@ -23,7 +23,7 @@ const AGENTS = {
 };
 const KEY = "6b133875abcd";
 const NEW_KEY = "7c244986bcde";
-const OLD = "0412402d-2239-43de-b2a4-2e360538da88";
+const OLD = "00000000-0000-4000-8000-000000000019";
 const NEW = "5a1b2c3d-1111-4222-8333-944455556666";
 const DIR = "/h/.claude/projects/-srv-shop";
 

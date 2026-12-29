@@ -1651,9 +1651,9 @@ async fn a_move_to_a_terminal_left_part_way_goes_on_in_a_terminal() {
 #[tokio::test]
 async fn another_machines_actions_are_left_to_its_own_pass() {
     let mut w = World::new();
-    w.hands.add(chat("devdesk/t1", Some("c1"), None));
-    let c = conversation("devdesk", "c1");
-    left_part_way(&mut w.r, CLOSE, "devdesk/t1", &c, json!({}));
+    w.hands.add(chat("devhost/t1", Some("c1"), None));
+    let c = conversation("devhost", "c1");
+    left_part_way(&mut w.r, CLOSE, "devhost/t1", &c, json!({}));
     let d = w.act("vps", &[]).await;
     assert_eq!(d, Done::default());
     assert!(w.hands.calls().is_empty());

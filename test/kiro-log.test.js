@@ -20,7 +20,7 @@ function read(...lines) {
 const texts = (t) => t.entries.map((e) => [e.kind, e.text ?? e.items.map((i) => `${i.name} ${i.summary}`).join(", ")]);
 
 test("a session is known by its log's folder", () => {
-  const id = "sess_0412402d-2239-43de-b2a4-2e360538da88";
+  const id = "sess_00000000-0000-4000-8000-000000000019";
   assert.equal(idOfLog(`/home/me/.kiro/sessions/0123456789abcdef/${id}/messages.jsonl`), id);
   assert.equal(idOfLog(`/home/me/.kiro/sessions/0123456789abcdef/${id}/session.json`), null);
   assert.equal(idOfLog("/srv/shop/messages.jsonl"), null);

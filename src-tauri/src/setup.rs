@@ -580,7 +580,7 @@ esac"#,
     /// they reach a core: a line on stdout, exit 0 (herdr-core's
     /// crates/herdr-core/src/cli.rs:619-636; `start` reaches a running core
     /// or starts one, client.rs:85-99).
-    const RUNNING: &str = "echo 'core devdesk (6975a1b2) running, pid 14807, up 3s'";
+    const RUNNING: &str = "echo 'core devhost (6975a1b2) running, pid 14807, up 3s'";
 
     /// An error of herdr-core's without --json, as a line of sh: `error:
     /// <message>` and, when there is one, `hint: <hint>` on stderr

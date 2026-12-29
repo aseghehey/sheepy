@@ -8,7 +8,7 @@ import { handoffOf, handoffStart, isHandoff, switchedText, switchBody, agentLabe
 import { logReader } from "../src/lib/logs.js";
 import { queuedView } from "../src/lib/queue.js";
 
-const SID = "0412402d-2239-43de-b2a4-2e360538da88";
+const SID = "00000000-0000-4000-8000-000000000019";
 const marked = (was, to, end = 900) => `<sheepy-handoff from="${SID}" was="${was}" to="${to}" end="${end}">\nYou're taking over…\n\nYou:\nFix the build\n</sheepy-handoff>\nThat's the conversation so far.`;
 const line = (d) => ({ line: JSON.stringify(d), at: 0 });
 const you = (content, more = {}) => ({ type: "user", sessionId: "n-1", message: { role: "user", content }, ...more });

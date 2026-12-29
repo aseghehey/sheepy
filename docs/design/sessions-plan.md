@@ -12,7 +12,7 @@ apart, the earlier one wins.
 
 1. **Truthful.** What Sheepy shows is what herdr-core and the agents say,
    right now, or it says plainly that it doesn't know yet ("checking…",
-   "devdesk isn't answering"). Never guess, never show something stale as
+   "devhost isn't answering"). Never guess, never show something stale as
    current, never hide a failure or a check violation. herdr-core is the
    source of truth for anything with a terminal; Sheepy keeps no copy of
    it that could disagree.
@@ -265,7 +265,7 @@ the Mac review.
   `cargo clippy --all-targets --locked -- -D warnings`, `cargo test
   --locked`, `npm run typecheck`, `npm test` (Node ≥ 22.13).
 - **Public repository:** no company names, internal tools or hosts in
-  code, tests, docs or commits; generic examples (`vps`, `devdesk`,
+  code, tests, docs or commits; generic examples (`vps`, `devhost`,
   `/srv/shop`). Public npm registry only.
 - **Commits:** detailed bodies (what, why, how verified). Push to
   `session-truth` only; don't open a PR or merge: the maintainer's own

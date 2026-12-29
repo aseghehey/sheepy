@@ -261,7 +261,7 @@ mod tests {
     async fn a_bad_name_or_record_is_refused_before_anything_runs() {
         let home = crate::hc::fake::Home::new();
         let one = [json!({"text": "hi"})];
-        for m in [None, Some("devdesk")] {
+        for m in [None, Some("devhost")] {
             assert!(append(m, "../x.jsonl", &one).await.is_err());
             assert!(append(m, "0123456789abcdef.jsonl", &[]).await.is_err());
         }

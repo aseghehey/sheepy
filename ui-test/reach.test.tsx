@@ -13,8 +13,8 @@ const RETRY = new Date(2026, 11, 23, 9, 5).getTime();
 let reach: Record<string, any> = {};
 
 function serve() {
-  handlers.terminals = () => ({ terminals: [session("t1", "Here"), session("vps/t2", "On vps"), session("devdesk/t3", "On devdesk"), session("box/t4", "On box")] });
-  handlers.machines = () => ({ machines: [{ name: "vps", state: "connected" }, { name: "devdesk", state: "connected" }, { name: "box", state: "unreachable" }] });
+  handlers.terminals = () => ({ terminals: [session("t1", "Here"), session("vps/t2", "On vps"), session("devhost/t3", "On devhost"), session("box/t4", "On box")] });
+  handlers.machines = () => ({ machines: [{ name: "vps", state: "connected" }, { name: "devhost", state: "connected" }, { name: "box", state: "unreachable" }] });
   handlers.ssh_hosts = () => [];
   handlers.models = () => [];
   handlers.discover = () => ({ sessions: [] });
@@ -25,12 +25,12 @@ const hostOf = (name: string) => (side().getByText(name, { selector: ".host-togg
 
 describe("each machine, as Sheepy knows its sessions", () => {
   it("still checking: says so until it's known; a failed look: why, and when it looks again; the rest as they are", async () => {
-    reach = { "": { now: "live" }, vps: { now: "down", why: "vps didn't answer within 30 s", retry_at: RETRY }, devdesk: { now: "checking" },
+    reach = { "": { now: "live" }, vps: { now: "down", why: "vps didn't answer within 30 s", retry_at: RETRY }, devhost: { now: "checking" },
       box: { now: "down", why: "box is unreachable: connection refused", retry_at: null } };
     serve();
     render(<App />);
-    await side().findByText("On devdesk");
-    await waitFor(() => expect(within(hostOf("devdesk")).getByText("checking…")).toBeTruthy());
+    await side().findByText("On devhost");
+    await waitFor(() => expect(within(hostOf("devhost")).getByText("checking…")).toBeTruthy());
     expect(within(hostOf("vps")).getByRole("status").textContent).toBe("vps didn't answer within 30 s: Sheepy looks again at 09:05.");
     expect(within(hostOf("vps")).queryByText("checking…")).toBeNull();
     // Its sessions stay listed, as herdr-core has them.
@@ -40,9 +40,9 @@ describe("each machine, as Sheepy knows its sessions", () => {
     // herdr-core can't reach box: its own word for that, once, not Sheepy's too.
     expect(within(hostOf("box")).getByText(/Out of reach \(unreachable\)/)).toBeTruthy();
     expect(within(hostOf("box")).queryByText(/connection refused/)).toBeNull();
-    // devdesk read: known now.
-    reach = { ...reach, devdesk: { now: "live" } };
-    await waitFor(() => expect(within(hostOf("devdesk")).queryByText("checking…")).toBeNull(), WAIT);
+    // devhost read: known now.
+    reach = { ...reach, devhost: { now: "live" } };
+    await waitFor(() => expect(within(hostOf("devhost")).queryByText("checking…")).toBeNull(), WAIT);
     expect(screen.queryAllByText("checking…")).toEqual([]);
   });
 });

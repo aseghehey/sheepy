@@ -72,13 +72,13 @@ describe("the sidebar's groups", () => {
     handlers.terminals = () => ({ terminals: [
       t("t1", "/w/shop", 100, { "sheepy.group": "Release week" }, "Fix checkout"),
       { address: "t2", state: "live", title: "", status_ms: 50, status: null,
-        labels: { "sheepy.group": "Release week", "sheepy.title": "Cut the release", "sheepy.left": "0412402d-2239-43de-b2a4-2e360538da88" },
+        labels: { "sheepy.group": "Release week", "sheepy.title": "Cut the release", "sheepy.left": "00000000-0000-4000-8000-000000000019" },
         foreground: { name: "sh", argv: ["sh"], pid: 9, cwd: "/w/infra" } },
       // A shell of the person's own: not Sheepy's to list.
       { address: "t3", state: "live", title: "", labels: {}, foreground: { name: "zsh", argv: ["zsh"], pid: 8, cwd: "/w/infra" } },
     ] });
     // What Sheepy remembered of the conversation that ran there: it went on elsewhere.
-    handlers.store_sessions = () => [{ session: "0412402d-2239-43de-b2a4-2e360538da88", machine: null, agent: "claude", address: "t2",
+    handlers.store_sessions = () => [{ session: "00000000-0000-4000-8000-000000000019", machine: null, agent: "claude", address: "t2",
       cwd: "/w/infra", title: "Cut the release", group: "Release week", state: "quit", why: "its agent ended", holder: "L", seen: 1, changed: 1 }];
     handlers.store_apply = () => null;
     handlers.herdr_holder = () => "L";
@@ -105,7 +105,7 @@ describe("the sidebar's groups", () => {
     handlers.terminals = () => ({ terminals: [
       t("t1", "/w/shop", 100, { "sheepy.group": "Release week" }, "Fix checkout"),
       { address: "t2", state: "live", title: "", status_ms: 50, status: null,
-        labels: { "sheepy.group": "Release week", "sheepy.title": "Cut the release", "sheepy.left": "0412402d-2239-43de-b2a4-2e360538da88" },
+        labels: { "sheepy.group": "Release week", "sheepy.title": "Cut the release", "sheepy.left": "00000000-0000-4000-8000-000000000019" },
         foreground: { name: "sh", argv: ["sh"], pid: 9, cwd: "/w/infra" } },
     ] });
     render(<App />);
