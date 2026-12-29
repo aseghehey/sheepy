@@ -72,6 +72,20 @@ export function modelName(id) {
 }
 
 /**
+ * The Claude Code alias a model is under, as MODEL_CHOICES has them:
+ * "claude-opus-5-5[1m]" → "opus[1m]", "global.anthropic.claude-sonnet-4-6" →
+ * "sonnet", "claude-3-5-haiku-20241022" → "haiku", "Opus 5.5 (1M)" →
+ * "opus[1m]". null for one of no family Claude Code has an alias for.
+ */
+export function modelAlias(id) {
+  const name = modelName(id);
+  if (!name) return null;
+  const family = /^(opus|sonnet|haiku|fable)\b/i.exec(name)?.[1]?.toLowerCase();
+  if (!family) return null;
+  return /\(1M\)$/i.test(name) || /\[1m\]$/i.test(String(id).trim()) ? `${family}[1m]` : family;
+}
+
+/**
  * What to show for a session: `log` { model, effort, at } from its log,
  * `change` { model?, effort?, at } made from here (ms). A change wins until
  * a reply after it says what's in effect.

@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { modelName, shownModel, modelLabel, validModel } from "../src/lib/models.js";
+import { modelName, modelAlias, shownModel, modelLabel, validModel } from "../src/lib/models.js";
 
 test("model ids as people say them", () => {
   assert.equal(modelName("global.anthropic.claude-opus-5-5"), "Opus 5.5");
@@ -45,4 +45,21 @@ test("Codex's model ids as people say them", () => {
   assert.equal(modelName("gpt-6-luna"), "GPT-6 Luna");
   assert.equal(modelName("gpt-5"), "GPT-5");
   assert.equal(modelName("openai.gpt-5.1-codex-max"), "GPT-5.1 Codex Max");
+});
+
+test("the Claude Code alias a model is under", () => {
+  assert.equal(modelAlias("claude-opus-5-5[1m]"), "opus[1m]");
+  assert.equal(modelAlias("claude-opus-5-5"), "opus");
+  assert.equal(modelAlias("global.anthropic.claude-sonnet-4-6"), "sonnet");
+  assert.equal(modelAlias("claude-sonnet-4-6[1m]"), "sonnet[1m]");
+  assert.equal(modelAlias("claude-3-5-haiku-20241022"), "haiku");
+  assert.equal(modelAlias("claude-fable-5"), "fable");
+  assert.equal(modelAlias("claude-opus-5.5"), "opus", "Kiro's, with a dot");
+  assert.equal(modelAlias("Opus 5.5 (1M)"), "opus[1m]", "as it's shown");
+  assert.equal(modelAlias("opus"), "opus");
+  assert.equal(modelAlias("opus[1m]"), "opus[1m]");
+  assert.equal(modelAlias("fast-model"), null, "no family with an alias");
+  assert.equal(modelAlias("gpt-6"), null);
+  assert.equal(modelAlias(""), null);
+  assert.equal(modelAlias(null), null);
 });

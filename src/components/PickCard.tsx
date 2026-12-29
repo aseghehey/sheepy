@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type KeyboardEvent } from "react";
 import type { AgentId } from "../lib/agents.js";
-import { NO_EFFORT, modelName } from "../lib/models.js";
+import { NO_EFFORT, modelAlias, modelName } from "../lib/models.js";
 import { useOffers } from "./ModelMenu";
 import { BadgePopover, useCapHeight } from "./badges/BadgePopover";
 
@@ -57,7 +57,13 @@ export function PickCard({ what, agent, machine, current, efforts = null, onPick
   const list = useRef<HTMLDivElement>(null);
   const max = useCapHeight(card);
   const choices: Choice[] = what === "model" ? models : [];
-  const on = (c: Choice) => c.id === current.model || c.label === current.model;
+  // The current model's row: the one it is, else (a full id, as Claude Code
+  // says it: "claude-opus-5-5[1m]") the alias it's under ("opus[1m]"). One
+  // row at most.
+  const exact = choices.find((c) => c.id === current.model || c.label === current.model);
+  const alias = exact ? null : modelAlias(current.model);
+  const chosenId = exact?.id ?? (alias && choices.some((c) => c.id === alias) ? alias : null);
+  const on = (c: Choice) => c.id === chosenId;
 
   // The current model's row has the focus as it opens (after the card has
   // put it on its first control), in view.

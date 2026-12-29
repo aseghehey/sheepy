@@ -356,6 +356,28 @@ describe("a badge's card", () => {
     expect(callsOf("agent_command").filter((c) => c.command?.c === "model")).toHaveLength(1);
   });
 
+  it("the model's: a full model id, as Claude Code says it, checks the alias it's under, and only that one", async () => {
+    for (const [model, want] of [["claude-opus-5-5[1m]", "Opus, 1M context"], ["claude-opus-5-5", "Opus"], ["claude-sonnet-4-6[1m]", "Sonnet, 1M context"], ["claude-3-5-haiku-20241022", "Haiku"]] as const) {
+      serve("claude", { model, effort: "high" });
+      const row = await open();
+      fireEvent.click(within(row).getByRole("button", { name: /· high$/ }));
+      const card = await screen.findByRole("dialog", { name: "Choose the model" });
+      const checked = within(card).getAllByRole("option").filter((o) => o.getAttribute("aria-selected") === "true");
+      expect(checked.map((o) => o.getAttribute("aria-label")), model).toEqual([want]);
+      expect(checked[0].querySelector(".pick-check svg"), model).toBeTruthy();
+      await waitFor(() => expect(document.activeElement, model).toBe(checked[0]));
+      cleanup();
+    }
+  });
+
+  it("the model's: one of no family with an alias checks none", async () => {
+    serve("claude", { model: "fast-model", effort: "high" });
+    const row = await open();
+    fireEvent.click(within(row).getByRole("button", { name: /^fast-model/ }));
+    const card = await screen.findByRole("dialog", { name: "Choose the model" });
+    expect(within(card).getAllByRole("option").filter((o) => o.getAttribute("aria-selected") === "true")).toHaveLength(0);
+  });
+
   it("the model's: an effort picked changes it in place, the card staying open, the new one checked", async () => {
     serve("claude", { model: "sonnet", effort: "high" });
     const row = await open();
