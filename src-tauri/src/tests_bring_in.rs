@@ -1623,10 +1623,12 @@ async fn a_conversation_held_by_a_helper_nothing_shows_can_be_had_back() {
     let w = home.join("w");
     let key = "abcd1234abcd";
     // A helper's process, by its command line (`helper_argv`), that takes
-    // no commands: as a helper stuck, or one whose terminal went.
+    // no commands: as a helper stuck, or one whose terminal went. It
+    // sleeps 300 s, past this test's end on a loaded computer (where 60 s
+    // ran out before the clear); the clear ends it.
     let folder = home.join(format!(".sheepy/agents/{key}"));
     let mut stuck = fake::command("sh")
-        .args(["-c", "sleep 60; :", "sh", folder.to_str().unwrap()])
+        .args(["-c", "sleep 300; :", "sh", folder.to_str().unwrap()])
         .spawn()
         .unwrap();
     let since = sessions::record::now_ms() - 2 * 24 * 3600 * 1000 - 60_000;
