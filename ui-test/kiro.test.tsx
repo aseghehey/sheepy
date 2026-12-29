@@ -7,7 +7,6 @@ import { McpCard } from "../src/components/McpCard";
 import { NewSessionPalette } from "../src/components/NewSessionPalette";
 import { Palette } from "../src/components/Palette";
 import { PickCard } from "../src/components/PickCard";
-import { ModelMenu } from "../src/components/ModelMenu";
 import { HELPER_VERSION } from "../src/lib/helper.js";
 import { NO_EFFORT } from "../src/lib/models.js";
 import { handlers, emit, callsOf } from "./tauri";
@@ -241,7 +240,7 @@ describe("starting a Kiro session", () => {
     expect(screen.getByRole("dialog", { name: "New Kiro session" })).toBeTruthy();
     const model = screen.getByLabelText("Model");
     expect(await within(model).findByText("Kiro's default (Auto)")).toBeTruthy();
-    expect(callsOf("agent_models")).toEqual([{ machine: null, agent: "kiro" }]);
+    expect(callsOf("agent_models").filter((c) => c.agent === "kiro")).toEqual([{ machine: null, agent: "kiro", stamp: null }]);
     fireEvent.change(model, { target: { value: "sonnet-x" } });
     const effort = screen.getByLabelText("Effort");
     expect(within(effort).getByText("Default (high)")).toBeTruthy();
@@ -274,16 +273,7 @@ describe("Kiro's choices and lists", () => {
     expect(await screen.findByText(NO_EFFORT)).toBeTruthy();
     handlers.agent_models = () => { throw "kiro-cli isn't installed there"; };
     rerender(<PickCard {...props} what="model" machine="devdesk" current={{ model: null, effort: null }} />);
-    expect(await screen.findByText("Its models couldn't be read.")).toBeTruthy();
-  });
-
-  it("an effort in its terminal goes in as typed, with no restart", async () => {
-    handlers.agent_models = () => MODELS;
-    handlers.send = () => null;
-    render(<ModelMenu address="t2" machine="kiro-host" agent="kiro" status="idle" shown={{ model: "Sonnet X", effort: null, pending: false, id: "sonnet-x" }} onChanged={() => {}} />);
-    await waitFor(() => expect(within(screen.getByLabelText("Effort")).getByText("low")).toBeTruthy());
-    fireEvent.change(screen.getByLabelText("Effort"), { target: { value: "low" } });
-    await waitFor(() => expect(callsOf("send")[0]).toMatchObject({ address: "t2", text: "/effort low" }));
+    expect(await screen.findByText(/^Its models couldn't be read\. Type \/model and a model's id/)).toBeTruthy();
   });
 
   it("its MCP servers are listed, with nothing to reconnect", () => {

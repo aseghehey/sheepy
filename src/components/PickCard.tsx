@@ -1,10 +1,14 @@
 import { useEffect, useRef, useState, type KeyboardEvent } from "react";
 import type { AgentId } from "../lib/agents.js";
 import { NO_EFFORT, modelAlias, modelName } from "../lib/models.js";
+import { modelIn, withCurrent } from "../lib/modelSource.js";
 import { useOffers } from "./ModelMenu";
 import { BadgePopover, useCapHeight } from "./badges/BadgePopover";
 
 type Pick = "model" | "effort";
+
+// Fail open: any model's id still goes, typed after /model.
+const TYPE_ONE = "Type /model and a model's id to use another.";
 type Choice = { id: string; label: string; note?: string };
 
 /** An effort as its segment says it: "medium" is "med", the rest as they are. */
@@ -46,23 +50,23 @@ export function PickCard({ what, agent, machine, current, efforts = null, onPick
   onPick: (change: { model?: string; effort?: string }) => Promise<void>; onClose: () => void;
   anchor?: HTMLElement | null;
 }) {
-  const { models, effortsOf, asking } = useOffers(agent, machine);
+  const { models: listed, effortsOf, asking, error: unasked } = useOffers(agent, machine);
+  // The session's model as the list names it (modelIn: by its id, or the
+  // model an alias stands for), else the alias a full id is under
+  // ("claude-opus-5-5[1m]", "opus[1m]"); else it's added to the list.
+  const mine = modelIn(listed, current.model) ?? modelIn(listed, modelAlias(current.model));
+  const models = mine ? listed : withCurrent(listed, current.model);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   // The effort as just changed here, till the session says it.
   const [effortNow, setEffortNow] = useState<string | null>(null);
-  const takes = efforts ?? effortsOf(current.model);
+  const takes = efforts ?? mine?.efforts ?? effortsOf(current.model);
   const effort = effortNow ?? current.effort;
   const card = useRef<HTMLDivElement>(null);
   const list = useRef<HTMLDivElement>(null);
   const max = useCapHeight(card);
   const choices: Choice[] = what === "model" ? models : [];
-  // The current model's row: the one it is, else (a full id, as Claude Code
-  // says it: "claude-opus-5-5[1m]") the alias it's under ("opus[1m]"). One
-  // row at most.
-  const exact = choices.find((c) => c.id === current.model || c.label === current.model);
-  const alias = exact ? null : modelAlias(current.model);
-  const chosenId = exact?.id ?? (alias && choices.some((c) => c.id === alias) ? alias : null);
+  const chosenId = mine?.id ?? (current.model && choices.some((c) => c.id === current.model) ? current.model : null);
   const on = (c: Choice) => c.id === chosenId;
 
   // The current model's row has the focus as it opens (after the card has
@@ -120,7 +124,8 @@ export function PickCard({ what, agent, machine, current, efforts = null, onPick
               </button>
             );
           })}
-          {!choices.length && <div className="pick-hint">{asking ? "Reading the models…" : "Its models couldn't be read."}</div>}
+          {!choices.length && <div className="pick-hint">{asking ? "Reading the models…" : `Its models couldn't be read. ${TYPE_ONE}`}</div>}
+          {unasked && choices.length > 0 && <div className="pick-hint">{`Its models couldn't be read just now: these are the ones it listed last. ${TYPE_ONE}`}</div>}
         </div>
       )}
       {takes.length > 0 ? (

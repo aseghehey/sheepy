@@ -55,7 +55,7 @@ function moved(machine: string | null, ended: number | null, address: string) {
 }
 
 /** A model an agent offers: its efforts, and the one it starts with. */
-export interface AgentModel { slug: string; name: string; efforts: string[]; effort: string | null }
+export interface AgentModel { slug: string; name: string; efforts: string[]; effort: string | null; resolved?: string | null }
 
 export const core = {
   terminals: () => invoke<Facts>("terminals"),
@@ -100,9 +100,11 @@ export const core = {
   updateInstall: () => invoke<void>("update_install"),
   prewarm: (machine: string | null) => invoke<string[]>("prewarm", { machine }),
   ensureEncontra: (machine: string | null) => invoke<string | null>("ensure_encontra", { machine }),
-  // The models an agent offers there, asked of its program (feature "asksForModels").
-  agentModels: (machine: string | null, agent: AgentId) =>
-    invoke<{ models: AgentModel[]; default?: string | null }>("agent_models", { machine, agent }),
+  // The models an agent offers there, asked of its program (feature "asksForModels"),
+  // with its version's stamp; given the stamp of the list kept, only `same` while
+  // that's still its version's. Asked through lib/offers.ts modelsFor, never directly.
+  agentModels: (machine: string | null, agent: AgentId, stamp: string | null = null) =>
+    invoke<{ models?: AgentModel[]; default?: string | null; stamp?: string | null; same?: boolean }>("agent_models", { machine, agent, stamp }),
   // Claude Code's agents for a session in `folder` there: src-tauri/src/agents.py claude-agents.
   claudeAgents: (machine: string | null, folder: string) =>
     invoke<{ agents: { name: string; description: string; source: string; plugin: string | null; path: string }[]; skipped: { path: string; why: string }[]; partial: boolean }>("claude_agents", { machine, folder }),

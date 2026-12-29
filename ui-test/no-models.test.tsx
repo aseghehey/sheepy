@@ -4,7 +4,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { render, screen, fireEvent, waitFor } from "@testing-library/react";
 import { NewSessionPalette } from "../src/components/NewSessionPalette";
-import { ModelMenu } from "../src/components/ModelMenu";
 import { PickCard } from "../src/components/PickCard";
 import { handlers, callsOf } from "./tauri";
 
@@ -29,21 +28,19 @@ describe("an agent with no models known", () => {
     fireEvent.keyDown(screen.getByLabelText("Folder"), { key: "Enter" });
     await waitFor(() => expect(onStarted).toHaveBeenCalled());
     expect(callsOf("new_session")[0]).toMatchObject({ agent: "kiro", model: null, effort: null });
-    expect(callsOf("agent_models")).toEqual([]);
+    expect(callsOf("agent_models").filter((c) => c.agent === "kiro")).toEqual([]);
     expect(localStorage.getItem("new.model")).toBe("opus");
   });
 
-  it("has no model menu in its header, and no Claude Code models to pick in its chat", () => {
-    const { container } = render(<ModelMenu address="t2" agent="kiro" status="idle" shown={{ model: null, effort: null, pending: false }} onChanged={() => {}} />);
-    expect(container.innerHTML).toBe("");
+  it("has no Claude Code models to pick in its chat", () => {
     render(<PickCard what="model" agent="kiro" machine={null} current={{ model: null, effort: null }} onPick={async () => {}} onClose={() => {}} />);
     expect(screen.queryByText("Opus")).toBeNull();
     expect(screen.queryByText("Sonnet")).toBeNull();
   });
 
-  it("leaves Claude Code its aliases", () => {
+  it("leaves Claude Code the models Claude Code lists", async () => {
+    handlers.agent_models = ({ agent }: any) => (agent === "claude" ? { models: [{ slug: "opus", name: "Opus", efforts: ["high"] }] } : { models: [] });
     render(<PickCard what="model" agent="claude" machine={null} current={{ model: null, effort: null }} onPick={async () => {}} onClose={() => {}} />);
-    expect(screen.getByRole("option", { name: "Opus" })).toBeTruthy();
-    expect(screen.getByRole("option", { name: "Opus, 1M context" })).toBeTruthy();
+    expect(await screen.findByRole("option", { name: "Opus" })).toBeTruthy();
   });
 });

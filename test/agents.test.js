@@ -13,6 +13,8 @@ import { spawnSync, execFileSync } from "node:child_process";
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, copyFileSync, chmodSync, utimesSync, realpathSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
+import { createHash } from "node:crypto";
+import { fileURLToPath } from "node:url";
 import { AGENT_IDS } from "../src/lib/agents.js";
 import { AGENTS, HELPER, pythonArgs } from "./python.js";
 import { PATIENCE_ENV, PATIENT } from "./patience.js";
@@ -1211,6 +1213,7 @@ test("offers codex: the models Codex lists, with their efforts, and the one its 
       { slug: "gpt-5.4-mini", name: "GPT-5.4 mini", efforts: ["low"], effort: "low" },
     ],
     default: "gpt-5.4-mini",
+    stamp: null,
   }, "not hidden ones; the top-level model, not a profile's");
 });
 
@@ -1220,11 +1223,103 @@ test("offers codex: a Codex that won't list them, or none, gives no models; a co
   writeFileSync(codex, "#!/bin/sh\necho 'error: unknown command debug' >&2\nexit 2\n");
   chmodSync(codex, 0o755);
   m.write(".codex/config.toml", '[profiles.fast]\nmodel = "gpt-5.5"\n');
-  assert.deepEqual(JSON.parse(m.run("offers", "codex", codex).out), { models: [], default: null });
+  const none = { models: [], default: null, stamp: null };
+  assert.deepEqual(JSON.parse(m.run("offers", "codex", codex).out), none);
   writeFileSync(codex, CODEX("not json"));
-  assert.deepEqual(JSON.parse(m.run("offers", "codex", codex).out), { models: [], default: null });
-  assert.deepEqual(JSON.parse(m.run("offers", "codex", join(m.bin, "no-codex")).out), { models: [], default: null });
-  assert.deepEqual(JSON.parse(m.run("offers", "codex").out), { models: [], default: null });
+  assert.deepEqual(JSON.parse(m.run("offers", "codex", codex).out), none);
+  assert.deepEqual(JSON.parse(m.run("offers", "codex", join(m.bin, "no-codex")).out), none);
+  assert.deepEqual(JSON.parse(m.run("offers", "codex").out), none);
+});
+
+// Each agent's models as its program lists them, from what this Mac's
+// versions printed (test/fixtures/models: Claude Code 2.1.358's initialize
+// answer, Codex 0.180's debug models, Kiro 3.14's list-models; their ids
+// made generic). A stand-in prints its fixture only when asked as agents.py
+// asks, and says its version for `--version`.
+const FIXTURE = (name) => fileURLToPath(new URL(`./fixtures/models/${name}`, import.meta.url));
+const VERSION = "1.2.3 (Example build)";
+const STAMP = createHash("sha1").update(VERSION).digest("hex").slice(0, 16);
+const CLAUDE_ASK = '-p --input-format stream-json --output-format stream-json --verbose --no-session-persistence --strict-mcp-config --settings {"disableAllHooks": true}';
+function standIn(m, name, asked, fixture, version = VERSION) {
+  const file = join(m.bin, name);
+  writeFileSync(file, `#!/bin/sh
+echo "$*" >> "${join(m.bin, `${name}.calls`)}"
+[ "$*" = "--version" ] && { ${version ? `echo '${version}'` : "exit 1"}; exit 0; }
+[ "$*" = '${asked}' ] || exit 2
+${name === "claude" ? `read -r line; case "$line" in *'"subtype": "initialize"'*) ;; *) exit 3;; esac` : ""}
+cat '${fixture}'
+`);
+  chmodSync(file, 0o755);
+  return { file, calls: () => { try { return readFileSync(join(m.bin, `${name}.calls`), "utf8").trim().split("\n"); } catch { return []; } } };
+}
+const EVERY_EFFORT = ["low", "medium", "high", "xhigh", "max"];
+
+test("offers claude: the models Claude Code's initialize lists, with each one's efforts, what its default stands for, and its version's stamp", (t) => {
+  const m = machine(t);
+  const claude = standIn(m, "claude", CLAUDE_ASK, FIXTURE("claude-initialize.jsonl"));
+  const got = JSON.parse(m.run("offers", "claude", claude.file).out);
+  const model = (slug, name, resolved, efforts = EVERY_EFFORT) => ({ slug, name, efforts, effort: null, resolved });
+  assert.deepEqual(got, {
+    models: [
+      model("default", "Default", "claude-opus-5-6"),
+      model("example-router", "Example Router", "example-router", []),
+      model("fable", "Fable", "claude-fable-5"),
+      model("haiku", "Haiku", "claude-haiku-5-5"),
+      model("sonnet", "Sonnet", "claude-sonnet-5-6"),
+      model("claude-sonnet-5-6[1m]", "Sonnet (1M context)", "claude-sonnet-5-6"),
+      model("claude-sonnet-5-5", "Sonnet 5.5", "claude-sonnet-5-5"),
+      model("claude-opus-5-6", "Opus", "claude-opus-5-6"),
+      model("claude-opus-5-5", "Opus 5.5", "claude-opus-5-5"),
+    ],
+    default: "claude-opus-5-6",
+    stamp: STAMP,
+  }, "a model without an effort setting takes none");
+  assert.deepEqual(claude.calls(), ["--version", CLAUDE_ASK], "asked once, without MCP servers, hooks or a session kept");
+});
+
+test("offers: while the agent's version is the stamp the window has, only that's said, and its list isn't asked; another version's, the whole list", (t) => {
+  const m = machine(t);
+  const claude = standIn(m, "claude", CLAUDE_ASK, FIXTURE("claude-initialize.jsonl"));
+  assert.deepEqual(JSON.parse(m.run("offers", "claude", claude.file, STAMP).out), { stamp: STAMP, same: true });
+  assert.deepEqual(claude.calls(), ["--version"]);
+  const other = JSON.parse(m.run("offers", "claude", claude.file, "0000000000000000").out);
+  assert.equal(other.stamp, STAMP);
+  assert.equal(other.models.length, 9);
+  // A program that says no version is never "the same": its list is asked.
+  const quiet = standIn(m, "kiro-cli", "chat --list-models --format json", FIXTURE("kiro-list-models.json"), null);
+  const kiro = JSON.parse(m.run("offers", "kiro", quiet.file, STAMP).out);
+  assert.equal(kiro.stamp, null);
+  assert.equal(kiro.models.length, 4);
+});
+
+test("offers claude: a Claude Code that can't be asked, or whose answer has no models, offers none", (t) => {
+  const m = machine(t);
+  const none = { models: [], default: null, stamp: STAMP };
+  const claude = standIn(m, "claude", "--something-else", FIXTURE("claude-initialize.jsonl"));
+  assert.deepEqual(JSON.parse(m.run("offers", "claude", claude.file).out), none, "it refused how it was asked");
+  m.write("old.jsonl", '{"type":"control_response","response":{"subtype":"success","request_id":"sheepy-models","response":{"commands":[]}}}\nnot json\n');
+  standIn(m, "claude", CLAUDE_ASK, join(m.home, "old.jsonl"));
+  assert.deepEqual(JSON.parse(m.run("offers", "claude", claude.file).out), none, "an older one, whose initialize lists no models");
+});
+
+test("offers codex and kiro: what Codex 0.180 and Kiro 3.14 print, as recorded", (t) => {
+  const m = machine(t);
+  const codex = standIn(m, "codex", "debug models", FIXTURE("codex-debug-models.json"));
+  m.write(".codex/config.toml", 'model = "gpt-6-luna"\n');
+  assert.deepEqual(JSON.parse(m.run("offers", "codex", codex.file).out), {
+    models: [
+      { slug: "gpt-6-sol", name: "GPT-6 Sol", efforts: [...EVERY_EFFORT, "ultra"], effort: "medium" },
+      { slug: "gpt-6-luna", name: "GPT-6 Luna", efforts: EVERY_EFFORT, effort: "medium" },
+      { slug: "gpt-5.6-terra", name: "GPT-5.6 Terra", efforts: ["low", "medium", "high"], effort: "low" },
+    ],
+    default: "gpt-6-luna",
+    stamp: STAMP,
+  }, "not the hidden one");
+  const kiro = standIn(m, "kiro-cli", "chat --list-models --format json", FIXTURE("kiro-list-models.json"));
+  const offered = JSON.parse(m.run("offers", "kiro", kiro.file).out);
+  assert.deepEqual(offered.models.map((x) => [x.slug, x.name]), [["auto", "auto"], ["claude-sonnet-5.6", "claude-sonnet-5.6"], ["claude-opus-5.5", "claude-opus-5.5"], ["gpt-5.6-terra", "gpt-5.6-terra"]]);
+  assert.equal(offered.default, "auto");
+  assert.equal(offered.stamp, STAMP);
 });
 
 // agents.py and the helper (sheepy_agent.py) wait on the programs they run the same way.
@@ -1796,9 +1891,9 @@ test("offers kiro: the models Kiro lists and the one it starts with; one that wo
   kiro(`[ "$*" = "chat --list-models --format json" ] && echo '${JSON.stringify({ models: [{ model_id: "auto", model_name: "Auto" }, { model_id: "m-2" }, { description: "no id" }], default_model: "auto" })}'`);
   const efforts = ["low", "medium", "high", "xhigh", "max"];
   const offered = () => JSON.parse(m.run("offers", "kiro", join(m.bin, "kiro-cli")).out);
-  assert.deepEqual(offered(), { models: [{ slug: "auto", name: "Auto", efforts, effort: null }, { slug: "m-2", name: "m-2", efforts, effort: null }], default: "auto" });
+  assert.deepEqual(offered(), { models: [{ slug: "auto", name: "Auto", efforts, effort: null }, { slug: "m-2", name: "m-2", efforts, effort: null }], default: "auto", stamp: null });
   kiro("echo 'not signed in'; exit 1");
-  assert.deepEqual(offered(), { models: [], default: null });
+  assert.deepEqual(offered(), { models: [], default: null, stamp: null });
 });
 
 test("discover: ps is asked once a run for each of its two lists, however many sessions there are", (t) => {
@@ -1812,7 +1907,7 @@ test("every agent in agents.json is looked for: nothing of it here, it has no se
   const m = machine(t);
   for (const id of AGENT_IDS) {
     assert.deepEqual(m.run("saved", id), { code: 0, out: '{"sessions": []}\n' }, id);
-    assert.deepEqual(JSON.parse(m.run("offers", id, join(m.bin, "none")).out), { models: [], default: null }, id);
+    assert.deepEqual(JSON.parse(m.run("offers", id, join(m.bin, "none")).out), { models: [], default: null, stamp: null }, id);
   }
   assert.deepEqual(m.run("discover"), { code: 0, out: '{"sessions": []}\n' });
 });

@@ -4,8 +4,6 @@
 
 import { agentNamed, can } from "./agents.js";
 
-export const EFFORTS = ["low", "medium", "high", "xhigh", "max"];
-
 /**
  * An agent's own default model, as New session and the model's badge name
  * it while it isn't known: "Claude's default".
@@ -16,35 +14,14 @@ export const defaultModelLabel = (agent) => `${agentNamed(agent).short}'s defaul
 /** Why a model's effort can't be chosen or shown: it has none. */
 export const NO_EFFORT = "This model has no effort setting";
 
-// What /model takes: Claude Code's aliases, newest of each family.
-export const MODEL_CHOICES = [
-  { id: "default", label: "Default" },
-  { id: "opus", label: "Opus" },
-  { id: "opus[1m]", label: "Opus (1M context)" },
-  { id: "fable", label: "Fable" },
-  { id: "sonnet", label: "Sonnet" },
-  { id: "sonnet[1m]", label: "Sonnet (1M context)" },
-  { id: "haiku", label: "Haiku" },
-];
-
 export const OUTPUT_STYLES = ["default", "Explanatory", "Learning"];
 
 /**
  * Whether Sheepy offers a model menu for `agent`: one its program lists
- * (feature "asksForModels"), or Claude Code's aliases ("modelAliases").
- * An agent with neither has no model or effort menu.
+ * (feature "asksForModels", lib/modelSource.js). An agent without has no
+ * model or effort menu.
  */
-export const hasModelMenu = (agent) => can(agent, "asksForModels") || can(agent, "modelAliases");
-
-/**
- * The models and efforts Sheepy offers `agent` without asking its program:
- * Claude Code's aliases and every effort for one with "modelAliases",
- * none for another (an agent that "asksForModels" is asked instead).
- */
-export function knownModels(agent) {
-  if (!can(agent, "modelAliases")) return { models: [], efforts: [] };
-  return { models: MODEL_CHOICES.filter((m) => m.id !== "default").map((m) => ({ id: m.id, label: m.label })), efforts: EFFORTS };
-}
+export const hasModelMenu = (agent) => can(agent, "asksForModels");
 
 const cap = (s) => s.charAt(0).toUpperCase() + s.slice(1);
 
@@ -72,7 +49,7 @@ export function modelName(id) {
 }
 
 /**
- * The Claude Code alias a model is under, as MODEL_CHOICES has them:
+ * The Claude Code alias a model is under ("opus", "opus[1m]", as its /model names them):
  * "claude-opus-5-5[1m]" → "opus[1m]", "global.anthropic.claude-sonnet-4-6" →
  * "sonnet", "claude-3-5-haiku-20241022" → "haiku", "Opus 5.5 (1M)" →
  * "opus[1m]". null for one of no family Claude Code has an alias for.

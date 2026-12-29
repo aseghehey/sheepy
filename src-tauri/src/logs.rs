@@ -116,9 +116,18 @@ pub async fn saved_sessions(on: Option<&str>, agent: Agent) -> Result<Value, Str
 }
 
 /// The models `agent` offers on `on` (its program at `program`), with their
-/// reasoning efforts: { models: [{ slug, name, efforts, effort }], default }.
-pub async fn agent_models(on: Option<&str>, agent: Agent, program: &str) -> Result<Value, String> {
-    let args = [AGENTS_PY, "offers", agent.id(), program];
+/// reasoning efforts and its version's stamp: { models: [{ slug, name,
+/// efforts, effort }], default, stamp }. Given the stamp the window has a
+/// list for, only { stamp, same: true } while that's still its version's
+/// (agents.py `offers`). A stamp that isn't one is left out.
+pub async fn agent_models(
+    on: Option<&str>,
+    agent: Agent,
+    program: &str,
+    stamp: Option<&str>,
+) -> Result<Value, String> {
+    let mut args = vec![AGENTS_PY, "offers", agent.id(), program];
+    args.extend(stamp.filter(|s| is_stamp(s)));
     let out = hc::sh(on, PYTHON, &args, 60).await?;
     let otherwise = format!("couldn't ask {} for its models", agent.name());
     agents_answer(&format!("offers {}", agent.id()), on, &out, &otherwise)
@@ -163,6 +172,13 @@ pub async fn handoff(
         return Err("python3 isn't installed there, so Sheepy can't read the conversation".into());
     }
     agents_answer("handoff", on, &out, "couldn't read the conversation")
+}
+
+/// Whether `s` is a stamp agents.py gives a version: 16 lowercase hex digits.
+fn is_stamp(s: &str) -> bool {
+    s.len() == 16
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 /// What was last logged of each agents.py call that failed ("agents.py
@@ -1940,7 +1956,7 @@ cat "$f"; cat "$f.err" >&2; exit "$(cat "$f.code")""#
             last
         );
         assert_eq!(
-            agent_models(Some("crashbox-3"), Agent::Codex, "codex")
+            agent_models(Some("crashbox-3"), Agent::Codex, "codex", None)
                 .await
                 .unwrap_err(),
             last
@@ -1986,7 +2002,7 @@ cat "$f"; cat "$f.err" >&2; exit "$(cat "$f.code")""#
         );
         // Nothing said: the fallback's words are logged and given.
         assert_eq!(
-            agent_models(Some("flakybox-2"), Agent::Codex, "codex")
+            agent_models(Some("flakybox-2"), Agent::Codex, "codex", None)
                 .await
                 .unwrap_err(),
             "couldn't ask Codex for its models"
@@ -2079,7 +2095,7 @@ cat "$f"; cat "$f.err" >&2; exit "$(cat "$f.code")""#
         let offered = r#"{"models": [{"slug": "gpt-5.6", "name": "GPT-5.6", "efforts": ["low", "high"], "effort": "high"}]}"#;
         let herdr = fake::Herdr::answering(&Exec::exited(0, offered, "").answer());
         assert_eq!(
-            agent_models(Some("vps"), Agent::Codex, "/opt/bin/codex")
+            agent_models(Some("vps"), Agent::Codex, "/opt/bin/codex", None)
                 .await
                 .unwrap(),
             serde_json::from_str::<Value>(offered).unwrap()
@@ -2092,17 +2108,53 @@ cat "$f"; cat "$f.err" >&2; exit "$(cat "$f.code")""#
         let _herdr =
             fake::Herdr::answering(&Exec::exited(1, "", "codex: not signed in\n").answer());
         assert_eq!(
-            agent_models(Some("vps"), Agent::Codex, "codex")
+            agent_models(Some("vps"), Agent::Codex, "codex", None)
                 .await
                 .unwrap_err(),
             "codex: not signed in"
         );
         let _herdr = fake::Herdr::answering(&Exec::exited(1, "", "").answer());
         assert_eq!(
-            agent_models(Some("vps"), Agent::Codex, "codex")
+            agent_models(Some("vps"), Agent::Codex, "codex", None)
                 .await
                 .unwrap_err(),
             "couldn't ask Codex for its models"
+        );
+    }
+
+    /// The window's stamp goes to agents.py, so it answers "the same" while
+    /// the agent's version is; anything but a stamp is left out, never passed on.
+    #[tokio::test]
+    async fn agent_models_passes_on_only_a_stamp() {
+        let same = r#"{"stamp": "0123456789abcdef", "same": true}"#;
+        let herdr = fake::Herdr::answering(&Exec::exited(0, same, "").answer());
+        let stamp = "0123456789abcdef";
+        assert_eq!(
+            agent_models(Some("vps"), Agent::Claude, "claude", Some(stamp))
+                .await
+                .unwrap(),
+            serde_json::from_str::<Value>(same).unwrap()
+        );
+        for not_one in [
+            "0123456789ABCDEF",
+            "0123",
+            "0123456789abcdef0",
+            "; rm -rf ~ #12345",
+            "",
+        ] {
+            agent_models(Some("vps"), Agent::Claude, "claude", Some(not_one))
+                .await
+                .unwrap();
+        }
+        let offers = |more: &[&str]| {
+            agents_call(
+                &[["offers", "claude", "claude"].as_slice(), more].concat(),
+                60,
+            )
+        };
+        assert_eq!(
+            herdr.calls(),
+            [vec![offers(&[stamp])], vec![offers(&[]); 5]].concat()
         );
     }
 }
