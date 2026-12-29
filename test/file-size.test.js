@@ -29,7 +29,6 @@ const OVER_BUDGET = [
   "src-tauri/src/hc/fake.rs", // 3674
   "src-tauri/src/lib.rs", // 17185
   "src-tauri/src/logs.rs", // 2066
-  "src-tauri/src/notify.rs", // 936
   "src-tauri/src/pty.rs", // 1289
   "src-tauri/src/sessions/act.rs", // 1144
   "src-tauri/src/sessions/act/tests.rs", // 1735
@@ -40,7 +39,6 @@ const OVER_BUDGET = [
   "src-tauri/src/sessions/watch.rs", // 2247
   "src-tauri/src/setup.rs", // 1122
   "src-tauri/src/sheepy_agent.py", // 1496
-  "src-tauri/src/store.rs", // 933
   "src-tauri/src/tests_bring_in.rs", // 4013
   "src/App.tsx", // 971
   "src/components/Chat.tsx", // 1143
