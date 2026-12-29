@@ -53,3 +53,15 @@ lto = true
 opt-level = 3
 panic = "abort"
 strip = true
+
+# Builds made on this computer to use day to day (npm run app:stable): the
+# release build without whole-program optimisation, compiled in 16 parallel
+# parts and incrementally. `lto = true` with `codegen-units = 1` puts the
+# final step on one core. Measured on an M-series Mac, a full app build after
+# a one-line change took 13–19 s this way against 151–192 s with release; the
+# app is 10.5 MB against 9.0 MB. Published releases still use `release`.
+[profile.local]
+inherits = "release"
+lto = false
+codegen-units = 16
+incremental = true
