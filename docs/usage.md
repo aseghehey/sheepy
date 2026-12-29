@@ -23,8 +23,15 @@ Everything Sheepy does, part by part. For a first look, see the [README](../READ
   (Claude Code, Codex or Kiro), model and effort. Codex's and Kiro's models
   are the ones each says it offers on that host.
 - **Conversation**: send with Enter (Shift+Enter for a new line); messages
-  sent while the agent works show as queued. Answer its questions in the
-  card, or type your own answer. Stop with Esc. ⌘F finds in the
+  sent while the agent works show as queued, with why they wait. Claude
+  Code reads one at its next step: *Send now* stops the step that runs so it
+  reads it at once. Codex's wait for its turn to end: *Send now* puts them
+  into the turn. Answer its questions in the card, or type your own answer.
+  Stop with Esc. Above the message box, badges show what the agent is doing
+  (the command, file or sub-agent, and for how long), its background tasks
+  (press for the list), how full its context is (the tokens and where it
+  compacts in the tooltip), and that it may be stuck once it has been quiet
+  for longer than it would while working (press to stop it). ⌘F finds in the
   conversation; select text to quote it with a comment. The header shows the
   model and effort, and for Claude Code changes them (`/model`, `/effort`). In
   the chat, `/mcp` lists the session's MCP servers (state, tools, errors)

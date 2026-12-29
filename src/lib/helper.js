@@ -2,13 +2,14 @@
 // (src-tauri/src/sheepy_agent.py): how a terminal is known as one, its state
 // as the sidebar shows it, and what its events say. Plain functions, tested
 // in test/helper.test.js.
+import { readDoing, NO_DOING } from "./doing.js";
 
 import { agentId } from "./agents.js";
 
 const KEY = "sheepy.helper";
 
 /** The helper this Sheepy comes with (sheepy_agent.py VERSION): older ones are restarted on it. */
-export const HELPER_VERSION = 10;
+export const HELPER_VERSION = 11;
 const AGENT = "sheepy.agent";
 
 /** A helper's terminal: { key, agent }, or null for any other. */
@@ -80,29 +81,35 @@ export function helperMachines(terminals) {
 
 /**
  * What a helper's events say so far: { asks, commands, queue, error,
- * session, log }. `asks`: the questions still waiting, oldest first.
- * @param {{ asks: any[], commands: any[] | null, queue: string[], error: string | null, session: string | null, log: string | null }} prev
+ * session, log, mcp, doing (what it's doing now: lib/doing.js), notice }. `asks`: the questions still waiting, oldest first.
+ * @param {{ asks: any[], commands: any[] | null, queue: string[], error: string | null, session: string | null, log: string | null, mcp?: any, doing?: any, notice?: any }} prev
  * @param {any[]} events
  */
 export function readEvents(prev, events) {
-  const s = { asks: [...(prev?.asks ?? [])], commands: prev?.commands ?? null, queue: prev?.queue ?? [], error: prev?.error ?? null, session: prev?.session ?? null, log: prev?.log ?? null, mcp: prev?.mcp ?? null };
+  const s = { asks: [...(prev?.asks ?? [])], commands: prev?.commands ?? null, queue: prev?.queue ?? [], error: prev?.error ?? null, session: prev?.session ?? null, log: prev?.log ?? null, mcp: prev?.mcp ?? null,
+    doing: prev?.doing ?? NO_DOING, notice: prev?.notice ?? null };
   for (const e of events ?? []) {
     if (!e || typeof e !== "object") continue;
     if (e.t === "ask") { if (!s.asks.some((a) => a.id === e.id)) s.asks.push({ id: e.id, tool: e.tool, kind: e.kind ?? null, input: e.input ?? {}, suggestions: e.suggestions ?? [], reason: e.reason ?? null }); }
     else if (e.t === "asked") s.asks = s.asks.filter((a) => a.id !== e.id);
     else if (e.t === "commands") s.commands = (e.commands ?? []).filter((c) => c?.name).map((c) => ({ name: c.name, help: c.help ?? "", args: c.args || undefined }));
-    else if (e.t === "queue") s.queue = e.texts ?? [];
+    else if (e.t === "queue") { s.queue = e.texts ?? []; if (!s.queue.length) s.notice = null; }
     // Its MCP servers (/mcp): the latest list, or why the latest ask failed.
     else if (e.t === "mcp") s.mcp = Array.isArray(e.servers) ? { servers: e.servers, error: null } : { servers: s.mcp?.servers ?? null, error: e.error ?? "Couldn't read its MCP servers" };
     else if (e.t === "error") s.error = e.text ?? "Something went wrong";
     else if (e.t === "session" || e.t === "ready") { if (e.session) s.session = e.session; if (e.log) s.log = e.log; }
-    else if (e.t === "status" && e.state === "working") s.error = null;
-    else if (e.t === "exit") s.asks = [];
+    // A notice is about the turn it came in: the next status is news of its own.
+    else if (e.t === "status") { if (e.state === "working") s.error = null; s.notice = null; }
+    // What it's doing now (lib/doing.js); once it has ended, nothing.
+    else if (e.t === "doing") s.doing = readDoing(s.doing, e);
+    // A word from the helper for the person, not an error (Codex's Send now with no turn to go into).
+    else if (e.t === "notice" && e.from === "helper") s.notice = { text: String(e.text ?? ""), at: e.at ?? null };
+    else if (e.t === "exit") { s.asks = []; s.doing = NO_DOING; }
   }
   return s;
 }
 
-export const NO_EVENTS = { asks: [], commands: null, queue: [], error: null, session: null, log: null, mcp: null };
+export const NO_EVENTS = { asks: [], commands: null, queue: [], error: null, session: null, log: null, mcp: null, doing: NO_DOING, notice: null };
 
 /**
  * The answer to a question, as the helper passes it on. `choice`: "allow",
