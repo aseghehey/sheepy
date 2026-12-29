@@ -208,6 +208,49 @@ button.badge-more:hover, button.badge-more[aria-expanded="true"] { background: c
 .badge-popover:has(> .popover-scroll) { overflow-y: hidden; }
 :is(.badge-popover, .question.pick-card) > .popover-scroll { flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
 @media (prefers-reduced-motion: reduce) { .badge-popover, .badge-popover.below { transition: none; transform: none; } }
+/* Menus (components/Menu.tsx): every dropdown's rows, one size and look.
+   A row is 26px: a macOS menu row is 22 to 24pt, and this one has room for
+   12.5px text and a hint beside it. A menu is 240 to 280px wide and at most
+   320px tall (in a popover, no taller than the popover may be), and only
+   its list scrolls. The active row (the keys' or the pointer's) is a little
+   of the text colour over the card, and quiet text (a detail, a hint, a
+   title) is the secondary colour with some of the text colour in it: both
+   read at 4.5:1 or more in light, dark and every colour theme, as
+   ui-test/menu.test.tsx measures (--selected and --muted alone don't, on
+   some themes' cards). */
+:root, [data-theme-preview] {
+  --menu-row-h: 26px;
+  --menu-font: 12.5px;
+  --menu-pad-x: 8px;
+  --menu-pad: 4px;
+  --menu-gap: 2px;
+  --menu-active-bg: color-mix(in srgb, var(--fg) 8%, var(--card));
+  --menu-quiet: color-mix(in srgb, var(--muted) 35%, var(--fg));
+}
+.menu { display: flex; flex-direction: column; min-width: 240px; max-width: 280px; max-height: 320px; padding: var(--menu-pad); font-size: var(--menu-font); color: var(--fg); }
+.menu-header { padding: 2px var(--menu-pad-x) 4px; font-size: 11px; color: var(--menu-quiet); }
+.menu-list { flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; display: flex; flex-direction: column; gap: var(--menu-gap); }
+.menu-list:focus { outline: none; }
+.menu-footer { padding: 4px var(--menu-pad-x) 2px; border-top: 1px solid var(--border); margin-top: 4px; }
+.menu-section { display: flex; flex-direction: column; gap: var(--menu-gap); }
+.menu-section + .menu-section { margin-top: 4px; }
+.menu-section-title { padding: 4px var(--menu-pad-x) 2px; font-size: 11px; font-weight: 600; color: var(--menu-quiet); }
+.menu-item { display: flex; align-items: center; gap: 6px; flex: none; height: var(--menu-row-h); padding: 0 var(--menu-pad-x); border-radius: 6px; cursor: default; white-space: nowrap; }
+.menu-item[data-active] { background: var(--menu-active-bg); }
+.menu-item[aria-disabled] { opacity: 0.5; }
+.menu-icon { display: inline-flex; flex: none; width: 16px; justify-content: center; }
+/* The words keep their room and the detail gives way first: it's cut short
+   (an ellipsis) to nothing before the words are, and they only when they
+   alone are wider than the row. */
+.menu-name { display: flex; flex: 1 1 auto; min-width: 0; align-items: baseline; }
+.menu-label { flex: none; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
+.menu-detail { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; margin-left: 6px; color: var(--menu-quiet); }
+.menu-hint { flex: none; max-width: 45%; overflow: hidden; text-overflow: ellipsis; color: var(--menu-quiet); font-size: 11.5px; }
+.menu-check { flex: none; color: var(--fg); }
+/* In a popover, the menu is the card's content: its own padding, and it
+   shrinks to the popover's height, its list scrolling. */
+.badge-popover:has(> .menu) { padding: 0; overflow-y: hidden; }
+.badge-popover > .menu { flex: 1 1 auto; min-height: 0; }
 .badge-more-list { display: flex; flex-direction: row; flex-wrap: wrap; gap: var(--badge-gap, 6px); }
 .badge-icon { display: inline-flex; flex: none; }
 button.badge:hover { background: color-mix(in srgb, var(--b-fg) 12%, var(--b-bg)); }
