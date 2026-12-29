@@ -206,6 +206,47 @@ localStorage.setItem("target", JSON.stringify({ kind: "session", address: "t1" }
 // The Terminal view, chosen as the person would (kept per session).
 if (scene === "terminal") localStorage.setItem("view.term:t1", "1");
 
+// Ten annotations kept from before (no place in the conversation), for the dock's cap.
+if (scene === "annotations-ten") {
+  localStorage.setItem("annos:t1", JSON.stringify(Array.from({ length: 10 }, (_, i) => ({ id: `k${i}`, quote: `A quote kept from an earlier look, number ${i + 1}, long enough to wrap onto a second line in the dock`, comment: i % 2 ? "Why this?" : "" }))));
+}
+
+// The person annotating as they would: text selected in the conversation,
+// the “” button, a comment, Enter.
+const wait = (ms: number) => new Promise((ok) => setTimeout(ok, ms));
+const typed = (el: HTMLTextAreaElement, text: string) => {
+  Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(el, text);
+  el.dispatchEvent(new Event("input", { bubbles: true }));
+};
+async function annotate(quote: string, comment: string) {
+  const walk = document.createTreeWalker(document.querySelector(".conversation")!, NodeFilter.SHOW_TEXT);
+  for (let n = walk.nextNode(); n; n = walk.nextNode()) {
+    const i = n.nodeValue!.indexOf(quote);
+    if (i < 0) continue;
+    const r = document.createRange();
+    r.setStart(n, i);
+    r.setEnd(n, i + quote.length);
+    getSelection()!.removeAllRanges();
+    getSelection()!.addRange(r);
+    document.dispatchEvent(new MouseEvent("mouseup", { bubbles: true }));
+    await wait(80);
+    document.querySelector(".quote-pill")!.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+    await wait(80);
+    const box = document.querySelector<HTMLTextAreaElement>(".quote-box textarea")!;
+    typed(box, comment);
+    box.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    await wait(80);
+    return;
+  }
+}
+async function threeAnnotations() {
+  await annotate("same key", "Same key on every retry? Check the processor allows that.");
+  await annotate("times out the first answer", "Time out the second one too.");
+  await annotate("All 14 checkout tests pass", "");
+  await wait(150);
+}
+const pressBadge = () => (document.querySelector('.badge-fit [data-badge-id="annotations"]') as HTMLElement | null)?.click();
+
 // What each scene does once the window is drawn.
 const key = (k: string, mods: KeyboardEventInit = {}) => window.dispatchEvent(new KeyboardEvent("keydown", { key: k, bubbles: true, ...mods }));
 const SCENES: Record<string, () => void> = {
@@ -216,6 +257,23 @@ const SCENES: Record<string, () => void> = {
   // The plan the agent named, opened from its link in the conversation.
   viewer: () => ([...document.querySelectorAll<HTMLElement>(".chat a, .chat button, .chat code")].find((el) => el.textContent?.includes("checkout-retries.md")))?.click(),
   tasks: () => (document.querySelector('.badge-fit [data-badge-id="background"]') as HTMLElement | null)?.click(),
+  // Annotations: marked in the conversation (the second pointed at), in their badge; its menu; one open to edit.
+  annotations: async () => {
+    await threeAnnotations();
+    document.querySelectorAll(".anno-mark")[1]?.dispatchEvent(new MouseEvent("mouseover", { bubbles: true }));
+  },
+  "annotations-menu": async () => { await threeAnnotations(); pressBadge(); },
+  "annotations-edit": async () => {
+    await threeAnnotations();
+    pressBadge();
+    await wait(150);
+    (document.querySelectorAll(".annos-pop [role=option]")[1] as HTMLElement | undefined)?.click();
+  },
+  "annotations-ten": async () => {
+    pressBadge();
+    await wait(150);
+    (document.querySelectorAll(".annos-pop [role=option]")[9] as HTMLElement | undefined)?.click();
+  },
 };
 
 await import("../../src/main.tsx");
