@@ -330,6 +330,8 @@ herdr-core, and a React window (`src/`) draws the chat in macOS's own WebKit.
   `requestedModel` and `effort`; Codex's turn context).
 - **Sending** types into the agent's terminal (`herdr-core send`); questions
   and permission menus are answered with its keys (`herdr-core keys`).
+  Codex's own questions, which its screen folds away, are read from its log
+  and answered by typing Codex's own answer ([docs/agents.md](docs/agents.md)).
 - **Setup** (`src-tauri/src/setup.rs`) installs herdr-core with its official
   installer and encontra from its release, checksum-checked, into
   `~/.local/bin`, on your computer and on each machine as Sheepy first reaches it.

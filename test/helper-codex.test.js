@@ -4,7 +4,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { writeFileSync, readFileSync, chmodSync } from "node:fs";
+import { writeFileSync, readFileSync, chmodSync, mkdirSync, renameSync } from "node:fs";
 import { join } from "node:path";
 import { PATIENCE_ENV, PATIENT } from "./patience.js";
 import { scratch } from "./scratch.js";
@@ -12,11 +12,12 @@ import { HELPER } from "./python.js";
 
 
 // Keeps every request it's sent; answers initialize and the thread requests.
-// After each answer it asks the helper something it refuses (a DRAINED
-// request): the helper reads Codex's lines in order, so once the refusal for
-// its latest answer comes back, the helper has acted on every answer, and
-// has sent anything those made it ask. It then writes the methods it has
-// answered to <program>.drained. The refusals aren't kept with the requests.
+// After each answer it asks the helper something it doesn't know (a DRAINED
+// request), which the helper shows as a card and the test declines (drained):
+// the helper reads Codex's lines in order, so once the refusal for its latest
+// answer comes back, the helper has acted on every answer, and has sent
+// anything those made it ask. It then writes the methods it has answered to
+// <program>.drained. The refusals aren't kept with the requests.
 const DRAINED = "drained";
 const FAKE = `#!/usr/bin/env python3
 import json, os, sys
@@ -53,10 +54,26 @@ for line in sys.stdin:
 `;
 const THREAD = ["thread/fork", "thread/resume", "thread/start"];
 
+/** The DRAINED requests the helper shows that the test hasn't declined yet, declined. */
+function decline(folder, declined) {
+  let events = [];
+  try { events = readFileSync(join(folder, "events.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l)); } catch { /* not yet */ }
+  for (const e of events) {
+    if (e.t !== "ask" || e.kind !== DRAINED || declined.has(e.id)) continue;
+    declined.add(e.id);
+    mkdirSync(join(folder, "inbox"), { recursive: true });
+    const file = join(folder, "inbox", `${e.id}.json`);
+    writeFileSync(file + ".part", JSON.stringify({ c: "answer", id: e.id, behavior: "deny" }));
+    renameSync(file + ".part", file);
+  }
+}
+
 /** Once the stand-in's answers, after the helper has acted on them all, are `done`, looking every 20 ms for up to PATIENT (test/patience.js). */
-async function drained(program, done) {
+async function drained(program, folder, done) {
   const end = Date.now() + PATIENT;
+  const declined = new Set();
   for (;;) {
+    decline(folder, declined);
     let answered = null;
     try { answered = JSON.parse(readFileSync(`${program}.${DRAINED}`, "utf8")); } catch { /* not yet */ }
     if (answered && done(answered)) return;
@@ -74,7 +91,7 @@ async function run(extra, env = {}) {
   const exited = new Promise((r) => p.on("exit", r));
   try {
     // The thread answered, and the helper done with it (it names it, and asks for MCP servers).
-    await drained(program, (answered) => answered.some((m) => THREAD.includes(m)));
+    await drained(program, join(dir, "agent"), (answered) => answered.some((m) => THREAD.includes(m)));
   } finally {
     p.kill();
     await exited;

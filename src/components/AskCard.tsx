@@ -4,9 +4,11 @@ import { answerFor } from "../lib/helper.js";
 import { Markdown } from "./Markdown";
 import { plainError } from "../lib/errors.js";
 import { openUrl } from "@tauri-apps/plugin-opener";
+import { elicitationWay, formQuestions } from "../lib/agents/codex/questions.js";
 
 // `plain`: `tool` is only a name to show (an ACP tool call's title), never a card's.
-type Ask = { id: string | number; tool: string; kind: string | null; input: any; suggestions: any[]; reason: string | null; plain?: boolean };
+// `unknown`: a request the helper doesn't know (`tool` is its name), shown as it is.
+type Ask = { id: string | number; tool: string; kind: string | null; input: any; suggestions: any[]; reason: string | null; plain?: boolean; unknown?: boolean };
 type Answer = ReturnType<typeof answerFor>;
 
 // What the agent asks, in a session Sheepy's helper runs: from its request
@@ -15,8 +17,11 @@ type Answer = ReturnType<typeof answerFor>;
 // the agent suggested), or deny. Claude Code's questions (AskUserQuestion):
 // each with its choices, several when it takes several, or the person's own
 // words. A plan (ExitPlanMode): approve it, or keep planning. A plain one
-// (a tool the agent names itself): its name and its whole input.
-export function AskCard({ ask, agentName, onAnswer }: { ask: Ask; agentName: string; onAnswer: (a: Answer) => Promise<void> }) {
+// (a tool the agent names itself): its name and its whole input. An MCP
+// server's form: each of its fields. One Sheepy can't answer (a request it
+// doesn't know, a device's proof): its raw words, to decline, or to answer in
+// the agent's own terminal (`onElsewhere`).
+export function AskCard({ ask, agentName, onAnswer, onElsewhere }: { ask: Ask; agentName: string; onAnswer: (a: Answer) => Promise<void>; onElsewhere?: () => void }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const answer = async (choice: "allow" | "always" | "deny", answers: Record<string, string> | null = null) => {
@@ -27,7 +32,15 @@ export function AskCard({ ask, agentName, onAnswer }: { ask: Ask; agentName: str
   const head = <div className="question-head"><span>{agentName} is asking</span></div>;
 
   if (!ask.plain && ask.tool === "AskUserQuestion" && Array.isArray(ask.input?.questions)) {
-    return <Questions ask={ask} head={head} busy={busy} error={error} onDone={(a) => answer("allow", a)} onSkip={() => answer("deny")} />;
+    return <Questions questions={ask.input.questions} head={head} busy={busy} error={error} onDone={(a) => answer("allow", a)} onSkip={() => answer("deny")} />;
+  }
+  const way = ask.kind === "mcpServer/elicitation/request" ? elicitationWay(ask.input) : null;
+  if (way === "form") {
+    return <Questions questions={formQuestions(ask.input.requestedSchema)} head={head} intro={codexAsk(ask).title + ": " + String(ask.input.message ?? "")}
+      busy={busy} error={error} onDone={(a) => answer("allow", a)} onSkip={() => answer("deny")} />;
+  }
+  if (ask.unknown || way === "elsewhere") {
+    return <Elsewhere ask={ask} head={head} busy={busy} error={error} onDecline={() => answer("deny")} onElsewhere={onElsewhere} />;
   }
   if (!ask.plain && ask.tool === "ExitPlanMode") {
     return (
@@ -105,15 +118,38 @@ export function pageOf(ask: Ask): string | null {
   }
 }
 
-// Claude Code's AskUserQuestion; Codex's questions have an id, and may be secret.
-type Question = { question: string; header?: string; multiSelect?: boolean; isSecret?: boolean; options?: { label: string; description?: string }[] | null };
+// What Sheepy can't answer here: the request as it came, declined, or
+// answered in the agent's terminal, where its own screen asks it.
+function Elsewhere({ ask, head, busy, error, onDecline, onElsewhere }: {
+  ask: Ask; head: React.ReactNode; busy: boolean; error: string | null; onDecline: () => void; onElsewhere?: () => void;
+}) {
+  const said = ask.unknown ? { title: ask.tool, code: JSON.stringify(ask.input ?? {}, null, 2) } : codexAsk(ask);
+  return (
+    <div className="question">
+      {head}
+      <div className="ask">
+        <div className="ask-title">{said.title}</div>
+        {said.code && <pre className="ask-code">{said.code}</pre>}
+        <p className="ask-line">Sheepy can't answer this here. Decline it, or open the session in a terminal to answer it there.</p>
+      </div>
+      <div className="question-keys">
+        {onElsewhere && <button className="primary" disabled={busy} onClick={onElsewhere}>Open in terminal</button>}
+        <button disabled={busy} onClick={onDecline}>Decline</button>
+      </div>
+      {error && <div className="banner">{error}</div>}
+    </div>
+  );
+}
 
-// Claude Code's questions: each answered in turn, then sent at once.
-function Questions({ ask, head, busy, error, onDone, onSkip }: {
-  ask: Ask; head: React.ReactNode; busy: boolean; error: string | null;
+// Claude Code's AskUserQuestion; Codex's questions have an id, and may be
+// secret; an MCP server's form's fields may be left out (`optional`).
+type Question = { question: string; header?: string; multiSelect?: boolean; isSecret?: boolean; optional?: boolean; options?: { label: string; description?: string }[] | null };
+
+// Questions: each answered in turn, then sent at once. `intro`: what they're for.
+function Questions({ questions, head, intro, busy, error, onDone, onSkip }: {
+  questions: Question[]; head: React.ReactNode; intro?: string; busy: boolean; error: string | null;
   onDone: (answers: Record<string, string>) => void; onSkip: () => void;
 }) {
-  const questions: Question[] = ask.input.questions;
   const [picked, setPicked] = useState<Record<string, string[]>>({});
   const [own, setOwn] = useState<Record<string, string>>({});
   const toggle = (q: Question, label: string) => setPicked((p) => {
@@ -121,11 +157,12 @@ function Questions({ ask, head, busy, error, onDone, onSkip }: {
     return { ...p, [q.question]: q.multiSelect ? (now.includes(label) ? now.filter((x) => x !== label) : [...now, label]) : [label] };
   });
   const answerOf = (q: Question) => (own[q.question]?.trim() ? own[q.question].trim() : (picked[q.question] ?? []).join(", "));
-  const complete = questions.every((q) => answerOf(q));
+  const complete = questions.every((q) => q.optional || answerOf(q));
   const submit = () => onDone(Object.fromEntries(questions.map((q) => [q.question, answerOf(q)])));
   return (
     <div className="question">
       {head}
+      {intro && <div className="ask-title">{intro}</div>}
       {questions.map((q) => (
         <div key={q.question} className="ask-question">
           {q.header && <div className="chip">{q.header}</div>}

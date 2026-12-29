@@ -65,7 +65,7 @@ POLL = 0.15
 TAKEN = 1000
 # This helper's version, in its state: Sheepy restarts an idle session's
 # helper on its own when it's older (src/lib/helper.js HELPER_VERSION).
-VERSION = 13
+VERSION = 14
 # When this helper started: how long its agent took to take messages is
 # kept in its state (ready_ms), for Sheepy's timings.
 STARTED = time.time()
@@ -1079,6 +1079,9 @@ class RpcRunner(Runner):
     def respond(self, rid, result):
         self.write({"jsonrpc": "2.0", "id": rid, "result": result})
 
+    def refuse(self, rid, message):
+        self.write({"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": message}})
+
     def heard(self, message):
         method = message.get("method")
         if "id" not in message:
@@ -1086,7 +1089,7 @@ class RpcRunner(Runner):
         elif not method:
             self.answered(self.pending.pop(message["id"], None), message)
         elif not self.asked_to(method, message["id"], message.get("params") or {}):
-            self.write({"jsonrpc": "2.0", "id": message["id"], "error": {"code": -32601, "message": "not supported by Sheepy"}})
+            self.refuse(message["id"], "not supported by Sheepy")
 
     @abc.abstractmethod
     def told(self, method, params):

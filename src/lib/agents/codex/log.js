@@ -1,6 +1,7 @@
 // Codex's log: ~/.codex/sessions/<year>/<month>/<day>/rollout-<time>-<session id>.jsonl.
 
 import { Transcript, fromDataUrl, toText } from "../../parse.js";
+import { OpenQuestions, replyShown } from "./questions.js";
 
 /** The session a log file is, by its name; null for a file that isn't one. */
 export const idOfLog = (file) => /(?:^|\/)rollout-[^/]*-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$/i.exec(file)?.[1] ?? null;
@@ -11,9 +12,29 @@ export function codexError(message) {
 }
 
 export class CodexLog extends Transcript {
+  reset() {
+    super.reset();
+    this.questions = new OpenQuestions();
+  }
+
+  /** Codex's own questions still open: [{ id, questions }] (lib/agents/codex/questions.js). */
+  openQuestions() { return this.questions.list(); }
+
+  /** A message of Codex's with questions of its own: its words, and its questions. `id`: its item's. */
+  asks(id, text, asked) {
+    this.assistant(text);
+    this.questions.asked(id, asked);
+  }
+
   /** @param {any} d */
   read(d) {
     const p = d.payload ?? {};
+    // Codex's own questions come only as its message's item (or, in an
+    // older log, its event): no response_item says them.
+    if (d.type === "event_msg" && p.type === "item_completed" && p.item?.type === "AgentMessage" && p.item.questions) {
+      return this.asks(p.item.id, toText(p.item.content), p.item.questions);
+    }
+    if (d.type === "event_msg" && p.type === "agent_message" && p.questions) return this.asks(`line-${this.at ?? this.next}`, p.message, p.questions);
     // Turns, for forking: one starting ends the one before.
     if (d.type === "event_msg" && p.type === "task_started") {
       this.endTurn(this.turn);
@@ -51,6 +72,13 @@ export class CodexLog extends Transcript {
       if (p.role === "assistant") return this.assistant(toText(p.content.filter((c) => c.type === "output_text")));
       if (p.role !== "user") return;
       const texts = [], images = [];
+      // An answer to Codex's own questions, as its terminal shows one.
+      const said = toText(p.content);
+      const answer = replyShown(said);
+      if (answer) {
+        this.questions.said(said);
+        return this.user(answer);
+      }
       for (const c of p.content ?? []) {
         if (c.type === "input_image") { const img = fromDataUrl(c.image_url); if (img) images.push(img); continue; }
         let t = (c.text ?? "").trim();
@@ -60,7 +88,10 @@ export class CodexLog extends Transcript {
         if (t.startsWith("# Files mentioned by the user:")) t = req >= 0 ? t.slice(req + 14).trim() : "";
         if (t) texts.push(t);
       }
-      if (texts.length || images.length) this.user(texts.join("\n"), images);
+      if (texts.length || images.length) {
+        this.questions.said(texts.join("\n"));
+        this.user(texts.join("\n"), images);
+      }
     } else if (/_call$/.test(p.type)) {
       this.toolUse(p.call_id ?? p.id, p.name ?? p.type.replace(/_call$/, ""), p.arguments ?? p.input ?? p.action);
     } else if (/_call_output$/.test(p.type)) {

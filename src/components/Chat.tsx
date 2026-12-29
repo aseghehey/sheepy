@@ -34,6 +34,8 @@ import { randomName } from "../lib/names.js";
 import { asEarlier, forkBoundary, parentLog } from "../lib/forkjoin.js";
 import { savedImages } from "../lib/images.js";
 import { AskCard } from "./AskCard";
+import { OwnQuestions } from "./OwnQuestions";
+import { replyShown } from "../lib/agents/codex/questions.js";
 import { StatusCard, contextText } from "./StatusCard";
 import { TerminalView } from "./TerminalView";
 import { useDraftMirror } from "./draftMirror";
@@ -555,7 +557,8 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
   // says, and what was sent from here) until they're in the conversation.
   const [pending, setPending] = useState<{ id: string; text: string; at: number; working: boolean }[]>([]);
   const busy = status === "working" || status === "blocked";
-  const queued = queuedView(pending, entries, transcript?.queue ?? [], busy, helper ? helped.queue : []);
+  // An answer to Codex's own questions waits as the chat shows it once sent.
+  const queued = queuedView(pending, entries, transcript?.queue ?? [], busy, helper ? helped.queue.map((t: string) => replyShown(t) ?? t) : []);
   useEffect(() => { setPending((p) => { const keep = stillPending(p, transcript?.entries ?? [], Date.now(), busy); return keep.length === p.length ? p : keep; }); }, [version, busy]);
   // Comments published in the viewer are messages to this session too: shown
   // as queued here, like the message box's (App's tellSession sends them).
@@ -1067,8 +1070,9 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
             </BadgePopover>
           )}
           {helper ? (helped.asks[0] && <AskCard key={String(helped.asks[0].id)} ask={helped.asks[0]} agentName={agentName}
-            onAnswer={(a) => tell({ c: "answer", ...a })} />)
-            : (status === "blocked" || menuOpen) && <QuestionCard address={target.address} transcript={transcript} version={version}
+            onAnswer={(a) => tell({ c: "answer", ...a })} onElsewhere={moving === null ? () => moveToTerminal() : undefined} />)
+            : <OwnQuestions address={target.address} transcript={transcript} agentName={agentName} />}
+          {!helper && (status === "blocked" || menuOpen) && <QuestionCard address={target.address} transcript={transcript} version={version}
             machine={machine} session={can(agent, "filesAsks") ? thisSession : null}
             watch={status !== "blocked"} onGone={() => setMenuOpen(false)} />}
           {helper && helped.error && <div className="banner" role="alert">{helped.error}</div>}

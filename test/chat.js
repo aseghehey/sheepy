@@ -100,3 +100,46 @@ export const chatWith = (standIns) => function chat(t, agent, plan, { args = [],
 export const pick = (state, keys) => Object.fromEntries(keys.map((k) => [k, k === "asks" ? state.asks.map(({ at, ...q }) => q) : state[k]]));
 /** Whether each question in the state says when it was asked, from `from` (ms) on, oldest first. */
 export const asked = (state, from) => state.asks.every((q, i) => Number.isFinite(q.at) && q.at >= from && (i === 0 || q.at >= state.asks[i - 1].at));
+
+// A stand-in for Codex's app-server (`codex app-server`): JSON-RPC, one
+// message a line, shaped as its protocol says (`codex app-server
+// generate-json-schema`, Codex 0.180; fields Sheepy doesn't read are left
+// out, and like Codex it sends no "jsonrpc" field). It keeps every line it's
+// sent and answers each request: from `answers` (method -> list of { result }
+// or { error }, the last one repeated), else a thread for thread/start, the
+// next turn for turn/start, and {} for the rest. Then, as Claude Code's
+// stand-in (test/helper-chat.test.js) does, the first of `reactions` a line
+// matches says its notifications and requests.
+export const CODEX = `#!/usr/bin/env python3
+import json, sys
+base = sys.argv[0]
+plan = json.load(open(base + ".plan"))
+answers, reactions = plan.get("answers", {}), plan.get("reactions", [])
+seen = open(base + ".requests", "a")
+turns = [0]
+def out(o): print(json.dumps(o), flush=True)
+def at(m, path):
+    for key in path.split("."):
+        m = m.get(key) if isinstance(m, dict) else None
+    return m
+def default(method):
+    if method == "thread/start":
+        return {"result": {"thread": {"id": "thread-1", "path": "/srv/codex/rollout-thread-1.jsonl", "name": None, "cwd": "/srv/shop"},
+                           "model": "gpt-5.5", "reasoningEffort": "medium", "approvalPolicy": "on-request", "cwd": "/srv/shop"}}
+    if method == "turn/start":
+        turns[0] += 1
+        return {"result": {"turn": {"id": "T%d" % turns[0], "items": [], "status": "inProgress"}}}
+    if method == "mcpServerStatus/list":
+        return {"result": {"data": [], "nextCursor": None}}
+    return {"result": {}}
+for line in sys.stdin:
+    seen.write(line); seen.flush()
+    m = json.loads(line)
+    if "id" in m and "method" in m:
+        queue = answers.get(m["method"])
+        reply = (queue.pop(0) if len(queue) > 1 else queue[0]) if queue else default(m["method"])
+        out(dict(reply, id=m["id"]))
+    if reactions and all(at(m, k) == v for k, v in reactions[0]["on"].items()):
+        for o in reactions.pop(0)["say"]:
+            out(o)
+`;
