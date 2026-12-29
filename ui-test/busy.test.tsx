@@ -43,7 +43,7 @@ async function openIt() {
 }
 
 async function sendWhileBusy(agent = "Claude") {
-  const box = await screen.findByPlaceholderText(new RegExp(`^Message ${agent}`));
+  const box = await screen.findByRole("textbox", { name: `Message ${agent}` });
   fireEvent.change(box, { target: { value: "Also fix the README" } });
   fireEvent.keyDown(box, { key: "Enter" });
   await waitFor(() => expect(lastCommand()).toEqual({ c: "send", text: "Also fix the README" }));

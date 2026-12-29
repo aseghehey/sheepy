@@ -133,7 +133,7 @@ describe("a draft typed in the terminal, shown in the chat as a note", () => {
   };
   const toChat = async () => {
     fireEvent.click(screen.getByText("Chat"));
-    return (await screen.findByPlaceholderText(/^(Message Claude|Answer the question above)/)) as HTMLTextAreaElement;
+    return (await screen.findByPlaceholderText(/^(Message Claude|Answer above)/)) as HTMLTextAreaElement;
   };
   // Typed in the terminal: the screen shows `shown`, the keys went as `keys`.
   const typeThere = (term: any, input: { text: string | null }, shown: string, ...keys: string[]) => {

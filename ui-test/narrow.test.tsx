@@ -38,14 +38,14 @@ describe("a narrow chat", () => {
     await waitFor(() => expect(document.querySelector(".chat.narrow")).toBeTruthy());
     const btn = await screen.findByRole("button", { name: "Open in terminal" });
     expect(btn.querySelector("svg")).toBeTruthy();
-    expect(await screen.findByPlaceholderText("Queued until Claude is ready")).toBeTruthy();
+    expect(await screen.findByPlaceholderText("…")).toBeTruthy();
   });
 
-  it("isn't narrow when wide: the long words", async () => {
+  it("isn't narrow when wide", async () => {
     chatWidth(900);
     serve("working");
     await open();
-    expect(await screen.findByPlaceholderText("Message Claude (it's queued until Claude is ready)")).toBeTruthy();
+    expect(await screen.findByPlaceholderText("…")).toBeTruthy();
     expect(document.querySelector(".chat.narrow")).toBeNull();
   });
 });

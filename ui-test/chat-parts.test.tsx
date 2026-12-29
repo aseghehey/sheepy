@@ -146,7 +146,7 @@ describe("the message box", () => {
     handlers.send = ({ force }: any) => { if (!force) throw "blocked: t1 is blocked (question)"; };
     handlers.screen = () => MENU;
     render(<Composer address="t1" working={false} blocked />);
-    const box = screen.getByPlaceholderText(/Answer the question above/);
+    const box = screen.getByPlaceholderText(/Answer above/);
     fireEvent.change(box, { target: { value: "Medium" } });
     fireEvent.keyDown(box, { key: "Enter" });
     await waitFor(() => expect(callsOf("send").slice(-1)[0]).toEqual({ address: "t1", text: "Medium", force: true }));

@@ -294,6 +294,31 @@ describe("the tones' colours", () => {
     }
   });
 
+  it("stay crisp as the conversation scrolls behind the dock: the badge row sits on its solid part, whatever text is under it", () => {
+    // A tone's background is see-through (5% of a colour), so what's under
+    // the badge row shows through it. The dock (styles.css) fades in over its
+    // top padding: its gradient's last stop, where the badges begin, must be
+    // opaque, so a line of text passing behind (var(--fg)) changes nothing.
+    const top = (list: string) => { const out: string[] = []; let depth = 0, from = 0;
+      [...list].forEach((ch, i) => { depth += ch === "(" ? 1 : ch === ")" ? -1 : 0; if (ch === "," && !depth) { out.push(list.slice(from, i).trim()); from = i + 1; } });
+      return [...out, list.slice(from).trim()]; };
+    const gradient = /^linear-gradient\((.+)\)$/.exec(prop(".dock", "background"))?.[1] ?? "";
+    const stops = top(gradient), last = stops[stops.length - 1] ?? "";
+    const at = last.slice(last.lastIndexOf(" ") + 1);
+    expect(at, "the scrim ends where the dock's padding (and the badge row) begins").toBe(prop(".dock", "padding-top"));
+    const dock = last.slice(0, last.lastIndexOf(" "));
+    for (const [name, theme] of themes) {
+      const page = colour(theme["--bg"], theme), text = colour(theme["--fg"], theme);
+      for (const tone of ["neutral", "accent", "warn", "danger"]) {
+        const tint = colour(tones[`--badge-${tone}-bg`], theme);
+        const overText = over(tint, over(colour(dock, theme), text));
+        const overPage = over(tint, over(colour(dock, theme), page));
+        expect(Math.max(...[0, 1, 2].map((i) => Math.abs(overText[i] - overPage[i]))), `${tone} in ${name}: the same over text as over the page`).toBeLessThan(1);
+        expect(contrast(over(colour(tones[`--badge-${tone}-fg`], theme), overText), overText), `${tone} in ${name}, over text`).toBeGreaterThanOrEqual(4.5);
+      }
+    }
+  });
+
   it("read in light, dark and every colour theme: a badge's text on its background, over the window's", () => {
     for (const [name, theme] of themes) {
       for (const tone of ["neutral", "accent", "warn", "danger"]) {
