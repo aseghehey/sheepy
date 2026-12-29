@@ -4,6 +4,7 @@ import { ErrorBoundary } from "./components/ErrorBoundary";
 import App from "./App";
 import "./styles.css";
 import "./styles/menu.css";
+import "./styles/annotations.css";
 import { parseView } from "./lib/view.js";
 import { themeCss } from "./lib/themes.js";
 import { error as logError } from "@tauri-apps/plugin-log";
