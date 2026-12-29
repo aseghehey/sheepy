@@ -27,6 +27,10 @@ on:
         type: string
         required: false
         default: ""
+      herdr_core:
+        description: The herdr-core release this Sheepy brings its computers up to (the one the checks ran against)
+        type: string
+        required: true
       target:
         description: The Rust target to build for (aarch64-apple-darwin on an Intel Mac); empty builds for the runner's own
         type: string
@@ -59,6 +63,17 @@ jobs:
         run: |
           jq --arg v "$VERSION" '.version = $v' src-tauri/tauri.conf.json > t.json && mv t.json src-tauri/tauri.conf.json
           jq --arg v "$VERSION" '.version = $v' package.json > p.json && mv p.json package.json
+      # The herdr-core release the checks ran against: the one Sheepy brings
+      # its computers up to (core_update.rs reads it at build time).
+      # Published with the release too, so the next one knows what this one
+      # carried (scripts/herdr-core-pick.mjs).
+      - name: Stamp the herdr-core release
+        env:
+          HERDR_CORE: ${{ inputs.herdr_core }}
+        run: |
+          echo "$HERDR_CORE" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' || { echo "::error::not a herdr-core release: $HERDR_CORE"; exit 1; }
+          jq --arg v "$HERDR_CORE" '.version = $v' src-tauri/herdr-core.json > h.json && mv h.json src-tauri/herdr-core.json
+          cp src-tauri/herdr-core.json herdr-core.json && cat herdr-core.json
       - name: Build
         env:
           TARGET: ${{ inputs.target }}
@@ -94,6 +109,7 @@ jobs:
           PREV: ${{ inputs.previous }}
           TAG: ${{ inputs.tag }}
           SHA: ${{ github.sha }}
+          HERDR_CORE: ${{ inputs.herdr_core }}
         run: node scripts/release-notes.mjs > notes.md && cat notes.md
       # Tries again when GitHub fails (its 500s), and carries on with a
       # release an earlier try made (scripts/publish-release.sh).
@@ -103,4 +119,4 @@ jobs:
           TAG: ${{ inputs.tag }}
           SHA: ${{ github.sha }}
           NOTES: notes.md
-        run: sh scripts/publish-release.sh Sheepy-aarch64.zip Sheepy-aarch64.zip.sha256
+        run: sh scripts/publish-release.sh Sheepy-aarch64.zip Sheepy-aarch64.zip.sha256 herdr-core.json

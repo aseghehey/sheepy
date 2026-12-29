@@ -3,6 +3,7 @@ import { core } from "../lib/core";
 import { parsePrompt, choose, clean, freeTextOption, typedIn, toFreeText, menuAtBottom, menuHint, hintKeys, menuPanel, settingsRows, settingsKeys } from "../lib/prompt.js";
 import { askOnScreen, describeAsk, promptNotes } from "../lib/asks.js";
 import { Markdown } from "./Markdown";
+import { plainError } from "../lib/errors.js";
 
 // The agent is waiting on a menu (a question it asked, a permission): its
 // choices as buttons. The terminal's screen says what's selected and, for a
@@ -111,7 +112,7 @@ export function QuestionCard({ address, transcript, machine = null, session = nu
 
   const keys = async (k: string[]) => {
     setError(null);
-    try { await core.keys(address, k); } catch (e) { setError(String(e)); }
+    try { await core.keys(address, k); } catch (e) { setError(plainError(e)); }
     setTimeout(read, 250);
   };
   const submit = async (n: number) => {
@@ -126,7 +127,7 @@ export function QuestionCard({ address, transcript, machine = null, session = nu
       await core.send(address, text, true);
       setTyping(null);
       setAnswer("");
-    } catch (e) { setError(String(e).replace(/^blocked: /, "")); } finally { setBusy(false); setTimeout(read, 300); }
+    } catch (e) { setError(plainError(String(e).replace(/^blocked: /, ""))); } finally { setBusy(false); setTimeout(read, 300); }
   };
 
   // Only a real question: a menu on the screen, or one the agent asked in the

@@ -6,6 +6,11 @@
 //! The same pseudo-terminals carry the bottom panel's shells (shell_open): the
 //! person's own login shell here, or ssh to a machine herdr-core reaches, for
 //! things an agent can't do itself (signing in with a PIN and a security key).
+//!
+//! While herdr-core is updated where a view's terminal is (decision 28:
+//! Sheepy's gate is closed there, hc/hold.rs), what's typed in the view is
+//! held, then written once the update is done: a machine's line is down
+//! while it's updated, and herdr-core drops what's typed meanwhile.
 
 use crate::hc;
 use base64::Engine as _;
@@ -13,14 +18,29 @@ use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system}
 use serde_json::json;
 use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter, Runtime, State};
 
 pub struct Pty {
-    writer: Box<dyn Write + Send>,
+    writer: Arc<Mutex<Box<dyn Write + Send>>>,
     master: Box<dyn MasterPty + Send>,
     child: Box<dyn Child + Send + Sync>,
+    /// Where its terminal is, for a view (`hold::target`): what's typed is
+    /// held while herdr-core is updated there. None: a shell's.
+    place: Option<String>,
+    held: Arc<Mutex<Held>>,
 }
+
+/// What was typed in a view while herdr-core was updated where its
+/// terminal is, in order, and whether it's being waited out.
+#[derive(Default)]
+struct Held {
+    bytes: Vec<u8>,
+    waiting: bool,
+}
+
+/// How often a view with typing held looks whether the update is done.
+const HELD_EVERY: std::time::Duration = std::time::Duration::from_millis(50);
 
 /// A program to run in a pseudo-terminal here, with the environment Sheepy
 /// has. In tests, with only the fake home's (`hc::fake::machine_env`), as
@@ -71,18 +91,61 @@ pub fn terminal_open<R: Runtime>(
     cols: u16,
     rows: u16,
 ) -> Result<(), String> {
-    let cmd = attach_command(&address)?;
-    start(to_window(app), &ptys, id, cmd, cols, rows)
+    open_view(to_window(app), &ptys, id, &address, cols, rows)
+}
+
+/// A view of `address`'s screen as `id`, its output given to `emit`: what's
+/// typed is held while herdr-core is updated where the terminal is.
+pub(crate) fn open_view(
+    emit: impl Fn(serde_json::Value) + Send + 'static,
+    ptys: &Ptys,
+    id: String,
+    address: &str,
+    cols: u16,
+    rows: u16,
+) -> Result<(), String> {
+    let cmd = attach_command(address)?;
+    let place = Some(hc::hold::target(&[address]));
+    start_at(emit, ptys, id, cmd, cols, rows, place)
         .map_err(|e| format!("can't attach to {address}: {e}"))
 }
 
-/// `hc attach <address>`, for a view of that terminal's screen.
+/// Attaches again when herdr-core's `attach` lost its core (a herdr-core
+/// update restarted it, decision 28: it ends with 0 and says "[lost the
+/// core; it keeps <address> running: …]" on stderr), and while the new
+/// core can't be reached yet (5, `unavailable`), every 0.2 s for at most
+/// 30 s: the view carries on. A detach ("[detached from …]"), the
+/// terminal's end ("[… finished: …]"), or any other error ends it, as
+/// before. What attach says on stderr is shown all the same, once it ends
+/// (while it runs, the screen comes on stdout). `$1`: herdr-core; `$2`:
+/// the address.
+pub const ATTACH_AGAIN: &str = r#"said=$(mktemp) || exit 1
+trap 'rm -f "$said"' EXIT
+n=0
+while :; do
+  "$1" attach "$2" 2>"$said"; c=$?
+  cat "$said" >&2
+  case $c in
+    0) grep -q '^\[lost the core; it keeps ' "$said" || exit 0 ;;
+    5) ;;
+    *) exit "$c" ;;
+  esac
+  [ "$n" -lt 150 ] || exit "$c"
+  n=$((n + 1)); sleep 0.2
+done"#;
+
+/// `hc attach <address>`, for a view of that terminal's screen, attached
+/// again across a herdr-core update (`ATTACH_AGAIN`).
 fn attach_command(address: &str) -> Result<CommandBuilder, String> {
     if !valid_address(address) {
         return Err(format!("not a terminal: {address}"));
     }
-    let mut cmd = terminal_command(hc::bin());
-    cmd.args(["attach", address]);
+    let mut cmd = terminal_command("sh");
+    cmd.arg("-c");
+    cmd.arg(ATTACH_AGAIN);
+    cmd.arg("sh");
+    cmd.arg(hc::bin());
+    cmd.arg(address);
     cmd.env("TERM", "xterm-256color");
     Ok(cmd)
 }
@@ -163,13 +226,27 @@ fn to_window<R: Runtime>(app: AppHandle<R>) -> impl Fn(serde_json::Value) + Send
 /// Runs `cmd` in a new pseudo-terminal kept as `id` (replacing one there),
 /// its output given to `emit` ({ id, data }, base64) until it ends ({ id,
 /// exit }).
-fn start(
+pub(crate) fn start(
     emit: impl Fn(serde_json::Value) + Send + 'static,
     ptys: &Ptys,
     id: String,
     cmd: CommandBuilder,
     cols: u16,
     rows: u16,
+) -> Result<(), String> {
+    start_at(emit, ptys, id, cmd, cols, rows, None)
+}
+
+/// `start`, for a view of a terminal at `place` (`hold::target`): what's
+/// typed is held while herdr-core is updated there.
+pub(crate) fn start_at(
+    emit: impl Fn(serde_json::Value) + Send + 'static,
+    ptys: &Ptys,
+    id: String,
+    cmd: CommandBuilder,
+    cols: u16,
+    rows: u16,
+    place: Option<String>,
 ) -> Result<(), String> {
     let pair = native_pty_system()
         .openpty(size(cols, rows))
@@ -199,9 +276,11 @@ fn start(
     all.insert(
         id,
         Pty {
-            writer,
+            writer: Arc::new(Mutex::new(writer)),
             master: pair.master,
             child,
+            place,
+            held: Arc::default(),
         },
     );
     Ok(())
@@ -272,13 +351,56 @@ pub fn terminal_input(ptys: State<'_, Ptys>, id: String, data: String) -> Result
     input(&ptys, &id, &data)
 }
 
-fn input(ptys: &Ptys, id: &str, data: &str) -> Result<(), String> {
-    let mut all = ptys.0.lock().unwrap();
-    let pty = all.get_mut(id).ok_or(CLOSED)?;
-    pty.writer
+pub(crate) fn input(ptys: &Ptys, id: &str, data: &str) -> Result<(), String> {
+    let all = ptys.0.lock().unwrap();
+    let pty = all.get(id).ok_or(CLOSED)?;
+    let gate = hc::hold::gate();
+    let mut held = pty.held.lock().unwrap_or_else(|p| p.into_inner());
+    // Held while herdr-core is updated there, and after what's held: in
+    // the order it was typed.
+    if let Some(place) = &pty.place
+        && (gate.holds(place) || !held.bytes.is_empty())
+    {
+        held.bytes.extend_from_slice(data.as_bytes());
+        if !held.waiting {
+            held.waiting = true;
+            let (place, held, writer) = (place.clone(), pty.held.clone(), pty.writer.clone());
+            std::thread::spawn(move || written_after_update(gate, &place, &held, &writer));
+        }
+        return Ok(());
+    }
+    drop(held);
+    let mut writer = pty.writer.lock().unwrap_or_else(|p| p.into_inner());
+    writer
         .write_all(data.as_bytes())
         .map_err(|e| e.to_string())?;
-    pty.writer.flush().map_err(|e| e.to_string())
+    writer.flush().map_err(|e| e.to_string())
+}
+
+/// Writes what's `held` once herdr-core's update at `place` is done (the
+/// gate open there), or past that update's own limit, as a call would
+/// (`hold::Gate::enter`).
+fn written_after_update(
+    gate: &'static hc::hold::Gate,
+    place: &str,
+    held: &Mutex<Held>,
+    writer: &Mutex<Box<dyn Write + Send>>,
+) {
+    while gate.holds(place) {
+        std::thread::sleep(HELD_EVERY);
+    }
+    let mut held = held.lock().unwrap_or_else(|p| p.into_inner());
+    let bytes = std::mem::take(&mut held.bytes);
+    held.waiting = false;
+    // Still under its lock: what's typed meanwhile comes after.
+    let mut writer = writer.lock().unwrap_or_else(|p| p.into_inner());
+    if writer
+        .write_all(&bytes)
+        .and_then(|_| writer.flush())
+        .is_err()
+    {
+        log::info!("a view closed while what was typed in it was held");
+    }
 }
 
 /// What's said of a view that isn't open (any more).
@@ -309,7 +431,7 @@ pub fn terminal_close(ptys: State<'_, Ptys>, id: String) {
     close(&ptys, &id);
 }
 
-fn close(ptys: &Ptys, id: &str) {
+pub(crate) fn close(ptys: &Ptys, id: &str) {
     if let Some(mut pty) = ptys.0.lock().unwrap().remove(id) {
         let _ = pty.child.kill();
     }
@@ -436,6 +558,11 @@ mod tests {
             shown
         }
 
+        /// Whether the view shows nothing for `d`.
+        fn quiet_for(&self, d: std::time::Duration) -> bool {
+            self.0.recv_timeout(d).is_err()
+        }
+
         /// Waits for the view to say its program ended.
         fn ended(&self, id: &str) {
             loop {
@@ -506,6 +633,163 @@ while IFS= read -r line; do printf 'typed %s\n' "$line"; done"#;
         assert_eq!(input(&ptys, "v1", "x").unwrap_err(), CLOSED);
         assert_eq!(resize(&ptys, "v1", 80, 24).unwrap_err(), CLOSED);
         close(&ptys, "v1");
+    }
+
+    /// herdr-core's update restarts its core under a view: `attach` ends
+    /// (0, saying it lost the core), the next can't reach the new core yet
+    /// (5), and the view attaches again, carrying on, what each said shown.
+    #[test]
+    fn a_view_attaches_again_when_herdr_cores_update_cut_it_off() {
+        let _home = hc::fake::Home::new();
+        let ends = hc::fake::EndsOnPanic::default();
+        // Its first attach loses the core, its second finds none; its
+        // third runs as the view's.
+        let herdr = hc::fake::Herdr::new(&format!(
+            "n=$(ls \"$(dirname \"$0\")/calls\" | wc -l)\n\
+             if [ \"$n\" -eq 1 ]; then echo \"[lost the core; it keeps $2 running: hc attach $2]\" >&2; exit 0; fi\n\
+             if [ \"$n\" -eq 2 ]; then echo 'no core' >&2; exit 5; fi\n{ATTACH}"
+        ));
+        let ptys = Ptys::default();
+        let (emit, events) = events();
+        start(
+            emit,
+            &ptys,
+            "v1".into(),
+            attach_command("t7").unwrap(),
+            80,
+            24,
+        )
+        .unwrap();
+        assert_eq!(
+            events.shown_until("v1", "no core\r\n"),
+            "[lost the core; it keeps t7 running: hc attach t7]\r\nno core\r\n"
+        );
+        attached(&events, "v1", "t7", &ends);
+        assert_eq!(
+            herdr.calls(),
+            calls(&[&["attach", "t7"], &["attach", "t7"], &["attach", "t7"]])
+        );
+        input(&ptys, "v1", "still here\r").unwrap();
+        assert!(
+            events
+                .shown_until("v1", "typed still here\r\n")
+                .ends_with("typed still here\r\n")
+        );
+        close(&ptys, "v1");
+    }
+
+    /// While herdr-core is updated where a view's terminal is, what's typed
+    /// in it is held, in order, and written once the update is done: a
+    /// view elsewhere, and a shell, are typed in as ever.
+    #[test]
+    fn what_is_typed_in_a_view_waits_out_herdr_cores_update_there() {
+        let _home = hc::fake::Home::new();
+        let ends = hc::fake::EndsOnPanic::default();
+        let _herdr = hc::fake::Herdr::new(ATTACH);
+        let ptys = Ptys::default();
+        let mut views = vec![];
+        // Views as the window opens them, and a shell (no view).
+        for (id, at) in [("there", "vps/t7"), ("here", "t8"), ("shell", "t9")] {
+            let (emit, events) = events();
+            match id {
+                "shell" => start(emit, &ptys, id.into(), attach_command(at).unwrap(), 80, 24),
+                _ => open_view(emit, &ptys, id.into(), at, 80, 24),
+            }
+            .unwrap();
+            attached(&events, id, at, &ends);
+            views.push(events);
+        }
+        let [there, here, shell] = &views[..] else {
+            unreachable!()
+        };
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let wait = std::time::Duration::from_millis(400);
+        // vps's update: its view's typing waits; this computer's doesn't.
+        let closed = rt
+            .block_on(hc::hold::gate().close("vps", wait, hc::hold::LONG))
+            .unwrap();
+        input(&ptys, "there", "one\r").unwrap();
+        input(&ptys, "there", "two\r").unwrap();
+        input(&ptys, "here", "near\r").unwrap();
+        assert!(
+            here.shown_until("here", "typed near\r\n")
+                .ends_with("typed near\r\n")
+        );
+        assert!(there.quiet_for(wait), "held while vps is updated");
+        drop(closed);
+        let shown = there.shown_until("there", "typed two\r\n");
+        let at = |w: &str| shown.find(w).unwrap_or_else(|| panic!("{w}: {shown:?}"));
+        assert!(at("typed one") < at("typed two"), "in order: {shown:?}");
+        input(&ptys, "there", "three\r").unwrap();
+        assert!(
+            there
+                .shown_until("there", "typed three\r\n")
+                .ends_with("typed three\r\n")
+        );
+        // This computer's update: every view waits, the shell doesn't.
+        let closed = rt
+            .block_on(hc::hold::gate().close("", wait, hc::hold::LONG))
+            .unwrap();
+        input(&ptys, "there", "four\r").unwrap();
+        input(&ptys, "here", "five\r").unwrap();
+        input(&ptys, "shell", "six\r").unwrap();
+        assert!(
+            shell
+                .shown_until("shell", "typed six\r\n")
+                .ends_with("typed six\r\n")
+        );
+        assert!(there.quiet_for(wait) && here.quiet_for(std::time::Duration::ZERO));
+        drop(closed);
+        there.shown_until("there", "typed four\r\n");
+        here.shown_until("here", "typed five\r\n");
+        for id in ["there", "here", "shell"] {
+            close(&ptys, id);
+        }
+    }
+
+    /// An attach that ends any other way ends the view, with its code and
+    /// what it said: a detach, the terminal's end, an error. Not attached
+    /// again.
+    #[test]
+    fn a_view_whose_attach_ends_otherwise_isnt_attached_again() {
+        for (code, said) in [
+            (0, "[detached from t7]"),
+            (0, "[t7 finished: exited]"),
+            (0, ""),
+            (1, "error: no terminal t7"),
+            (3, "[lost the core; it keeps t7 running: hc attach t7]"),
+        ] {
+            let _home = hc::fake::Home::new();
+            let herdr = hc::fake::Herdr::new(&format!("echo '{said}' >&2; exit {code}"));
+            let out = hc::fake::command("sh")
+                .args(["-c", ATTACH_AGAIN, "sh"])
+                .arg(hc::bin())
+                .arg("t7")
+                .output()
+                .unwrap();
+            assert_eq!(out.status.code(), Some(code), "{said}");
+            assert_eq!(String::from_utf8_lossy(&out.stderr), format!("{said}\n"));
+            assert_eq!(herdr.calls().len(), 1, "{code} {said}");
+        }
+    }
+
+    /// A core that doesn't come back: the view stops attaching after 30 s
+    /// of tries (150), ending as the last attach did.
+    #[test]
+    fn a_view_stops_attaching_again_once_its_tries_run_out() {
+        let _home = hc::fake::Home::new();
+        let herdr = hc::fake::Herdr::new("exit 5");
+        let out = hc::fake::command("sh")
+            .args(["-c", &ATTACH_AGAIN.replace("sleep 0.2", ":"), "sh"])
+            .arg(hc::bin())
+            .arg("t7")
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(5));
+        assert_eq!(herdr.calls().len(), 151);
     }
 
     #[test]
@@ -644,8 +928,11 @@ while IFS= read -r line; do printf 'typed %s\n' "$line"; done"#;
         assert_eq!(
             cmd.get_argv(),
             &[
+                "sh".into(),
+                "-c".into(),
+                ATTACH_AGAIN.into(),
+                "sh".into(),
                 herdr.dir().join("herdr-core").into_os_string(),
-                "attach".into(),
                 "devdesk/t7".into()
             ]
         );

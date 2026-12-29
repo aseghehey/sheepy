@@ -1,23 +1,37 @@
 #!/bin/sh
 # Updates a real herdr-core from one release ($1, else 0.1.22) to the one
-# Sheepy wants (src-tauri/herdr-core.json), here and on a machine, as the
-# session reconciler does it (src-tauri/src/core_update.rs), with an agent
-# running on each, and checks that both kept running, the terminal list is
-# the same, and the reconciler would do nothing; then, on the updated cores,
+# Sheepy wants (src-tauri/herdr-core.json), here and on a machine, as
+# Sheepy's loops do it watching only, as a release runs them
+# (src-tauri/src/core_update.rs, decision 28), while Sheepy is used there:
+# an agent and a chat running on each, terminals sent to, typed in, viewed
+# and interrupted; and checks nothing of it was noticed
+# (src-tauri/src/sessions/real_update.rs): every agent the same process,
+# every terminal the same, every call done once and none failed, no
+# session ever shown as anything but live, nothing the reconciler would
+# do, and herdr-core silent a few seconds at most each time, measured.
+# What the window was given meanwhile then goes to the window's own
+# decider (scripts/legacy-decider-replay.mjs), which must find nothing
+# ended or lost and reopen nothing. Then, on the updated cores,
 # moves a conversation running outside herdr-core there to Sheepy's chat
 # and finishes, as the reconciler does, a reopen a Sheepy left part way;
 # then adds a machine that has no herdr-core at all (decision 24), as the
-# window adds one, and checks it got this computer's, the same bytes. The
+# window adds one, and checks it got this computer's, the same bytes; and
+# starts a core, as Sheepy's setup does after it installs herdr-core. The
 # machine is reached as Sheepy Test reaches its machine
 # (scripts/sheepy-test.sh): its herdr-core is the test setup's, in
 # ~/.sheepy-test/bin, through the same wrapper, and the one in ~/.local/bin
 # (the machine's own) must be left as it was. The new machine is reached
 # as over ssh, with herdr-core's own stand-in for ssh (HC_SSH, machines.rs).
 #
-# All three homes are folders of their own under /tmp, each with its own
+# All four homes are folders of their own under /tmp, each with its own
 # runtime folder for sockets (XDG_RUNTIME_DIR), its core named
 # (HC_SESSION=sheepy-test) or its own, and none of the caller's HC_
 # variables: nothing of the computer's own herdr-core is used or touched.
+#
+# With SHEEPY_REAL_ARGV_LOG set, each command Sheepy's tests give the real
+# herdr-core is added to that file (hc/fake.rs `Herdr::real`), for
+# scripts/herdr-core-interface.mjs to check that each part of herdr-core
+# Sheepy relies on was given the real one (real-machine.sh's too).
 #
 #   sh scripts/real-update.sh [0.1.22]
 set -eu
@@ -44,6 +58,7 @@ stop() {
   in_home "$b" "$b/.sheepy-test/bin/herdr-core" server stop >/dev/null 2>&1 || true
   [ -x "$c/.local/bin/herdr-core" ] && env -i HOME="$c" PATH=/usr/bin:/bin TMPDIR="$c/.tmp" XDG_RUNTIME_DIR="$c/.run" \
     "$c/.local/bin/herdr-core" server stop >/dev/null 2>&1
+  [ -x "$top/hc-d" ] && "$top/hc-d" server stop >/dev/null 2>&1
   return 0
 }
 # The session started outside herdr-core on B, if it still runs: by its
@@ -64,6 +79,10 @@ for p in "$top/bin/herdr-core" "$b/.sheepy-test/bin/herdr-core" "$b/.local/bin/h
   cp "$top/release/herdr-core" "$p"
   chmod 755 "$p"
 done
+# `hc` beside each, as herdr-core's installer links it: Sheepy reads a
+# machine's holder with it (lib.rs `herdr_holder`).
+ln -s herdr-core "$b/.sheepy-test/bin/hc"
+ln -s herdr-core "$b/.local/bin/hc"
 own_before=$(sha256 "$b/.local/bin/herdr-core")
 # The wrapper Sheepy Test puts on its machine, from scripts/sheepy-test.sh.
 via_text=$(sed -n "/^VIA='/,/^exec \"\$@\"'\$/p" "$root/scripts/sheepy-test.sh")
@@ -129,43 +148,53 @@ until in_front "$here_at" "$here_id" && in_front "$there_at" "$there_id"; do
   waited=$((waited + 1))
 done
 echo "herdr-core $("$top/hc" --version) here and on vps; agents in $here_at and $there_at"
+# On each, terminals for Sheepy to use while it's updated: two that note
+# each line typed in them (one sent to, one viewed), and one that notes
+# each interrupt.
+lines='while :; do IFS= read -r l && printf "%s\n" "$l" >> "$HOME/$1"; done'
+ints='trap '\''echo INT >> "$HOME/int-log"'\'' INT; while :; do sleep 1; done'
+used() {
+  "$top/hc" run "$@" | sed -n 's/.*"address":"\([^"]*\)".*/\1/p'
+}
+echo_here=$(used --bg --json --no-parent --cwd "$a/work" -- sh -c "$lines" sh echo-log)
+view_here=$(used --bg --json --no-parent --cwd "$a/work" -- sh -c "$lines" sh view-log)
+int_here=$(used --bg --json --no-parent --cwd "$a/work" -- sh -c "$ints")
+echo_there=$(used --bg --json --no-parent --on vps --cwd "$b/work" -- sh -c "$lines" sh echo-log)
+view_there=$(used --bg --json --no-parent --on vps --cwd "$b/work" -- sh -c "$lines" sh view-log)
+int_there=$(used --bg --json --no-parent --on vps --cwd "$b/work" -- sh -c "$ints")
+for t in "$echo_here" "$view_here" "$int_here" "$echo_there" "$view_there" "$int_there"; do
+  [ -n "$t" ] || { echo "a terminal to use didn't start" >&2; exit 1; }
+done
+# The chats' Claude Code, from now on (the agents above run on): a
+# stand-in that speaks the helper's protocol (scripts/claude-stand-in.py),
+# noting each start and each message.
+for d in "$a/.local/bin" "$b/.sheepy-test/bin"; do
+  cp "$root/scripts/claude-stand-in.py" "$d/claude"
+  chmod 755 "$d/claude"
+done
 
 cd "$root/src-tauri"
 SHEEPY_REAL_HC="$top/hc" SHEEPY_REAL_FROM="$from" SHEEPY_REAL_TO="$to" \
 SHEEPY_REAL_HERE="$here_at" SHEEPY_REAL_THERE="$there_at" \
-SHEEPY_REAL_HERE_ID="$here_id" SHEEPY_REAL_THERE_ID="$there_id" SHEEPY_REAL_MACHINE_HOME="$b" \
-  cargo test --locked real_update -- --ignored --test-threads=1 --nocapture
+SHEEPY_REAL_HERE_ID="$here_id" SHEEPY_REAL_THERE_ID="$there_id" \
+SHEEPY_REAL_HERE_HOME="$a" SHEEPY_REAL_MACHINE_HOME="$b" \
+SHEEPY_REAL_ECHO_HERE="$echo_here" SHEEPY_REAL_ECHO_THERE="$echo_there" \
+SHEEPY_REAL_VIEW_HERE="$view_here" SHEEPY_REAL_VIEW_THERE="$view_there" \
+SHEEPY_REAL_INT_HERE="$int_here" SHEEPY_REAL_INT_THERE="$int_there" \
+SHEEPY_REAL_ROLLOUT=1 SHEEPY_CORE_UPDATE=ask SHEEPY_REAL_TRACE="$top/trace.json" \
+  cargo test --locked real_update_here_then_the_machine_nothing_noticed -- --ignored --test-threads=1 --nocapture
+node "$root/scripts/legacy-decider-replay.mjs" "$top/trace.json"
 
 # Then the reconciler's actions there, on the updated cores: a move to
 # Sheepy's chat of a conversation running outside herdr-core on vps, and a
 # reopen a Sheepy left part way, finished (lib.rs, real_acting). Their
-# chats' Claude Code: a stand-in that speaks the helper's protocol
-# (stream-json), answering a held start's checks (real-machine.sh's).
-cat > "$b/.sheepy-test/bin/claude" <<'EOF'
-#!/usr/bin/env python3
-import json, os, sys
-args = sys.argv[1:]
-if args == ["--version"]:
-    print("2.1.351 (Claude Code)")
-    sys.exit(0)
-if args == ["auth", "status"]:
-    print(json.dumps({"loggedIn": True, "authMethod": "claude.ai"}))
-    sys.exit(0)
-session = args[args.index("--resume") + 1] if "--resume" in args else "44444444-5555-4666-8777-888888888888"
-def out(o):
-    print(json.dumps(o), flush=True)
-for line in sys.stdin:
-    m = json.loads(line)
-    if m.get("type") == "control_request":
-        out({"type": "control_response", "response": {"subtype": "success", "request_id": m["request_id"], "response": {}}})
-    elif m.get("type") == "user":
-        out({"type": "system", "subtype": "init", "session_id": session, "model": "stand-in"})
-        out({"type": "result", "subtype": "success", "is_error": False, "result": "Done.", "session_id": session})
-EOF
-chmod 755 "$b/.sheepy-test/bin/claude"
+# chats' Claude Code: the stand-in above, which answers a held start's
+# checks too.
 # The one outside herdr-core: `claude --resume <id>` to Sheepy's look (bash's
 # exec -a), idle in its own record, this script's own child.
-outside_id=11111111-2222-4333-8444-555555555553
+# Its conversation is this run's own: the look for other copies reads every
+# process on this computer (macOS), so another run's would be one.
+outside_id=11111111-2222-4333-8444-$(printf '%012d' $$)
 lost_id=11111111-2222-4333-8444-555555555554
 mkdir -p "$b/.claude/sessions"
 cat > "$top/outside-claude" <<'EOF'
@@ -195,6 +224,22 @@ SHEEPY_REAL_LOST_ID="$lost_id" SHEEPY_REAL_MACHINE_HOME="$b" \
 SHEEPY_REAL_HC="$top/hc" SHEEPY_REAL_TO="$to" SHEEPY_REAL_NEW_HOME="$c" SHEEPY_REAL_HERE_BIN="$top/bin/herdr-core" \
   cargo test --locked real_a_machine_added_from_scratch -- --ignored --test-threads=1 --nocapture
 echo "the new machine's herdr-core: $(sha256 "$c/.local/bin/herdr-core") ($("$c/.local/bin/herdr-core" --version))"
+
+# Sheepy's setup once it installed herdr-core: in a home of its own (D),
+# with herdr-core where the installer puts it and no core running, it
+# starts one (setup.rs start_core).
+d="$top/D"
+mkdir -p "$d/.tmp" "$d/.local/bin"
+cp "$top/bin/herdr-core" "$d/.local/bin/herdr-core"
+ln -s herdr-core "$d/.local/bin/hc"
+cat > "$top/hc-d" <<EOF
+#!/bin/sh
+exec env -i HOME="$d" PATH="$d/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin" TMPDIR="$d/.tmp" XDG_RUNTIME_DIR="$d/.run" \
+  SHELL=/bin/sh LANG=C.UTF-8 "$d/.local/bin/herdr-core" "\$@"
+EOF
+chmod +x "$top/hc-d"
+SHEEPY_REAL_FRESH_HC="$top/hc-d" \
+  cargo test --locked real_setup_starts_the_core_it_installed -- --ignored --test-threads=1 --nocapture
 
 own_after=$(sha256 "$b/.local/bin/herdr-core")
 [ "$own_before" = "$own_after" ] || { echo "the machine's own herdr-core in ~/.local/bin changed: $own_before -> $own_after" >&2; exit 1; }

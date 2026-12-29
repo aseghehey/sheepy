@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { plainError } from "../src/lib/errors.js";
+import { plainError, unsure } from "../src/lib/errors.js";
 
 test("herdr-core's JSON errors read as words: its message and its hint", () => {
   assert.equal(plainError('{"error":{"hint":"it may have happened there; check, then retry","kind":"unavailable","message":"lost the line to devdesk during the call"}}'),
@@ -29,4 +29,14 @@ test("no ids in an error as the window shows it: addresses, process ids, convers
   assert.equal(plainError("t2.micro is too small"), "t2.micro is too small");
   assert.equal(plainError("see /tmp/t1/x"), "see /tmp/t1/x");
   assert.equal(plainError("hc machine login devdesk"), "hc machine login devdesk");
+});
+
+test("a write that may not have gone through says so, without its marker, and isn't a failure", () => {
+  const e = "unsure: It may not have gone through: herdr-core restarted as it was sent (it was being updated). Look before sending it again.";
+  assert.equal(plainError(e), "It may not have gone through: herdr-core restarted as it was sent (it was being updated). Look before sending it again.");
+  assert.equal(unsure(e), true);
+  assert.equal(unsure(new Error(e).message), true);
+  assert.equal(unsure("couldn't send: unsure: no"), false, "only as it begins");
+  assert.equal(unsure("blocked: t1 is blocked (auth)"), false);
+  assert.equal(plainError("an unsure: thing"), "an unsure: thing");
 });

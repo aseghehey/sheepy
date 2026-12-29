@@ -843,6 +843,18 @@ impl Record {
         })
     }
 
+    /// Action `id`'s detail is `detail` now: what another Sheepy needs to
+    /// finish it, as it stands.
+    pub fn action_detail(&mut self, id: i64, detail: &Value) -> Result<()> {
+        self.tx(|tx, _| {
+            tx.execute(
+                "UPDATE actions SET detail = ?1 WHERE id = ?2",
+                params![detail.to_string(), id],
+            )?;
+            Ok(())
+        })
+    }
+
     /// Action `id` runs again (it was waiting).
     pub fn action_again(&mut self, id: i64) -> Result<()> {
         self.tx(|tx, _| {

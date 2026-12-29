@@ -1,0 +1,51 @@
+# Every day (6 AM CST), an hour before the release's own look: Sheepy's
+# checks against herdr-core's latest published release of the protocol
+# generation Sheepy speaks, as the next release would carry it
+# (scripts/herdr-core-pick.mjs), its update checked from what the latest
+# Sheepy release carried (what people run), the pinned file's newest older
+# release and the oldest. A herdr-core Sheepy doesn't work with
+# fails here first, said with its release and the tests that failed
+# (scripts/herdr-core-gate.sh), before a release would stop on it. A
+# release of another generation is said, as a warning: Sheepy carries none
+# until it's changed for it.
+name: herdr-core latest
+on:
+  schedule:
+    - cron: "0 12 * * *" # 6 AM CST (7 AM CDT): GitHub schedules run on UTC
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: herdr-core-latest
+  cancel-in-progress: false
+jobs:
+  pick:
+    runs-on: ubuntu-latest
+    outputs:
+      herdr_core: ${{ steps.pick.outputs.herdr_core }}
+      herdr_core_from: ${{ steps.pick.outputs.herdr_core_from }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          # Tags: what a release from before herdr-core.json was published
+          # carried is its tag's src-tauri/herdr-core.json.
+          fetch-depth: 0
+      - id: pick
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          # As the next release would pick: from what the latest Sheepy
+          # release carried, so the update people would make is checked.
+          latest=$(gh release list --repo "$GITHUB_REPOSITORY" --exclude-drafts --limit 1 --json tagName -q '.[0].tagName // ""') || {
+            echo "::error::GitHub's releases can't be read."; exit 1; }
+          sh scripts/herdr-core-inputs.sh "$latest" > herdr-pick.txt
+          cat herdr-pick.txt
+          grep -E '^herdr_core(_from)?=' herdr-pick.txt >> "$GITHUB_OUTPUT"
+  checks:
+    needs: pick
+    uses: ./.github/workflows/ci.yml
+    with:
+      herdr_core: ${{ needs.pick.outputs.herdr_core }}
+      herdr_core_from: ${{ needs.pick.outputs.herdr_core_from }}

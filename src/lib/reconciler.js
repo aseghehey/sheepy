@@ -79,8 +79,9 @@ export function conversationName(c) {
 
 /**
  * Each machine's reach in `state` (sessions_state), by name ("": this
- * computer): `{ now: "live" }`, `{ now: "checking" }` (not known yet), or
- * `{ now: "down", why, retry_at }` (Sheepy's look failed, or herdr-core
+ * computer): `{ now: "live" }`, `{ now: "checking" }` (not known yet),
+ * `{ now: "updating" }` (herdr-core is being updated there, decision 28),
+ * or `{ now: "down", why, retry_at }` (Sheepy's look failed, or herdr-core
  * can't reach it).
  * @returns {Record<string, { now: string, why?: string, retry_at?: number | null }>}
  */
@@ -89,6 +90,18 @@ export function reachOf(state) {
   const out = {};
   for (const m of state?.machines ?? []) if (m && typeof m.machine === "string" && m.reach) out[m.machine] = m.reach;
   return out;
+}
+
+/**
+ * Whether herdr-core is being updated where `machine` (null: this
+ * computer) is, as `reach` (reachOf) says, or here (every machine's line
+ * runs through this computer's herdr-core): the window's own decider
+ * (revive.js) decides nothing there meanwhile (decision 28).
+ * @param {Record<string, { now: string }>} reach
+ * @param {string | null} machine
+ */
+export function updatingNow(reach, machine) {
+  return reach?.[machine ?? ""]?.now === "updating" || reach?.[""]?.now === "updating";
 }
 
 /** Whether any machine in `state` is still being checked. */

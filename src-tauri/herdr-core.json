@@ -1,4 +1,6 @@
 {
   "version": "0.1.23",
-  "generation": 1
+  "generation": 1,
+  "previous": "0.1.22",
+  "oldest": "0.1.22"
 }

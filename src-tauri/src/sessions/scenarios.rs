@@ -161,7 +161,7 @@ async fn real_machine_observed() {
         panic!("SHEEPY_REAL_HC, SHEEPY_REAL_ID, SHEEPY_REAL_AT");
     };
     let _home = fake::Home::new();
-    let herdr = Herdr::new(&format!("exec '{hc}' \"$@\""));
+    let herdr = Herdr::real(&hc);
     let p = picture().await;
     let helpers: Helpers = crate::agentd::states(Some("vps"))
         .await
@@ -190,8 +190,15 @@ async fn real_machine_observed() {
         ),
         ("vps", "claude", Some(id.as_str()), true, true)
     );
-    // Settled, nothing to do: a session of today's Sheepy, as it is.
+    // Its start, as herdr-core gives it: a session is its terminal's address
+    // and start (act.rs `same`), started by the script moments ago.
     let now = super::record::now_ms();
+    let started = s.created_ms.expect("its terminal's start (created_ms)");
+    assert!(
+        now - 3_600_000 < started && started <= now,
+        "{started}, now {now}"
+    );
+    // Settled, nothing to do: a session of today's Sheepy, as it is.
     let known = decide::Known {
         archive: &[],
         forks: &[],
@@ -226,7 +233,7 @@ async fn real_close_ends_a_kept_chat_for_good() {
         panic!("SHEEPY_REAL_HC");
     };
     let _home = fake::Home::new();
-    let herdr = Herdr::new(&format!("exec '{hc}' \"$@\""));
+    let herdr = Herdr::real(&hc);
     let id = "99999999-8888-4777-8666-555555555555";
     let conversation = format!("{}={id}", crate::CONVERSATION_LABEL);
     let out = crate::hc::run(&[
@@ -299,7 +306,7 @@ async fn real_outside_session_moves_to_chat() {
     );
     let pid: u64 = var("SHEEPY_REAL_OUTSIDE_PID").parse().unwrap();
     let _home = fake::Home::new();
-    let _herdr = Herdr::new(&format!("exec '{hc}' \"$@\""));
+    let _herdr = Herdr::real(&hc);
     // Running, not a zombie waiting to be reaped (ps, as on macOS too):
     // the system's own, as the harness's sees only the test's processes.
     let alive = || {
@@ -489,9 +496,12 @@ async fn real_an_existing_users_sessions_are_left_alone() {
     let _home = fake::Home::new();
     let calls = crate::hc::home().unwrap().join("herdr-core-calls");
     let calls_arg = calls.display().to_string();
-    // Each call's arguments, one line each (unit separators between them).
+    // Each call's arguments, one line each (unit separators between them),
+    // before the real one (`Herdr::real`) has them.
+    let real = Herdr::real(&hc);
+    let real_arg = real.dir().join("herdr-core").display().to_string();
     let _herdr = Herdr::new(&format!(
-        "printf '%s\\037' \"$@\" >> '{calls_arg}'; echo >> '{calls_arg}'; exec '{hc}' \"$@\""
+        "printf '%s\\037' \"$@\" >> '{calls_arg}'; echo >> '{calls_arg}'; exec '{real_arg}' \"$@\""
     ));
     let older = "77777777-1111-4222-8333-444444444444";
     let failed = "77777777-5555-4666-8777-888888888888";
@@ -798,181 +808,6 @@ async fn real_an_existing_users_sessions_are_left_alone() {
     crate::end_and_remove(&failed_at).await.unwrap();
 }
 
-/// The reconciler as a real update sees it: no action anywhere, each
-/// machine settled with the terminals `before` had live there, and what
-/// it's told is updated, in order.
-struct Pictured {
-    before: Picture,
-    updating: std::sync::Mutex<Vec<(String, bool)>>,
-}
-
-impl crate::core_update::Around for Pictured {
-    fn acting(&self, _: Option<&str>) -> bool {
-        false
-    }
-    fn live(&self, machine: &str) -> Option<Vec<crate::core_update::Identity>> {
-        Some(
-            self.before
-                .on(machine)
-                .filter(|t| t["state"] == "live")
-                .map(|t| crate::core_update::Identity {
-                    address: t["address"].as_str().unwrap().to_string(),
-                    created_ms: t["created_ms"].as_u64().unwrap(),
-                })
-                .collect(),
-        )
-    }
-    fn updating(&self, machine: &str, on: bool) {
-        self.updating.lock().unwrap().push((machine.into(), on));
-    }
-}
-
-/// Against a real herdr-core and machine (scripts/real-update.sh sets them
-/// up, both at SHEEPY_REAL_FROM, a stand-in agent running on each): the
-/// reconciler's update (core_update.rs) brings this computer, then the
-/// machine, to SHEEPY_REAL_TO; both agents keep running in their terminals,
-/// as the same processes; the terminal list is the same before and after,
-/// by address and start; and once each machine has settled, nothing would
-/// be done.
-#[tokio::test]
-#[ignore]
-async fn real_update_here_then_the_machine_its_agents_kept() {
-    let var =
-        |k: &str| std::env::var(k).unwrap_or_else(|_| panic!("{k}: run by scripts/real-update.sh"));
-    let (hc, from, to) = (
-        var("SHEEPY_REAL_HC"),
-        var("SHEEPY_REAL_FROM"),
-        var("SHEEPY_REAL_TO"),
-    );
-    let (here_at, there_at) = (var("SHEEPY_REAL_HERE"), var("SHEEPY_REAL_THERE"));
-    let (here_id, there_id) = (var("SHEEPY_REAL_HERE_ID"), var("SHEEPY_REAL_THERE_ID"));
-    let _home = fake::Home::new();
-    let _herdr = Herdr::new(&format!("exec '{hc}' \"$@\""));
-    assert_eq!(crate::core_update::wanted(), to, "herdr-core.json");
-    let front = async |at: &str| {
-        let got = crate::hc::run(&["get", at, "--json"]).await.unwrap();
-        let t: Value = serde_json::from_str(got.stdout.trim()).unwrap();
-        (
-            t["state"].as_str().map(String::from),
-            t["foreground"]["pid"].as_u64(),
-        )
-    };
-    let listed = |p: &Picture| {
-        let mut l: Vec<(String, Option<i64>, String)> = p
-            .terminals
-            .values()
-            .map(|t| {
-                (
-                    t["address"].as_str().unwrap_or_default().to_string(),
-                    t["created_ms"].as_i64(),
-                    t["state"].as_str().unwrap_or_default().to_string(),
-                )
-            })
-            .collect();
-        l.sort();
-        l
-    };
-    let before = (front(&here_at).await, front(&there_at).await);
-    println!("before: {before:?}");
-    assert!(before.0.1.is_some() && before.1.1.is_some(), "{before:?}");
-    let picture_before = picture().await;
-    let conversations = |p: &Picture| {
-        let mut c: Vec<(String, Option<String>)> = view::sessions(p, &Helpers::new(), &[], &[])
-            .into_iter()
-            .filter(|s| s.live())
-            .map(|s| (s.machine, s.agent_session_id))
-            .collect();
-        c.sort();
-        c
-    };
-    assert_eq!(
-        conversations(&picture_before),
-        [
-            ("".to_string(), Some(here_id.clone())),
-            ("vps".to_string(), Some(there_id.clone()))
-        ]
-    );
-
-    // What the reconciler's picture had live on each before: the rollout
-    // looks each up again after its update (core_update.rs `compare`).
-    let around = Pictured {
-        before: picture_before.clone(),
-        updating: Default::default(),
-    };
-    let mut queue = crate::core_update::Queue::default();
-    let steps = crate::core_update::bring_up(&to, &mut queue, &around).await;
-    println!("{steps:#?}");
-    let step = |on: Option<&str>| crate::core_update::Step {
-        on: on.map(String::from),
-        from: from.clone(),
-        to: Some(to.clone()),
-        ..Default::default()
-    };
-    assert_eq!(steps, [step(None), step(Some("vps"))], "nothing lost");
-    assert!(!queue.pending() && !queue.halted());
-    assert_eq!(
-        around.updating.lock().unwrap().clone(),
-        [
-            (String::new(), true),
-            (String::new(), false),
-            ("vps".to_string(), true),
-            ("vps".to_string(), false)
-        ],
-        "one at a time, this computer first"
-    );
-    // Up to date: a second look does nothing.
-    assert_eq!(
-        crate::core_update::bring_up(&to, &mut queue, &around).await,
-        []
-    );
-
-    // The agents: the same processes, still running in their terminals.
-    let after = (front(&here_at).await, front(&there_at).await);
-    println!("after: {after:?}");
-    assert_eq!(after, before, "the agents kept running");
-    let picture_after = picture().await;
-    assert_eq!(
-        listed(&picture_after),
-        listed(&picture_before),
-        "the same terminals"
-    );
-    assert_eq!(
-        conversations(&picture_after),
-        conversations(&picture_before)
-    );
-    let now = super::record::now_ms();
-    let known = decide::Known {
-        archive: &[],
-        forks: &[],
-        actions: &[],
-        retries: &Default::default(),
-        helper_version: super::watch::helper_version(),
-    };
-    let all = view::sessions(&picture_after, &Helpers::new(), &[], &[]);
-    for m in ["", "vps"] {
-        let plans = decide::decide(
-            &settled(m, now),
-            &all,
-            &picture_after,
-            &Helpers::new(),
-            &known,
-            now,
-        );
-        assert!(
-            plans
-                .iter()
-                .all(|p| matches!(p, decide::Plan::Label { .. })),
-            "{m}: {plans:?}"
-        );
-    }
-    let machines = crate::hc::run(&["machine", "ls", "--json"]).await.unwrap();
-    assert!(
-        machines.stdout.contains(&format!("\"version\":\"{to}\"")),
-        "{}",
-        machines.stdout
-    );
-}
-
 /// Whether `plan` acts on the session at `at` or on its conversation `id`.
 fn about(plan: &decide::Plan, at: &str, id: &str) -> bool {
     match plan {
@@ -1025,7 +860,7 @@ async fn real_helper_lost_with_its_holder_comes_back_on_its_conversation() {
     );
     let id = "33333333-4444-4555-8666-777777777777";
     let _home = fake::Home::new();
-    let _herdr = Herdr::new(&format!("exec '{hc}' \"$@\""));
+    let _herdr = Herdr::real(&hc);
     let (at, key) = crate::start_helper(
         Some("vps"),
         &work,
@@ -1215,7 +1050,7 @@ async fn real_start_times() {
     let hc =
         std::env::var("SHEEPY_REAL_HC").expect("SHEEPY_REAL_HC: run by scripts/real-machine.sh");
     let _home = fake::Home::new();
-    let _herdr = Herdr::new(&format!("exec '{hc}' \"$@\""));
+    let _herdr = Herdr::real(&hc);
     let dir = crate::hc::sheepy_dir().unwrap();
     const ENDED: i64 = 500;
     {

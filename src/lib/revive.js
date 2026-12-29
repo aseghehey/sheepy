@@ -74,7 +74,13 @@ const FIELDS = ["machine", "agent", "address", "cwd", "title", "group", "state",
  * openSessions): each open session's record made current and open, unless
  * it's being closed (for up to CLOSE_MS). `holders`: { [machine, "" here]: { id, at } }; a
  * session is recorded once its machine's holder is known (read in the last
- * HOLDER_FRESH_MS), and its record takes the holder it runs under.
+ * HOLDER_FRESH_MS), and its record takes the holder it runs under: the
+ * current one when it starts, or when it's in another terminal, or when the
+ * one it ran under has gone (herdr-core started it again under the new
+ * one). One still in its terminal whose holder still runs keeps it: after a
+ * herdr-core update the holder from before keeps its terminals while new
+ * ones start under another, and a session of one that dies later was lost,
+ * not quit.
  */
 export function observe(records, open, holders = {}, now = Date.now()) {
   const out = [];
@@ -83,6 +89,7 @@ export function observe(records, open, holders = {}, now = Date.now()) {
     const h = holders[key(s.machine)];
     const holder = h?.id && now - (h.at ?? 0) < HOLDER_FRESH_MS ? h.id : null;
     if (!r && !holder) continue;
+    const kept = r?.holder && r.address === s.address && holder && Array.isArray(h.live) && h.live.includes(r.holder);
     const stuck = r?.state === "closing" && now - (r.changed ?? 0) > CLOSE_MS;
     const closing = r?.state === "closing" && r.address === s.address && !stuck;
     const why = stuck ? "its close didn't finish" : closing || r?.state === "open" ? r.why
@@ -91,7 +98,7 @@ export function observe(records, open, holders = {}, now = Date.now()) {
     const next = {
       session: s.session, machine: s.machine ?? null, agent: s.agent ?? r?.agent ?? null, address: s.address,
       cwd: s.cwd || r?.cwd || null, title: s.title || r?.title || null, group: s.group ?? null,
-      state: closing ? "closing" : "open", why: why ?? null, holder: holder ?? r?.holder ?? null,
+      state: closing ? "closing" : "open", why: why ?? null, holder: (kept ? r.holder : holder) ?? r?.holder ?? null,
       seen: r && r.state === (closing ? "closing" : "open") && now - (r.seen ?? 0) < SEEN_EVERY_MS ? r.seen : now,
       changed: r?.changed ?? now,
     };
@@ -151,9 +158,11 @@ export function holderStale(since, holder, now = Date.now()) {
 /**
  * What became of the missing sessions of `machine` (`since`, from
  * missing()) that have been missing GRACE_MS: one being closed is closed;
- * one open, once the machine's holder (`holder`: { id, at }) was read after
- * that, quit if it's the holder it ran under; under another holder (or none known:
- * remembered from before Sheepy kept holders) it was lost.
+ * one open, once the machine's holder (`holder`: { id, live, at }) was read
+ * after that, quit if the holder it ran under is still running (the current
+ * one, or one of `live`: a herdr-core update keeps the holder from before);
+ * under another holder (or none known: remembered from before Sheepy kept
+ * holders) it was lost.
  */
 export function settle(records, machine, since, holder, now = Date.now()) {
   const out = [];
@@ -162,7 +171,7 @@ export function settle(records, machine, since, holder, now = Date.now()) {
     if (!r || key(r.machine) !== key(machine) || now - at < GRACE_MS) continue;
     if (r.state === "closing") out.push({ record: { ...r, state: "closed", why: "closed in Sheepy" }, from: r.state });
     else if (r.state === "open" && holder?.id && (holder.at ?? 0) > at + GRACE_MS) {
-      const quit = Boolean(r.holder) && r.holder === holder.id;
+      const quit = Boolean(r.holder) && (r.holder === holder.id || (Array.isArray(holder.live) && holder.live.includes(r.holder)));
       const why = quit ? "its agent ended while herdr-core kept running"
         : r.holder ? "herdr-core or its machine restarted" : "ended before Sheepy kept herdr-core's id";
       out.push({ record: { ...r, state: quit ? "quit" : "lost", why }, from: r.state });

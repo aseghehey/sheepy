@@ -131,6 +131,14 @@ pub async fn install_herdr_core() -> Result<String, String> {
         return Err(format!("herdr-core didn't install: {last}"));
     }
     // A fresh install starts no core; Sheepy needs one running.
+    start_core().await?;
+    log::info!("installed herdr-core");
+    Ok("herdr-core is installed and running".into())
+}
+
+/// Starts herdr-core's core, unless one runs: fine when `server start`
+/// says so, or, when it fails, when `server status` finds one running.
+async fn start_core() -> Result<(), String> {
     let start = hc::run(&["server", "start"]).await?;
     if start.code != 0 {
         let st = hc::run(&["server", "status"]).await?;
@@ -141,8 +149,7 @@ pub async fn install_herdr_core() -> Result<String, String> {
             ));
         }
     }
-    log::info!("installed herdr-core");
-    Ok("herdr-core is installed and running".into())
+    Ok(())
 }
 
 /// What herdr-core said on stderr without --json, in one line: its
@@ -1118,5 +1125,38 @@ mod update_tests {
             ))
         );
         assert_eq!(std::fs::read_dir(apps.path()).unwrap().count(), 0);
+    }
+}
+
+/// `start_core` against a real herdr-core (scripts/real-update.sh): in a
+/// home of its own with herdr-core installed and no core running, it
+/// starts one; again, with one running, it's fine and the same core runs.
+/// Ignored: run by that script.
+#[cfg(test)]
+mod real_setup {
+    use crate::hc::{self, fake::Herdr};
+
+    async fn core() -> Option<(String, u64)> {
+        let out = hc::run(&["server", "status", "--json"]).await.ok()?;
+        let v: serde_json::Value = serde_json::from_str(out.stdout.trim()).ok()?;
+        Some((v["core"]["id"].as_str()?.to_string(), v["pid"].as_u64()?))
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn real_setup_starts_the_core_it_installed() {
+        let hc = std::env::var("SHEEPY_REAL_FRESH_HC")
+            .expect("SHEEPY_REAL_FRESH_HC: run by scripts/real-update.sh");
+        let _herdr = Herdr::real(&hc);
+        // Nothing asked of D's herdr-core before: on macOS `server status`
+        // would start a core itself (herdr-core's platform
+        // status_may_start_core).
+        assert_eq!(super::start_core().await, Ok(()));
+        let started = core().await.expect("a core runs");
+        println!("started: {started:?}");
+        assert_eq!(super::start_core().await, Ok(()));
+        assert_eq!(core().await, Some(started), "the same core");
+        let stop = hc::run(&["server", "stop"]).await.unwrap();
+        assert_eq!(stop.code, 0, "{stop:?}");
     }
 }

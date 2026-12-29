@@ -11,6 +11,10 @@ pub(crate) mod check;
 pub mod cli;
 pub(crate) mod decide;
 pub(crate) mod migrate;
+#[cfg(test)]
+mod real_crash;
+#[cfg(test)]
+mod real_update;
 pub(crate) mod record;
 #[cfg(test)]
 mod scenarios;

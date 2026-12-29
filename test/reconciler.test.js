@@ -1,7 +1,7 @@
 // What the window shows of the session reconciler (src/lib/reconciler.js).
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { reconcilerLines, STALE_MS, conversationName, reachOf, checking, endedIn, timeOf, runsAgain, loopsOf, windowRole,
+import { reconcilerLines, STALE_MS, conversationName, reachOf, checking, endedIn, timeOf, runsAgain, loopsOf, windowRole, updatingNow,
   violationsOf, violationText, violationLines, VIOLATIONS_LISTED } from "../src/lib/reconciler.js";
 
 const now = new Date(2026, 11, 22, 12, 0).getTime();
@@ -178,4 +178,17 @@ test("windowRole: one Sheepy decides on a home; the record is shown only by the 
   assert.deepEqual(role(true), { decides: false, fromRecord: true }, "an older answer: true");
   assert.deepEqual(role(false), { decides: true, fromRecord: false }, "an older answer: false");
   assert.equal(loopsOf("yes"), null);
+});
+
+test("updatingNow: herdr-core being updated on a machine, or here (every machine with it)", () => {
+  const reach = { "": { now: "live" }, vps: { now: "updating" }, devdesk: { now: "checking" } };
+  assert.equal(updatingNow(reach, "vps"), true);
+  assert.equal(updatingNow(reach, "devdesk"), false);
+  assert.equal(updatingNow(reach, null), false);
+  const here = { "": { now: "updating" }, vps: { now: "live" } };
+  assert.equal(updatingNow(here, null), true);
+  assert.equal(updatingNow(here, "vps"), true, "its line runs through this computer's herdr-core");
+  assert.equal(updatingNow(here, "box"), true);
+  for (const r of [null, undefined, {}, { vps: null }]) assert.equal(updatingNow(r, "vps"), false);
+  assert.deepEqual(reachOf({ machines: [{ machine: "vps", reach: { now: "updating" } }] }), { vps: { now: "updating" } });
 });

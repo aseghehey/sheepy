@@ -21,7 +21,7 @@ const rec = (session: string, extra: Record<string, any> = {}) => ({
   session, machine: "devdesk", agent: "claude", address: `devdesk/${session}`, cwd: "/srv/shop", title: "Fix checkout", group: "Shop",
   state: "open", why: "started", holder: "H0", seen: Date.now(), changed: Date.now(), ...extra,
 });
-function base(terminals: any[] = [], holder: string | ((a: any) => string) = "H1") {
+function base(terminals: any[] = [], holder: any = "H1") {
   handlers.terminals = () => ({ terminals });
   handlers.machines = () => ({ machines: [{ name: "devdesk", state: "connected" }] });
   handlers.ssh_hosts = () => [];
@@ -51,6 +51,43 @@ describe("sessions lost to a restart", () => {
     expect(await screen.findByText("Reopened 2 sessions on devdesk.")).toBeTruthy();
     expect(kept.s1.state).toBe("lost");
     expect(kept.s1.why).toMatch(/restarted/);
+  });
+
+  it("aren't while herdr-core is being updated there or here: nothing is settled, and the gap counts for nothing after (decision 28)", async () => {
+    base([helperTerm("devdesk/t1", "aaaaaaaaaaaa")], "H1");
+    handlers.agent_states = () => [{ key: "aaaaaaaaaaaa", state: "idle", session: "s1", title: "Fix checkout" }];
+    let reach: Record<string, any> = { "": { now: "live" }, devdesk: { now: "live" } };
+    handlers.sessions_state = () => ({ acting: false, sessions: [], machines: Object.entries(reach).map(([machine, r]) => ({ machine, reach: r })) });
+    const kept = store([rec("s1", { address: "devdesk/t1", holder: "H1" })]);
+    render(<App />);
+    await waitFor(() => expect(kept.s1.state).toBe("open"));
+    for (const where of ["devdesk", ""]) {
+      // The update: its terminal, its helper and its holder unread for a while.
+      reach = where ? { "": { now: "live" }, devdesk: { now: "updating" } } : { "": { now: "updating" }, devdesk: { now: "updating" } };
+      await act(async () => { await vi.advanceTimersByTimeAsync(6000); });
+      handlers.agent_states = () => [];
+      handlers.herdr_holder = () => "H2";
+      emit("terminals", { terminals: [] });
+      await pastGrace();
+      await pastGrace();
+      expect(callsOf("resume")).toEqual([]);
+      expect(kept.s1.state).toBe("open");
+      // Back, as it was: nothing happened.
+      handlers.agent_states = () => [{ key: "aaaaaaaaaaaa", state: "idle", session: "s1", title: "Fix checkout" }];
+      handlers.herdr_holder = () => "H1";
+      emit("terminals", { terminals: [helperTerm("devdesk/t1", "aaaaaaaaaaaa")] });
+      reach = { "": { now: "live" }, devdesk: { now: "live" } };
+      await act(async () => { await vi.advanceTimersByTimeAsync(6000); });
+      await pastGrace();
+      expect(kept.s1.state).toBe("open");
+      expect(callsOf("resume")).toEqual([]);
+    }
+    // Truly gone once it's live: lost and reopened, as before.
+    handlers.agent_states = () => [];
+    handlers.herdr_holder = () => "H2";
+    emit("terminals", { terminals: [] });
+    await pastGrace();
+    await waitFor(() => expect(kept.s1.state).toBe("lost"));
   });
 
   it("aren't reopened when still open in Sheepy or running somewhere else", async () => {
@@ -186,6 +223,54 @@ describe("sessions closed or quit on purpose", () => {
     await closeFirst();
     await waitFor(() => expect(kept.s1.state).toBe("open"));
     expect(kept.s1.why).toMatch(/couldn't be closed: .*busy/);
+  });
+
+  it("a session from before a herdr-core update that quits after it stays quit, not reopened", async () => {
+    // Recorded under L1; herdr-core updated: L1 keeps its terminals, a new holder (L2) is current.
+    base([helperTerm("t1", "aaaaaaaaaaaa")], "L1");
+    handlers.machines = () => ({ machines: [] });
+    handlers.agent_states = () => [{ key: "aaaaaaaaaaaa", state: "idle", session: "s1", title: "Fix checkout" }];
+    const kept = store([]);
+    render(<App />);
+    await waitFor(() => expect(kept.s1?.state).toBe("open"));
+    expect(kept.s1.holder).toBe("L1");
+    handlers.herdr_holder = () => ({ id: "L2", live: ["L1", "L2"] });
+    handlers.agent_states = () => [];
+    emit("terminals", { terminals: [] });
+    await pastGrace();
+    await waitFor(() => expect(kept.s1.state).toBe("quit"));
+    expect(callsOf("resume")).toEqual([]);
+  });
+
+  it("just after a herdr-core update (no current holder: the one from before keeps its terminals), a session that quits stays quit", async () => {
+    base([helperTerm("t1", "aaaaaaaaaaaa")], "L1");
+    handlers.machines = () => ({ machines: [] });
+    handlers.agent_states = () => [{ key: "aaaaaaaaaaaa", state: "idle", session: "s1", title: "Fix checkout" }];
+    const kept = store([]);
+    render(<App />);
+    await waitFor(() => expect(kept.s1?.state).toBe("open"));
+    // herdr_holder's answer then: L1 alone, not current.
+    handlers.herdr_holder = () => ({ id: "L1", live: ["L1"] });
+    handlers.agent_states = () => [];
+    emit("terminals", { terminals: [] });
+    await pastGrace();
+    await waitFor(() => expect(kept.s1.state).toBe("quit"));
+    expect(callsOf("resume")).toEqual([]);
+  });
+
+  it("with its holder gone after all (the machine restarted), it's lost and reopened", async () => {
+    base([helperTerm("t1", "aaaaaaaaaaaa")], { id: "L1", live: ["L1"] });
+    handlers.machines = () => ({ machines: [] });
+    handlers.agent_states = () => [{ key: "aaaaaaaaaaaa", state: "idle", session: "s1", title: "Fix checkout" }];
+    const kept = store([]);
+    render(<App />);
+    await waitFor(() => expect(kept.s1?.state).toBe("open"));
+    expect(kept.s1.holder).toBe("L1");
+    handlers.herdr_holder = () => ({ id: "L2", live: ["L2"] });
+    handlers.agent_states = () => [];
+    emit("terminals", { terminals: [] });
+    await pastGrace();
+    await waitFor(() => expect(kept.s1.state).toBe("lost"));
   });
 
   it("the only session quitting while herdr-core kept running stays quit", async () => {

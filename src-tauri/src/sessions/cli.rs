@@ -306,7 +306,7 @@ async fn reconcile(dir: PathBuf) -> Result<(), String> {
             if let Err(e) = crate::follow_core(crate::EVENTS_QUIET, |_| {}).await {
                 eprintln!("herdr-core's events: {e}");
             }
-            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            crate::again_after_feed_ended().await;
         }
     });
     let app = format!("sheepy-sessions {}", env!("CARGO_PKG_VERSION"));

@@ -60,26 +60,34 @@ test("CI runs every suite and holds what they cover to a floor: types, logic, wi
   for (const part of ["npm run typecheck", "npm test", "cargo fmt --check", "cargo clippy --all-targets --locked -- -D warnings", "cargo test --locked"]) assert.ok(scripts.check.includes(part), part);
 });
 
-test("the real herdr-core check runs a pinned release in a job of its own: no token rights, no cache, not on a release's run", () => {
+test("the real herdr-core check runs a pinned release in a job of its own: no token rights, no cache, on every run, a release's too", () => {
   const real = job(ci, "real-machine");
-  // A release's run of the checks (workflow_call) skips it; pull requests and pushes to main run it.
-  assert.match(real, /^ {4}if: github\.event_name == 'pull_request' \|\| github\.event_name == 'push'$/m);
+  // Every run: pull requests, pushes to main, and a release's run of the checks (workflow_call), against the herdr-core it carries.
+  assert.doesNotMatch(real, /^ {4}if:/m);
   assert.match(real, /^ {4}permissions: \{\}$/m);
   assert.match(real, /persist-credentials: false/);
   // Nothing it leaves behind is saved for the jobs and runs after it.
   assert.doesNotMatch(real, /cache/);
-  assert.ok(real.includes("run: sh scripts/real-machine.sh"), "the check");
-  assert.ok(real.includes("run: sh scripts/real-update.sh"), "the update's check, and a machine added from scratch");
+  assert.ok(real.includes("run: sh scripts/herdr-core-gate.sh $HERDR_CORE $HERDR_CORE_FROM"), "the check, through the gate");
+  // The gate: real-machine.sh against the release, real-update.sh from each release before it; a failure names both.
+  const gate = read("scripts/herdr-core-gate.sh");
+  assert.match(gate, /^check real-machine\.sh "\$to"$/m);
+  assert.match(gate, /^ {2}check real-update\.sh "\$from"$/m);
+  // And from the first of them, the Sheepy that began each update killed part way (decision 28).
+  assert.match(gate, /^check real-crash\.sh "\$1"$/m);
+  assert.ok(gate.indexOf("check real-crash.sh") > gate.indexOf("done\n"), "after the loop: $1 is the first from");
+  assert.ok(gate.includes('echo "::error title=herdr-core $to is not compatible::$script $* failed against herdr-core $to: $failed"'), "said, with the release and the tests");
+  assert.match(gate, /^set -eu$/m);
   // Only the ignored `real_machine` tests, which the stand-in can't stand in for, each core in a home of its own.
   const script = read("scripts/real-machine.sh");
   assert.match(script, /cargo test --locked real_machine_open_and_not_open -- --ignored/);
   assert.match(script, /cargo test --locked real_machine_not_answering -- --ignored/);
   assert.match(script, /cargo test --locked real_machine_observed -- --ignored/, "the session record's observer, too");
   assert.match(script, /env -i HOME=/, "a home of its own, none of the caller's HC_ variables");
-  // 0.1.23 by default, the release's tarball checked against the sha256 kept in
+  // src-tauri/herdr-core.json's release by default, the release's tarball checked against the sha256 kept in
   // scripts/herdr-release.sh, which every script that runs a real one sources;
-  // no manifest or installer.
-  assert.match(script, /^version=\$\{1:-0\.1\.23\}$/m);
+  // no installer, and a manifest only for a release a Sheepy release carries that has no pin (the gate fetches it).
+  assert.ok(script.includes(`version=\${1:-$(sed -n 's/.*"version": *"\\([^"]*\\)".*/\\1/p' "$root/src-tauri/herdr-core.json")}`), "herdr-core.json's");
   const pins = read("scripts/herdr-release.sh");
   const pinned = {
     "linux-x86_64": "c2779a183d8dae5183e08a3492b7fcb24e95d5da26386428365a884a9c02066d",
@@ -88,12 +96,13 @@ test("the real herdr-core check runs a pinned release in a job of its own: no to
     "macos-x86_64": "e0fb56a1ed6209bfff082ad78344e2b5847fbe3122db55df355d5bbb4c2a8e33",
   };
   for (const [target, hash] of Object.entries(pinned)) assert.ok(pins.includes(`    0.1.23/${target}) echo ${hash} ;;\n`), target);
-  assert.match(pins, /^ {4}\*\) return 1 ;;$/m, "any other version has no pin");
+  assert.match(pins, /^ {4}\*\) manifest_sha256 "\$1" ;;$/m, "any other version: only its manifest's, given (HERDR_CORE_MANIFESTS)");
+  assert.ok(pins.includes('[ -n "${HERDR_CORE_MANIFESTS:-}" ] && [ -f "$HERDR_CORE_MANIFESTS/$1.json" ] || return 1'), "else no pin");
   assert.ok(pins.includes('echo "no pinned sha256 for herdr-core $1 on $target'), "and fails, said");
   assert.ok(pins.includes('curl -fsSL --retry 3 "https://releases.herdr.dev/core/$1/$tarball"'), "the tarball itself");
   assert.ok(pins.includes('[ "$got" = "$want" ] || {'), "checked before it's unpacked");
   assert.ok(pins.indexOf('[ "$got" = "$want" ]') < pins.indexOf("tar -xzf"));
-  for (const name of ["real-machine", "real-update", "soak"]) {
+  for (const name of ["real-machine", "real-update", "real-crash", "soak"]) {
     const it = read(`scripts/${name}.sh`);
     assert.ok(it.includes('. "$root/scripts/herdr-release.sh"'), `${name} sources the pins`);
     // The version's pin is checked before anything is made.
@@ -123,14 +132,20 @@ test("every real herdr-core test runs in CI, and every one a script names exists
   assert.ok(ignored.length >= 10, `found ${ignored.length}`);
   const ci = read(".github/workflows/ci.yml");
   const real = job(ci, "real-machine");
+  const gate = read("scripts/herdr-core-gate.sh");
+  assert.ok(real.includes("run: sh scripts/herdr-core-gate.sh"), "CI runs the gate");
   const named = [];
-  for (const name of ["real-machine", "real-update"]) {
-    assert.ok(real.includes(`run: sh scripts/${name}.sh`), `CI runs scripts/${name}.sh`);
+  for (const name of ["real-machine", "real-update", "real-crash"]) {
+    assert.ok(gate.includes(`check ${name}.sh "$`), `the gate runs scripts/${name}.sh`);
     const filters = [...read(`scripts/${name}.sh`).matchAll(/cargo test --locked (\S+) -- --ignored/g)].map((m) => m[1]);
     assert.ok(filters.length, `${name} runs some`);
     // cargo runs every test whose name holds the filter, and passes with none: a filter that names none is a test lost.
     for (const f of filters) assert.ok(ignored.some((t) => t.includes(f)), `${name}: \`${f}\` names no ignored real test`);
     named.push(...filters);
   }
-  for (const t of ignored) assert.ok(named.some((f) => t.includes(f)), `${t} runs in no script CI runs`);
+  // A Sheepy a real test runs as a process of its own (real_crash.rs's A): by its exact name, from that test.
+  const spawned = rustFiles().flatMap((f) => [...read(f).matchAll(/"sessions::\w+::(real_\w+)",\s*\n\s*"--ignored"/g)].map((m) => m[1]));
+  assert.ok(spawned.includes("real_crash_sheepy_a"), "real_crash's A");
+  for (const t of spawned) assert.ok(ignored.includes(t), `${t}: no ignored real test`);
+  for (const t of ignored) assert.ok(named.concat(spawned).some((f) => t.includes(f)), `${t} runs in no script CI runs`);
 });

@@ -45,4 +45,43 @@ describe("each machine, as Sheepy knows its sessions", () => {
     await waitFor(() => expect(within(hostOf("devdesk")).queryByText("checking…")).toBeNull(), WAIT);
     expect(screen.queryAllByText("checking…")).toEqual([]);
   });
+
+  it("herdr-core being updated: \"updating…\", never down or checking, its sessions listed; then as it is", async () => {
+    reach = { "": { now: "live" }, vps: { now: "updating" }, devdesk: { now: "live" }, box: { now: "live" } };
+    serve();
+    render(<App />);
+    await side().findByText("On vps");
+    await waitFor(() => expect(within(hostOf("vps")).getByText("updating…")).toBeTruthy());
+    expect(within(hostOf("vps")).queryByText("checking…")).toBeNull();
+    expect(within(hostOf("vps")).queryByRole("status")).toBeNull();
+    expect(within(hostOf("vps")).getByText("On vps")).toBeTruthy();
+    expect(within(hostOf("devdesk")).queryByText("updating…")).toBeNull();
+    // This computer's update: every machine with it.
+    reach = { "": { now: "updating" }, vps: { now: "updating" }, devdesk: { now: "updating" }, box: { now: "live" } };
+    await waitFor(() => expect(within(hostOf("This computer")).getByText("updating…")).toBeTruthy(), WAIT);
+    expect(within(hostOf("devdesk")).getByText("updating…")).toBeTruthy();
+    expect(screen.queryAllByRole("status")).toEqual([]);
+    reach = { "": { now: "live" }, vps: { now: "live" }, devdesk: { now: "live" }, box: { now: "live" } };
+    await waitFor(() => expect(screen.queryAllByText("updating…")).toEqual([]), WAIT);
+  });
+
+  it("a machine whose line reconnects as its herdr-core is updated: \"updating…\", not out of reach", async () => {
+    reach = { "": { now: "live" }, vps: { now: "updating" }, devdesk: { now: "live" }, box: { now: "updating" } };
+    serve();
+    // vps's line is coming back; box's is lost for now.
+    handlers.machines = () => ({ machines: [{ name: "vps", state: "connecting" }, { name: "devdesk", state: "connected" }, { name: "box", state: "unreachable" }] });
+    render(<App />);
+    await side().findByText("On vps");
+    await waitFor(() => expect(within(hostOf("vps")).getByText("updating…")).toBeTruthy());
+    expect(within(hostOf("box")).getByText("updating…")).toBeTruthy();
+    for (const m of ["vps", "box"]) {
+      expect(within(hostOf(m)).queryByText(/Out of reach/)).toBeNull();
+      expect(hostOf(m).querySelector(".host-toggle .dot")).toBeNull();
+      expect(within(hostOf(m)).queryByRole("status")).toBeNull();
+    }
+    // The update done, still out of reach: said as before.
+    reach = { ...reach, box: { now: "live" } };
+    await waitFor(() => expect(within(hostOf("box")).getByText(/Out of reach \(unreachable\)/)).toBeTruthy(), WAIT);
+    expect(within(hostOf("box")).queryByText("updating…")).toBeNull();
+  });
 });
