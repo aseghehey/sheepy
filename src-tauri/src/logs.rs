@@ -998,8 +998,8 @@ con.commit()
         let home = crate::hc::fake::Home::new();
         let session = Running::start();
         let me = session.pid();
-        let kept = "0412402d-2239-43de-b2a4-2e360538da01";
-        let lost = "0412402d-2239-43de-b2a4-2e360538da02";
+        let kept = "00000000-0000-4000-8000-000000000011";
+        let lost = "00000000-0000-4000-8000-000000000012";
         let record = |sid: &str, pid: u32| {
             format!(r#"{{"pid":{pid},"sessionId":"{sid}","cwd":"/w","kind":"interactive"}}"#)
         };
@@ -1010,7 +1010,7 @@ con.commit()
         let ended = ended_pid();
         home.write(
             &format!(".claude/sessions/{ended}.json"),
-            &record("0412402d-2239-43de-b2a4-2e360538da03", ended),
+            &record("00000000-0000-4000-8000-000000000013", ended),
         );
         let log = home.write(&format!(".claude/projects/-w/{kept}.jsonl"), "{}\n");
         std::os::unix::fs::symlink(
@@ -1045,7 +1045,7 @@ con.commit()
         let herdr = crate::hc::fake::Herdr::machine("");
         let session = Running::start();
         let me = session.pid();
-        let sid = "0412402d-2239-43de-b2a4-2e360538da04";
+        let sid = "00000000-0000-4000-8000-000000000014";
         let record = herdr.home().join(format!(".claude/sessions/{me}.json"));
         std::fs::create_dir_all(record.parent().unwrap()).unwrap();
         std::fs::write(

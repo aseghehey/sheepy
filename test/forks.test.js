@@ -132,7 +132,7 @@ test("forks' sidebar rows: by their helper, or a kept link to their session", ()
     term("t3", { session: "f3" }),
     term("t4", null),
   ];
-  const F2 = "0412402d-2239-43de-b2a4-2e360538da88", S4 = "1512402d-2239-43de-b2a4-2e360538da88";
+  const F2 = "00000000-0000-4000-8000-000000000019", S4 = "00000000-0000-4000-8000-000000000021";
   const logs = { t2: `/h/.claude/projects/-srv/${F2}.jsonl`, t4: `/h/.claude/projects/-srv/${S4}.jsonl` };
   assert.deepEqual([...forkedAddresses(terms, logs, { [F2]: {}, f3: {} })], ["t1", "t2", "t3"]);
   assert.equal(sessionOf(terms[1], logs), F2);

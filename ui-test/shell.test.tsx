@@ -13,7 +13,7 @@ function serve() {
   handlers.ssh_hosts = () => [];
   handlers.models = () => [];
   handlers.discover = () => ({ sessions: [] });
-  handlers.locate = () => "/h/.claude/projects/-srv-api/0412402d-2239-43de-b2a4-2e360538da88.jsonl";
+  handlers.locate = () => "/h/.claude/projects/-srv-api/00000000-0000-4000-8000-000000000019.jsonl";
 }
 const side = () => within(document.querySelector("aside.sidebar") as HTMLElement);
 const panel = () => document.querySelector("section.shell-panel") as HTMLElement | null;

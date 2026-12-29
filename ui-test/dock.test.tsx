@@ -15,7 +15,7 @@ describe("the dock", () => {
     handlers.terminals = () => ({ terminals: [claude("t1", { title: "Fix checkout" })] });
     handlers.machines = () => ({ machines: [] });
     handlers.ssh_hosts = () => [];
-    handlers.locate = () => "/h/.claude/projects/-shop/0412402d-2239-43de-b2a4-2e360538da88.jsonl";
+    handlers.locate = () => "/h/.claude/projects/-shop/00000000-0000-4000-8000-000000000019.jsonl";
     render(<App />);
     fireEvent.click(await screen.findByText("Fix checkout"));
     const box = await screen.findByPlaceholderText(/Message Claude/);

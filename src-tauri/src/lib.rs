@@ -8571,8 +8571,8 @@ echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --
     }
 
     const CLAUDE_LOG: &str =
-        "/home/me/.claude/projects/-srv-shop/0412402d-2239-43de-b2a4-2e360538da88.jsonl";
-    const CLAUDE_SESSION: &str = "0412402d-2239-43de-b2a4-2e360538da88";
+        "/home/me/.claude/projects/-srv-shop/00000000-0000-4000-8000-000000000019.jsonl";
+    const CLAUDE_SESSION: &str = "00000000-0000-4000-8000-000000000019";
 
     /// Its labels go with it: what places it in Herdr, and Sheepy's own
     /// that say what the session is (its name, group and fork link). Its
@@ -15021,8 +15021,8 @@ esac
 
     #[tokio::test]
     async fn a_sessions_model_sub_agents_log_and_place_in_it_come_from_its_machine() {
-        let log = "/home/me/.claude/projects/-srv-shop/0412402d-2239-43de-b2a4-2e360538da88.jsonl";
-        let sub = "/home/me/.claude/projects/-srv-shop/0412402d-2239-43de-b2a4-2e360538da88/subagents/agent-a1b2.jsonl";
+        let log = "/home/me/.claude/projects/-srv-shop/00000000-0000-4000-8000-000000000019.jsonl";
+        let sub = "/home/me/.claude/projects/-srv-shop/00000000-0000-4000-8000-000000000019/subagents/agent-a1b2.jsonl";
         let herdr = core_answering(&[
             (
                 r#"*"requestedModel"*" sh 4242""#,

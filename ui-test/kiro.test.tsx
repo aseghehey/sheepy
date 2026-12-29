@@ -10,7 +10,7 @@ import { PickCard } from "../src/components/PickCard";
 import { HELPER_VERSION } from "../src/lib/helper.js";
 import { handlers, emit, callsOf } from "./tauri";
 
-const ID = "sess_0412402d-2239-43de-b2a4-2e360538da88";
+const ID = "sess_00000000-0000-4000-8000-000000000019";
 const LOG = `/home/me/.kiro/sessions/0123456789abcdef/${ID}/messages.jsonl`;
 const KEY = "6b133875abcd";
 const kiroTerm = { address: "t2", state: "live", title: "kiro-cli", labels: {},

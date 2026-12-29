@@ -291,7 +291,7 @@ describe("a session in a terminal", () => {
     handlers.ssh_hosts = () => [];
     handlers.models = () => [];
     handlers.discover = () => ({ sessions: [] });
-    handlers.locate = () => "/h/.claude/projects/-srv-api/0412402d-2239-43de-b2a4-2e360538da88.jsonl";
+    handlers.locate = () => "/h/.claude/projects/-srv-api/00000000-0000-4000-8000-000000000019.jsonl";
     handlers.agent_from_terminal = () => "t9";
     render(<App />);
     fireEvent.click(await side().findByText("Tune cache"));
@@ -302,7 +302,7 @@ describe("a session in a terminal", () => {
     fireEvent.keyDown(window, { key: "k", metaKey: true });
     fireEvent.click(await screen.findByText("Move this session to Sheepy's chat"));
     await waitFor(() => expect(callsOf("agent_from_terminal")[0]).toEqual({ address: "t1", pid: 7, agent: "claude",
-      session: "0412402d-2239-43de-b2a4-2e360538da88", cwd: "/srv/api", title: "Tune cache", group: null }));
+      session: "00000000-0000-4000-8000-000000000019", cwd: "/srv/api", title: "Tune cache", group: null }));
   });
 
   it("asked to move to a terminal, says it's in its terminal already", async () => {
@@ -312,7 +312,7 @@ describe("a session in a terminal", () => {
     handlers.ssh_hosts = () => [];
     handlers.models = () => [];
     handlers.discover = () => ({ sessions: [] });
-    handlers.locate = () => "/h/.claude/projects/-srv-api/0412402d-2239-43de-b2a4-2e360538da88.jsonl";
+    handlers.locate = () => "/h/.claude/projects/-srv-api/00000000-0000-4000-8000-000000000019.jsonl";
     render(<App />);
     fireEvent.click(await side().findByText("Tune cache"));
     await waitFor(() => expect(callsOf("locate").length).toBeGreaterThan(0));

@@ -110,7 +110,7 @@ test("Claude Code quitting as it starts with a word on stderr: that's the reason
 });
 
 test("Claude Code quitting as it starts, silently: exited at once, with its exit code", async () => {
-  const run = await start("claude", `#!/bin/sh\n${FIRST}\n${LAST}\nexit 3\n`, ["--resume", "0412402d-2239-43de-b2a4-2e360538da88"]);
+  const run = await start("claude", `#!/bin/sh\n${FIRST}\n${LAST}\nexit 3\n`, ["--resume", "00000000-0000-4000-8000-000000000019"]);
   const { state, ended } = run;
   assert.equal(state?.state, "exited");
   assert.match(state.error, /exit code 3/);
@@ -175,7 +175,7 @@ class Quit:
 
 agent.subprocess.Popen = Quit
 h = agent.Helper(sys.argv[2], sys.argv[3])
-agent.RUNNERS[sys.argv[3]](h, agent.Plan(sys.argv[2], sys.argv[3], resume="0412402d-2239-43de-b2a4-2e360538da88")).run()
+agent.RUNNERS[sys.argv[3]](h, agent.Plan(sys.argv[2], sys.argv[3], resume="00000000-0000-4000-8000-000000000019")).run()
 print(json.dumps(h.state))
 `;
 for (const [agent, said] of [["codex", "codex: not signed in; run codex login"], ["claude", "error: unknown option --input-format"]]) {

@@ -15,16 +15,16 @@ test("open sessions by their conversation: a helper's, a log's, or discovery's",
     live("t5", { foreground: { name: "zsh", pid: 50 } }),
     { address: "t6", state: "exited" },
   ];
-  const got = openSessions(terms, { t3: "/h/.claude/projects/-srv/0412402d-2239-43de-b2a4-2e360538da88.jsonl" },
+  const got = openSessions(terms, { t3: "/h/.claude/projects/-srv/00000000-0000-4000-8000-000000000019.jsonl" },
     { "": [{ session: "s-found", pid: 41, ancestors: [40] }] }, 1000);
-  assert.deepEqual(Object.keys(got).sort(), ["0412402d-2239-43de-b2a4-2e360538da88", "s-found", "s-helper"]);
+  assert.deepEqual(Object.keys(got).sort(), ["00000000-0000-4000-8000-000000000019", "s-found", "s-helper"]);
   assert.deepEqual(got["s-helper"], { session: "s-helper", machine: "devhost", agent: "claude", address: "devhost/t2", cwd: "/srv/shop", title: "Fix checkout", group: "Shop", seen: 1000 });
   assert.equal(got["s-found"].cwd, "/srv/api");
   assert.equal(got["s-found"].title, null);
 });
 
 test("a fork isn't the session it came from until it has its own id", () => {
-  const orig = "0412402d-2239-43de-b2a4-2e360538da88";
+  const orig = "00000000-0000-4000-8000-000000000019";
   const log = { t8: `/h/.claude/projects/-srv/${orig}.jsonl` };
   const unused = live("t8", { helper: { session: null, fork: orig } });
   assert.deepEqual(openSessions([unused], log), {}, "before its first message: not the original, not anything");

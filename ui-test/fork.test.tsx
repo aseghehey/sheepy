@@ -6,7 +6,7 @@ import { handlers, callsOf, emit, reset } from "./tauri";
 import { HELPER_VERSION } from "../src/lib/helper.js";
 import { WAIT } from "./patience";
 
-const LOG = "/h/.claude/projects/-srv-api/0412402d-2239-43de-b2a4-2e360538da88.jsonl";
+const LOG = "/h/.claude/projects/-srv-api/00000000-0000-4000-8000-000000000019.jsonl";
 function serve() {
   handlers.terminals = () => ({ terminals: [{ address: "t1", state: "live", agent: "claude", title: "Tune cache", labels: {},
     foreground: { name: "claude", pid: 7, cwd: "/srv/api" }, status: { state: "idle" } }] });
@@ -222,7 +222,7 @@ describe("forking from a point in the conversation", () => {
 
 // Two sessions Sheepy's helper runs on devhost: the original (t1, "p1") and a fork of it (t2).
 const KEY1 = "aaaa1111aaaa", KEY2 = "bbbb2222bbbb";
-const P1 = "0412402d-2239-43de-b2a4-2e360538da88", F1 = "1512402d-2239-43de-b2a4-2e360538da88";
+const P1 = "00000000-0000-4000-8000-000000000019", F1 = "00000000-0000-4000-8000-000000000021";
 const helperTerm = (n: number, key: string, title: string) => ({ address: `devhost/t${n}`, state: "live", agent: null, title: "", status: null,
   labels: { "sheepy.helper": key, "sheepy.agent": "claude", "sheepy.title": title, "sheepy.group": "Shop" },
   foreground: { name: "Python", pid: 70 + n, cwd: "/srv/shop" } });
@@ -451,7 +451,7 @@ describe("a fork, shown as one", () => {
     // Under the parent: a fork only today's store links (F1), one only the
     // record links (F2), and one made here whose helper still says it's a
     // fork (F3), which today's store doesn't have yet.
-    const F2 = "2612402d-2239-43de-b2a4-2e360538da88", F3 = "3712402d-2239-43de-b2a4-2e360538da88";
+    const F2 = "00000000-0000-4000-8000-000000000022", F3 = "00000000-0000-4000-8000-000000000023";
     const KEY3 = "cccc3333cccc", KEY4 = "dddd4444dddd";
     const log = (id: string) => `/h/.claude/projects/-srv-shop/${id}.jsonl`;
     const serve = () => {
