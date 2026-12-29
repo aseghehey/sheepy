@@ -225,7 +225,8 @@ button.badge:focus-visible { outline: 2px solid var(--accent); outline-offset: 1
 .composer { display: flex; align-items: flex-end; gap: 8px; background: var(--card); border: 1px solid var(--border); border-radius: 18px; padding: 8px 8px 8px 16px; box-shadow: var(--shadow); }
 .composer textarea { flex: 1; border: 0; outline: 0; resize: none; background: none; color: var(--fg); font: inherit; font-size: 14px; line-height: 1.45; padding: 6px 0; overflow-y: hidden; }
 /* Images to send: a row and a half of thumbnails at most (the cut row says there are more), then they
-   scroll; the padding is room for each one's × at its corner. */
+   scroll: a 64px row, the 8px gap and half the next row, 32px, and 6px of padding at the top, which
+   is room for each one's × at its corner. */
 .composer-images { display: flex; flex-wrap: wrap; gap: 8px; margin: -6px 0 2px; padding: 6px 6px 0 0; max-height: 110px; overflow-y: auto; overscroll-behavior: contain; }
 .composer-image { position: relative; }
 .composer-image img { display: block; height: 64px; max-width: 160px; object-fit: cover; border-radius: 10px; border: 1px solid var(--border); }
@@ -952,10 +953,13 @@ html, body, .app { background: var(--sidebar); }
    40% (with a long message, a card, quotes and images at once it reached
    1119px in a 904px chat, and the card's question went off the top). Its
    badges, banners and message box keep their size; the quotes give way
-   first and a card the agent asks with after (flex-shrink 6 to 1), each
-   scrolling inside itself, and never below a floor that keeps it in view
-   and reachable. In a chat too short for even that, the dock grows up,
-   not down: the message box stays put. */
+   first and a card the agent asks with after (flex-shrink 6 to 1: the
+   quotes give six pixels for each of the card's), each scrolling inside
+   itself, and never below 6rem, which still shows a card's heading and the
+   first two lines of what it asks, and a quote whole. In a chat too short
+   for even that, the dock grows up, not down: the message box stays put.
+   The scrim is 84% of the background: text under it is plainly behind,
+   yet still shows it's there, in light and dark alike. */
 .dock { position: absolute; left: 0; right: 0; bottom: 0; z-index: 3; display: flex; flex-direction: column; justify-content: flex-end; max-height: 60%; padding-top: 28px; pointer-events: none;
   background: linear-gradient(to bottom, color-mix(in srgb, var(--bg) 0%, transparent), color-mix(in srgb, var(--bg) 84%, transparent) 28px); }
 .dock > * { pointer-events: auto; flex: none; }

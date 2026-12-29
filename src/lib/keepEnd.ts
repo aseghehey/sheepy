@@ -1,4 +1,8 @@
-/** How near its end, in pixels, the conversation counts as at its end (the list's own `atBottomThreshold`). */
+/**
+ * How near its end, in pixels, the conversation counts as at its end (the
+ * list's `atBottomThreshold` too): four lines of its text (14px × 1.45 ≈
+ * 20px each), so a last line half under the dock still counts.
+ */
 export const AT_END = 80;
 
 /**
