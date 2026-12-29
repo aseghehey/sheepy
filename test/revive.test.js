@@ -250,3 +250,29 @@ test("the sessions that couldn't come back yet: by machine, still lost, oldest t
   assert.deepEqual(notBack(records, t, null).map((x) => x.record.session), ["s3"]);
   assert.deepEqual(notBack(null, t, "vps"), []);
 });
+
+test("a session that runs again has its tries forgotten: lost again later, it's reopened afresh", async () => {
+  const { afterFailure, afterSuccess, forgetOpen, notDue, notBack, toReopen } = await import("../src/lib/revive.js");
+  let t = afterSuccess(afterFailure({}, "s1", "busy", 100), "s1");
+  t = afterFailure(t, "s2", "busy", 200);
+  const same = forgetOpen(t, ["s9"]);
+  assert.equal(same, t, "none of them open: the same tries");
+  t = forgetOpen(t, ["s1", "s9"]);
+  assert.deepEqual(Object.keys(t), ["s2"], "s1 runs again: forgotten");
+  // A second restart loses it again: it's to reopen, and listed when that fails.
+  const records = { s1: { session: "s1", machine: "vps", state: "lost", seen: 1000 } };
+  assert.deepEqual(toReopen(records, "vps", { tried: notDue(t, 1000) }, 1000).map((r) => r.session), ["s1"]);
+  t = afterFailure(t, "s1", "busy", 1000);
+  assert.deepEqual(notBack(records, t, "vps").map((x) => x.record.session), ["s1"]);
+});
+
+test("a session the person dismissed isn't tried again on its own or listed, until it runs again", async () => {
+  const { afterFailure, dismissed, forgetOpen, notDue, notBack } = await import("../src/lib/revive.js");
+  const records = { s1: { session: "s1", machine: "vps", state: "lost" }, s2: { session: "s2", machine: "vps", state: "lost" } };
+  let t = afterFailure(afterFailure({}, "s1", "busy", 100), "s2", "busy", 100);
+  t = dismissed(t, "s1");
+  assert.equal(t.s1.next, null);
+  assert.deepEqual(notDue(t, 1e9), ["s1"], "not tried again");
+  assert.deepEqual(notBack(records, t, "vps").map((x) => x.record.session), ["s2"], "not listed");
+  assert.deepEqual(Object.keys(forgetOpen(t, ["s1"])), ["s2"], "forgotten once it runs");
+});

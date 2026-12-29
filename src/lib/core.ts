@@ -98,8 +98,14 @@ export const core = {
   codexModels: (machine: string | null) =>
     invoke<{ models: { slug: string; name: string; efforts: string[]; effort: string | null }[]; default?: string | null }>("codex_models", { machine }),
   discover: (machine: string | null) => invoke<{ sessions: any[]; note?: string }>("discover", { machine }),
-  takeOver: (machine: string | null, pid: number, agent: string, session: string, cwd: string, title: string | null) =>
-    invoke<string>("take_over", { machine, pid, agent, session, cwd, title }).then((a) => moved(machine, pid, a)),
+  // `clear`, and a refusal by a helper nothing shows, as for `resume`: the
+  // window offers to end that helper and move it (`take`: what to move).
+  takeOver: (machine: string | null, pid: number, agent: string, session: string, cwd: string, title: string | null, clear?: string) =>
+    invoke<string>("take_over", { machine, pid, agent, session, cwd, title, ...(clear ? { clear } : {}) })
+      .then((a) => moved(machine, pid, a), (e) => {
+        if (holderOf(e)) window.dispatchEvent(new CustomEvent("sheepy:held", { detail: { machine, project: cwd, session, title, agent, error: String(e), take: { pid } } }));
+        throw e;
+      }),
   endOutside: (machine: string | null, pid: number, agent: string, session: string) =>
     invoke<string>("end_outside", { machine, pid, agent, session }),
   machineLogin: (machine: string) => invoke<string>("machine_login", { machine }),

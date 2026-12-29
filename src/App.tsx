@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { core, machineOf, type Facts } from "./lib/core";
 import { hosts, mergeFacts, withMoves, pendingMoves, agentOf, sessionTitle, isLeftShell, sessionOfLog } from "./lib/sessions.js";
 import { withHelperStates, helperMachines, helperOf, outdatedHelpers } from "./lib/helper.js";
-import { openSessions, observe, missing, settle, holderStale, toReopen, markClosing, closeFailed, fromMemory, applied, recordAt, afterFailure, afterSuccess, notDue, nextDue, notBack, backAlready } from "./lib/revive.js";
+import { openSessions, observe, missing, settle, holderStale, toReopen, markClosing, closeFailed, fromMemory, applied, recordAt, afterFailure, afterSuccess, notDue, nextDue, notBack, backAlready, forgetOpen, dismissed } from "./lib/revive.js";
 import { Sidebar, type Target } from "./components/Sidebar";
 import { Chat } from "./components/Chat";
 import { ErrorBoundary } from "./components/ErrorBoundary";
@@ -34,7 +34,8 @@ import type { Machine } from "./lib/core";
 /** A conversation as the reconciler names it (sessions/act.rs `Conversation`): what Resume needs. */
 type Conversation = { machine: string; agent: string; agent_session_id: string; cwd: string; title: string | null; grp: string | null };
 /** A resume refused because a helper nothing shows holds it (errors.js `holderOf`): what it asked, and that helper's key. */
-type Held = { machine: string | null; project: string; session: string; title?: string; agent?: string; key: string };
+// `take`: a Move to chat refused (core.ts `takeOver`), of the copy with that pid; else a resume.
+type Held = { machine: string | null; project: string; session: string; title?: string; agent?: string; key: string; take?: { pid: number } };
 /** A notice in the window: Sheepy's own, or the reconciler's, an end's with Resume, or a refusal with its way through (`held`). */
 type Notice = { id: string; text: string; failed: boolean; resume?: Conversation | null; resuming?: boolean; error?: string | null; held?: Held };
 
@@ -321,13 +322,25 @@ export default function App() {
   const [found, setFound] = useState<Record<string, any[]>>({});
   useEffect(() => {
     let alive = true;
-    const look = () => reachable.forEach((m) => core.discover(m)
-      .then((a) => {
-        // Only a list counts: anything else is nothing found, not a crash.
-        const list = Array.isArray(a?.sessions) ? a.sessions : [];
-        if (alive) setFound((f) => ({ ...f, [m ?? ""]: list }));
-      })
-      .catch(() => {}));
+    // Each look at a machine in turn; an answer older than one already
+    // taken is passed over (a look begun before a move, answering after
+    // the look the move asked for, would bring back the copy it ended).
+    const asked: Record<string, number> = {};
+    const taken: Record<string, number> = {};
+    const lookAt = (m: string | null) => {
+      const key = m ?? "";
+      const n = (asked[key] = (asked[key] ?? 0) + 1);
+      return core.discover(m)
+        .then((a) => {
+          if (!alive || n < (taken[key] ?? 0)) return;
+          taken[key] = n;
+          // Only a list counts: anything else is nothing found, not a crash.
+          const list = Array.isArray(a?.sessions) ? a.sessions : [];
+          setFound((f) => ({ ...f, [key]: list }));
+        })
+        .catch(() => {});
+    };
+    const look = () => reachable.forEach(lookAt);
     look();
     const t = setInterval(look, 15000);
     window.addEventListener("focus", look);
@@ -337,9 +350,7 @@ export default function App() {
       const { machine = null, ended = null } = (ev as CustomEvent).detail ?? {};
       const key = machine ?? "";
       if (Number.isFinite(ended)) setFound((f) => (f[key] ? { ...f, [key]: f[key].filter((x: any) => x?.pid !== ended) } : f));
-      if (alive && reachable.includes(machine)) core.discover(machine)
-        .then((a) => { if (alive) setFound((f) => ({ ...f, [key]: Array.isArray(a?.sessions) ? a.sessions : [] })); })
-        .catch(() => {});
+      if (alive && reachable.includes(machine)) lookAt(machine);
     };
     window.addEventListener("sheepy:moved", moved);
     return () => { alive = false; clearInterval(t); window.removeEventListener("focus", look); window.removeEventListener("sheepy:moved", moved); };
@@ -546,28 +557,54 @@ export default function App() {
       core.refreshNow().catch(() => {});
       go({ kind: "session", address, title: r.title ?? "" });
     } catch (e) {
-      noteTry((t) => ({ ...t, [r.session]: { ...(t[r.session] ?? { first: Date.now(), attempts: 1 }), why: String(e), next: null } }));
+      // As a reopen's own try: open where the sidebar shows it is back;
+      // else tried again on the same schedule (a click too early doesn't
+      // end the tries left).
+      if (backAlready(e)) noteTry((t) => afterSuccess(t, r.session));
+      else noteTry((t) => afterFailure(t, r.session, e));
     } finally { setResumingBack(null); }
   };
+  // One the person doesn't want back: not tried again, not listed, until
+  // it runs again (`forgetOpen`).
+  const dismissBack = (session: string) => noteTry((t) => dismissed(t, session));
   // A resume refused because a helper nothing shows holds it (core.ts
   // `resume`): said, with the way through, ending that helper.
+  // Those the person dismissed, by machine, session and helper: not said
+  // again (each automatic try finds the same holder) until it runs again.
+  const heldDismissed = useRef(new Set<string>());
+  const heldId = (h: { machine: string | null; session: string; key: string }) => `${h.machine ?? ""}:${h.session}:${h.key}`;
   useEffect(() => {
     const held = (ev: Event) => {
       const d = (ev as CustomEvent).detail ?? {};
       const h = holderOf(d.error);
       if (!h || !d.session) return;
+      if (heldDismissed.current.has(heldId({ machine: d.machine ?? null, session: d.session, key: h.key }))) return;
       const id = `held:${d.machine ?? ""}:${d.session}`;
-      const it: Held = { machine: d.machine ?? null, project: d.project ?? "", session: d.session, title: d.title, agent: d.agent, key: h.key };
+      const it: Held = { machine: d.machine ?? null, project: d.project ?? "", session: d.session, title: d.title, agent: d.agent, key: h.key, take: d.take };
       setNotices((x) => [...x.filter((y) => y.id !== id), { id, text: plainError(d.error), failed: true, held: it }]);
     };
     window.addEventListener("sheepy:held", held);
     return () => window.removeEventListener("sheepy:held", held);
   }, []);
+  // A session that runs again: its reopen tries are done with, and what a
+  // hidden helper's hold on it said goes, dismissed or not.
+  useEffect(() => {
+    const open = Object.keys(openNow);
+    noteTry((t) => forgetOpen(t, open));
+    for (const k of [...heldDismissed.current]) if (open.includes(k.split(":")[1])) heldDismissed.current.delete(k);
+    setNotices((x) => (x.some((y) => y.held && open.includes(y.held.session)) ? x.filter((y) => !(y.held && open.includes(y.held.session))) : x));
+  }, [openNow]);
+  const dismissNotice = (n: Notice) => {
+    if (n.held) heldDismissed.current.add(heldId(n.held));
+    setNotices((x) => x.filter((y) => y.id !== n.id));
+  };
   const endHolder = async (id: string, h: Held) => {
     const mark = (change: Partial<Notice>) => setNotices((x) => x.map((y) => (y.id === id ? { ...y, ...change } : y)));
     mark({ resuming: true, error: null });
     try {
-      const address = await core.resume(h.machine, h.project, h.session, h.title, h.agent, h.key);
+      const address = h.take
+        ? await core.takeOver(h.machine, h.take.pid, h.agent ?? "claude", h.session, h.project, h.title ?? null, h.key)
+        : await core.resume(h.machine, h.project, h.session, h.title, h.agent, h.key);
       const group = (acting ? recordSessions : recordsNow.current)[h.session]?.group;
       if (group) await core.setGroup(address, group).catch(() => {});
       noteTry((t) => afterSuccess(t, h.session));
@@ -761,6 +798,7 @@ export default function App() {
                     “{r.title || (r.cwd ?? "").split("/").filter(Boolean).pop() || "A session"}”: {holderOf(why) ? "a chat helper nothing shows holds it (said below)." : plainError(why)}
                     {" "}{next ? `Sheepy tries again at ${new Date(next).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" })}.` : "Sheepy stopped trying on its own."}
                     {" "}<button disabled={resumingBack !== null} onClick={() => resumeBack(r)}>{resumingBack === r.session ? "Resuming…" : "Resume"}</button>
+                    {" "}<button className="link" aria-label={`Dismiss ${r.title || "this session"}`} onClick={() => dismissBack(r.session)}>Dismiss</button>
                   </li>
                 ))}
               </ul>
@@ -771,8 +809,8 @@ export default function App() {
               {n.text}
               {n.error && <> Couldn't resume it: {n.error}</>}
               {n.resume && <button disabled={n.resuming} onClick={() => resumeEnded(n.id, n.resume!)}>{n.resuming ? "Resuming…" : "Resume"}</button>}
-              {n.held && <button disabled={n.resuming} onClick={() => endHolder(n.id, n.held!)}>{n.resuming ? "Ending it…" : "End that helper and resume"}</button>}
-              {n.failed && <button className="link" onClick={() => setNotices((x) => x.filter((y) => y.id !== n.id))}>Dismiss</button>}
+              {n.held && <button disabled={n.resuming} onClick={() => endHolder(n.id, n.held!)}>{n.resuming ? "Ending it…" : n.held.take ? "End that helper and move it" : "End that helper and resume"}</button>}
+              {n.failed && <button className="link" onClick={() => dismissNotice(n)}>Dismiss</button>}
             </div>
           ))}
         </div>

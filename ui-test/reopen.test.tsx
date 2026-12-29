@@ -179,6 +179,83 @@ describe("sessions that couldn't come back after a restart", () => {
     await waitFor(() => expect(screen.queryByText("End that helper and resume")).toBeNull());
     await waitFor(() => expect(screen.queryByText(/couldn't come back after the restart yet/)).toBeNull());
   });
+
+  it("a Resume that fails before the tries are done leaves them going", async () => {
+    base([], "H1");
+    handlers.resume = () => { throw CANT_TELL; };
+    store([rec("s1")]);
+    render(<App />);
+    await pastGrace();
+    expect(await screen.findByText(/Sheepy tries again at/)).toBeTruthy();
+    const tried = callsOf("resume").length;
+    fireEvent.click(screen.getByText("Resume"));
+    await waitFor(() => expect(callsOf("resume").length).toBe(tried + 1));
+    expect(await screen.findByText(/Sheepy tries again at/)).toBeTruthy();
+    expect(screen.queryByText(/Sheepy stopped trying on its own/)).toBeNull();
+    await later(61000);
+    expect(callsOf("resume").length).toBeGreaterThan(tried + 1);
+  });
+
+  it("one the person dismisses goes from the list and isn't tried again on its own", async () => {
+    base([], "H1");
+    handlers.resume = () => { throw CANT_TELL; };
+    store([rec("s1")]);
+    render(<App />);
+    await pastGrace();
+    expect(await screen.findByText(/A session on devdesk couldn't come back after the restart yet/)).toBeTruthy();
+    fireEvent.click(screen.getByLabelText("Dismiss Fix checkout"));
+    await waitFor(() => expect(screen.queryByText(/couldn't come back after the restart yet/)).toBeNull());
+    const tried = callsOf("resume").length;
+    await later(120000);
+    expect(callsOf("resume").length).toBe(tried);
+  });
+
+  it("a hidden helper's hold the person dismissed isn't said again with each try", async () => {
+    base([], "H1");
+    handlers.resume = () => { throw UNSEEN; };
+    store([rec("s1")]);
+    render(<App />);
+    await pastGrace();
+    expect(await screen.findByText(/but in nothing Sheepy shows: chat helper abcd1234abcd/)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Dismiss" }));
+    await waitFor(() => expect(screen.queryByText(/but in nothing Sheepy shows/)).toBeNull());
+    const tried = callsOf("resume").length;
+    await later(61000);
+    expect(callsOf("resume").length).toBeGreaterThan(tried);
+    expect(screen.queryByText(/but in nothing Sheepy shows/)).toBeNull();
+  });
+
+  it("a hidden helper's hold goes once the session runs again", async () => {
+    base([], "H1");
+    handlers.agent_states = () => [];
+    handlers.resume = () => { throw UNSEEN; };
+    store([rec("s1")]);
+    render(<App />);
+    await pastGrace();
+    expect(await screen.findByText(/but in nothing Sheepy shows: chat helper abcd1234abcd/)).toBeTruthy();
+    handlers.agent_states = () => [{ key: "abcd1234abcd", state: "idle", session: "s1", title: "Fix checkout" }];
+    emit("terminals", { terminals: [helperTerm("devdesk/n-s1", "abcd1234abcd")] });
+    await waitFor(() => expect(screen.queryByText(/but in nothing Sheepy shows/)).toBeNull());
+  });
+
+  it("one that runs again and is lost to a second restart is reopened again", async () => {
+    base([], "H1");
+    handlers.agent_states = () => [];
+    const kept = store([rec("s1")]);
+    render(<App />);
+    await pastGrace();
+    await waitFor(() => expect(callsOf("resume").length).toBe(1));
+    // Back in its chat there.
+    handlers.agent_states = () => [{ key: "aaaaaaaaaaaa", state: "idle", session: "s1", title: "Fix checkout" }];
+    emit("terminals", { terminals: [helperTerm("devdesk/n-s1", "aaaaaaaaaaaa")] });
+    await waitFor(() => expect(kept.s1.state).toBe("open"));
+    // A second restart there, while Sheepy is open.
+    handlers.herdr_holder = () => "H2";
+    handlers.agent_states = () => [];
+    emit("terminals", { terminals: [] });
+    await pastGrace();
+    await waitFor(() => expect(callsOf("resume").length).toBe(2));
+  });
 });
 
 describe("a session that ended while open", () => {

@@ -260,6 +260,30 @@ export function afterSuccess(tries, session) {
   return { ...out, [session]: { first: tries?.[session]?.first ?? 0, attempts: 0, next: null, why: null, back: true } };
 }
 
+/**
+ * The tries without those of the sessions open now (`open`: their ids):
+ * once one runs again it has nothing more to wait for, and if it's lost
+ * again (a second restart while Sheepy is open), it's reopened afresh.
+ * The same tries when none of them is open.
+ */
+export function forgetOpen(tries, open) {
+  const now = new Set(open ?? []);
+  const gone = Object.keys(tries ?? {}).filter((s) => now.has(s));
+  if (!gone.length) return tries;
+  const out = { ...tries };
+  for (const s of gone) delete out[s];
+  return out;
+}
+
+/**
+ * The tries once the person dismissed `session`'s: not tried again on its
+ * own, and not listed (`notBack`), until it runs again (`forgetOpen`).
+ */
+export function dismissed(tries, session) {
+  const t = tries?.[session] ?? { first: 0, attempts: 0, why: null };
+  return { ...(tries ?? {}), [session]: { ...t, next: null, dismissed: true } };
+}
+
 /** The sessions not to reopen at `now`: tried, and not due again yet (or never). */
 export function notDue(tries, now = Date.now()) {
   return Object.entries(tries ?? {}).filter(([, t]) => t.next == null || t.next > now).map(([s]) => s);
@@ -278,7 +302,7 @@ export function nextDue(tries) {
  */
 export function notBack(records, tries, machine) {
   return Object.entries(tries ?? {})
-    .filter(([s, t]) => !t.back && t.why != null && records?.[s]?.state === "lost" && key(records[s].machine) === key(machine))
+    .filter(([s, t]) => !t.back && !t.dismissed && t.why != null && records?.[s]?.state === "lost" && key(records[s].machine) === key(machine))
     .sort(([, a], [, b]) => a.first - b.first)
     .map(([s, t]) => ({ record: records[s], why: t.why, next: t.next }));
 }

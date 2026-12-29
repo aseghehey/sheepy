@@ -478,13 +478,22 @@ lib.rs). A journaled one refuses while another action runs on the session:
     days, with no terminal of its own. End that helper to go on with it
     here." The error carries the helper as JSON (`unseen_error`), and the
     window offers "End that helper and resume" (App.tsx, from wherever the
-    resume came: core.ts `resume`). That resume (`clear`, lib.rs
-    `resume_through`) looks again, and only if that same helper still
-    holds it unseen, asks it to stop (as the chat's stop does, 20 s), ends
-    it if it doesn't (its agent's process group, then the helper, TERM then
-    KILL after 5 s, only when ps confirms the process is that helper), marks
-    its state exited (`"cleared": true`), looks again, and goes on. A holder
-    the sidebar shows is never ended this way.
+    resume came: core.ts `resume`), or, for a Move to chat, "End that
+    helper and move it" (core.ts `takeOver`, lib.rs `take_over_through`).
+    That resume or move (`clear`) looks again, and only if that same
+    helper still holds it unseen, asks it to stop (as the chat's stop
+    does, 20 s), and ends it if it doesn't (agentd.rs `RETIRE`): only when
+    its state still names that pid and its command line (/proc's, else
+    ps's) says it's that helper. The helper starts its agent with a plain
+    Popen, with no group of its own, so the processes under it are found
+    by their parents and frozen (STOP) from the helper down until a look
+    finds none new; each then gets TERM, and KILL after 5 s. Its state is
+    marked exited (`"cleared": true`) only once none of them runs; one
+    that started again with another pid, one that can't be told to be the
+    helper, or one whose processes can't be listed is left as it is, said,
+    and nothing starts. A holder the sidebar shows is never ended this
+    way. A dismissed notice of a hidden holder isn't said again with each
+    automatic try; it goes once the session runs.
 
   A chat readied for a move whose begin never came is begun by the resume;
   one that can't begin (its helper gone) is removed, and the conversation
@@ -715,8 +724,12 @@ is looked at again, for 10 minutes from its first try, the time after
 which an action is stuck (check.rs `GRACE_MS`): `afterFailure`. One that
 runs outside Sheepy isn't tried again; one open where the sidebar shows it
 is back. Those not back yet are listed under the notices, by machine, each
-with why, when it's tried again (or that Sheepy stopped trying), and
-Resume.
+with why, when it's tried again (or that Sheepy stopped trying), Resume
+and Dismiss. A Resume that fails counts as a try like any other (it
+doesn't end the tries left); a dismissed one isn't tried again on its own
+or listed. Once a session runs again its tries are forgotten
+(`forgetOpen`), so a second restart while Sheepy is open reopens it
+afresh.
 
 When this Sheepy doesn't act, the window decides as `main` does:
 src/lib/revive.js brings back sessions lost to a restart, from `sheepy.db`
