@@ -8,7 +8,7 @@ import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { main, movedOnly, parseDiff, report } from "../scripts/moved-only.mjs";
+import { main, movedOnly, parseDiff, report, rustfmtFlat, RustfmtMissing } from "../scripts/moved-only.mjs";
 
 const fixture = (name) => readFileSync(new URL(`./fixtures/moved-only/${name}.diff`, import.meta.url), "utf8");
 
@@ -34,7 +34,9 @@ test("a pure move passes: the tests' module moved to its own file, de-indented, 
     "the closure rustfmt wrote on four lines at its new depth is the one line it was",
   );
   assert.deepEqual(result.headers.map((h) => h.text), ["//! Counting's tests (tally.rs)."]);
-  assert.deepEqual(result.notAddedBack.map((r) => r.text), ["mod tests {", "}"]);
+  assert.deepEqual(result.wrappers.map((r) => r.text), ["mod tests {", "}"], "the module's own lines go with it");
+  assert.deepEqual(result.dropped, []);
+  assert.deepEqual(result.newImports.map((a) => a.text), ["mod tests;"]);
   assert.match(report(result, "origin/main...HEAD"), /\nOK: only moves\.$/);
 });
 
@@ -44,7 +46,8 @@ test("a move with one changed line fails, naming that line and the one it replac
   assert.deepEqual(result.notMoved, [{ file: "src/tally/tests.rs", line: 20, text: '    assert_eq!(tally(&[], "devhost"), 1);' }]);
   const said = report(result, "origin/main...HEAD");
   assert.match(said, /NOT MOVED \(1\)[^\n]*\n {4}src\/tally\/tests\.rs:20: {5}assert_eq!\(tally\(&\[\], "devhost"\), 1\);\n/);
-  assert.match(said, /src\/tally\.rs:24: {9}assert_eq!\(tally\(&\[\], "devhost"\), 0\);/, "the line it replaced is listed as not added back");
+  assert.deepEqual(result.dropped.map((r) => r.line), [24], "the line it replaced fails too");
+  assert.match(said, /REMOVED AND NOT ADDED BACK \(1\):\n {4}src\/tally\.rs:24: {9}assert_eq!\(tally\(&\[\], "devhost"\), 0\);/);
   assert.match(said, /\nFAILED: this branch changes more than it moves\.$/);
 });
 
@@ -61,7 +64,44 @@ test("whitespace aside: re-indented lines, and code wrapped on fewer lines, are 
   const result = movedOnly(diff, { flat: noRustfmt });
   assert.equal(result.ok, true, report(result, "test"));
   assert.equal(result.moved, 1);
-  assert.equal(result.rewrapped, 1);
+  assert.deepEqual(result.rewrapped.map((r) => [r.added.map((a) => a.line), r.removed.map((x) => x.line)]), [[[1], [1, 2]]]);
+  assert.match(report(result, "test"), /wrapped differently \(the same text but for whitespace outside quotes\):\n {4}b\.rs:1 {2}was a\.rs:1-2\n/);
+});
+
+test("whitespace inside quotes counts: a string that lost a space isn't moved", () => {
+  for (const [was, now] of [
+    ['        run("rm -rf /tmp/a b");', '    run("rm -rf /tmp/ab");'],
+    ["        let c = ' ';", "    let c = '';"],
+    ["        const s = `a ${b} c`;", "    const s = `a ${b}c`;"],
+    ['        say("a \\" b");', '    say("a \\"b");'],
+  ]) {
+    const result = movedOnly(diffOf("a.rs", [was], []) + diffOf("b.rs", [], [now], { created: true }), { flat: noRustfmt });
+    assert.deepEqual(result.notMoved.map((a) => a.text), [now], was);
+  }
+  const split = movedOnly(diffOf("a.rs", ['        run("a b",', "            c);"], []) + diffOf("b.rs", [], ['    run("a b", c);'], { created: true }), { flat: noRustfmt });
+  assert.equal(split.ok, true, report(split, "test"));
+});
+
+test("a line dropped in the move fails, named, though everything added was removed", () => {
+  const moved = ["fn open(allowed: bool) {", "    if !allowed {", "        return;", "    }", "    go();", "}"];
+  const diff = diffOf("a.rs", moved, []) + diffOf("b.rs", [], [moved[0], moved[4], moved[5]], { created: true });
+  const result = movedOnly(diff, { flat: noRustfmt });
+  assert.deepEqual(result.notMoved, []);
+  assert.deepEqual(result.dropped.map((r) => r.text), ["    if !allowed {", "        return;", "    }"]);
+  assert.equal(result.ok, false);
+  assert.match(report(result, "test"), /REMOVED AND NOT ADDED BACK \(3\):\n {4}a\.rs:2: {5}if !allowed \{\n/);
+});
+
+test("a module's `mod name {` and its `}` go only when it's declared from its own file, and only as many braces", () => {
+  const body = ["mod tests {", "    use super::*;", "    fn t() {}", "}"];
+  const moved = diffOf("a.rs", body, ["mod tests;"]) + diffOf("a/tests.rs", [], ["use super::*;", "fn t() {}"], { created: true });
+  const result = movedOnly(moved, { flat: noRustfmt });
+  assert.equal(result.ok, true, report(result, "test"));
+  assert.deepEqual(result.wrappers.map((r) => r.text), ["mod tests {", "}"]);
+  const inlined = diffOf("a.rs", body, []) + diffOf("b.rs", [], ["use super::*;", "fn t() {}"], { created: true });
+  assert.deepEqual(movedOnly(inlined, { flat: noRustfmt }).dropped.map((r) => r.text), ["mod tests {", "}"], "no `mod tests;` added: the module is gone");
+  const extra = diffOf("a.rs", [...body, "}"], ["mod tests;"]) + diffOf("a/tests.rs", [], ["use super::*;", "fn t() {}"], { created: true });
+  assert.deepEqual(movedOnly(extra, { flat: noRustfmt }).dropped.map((r) => r.line), [5], "one brace for one module");
 });
 
 test("blank, mod and use lines (all of a use over several lines), imports and visibility need no removed line", () => {
@@ -83,14 +123,35 @@ test("blank, mod and use lines (all of a use over several lines), imports and vi
   const python = diffOf("c.py", [], ["import json", "from os import path"]);
   const result = movedOnly(rust + js + python, { flat: noRustfmt });
   assert.equal(result.ok, true, report(result, "test"));
-  assert.deepEqual(result.allowed, { blank: 1, mod: 2, use: 12 });
+  assert.equal(result.counts.blank, 1);
+  assert.deepEqual(
+    result.newImports.map((a) => a.text),
+    ["mod tests;", "pub(crate) mod fake;", "use std::collections::{", "    BTreeMap,", "    HashMap,", "};", "pub use crate::hc::local_command;", "import {", "  look,", "  see,", '} from "./c.js";', 'import x from "./x.js";', "import json", "from os import path"],
+  );
+  assert.match(report(result, "test"), /new use, import and mod lines \(read them\):\n {4}a\.rs:2: mod tests;\n/);
   assert.equal(result.moved, 3, "the visibility changes are moves of the same lines");
 });
 
-test("a use doesn't let the code after it in: the lines after a one-line use are checked", () => {
+test("a use or an import is only that: code after it on its line, or after it ends, is checked", () => {
   const diff = diffOf("a.rs", [], ["use std::fmt;", "fn added() {}", "use std::io::{Read,", "Write};", "let x = 1;"]);
   const result = movedOnly(diff, { flat: noRustfmt });
   assert.deepEqual(result.notMoved.map((a) => a.text), ["fn added() {}", "let x = 1;"]);
+  const riders = [
+    'import x from "./x.js"; x.wipe();',
+    'use std::fs; fn gone() { fs::remove_dir_all("/srv").ok(); }',
+    "use std::fs; struct S;",
+    'import { a } from "./a.js"; a();',
+    "import os; os.remove('/srv')",
+    "from os import path; path.x()",
+    "import(\"./x.js\").then(run);",
+  ];
+  for (const line of riders) {
+    assert.deepEqual(movedOnly(diffOf("b.js", [], [line]), { flat: noRustfmt }).notMoved.map((a) => a.text), [line], line);
+  }
+  const over = movedOnly(diffOf("c.rs", [], ["use a::{", "    b,", "}; fn x() {}", "use c::{", "    d,", "};", "struct S;"]), { flat: noRustfmt });
+  assert.deepEqual(over.notMoved.map((a) => a.text), ["}; fn x() {}", "struct S;"], "a use over several lines ends at its `;`");
+  const js = movedOnly(diffOf("d.js", [], ["import {", "  a,", "  b(),", "} from \"./a.js\";"]), { flat: noRustfmt });
+  assert.deepEqual(js.notMoved.map((a) => a.text), ["  b(),", '} from "./a.js";']);
 });
 
 test("comments at the top of a new file are allowed and listed; a comment anywhere else is new text", () => {
@@ -100,6 +161,16 @@ test("comments at the top of a new file are allowed and listed; a comment anywhe
   const result = movedOnly(diff, { flat: noRustfmt });
   assert.deepEqual(result.headers.map((h) => h.text), ["//! What this module is.", "//! On two lines."]);
   assert.deepEqual(result.notMoved.map((a) => a.text), ["// Not the header.", "// A comment added to a file that was there."]);
+});
+
+test("a file taken off file-size.test.js's OVER_BUDGET is a removal a move may make; adding one isn't", () => {
+  const off = movedOnly(diffOf("test/file-size.test.js", ['  "src-tauri/src/files.rs", // 2597'], []), { flat: noRustfmt });
+  assert.equal(off.ok, true, report(off, "test"));
+  assert.deepEqual(off.wrappers.map((r) => r.line), [1]);
+  const elsewhere = movedOnly(diffOf("test/other.test.js", ['  "src-tauri/src/files.rs", // 2597'], []), { flat: noRustfmt });
+  assert.equal(elsewhere.dropped.length, 1, "only in that file");
+  const on = movedOnly(diffOf("test/file-size.test.js", [], ['  "src-tauri/src/big.rs", // 900']), { flat: noRustfmt });
+  assert.equal(on.notMoved.length, 1);
 });
 
 test("rustfmt has to write both the same: a closure whose body changed as it was rewrapped fails", () => {
@@ -120,6 +191,14 @@ test("a block keeps its own copy of a common line, so another block rustfmt rewr
   const result = movedOnly(diff);
   assert.equal(result.ok, true, report(result, "test"));
   assert.deepEqual(result.reflowed.map((r) => r.removed.map((x) => x.line)), [[1, 2, 3]]);
+});
+
+test("without rustfmt on PATH, it says so", () => {
+  assert.throws(() => rustfmtFlat("let a = 1;", "2024", { env: { PATH: "/nowhere" } }), RustfmtMissing);
+  const diff = diffOf("a.rs", ["        let next = |n: u32| {", "            n + 1", "        };"], []) + diffOf("b.rs", [], ["    let next = |n: u32| n + 1;"], { created: true });
+  const result = movedOnly(diff, { flat: () => { throw new RustfmtMissing("rustfmt isn't on PATH"); } });
+  assert.equal(result.rustfmtMissing, true);
+  assert.match(report(result, "test"), /rustfmt isn't on PATH, so Rust code it would have reflowed is listed as not moved: install it/);
 });
 
 test("rustfmt isn't asked about other languages", () => {

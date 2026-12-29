@@ -1,34 +1,39 @@
 // Whether a branch only moves code (docs/design/modularity-plan.md, check 4
 // of "Every refactor pull request"): every line its diff adds is a line it
-// removes, whitespace aside, apart from blank lines, `mod` and `use` lines
-// (`import` in JS, TS and Python) and visibility (`pub`, `pub(crate)`,
-// `export`). It names every other added line, and fails.
+// removes, and every line it removes is added back, whitespace aside, apart
+// from blank lines, `mod` and `use` lines (`import` in JS, TS and Python)
+// and visibility (`pub`, `pub(crate)`, `export`). It names every other
+// line, and fails.
 //
 //   npm run moved-only -- origin/main     (or: node scripts/moved-only.mjs <base>)
 //
 // It reads `git diff <base>...HEAD`: the branch's commits since it left
 // <base>, not what isn't committed yet.
 //
-// How a line counts as moved:
+// An added line counts as moved when it is:
 // - the same text, trimmed, with a visibility word added or taken off, as a
 //   removed line not already counted for another (a line added twice must
 //   be removed twice). Among removed copies of the same text, the one after
 //   the previous added line's is taken first, so a block keeps its own lines;
-// - or, where rustfmt wrapped code differently at its new depth, a run of
-//   added lines whose text, all whitespace taken out, is that of a run of
-//   removed ones;
-// - or, for Rust, a run of added lines rustfmt writes the same as a run of
-//   removed ones, when both are formatted on one line (rustfmt takes off a
-//   closure's braces, or a trailing comma, when the code fits on a line at
-//   its new depth). These are listed as reflowed, for a reviewer to look at.
-// - The `//` comment lines at the top of a file the branch adds (the `//!`
-//   saying what a new module is, as AGENTS.md asks) are allowed, and listed.
-// Removed lines that aren't added back (the `mod tests {` and closing brace
-// of a module whose body moved) are listed too, but don't fail it: a test
-// lost that way shows in the test count, which a refactor keeps.
+// - or in a run of added lines whose text, without the whitespace outside
+//   quotes, is that of a run of removed ones: code wrapped differently at
+//   its new depth. Listed;
+// - or, for Rust, in a run of added lines rustfmt writes the same as a run
+//   of removed ones when both are formatted on one line (rustfmt takes off
+//   a closure's braces, or a trailing comma, when the code fits on a line at
+//   its new depth). Listed as reflowed. rustfmt must be on PATH.
+// Allowed without a removed line, and listed as new text to read: a `use`
+// or `import` line that is only that (all the lines of one written over
+// several), a `mod name;` line, and the `//` lines at the top of a file the
+// branch adds (the `//!` saying what a new module is, as AGENTS.md asks).
+// A removed line not added back fails it too, unless it is a `use`, an
+// `import` or a `mod name;` line, the `mod name {` of a module the branch
+// declares from its own file (`mod name;`), with as many lone `}` as those,
+// or a file taken off test/file-size.test.js's OVER_BUDGET. Listed.
 //
-// What it can't see: lines moved into a different order within a run. The
-// tests, run on the base and on the branch, are the check for that.
+// What it can't see: lines put in a different order within a run, and the
+// whitespace at the start of a line inside a string that spans lines. The
+// tests, the same on the base and on the branch, are the check for those.
 
 import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
@@ -40,8 +45,33 @@ const VISIBILITY = /^(?:pub(?:\s*\([^)]*\))?|export)\s+/;
 /** A Rust module declared from its own file: `mod tests;`. */
 const MOD = /^mod\s+[A-Za-z_][A-Za-z0-9_]*\s*;$/;
 
-/** Bringing names in: Rust's `use`, JS and TS's `import`, Python's `import` and `from … import`. */
-const USE = /^(?:use\s|import\s|from\s+\S+\s+import\s)/;
+/** A Rust module written inline, as its first line: `mod tests {`. */
+const MOD_BLOCK = /^mod\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{$/;
+
+/**
+ * Lines that only bring names in, by language: a whole one (`one`), the
+ * first line of one written over several (`opens`), a line in the middle
+ * (`goesOn`) and its last line (`closes`). Each allows only the characters
+ * of names, paths and module strings, so no code can ride along.
+ */
+const IMPORTS = [
+  // Rust: `use a::b;`, `use a::{b, c as d};`, over several lines up to `};`.
+  { one: /^use\s+[\w:{}*,\s]+;$/, opens: /^use\s+[\w:{}*,\s]*\{[\w:{}*,\s]*$/, goesOn: /^[\w:{}*,\s]*$/, closes: /^[\w:{}*,\s]*;$/ },
+  // JS and TS: `import x from "m";`, `import { a, b as c } from "m";`, `import * as m from "m";`, `import "m";`.
+  {
+    one: /^import\s+(?:(?:type\s+)?(?:[\w$]+\s*,?\s*)?(?:\{[\w$\s,]*\}|\*\s+as\s+[\w$]+)?\s*from\s+)?(["'])[\w$@./-]*\1;?$/,
+    opens: /^import\s+(?:type\s+)?(?:[\w$]+\s*,\s*)?\{[\w$\s,]*$/,
+    goesOn: /^[\w$\s,]*$/,
+    closes: /^[\w$\s,]*\}\s*from\s+(["'])[\w$@./-]*\1;?$/,
+  },
+  // Python: `import a.b as c`, `from .a import b, c`, `from a import (` up to `)`.
+  {
+    one: /^(?:import\s+[\w.]+(?:\s+as\s+\w+)?(?:\s*,\s*[\w.]+(?:\s+as\s+\w+)?)*|from\s+[\w.]+\s+import\s+(?:\*|[\w\s,]+|\([\w\s,]*\)))$/,
+    opens: /^from\s+[\w.]+\s+import\s+\([\w\s,]*$/,
+    goesOn: /^[\w\s,]*$/,
+    closes: /^[\w\s,]*\)$/,
+  },
+];
 
 /**
  * Bytes of diff git may print. Moving all of lib.rs, the biggest file
@@ -49,6 +79,13 @@ const USE = /^(?:use\s|import\s|from\s+\S+\s+import\s)/;
  * round power of two far past it, not a measured limit.
  */
 const DIFF_BYTES = 1 << 30;
+
+/**
+ * A file listed in test/file-size.test.js's OVER_BUDGET, which a move takes
+ * off once the file fits (the plan says so): `"src-tauri/src/files.rs", // 2597`.
+ */
+const OVER_BUDGET_FILE = "test/file-size.test.js";
+const OVER_BUDGET_ENTRY = /^"[\w./-]+",(?:\s*\/\/.*)?$/;
 
 /** A comment line, as a new file's header is written. */
 const COMMENT = /^\/\//;
@@ -58,14 +95,46 @@ export function key(text) {
   return text.trim().replace(VISIBILITY, "");
 }
 
-/** A line's text with all whitespace taken out, to compare code rustfmt wrapped differently. */
-function squash(text) {
-  return key(text).replace(/\s+/g, "");
+/**
+ * A line's text without the whitespace outside quotes, to compare code
+ * wrapped differently: `"a b"` keeps its space. A quote is `"`, a backtick,
+ * or a `'` with another after it on the line (so a Rust lifetime may keep
+ * some spaces too, which can only make a match fail).
+ */
+export function squash(text) {
+  const t = key(text);
+  let out = "";
+  let quote = null;
+  for (let i = 0; i < t.length; i++) {
+    const c = t[i];
+    if (quote) {
+      out += c;
+      if (c === "\\" && i + 1 < t.length) out += t[++i];
+      else if (c === quote) quote = null;
+    } else if (c === '"' || c === "`" || (c === "'" && t.indexOf("'", i + 1) > i)) {
+      quote = c;
+      out += c;
+    } else if (!/\s/.test(c)) out += c;
+  }
+  return out;
 }
 
-/** Opening brackets minus closing ones on a line, to follow a `use` or `import` over several lines. */
-function depth(text) {
-  return (text.match(/[{(]/g) ?? []).length - (text.match(/[})]/g) ?? []).length;
+/**
+ * Whether a line only brings names in, given the language of the import
+ * it is inside (`open`, or null): `{ is, open }`, `open` for the next line.
+ */
+export function importStep(text, open) {
+  if (open !== null) {
+    const grammar = IMPORTS[open];
+    if (grammar.closes.test(text)) return { is: true, open: null };
+    if (grammar.goesOn.test(text)) return { is: true, open };
+    return { is: false, open: null };
+  }
+  for (const [i, grammar] of IMPORTS.entries()) {
+    if (grammar.one.test(text)) return { is: true, open: null };
+    if (grammar.opens.test(text)) return { is: true, open: i };
+  }
+  return { is: false, open: null };
 }
 
 /** A path from a `--- a/…` or `+++ b/…` line, or null for /dev/null. */
@@ -127,26 +196,28 @@ export function parseDiff(diff) {
 /** Which added lines are blank, `mod`, `use` (all its lines) or a new file's header comment: allowed without a removed line. */
 function allowedKinds(added, created) {
   const kinds = new Array(added.length).fill(null);
-  let open = 0;
+  let open = null;
   let header = null;
   added.forEach((entry, i) => {
     const text = key(entry.text);
-    const first = i === 0 || added[i - 1].file !== entry.file || added[i - 1].line !== entry.line - 1;
-    if (first) header = created.has(entry.file) && entry.line === 1 ? entry.file : null;
+    const first = i === 0 || !follows(added[i - 1], entry);
+    if (first) {
+      header = created.has(entry.file) && entry.line === 1 ? entry.file : null;
+      open = null;
+    }
     if (header === entry.file && COMMENT.test(text)) {
       kinds[i] = "header";
       return;
     }
     header = null;
-    if (open > 0) {
-      kinds[i] = "use";
-      open += depth(text);
-    } else if (text === "") kinds[i] = "blank";
-    else if (MOD.test(text)) kinds[i] = "mod";
-    else if (USE.test(text)) {
-      kinds[i] = "use";
-      open = Math.max(0, depth(text));
+    if (text === "" && open === null) {
+      kinds[i] = "blank";
+      return;
     }
+    const step = importStep(text, open);
+    open = step.open;
+    if (step.is) kinds[i] = "use";
+    else if (MOD.test(text)) kinds[i] = "mod";
   });
   return kinds;
 }
@@ -228,7 +299,7 @@ function* alignments(added, removed, aRun, rRun, norm) {
   }
 }
 
-/** The shortest leading parts of two runs whose text, without whitespace, is the same (a line wrapped differently). */
+/** The shortest leading parts of two runs whose text, without whitespace outside quotes, is the same (code wrapped differently). */
 function sameSquashed(added, removed) {
   return (aRun, rRun) => alignments(added, removed, aRun, rRun, squash).next().value ?? null;
 }
@@ -251,19 +322,24 @@ function sameFormatted(added, removed, flat) {
   };
 }
 
+/** Thrown when rustfmt isn't on PATH, so the check can say so. */
+export class RustfmtMissing extends Error {}
+
 /**
  * Rust code as rustfmt writes it on one line (a line as wide as any code
  * here), so how it was wrapped, a trailing comma or a closure's braces
  * don't matter: as statements in a function, else as items. Null if
- * rustfmt can't read it as either, or isn't there.
+ * rustfmt can't read it as either; RustfmtMissing if there's no rustfmt.
  */
-export function rustfmtFlat(code, edition) {
+export function rustfmtFlat(code, edition, { env = process.env } = {}) {
   for (const [before, after] of [["fn __moved_only() {\n", "\n}\n"], ["", "\n"]]) {
     const run = spawnSync("rustfmt", ["--edition", edition, "--emit", "stdout", "--config", "max_width=1000,use_small_heuristics=Max"], {
       input: before + code + after,
       encoding: "utf8",
+      env,
     });
-    if (run.error) return null;
+    if (run.error?.code === "ENOENT") throw new RustfmtMissing("rustfmt isn't on PATH");
+    if (run.error) throw run.error;
     if (run.status === 0) return run.stdout.split("\n").map((l) => l.trim()).join("\n");
   }
   return null;
@@ -278,9 +354,35 @@ function edition() {
 }
 
 /**
+ * The removed lines left over that a move takes away as it should: `use`,
+ * `import` and `mod name;` lines, the `mod name {` of each module the
+ * branch now declares from its own file, and as many lone `}`, and files
+ * taken off OVER_BUDGET. The rest were dropped.
+ */
+function wrappersOf(leftover, added, kinds) {
+  const declared = new Set(added.filter((_, i) => kinds[i] === "mod").map((a) => key(a.text).replace(/^mod\s+|\s*;$/g, "")));
+  const blocks = leftover.filter((r) => declared.has(MOD_BLOCK.exec(key(r.text))?.[1]));
+  let braces = blocks.length;
+  const wrappers = new Set(blocks);
+  let open = null;
+  leftover.forEach((r, i) => {
+    if (i === 0 || !follows(leftover[i - 1], r)) open = null;
+    const text = key(r.text);
+    const step = importStep(text, open);
+    open = step.open;
+    if (step.is || MOD.test(text) || (r.file === OVER_BUDGET_FILE && OVER_BUDGET_ENTRY.test(text))) wrappers.add(r);
+    else if (text === "}" && braces > 0) {
+      braces--;
+      wrappers.add(r);
+    }
+  });
+  return { wrappers: leftover.filter((r) => wrappers.has(r)), dropped: leftover.filter((r) => !wrappers.has(r)) };
+}
+
+/**
  * Checks a diff: what it adds that's moved, allowed or reflowed, and what
- * isn't moved. `flat` formats Rust as rustfmtFlat does (a stand-in in
- * tests that run without rustfmt).
+ * isn't moved or was dropped. `flat` formats Rust as rustfmtFlat does (a
+ * stand-in in tests).
  */
 export function movedOnly(diff, { flat } = {}) {
   const { added, removed, created, binary } = parseDiff(diff);
@@ -290,7 +392,7 @@ export function movedOnly(diff, { flat } = {}) {
 
   // The same text. Among removed copies, the one after the previous added
   // line's comes first. A `use` or `mod` line takes a removed copy too, if
-  // there is one, so what's listed as not added back is what really isn't.
+  // there is one: only the new ones are listed.
   const copies = new Map();
   removed.forEach((r, i) => {
     if (removedTaken[i]) return;
@@ -315,37 +417,49 @@ export function movedOnly(diff, { flat } = {}) {
   allowed.forEach((yes, i) => yes && (addedTaken[i] = true));
 
   const rewrapped = [];
-  pairRuns(added, removed, addedTaken, removedTaken, sameSquashed(added, removed), (a) => rewrapped.push(...a));
+  pairRuns(added, removed, addedTaken, removedTaken, sameSquashed(added, removed), (a, r) =>
+    rewrapped.push({ added: a.map((i) => added[i]), removed: r.map((i) => removed[i]) }),
+  );
 
   const reflowed = [];
+  let rustfmtMissing = false;
   let rustfmt = flat;
   if (!rustfmt && added.some((a, i) => !addedTaken[i] && a.file?.endsWith(".rs"))) {
     const ed = edition();
     rustfmt = (code) => rustfmtFlat(code, ed);
   }
   if (rustfmt) {
-    pairRuns(added, removed, addedTaken, removedTaken, sameFormatted(added, removed, rustfmt), (a, r) =>
-      reflowed.push({ added: a.map((i) => added[i]), removed: r.map((i) => removed[i]) }),
-    );
+    try {
+      pairRuns(added, removed, addedTaken, removedTaken, sameFormatted(added, removed, rustfmt), (a, r) =>
+        reflowed.push({ added: a.map((i) => added[i]), removed: r.map((i) => removed[i]) }),
+      );
+    } catch (e) {
+      if (!(e instanceof RustfmtMissing)) throw e;
+      rustfmtMissing = true;
+    }
   }
 
-  const count = (kind) => kinds.filter((k, i) => k === kind && (kind === "blank" || allowed[i])).length;
   const notMoved = added.filter((_, i) => !addedTaken[i]);
+  const { wrappers, dropped } = wrappersOf(removed.filter((_, i) => !removedTaken[i]), added, kinds);
+  const lines = (runs) => runs.reduce((n, r) => n + r.added.length, 0);
   return {
     added: added.length,
     moved,
-    rewrapped: rewrapped.length,
-    allowed: { blank: count("blank"), mod: count("mod"), use: count("use") },
-    headers: added.filter((_, i) => kinds[i] === "header" && allowed[i]),
+    rewrapped,
     reflowed,
+    counts: { rewrapped: lines(rewrapped), reflowed: lines(reflowed), blank: kinds.filter((k) => k === "blank").length },
+    newImports: added.filter((_, i) => allowed[i] && (kinds[i] === "use" || kinds[i] === "mod")),
+    headers: added.filter((_, i) => allowed[i] && kinds[i] === "header"),
     notMoved,
-    notAddedBack: removed.filter((r, i) => !removedTaken[i]),
+    wrappers,
+    dropped,
     binary,
-    ok: notMoved.length === 0 && binary.length === 0,
+    rustfmtMissing,
+    ok: notMoved.length === 0 && dropped.length === 0 && binary.length === 0,
   };
 }
 
-/** `file:line: text` for a line, or `file:first-last` for a run of them. */
+/** `file:line` for a line, or `file:first-last` for a run of them. */
 function where(lines) {
   const [first, last] = [lines[0], lines.at(-1)];
   return first === last ? `${first.file}:${first.line}` : `${first.file}:${first.line}-${last.line}`;
@@ -353,30 +467,31 @@ function where(lines) {
 
 /** The check's result as a person reads it. */
 export function report(result, range) {
-  const { blank, mod, use } = result.allowed;
-  const reflowedLines = result.reflowed.reduce((n, r) => n + r.added.length, 0);
+  const { rewrapped, reflowed, blank } = result.counts;
   const out = [
     `moved-only: ${range}`,
-    `  ${result.added} lines added: ${result.moved} moved, ${result.rewrapped} moved and wrapped differently, ${reflowedLines} reflowed by rustfmt,`,
-    `  ${blank} blank, ${mod} mod, ${use} use or import, ${result.headers.length} new files' header comments`,
+    `  ${result.added} lines added: ${result.moved} moved as they were, ${rewrapped} wrapped differently, ${reflowed} reflowed by rustfmt, ${blank} blank,`,
+    `  ${result.newImports.length} new use, import or mod lines, ${result.headers.length} new files' header comments`,
   ];
-  if (result.headers.length) {
-    out.push("  new files' header comments (new text: read them):");
-    for (const h of result.headers) out.push(`    ${h.file}:${h.line}: ${h.text}`);
-  }
-  if (result.reflowed.length) {
-    out.push("  reflowed (the same code as rustfmt writes it at its new depth):");
-    for (const r of result.reflowed) out.push(`    ${where(r.added)}  was ${where(r.removed)}`);
-  }
-  if (result.notAddedBack.length) {
-    out.push(`  removed and not added back (${result.notAddedBack.length}):`);
-    for (const r of result.notAddedBack) out.push(`    ${r.file}:${r.line}: ${r.text}`);
-  }
+  const lines = (title, list) => {
+    if (!list.length) return;
+    out.push(`  ${title}:`);
+    for (const l of list) out.push(`    ${l.file}:${l.line}: ${l.text}`);
+  };
+  const runs = (title, list) => {
+    if (!list.length) return;
+    out.push(`  ${title}:`);
+    for (const r of list) out.push(`    ${where(r.added)}  was ${where(r.removed)}`);
+  };
+  lines("new use, import and mod lines (read them)", result.newImports);
+  lines("new files' header comments (new text: read them)", result.headers);
+  runs("wrapped differently (the same text but for whitespace outside quotes)", result.rewrapped);
+  runs("reflowed (the same code as rustfmt writes it at its new depth)", result.reflowed);
+  lines("taken away with the move (a moved module's `mod … {` and `}`, use, import and mod lines, files off OVER_BUDGET)", result.wrappers);
   for (const b of result.binary) out.push(`  NOT CHECKED, a binary file: ${b}`);
-  if (result.notMoved.length) {
-    out.push(`  NOT MOVED (${result.notMoved.length}): added lines the branch doesn't remove anywhere:`);
-    for (const a of result.notMoved) out.push(`    ${a.file}:${a.line}: ${a.text}`);
-  }
+  if (result.rustfmtMissing) out.push("  rustfmt isn't on PATH, so Rust code it would have reflowed is listed as not moved: install it (rustup component add rustfmt)");
+  lines(`REMOVED AND NOT ADDED BACK (${result.dropped.length})`, result.dropped);
+  lines(`NOT MOVED (${result.notMoved.length}): added lines the branch doesn't remove anywhere`, result.notMoved);
   out.push(result.ok ? "OK: only moves." : "FAILED: this branch changes more than it moves.");
   return out.join("\n");
 }
