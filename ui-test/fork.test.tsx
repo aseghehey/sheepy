@@ -367,7 +367,9 @@ describe("a fork, shown as one", () => {
     await waitFor(() => expect(callsOf("log_line_of").length).toBe(1));
     await new Promise((r) => setTimeout(r, 50));
     expect(screen.queryByRole("button", { name: "Load earlier messages" })).toBeNull();
+    // Drawn afresh, its calls too: `following` must wait for this window, not find the last one's.
     cleanup();
+    reset();
     localStorage.removeItem("target");
     serveForks();
     render(<App />);
@@ -376,7 +378,7 @@ describe("a fork, shown as one", () => {
     conversation("devhost/t2", [say("u1", "Find the slow query"), reply("a1", "It's the join on orders.")]);
     await screen.findByText("It's the join on orders.", NOT_OUTLINE);
     await new Promise((r) => setTimeout(r, 50));
-    expect(callsOf("log_line_of").length).toBe(1);
+    expect(callsOf("log_line_of")).toEqual([]);
     expect(screen.queryByRole("button", { name: "Load earlier messages" })).toBeNull();
   });
 
