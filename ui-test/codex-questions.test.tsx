@@ -18,10 +18,10 @@ const idOf = (item: string, place: number) => JSON.stringify(["request_user_inpu
 const KEY = "6b133875abcd";
 const LOG = "/h/.codex/sessions/2026/12/29/rollout-2026-12-29T10-00-00-11111111-2222-4333-8444-555555555555.jsonl";
 function serveChat() {
-  handlers.terminals = () => ({ terminals: [{ address: "devdesk/t7", state: "live", agent: null, title: "", status: null,
+  handlers.terminals = () => ({ terminals: [{ address: "devhost/t7", state: "live", agent: null, title: "", status: null,
     labels: { "sheepy.helper": KEY, "sheepy.agent": "codex", "sheepy.title": "Tidy router", "sheepy.group": "Shop" },
     foreground: { name: "Python", pid: 70, cwd: "/srv/shop" } }] });
-  handlers.machines = () => ({ machines: [{ name: "devdesk", state: "connected" }] });
+  handlers.machines = () => ({ machines: [{ name: "devhost", state: "connected" }] });
   handlers.ssh_hosts = () => [];
   handlers.models = () => [];
   handlers.agent_models = () => ({ models: [] });
@@ -30,7 +30,7 @@ function serveChat() {
   handlers.agent_events = () => `/h/.sheepy/agents/${KEY}/events.jsonl`;
   handlers.agent_command = () => null;
 }
-const events = (...es: any[]) => emit("log", { id: `agent:devdesk:${KEY}`, first: true, from: 0, to: 10, lines: es.map((e, i) => ({ at: i, line: JSON.stringify(e) })) });
+const events = (...es: any[]) => emit("log", { id: `agent:devhost:${KEY}`, first: true, from: 0, to: 10, lines: es.map((e, i) => ({ at: i, line: JSON.stringify(e) })) });
 async function openChat() {
   serveChat();
   render(<App />);
@@ -56,7 +56,7 @@ describe("Codex's questions in Sheepy's chat", () => {
 
   it("one Sheepy doesn't know: its raw request, to decline or to take to a terminal", async () => {
     await openChat();
-    handlers.agent_to_terminal = () => "devdesk/t8";
+    handlers.agent_to_terminal = () => "devhost/t8";
     events({ t: "ask", id: 73, tool: "item/plan/requestApproval", kind: "item/plan/requestApproval", plain: true, unknown: true,
       input: { threadId: "th", turnId: "T1", plan: "1. Ship it" }, reason: "Approve the plan?" });
     expect(await screen.findByText("item/plan/requestApproval")).toBeTruthy();

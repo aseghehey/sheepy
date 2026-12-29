@@ -108,7 +108,8 @@ as for the agent, and never ends them outright.
   shows them as a card in the chat (the helper's), and in a session that
   runs in a terminal (read from its log), and answers as Codex's own
   clients do: a message of the person's in Codex's reply envelope, into the
-  turn that runs, else as the next turn. One stays open until it's answered
+  turn that runs, else as the next turn (`agents/codex/questions.py` for the
+  helper, `src/lib/agents/codex/questions.js` for the window). One stays open until it's answered
   or the person writes in their own words, so one asked just before a move
   between the chat and a terminal is asked again on the other side, and
   one answered on either side isn't.
