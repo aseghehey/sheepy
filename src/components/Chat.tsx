@@ -1224,7 +1224,7 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
             watch={status !== "blocked"} onGone={() => setMenuOpen(false)} />}
           {helper && helped.error && !oldNoEffort && <div className="banner" role="alert">{helped.error}</div>}
           {helper && picking && <PickCard what={picking} agent={agent} machine={machine} current={shownNow} efforts={noEffort ? [] : helper?.efforts ?? null}
-            anchor={pickFrom} onPick={applyModel} onEffort={() => setPicking("effort")} onClose={() => setPicking(null)} />}
+            anchor={pickFrom} onPick={applyModel} onClose={() => setPicking(null)} />}
           {helper && statusOpen && <StatusCard onClose={() => setStatusOpen(false)} rows={[
             ["Session", title], ["Session ID", helper.session ?? helped.session], ["Model", model.model ?? helper.model], ["Effort", noEffort ? null : model.effort ?? helper.effort],
             ["Runs as", runsAs],

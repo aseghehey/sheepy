@@ -169,30 +169,29 @@ describe("a Kiro model without an effort setting", () => {
     await run("/effort high");
     const card = await screen.findByRole("dialog", { name: "Choose the effort" });
     expect(within(card).getByText(NO_EFFORT)).toBeTruthy();
-    expect(within(card).queryAllByRole("button").map((b) => b.textContent)).toEqual(["Close"]);
+    expect(within(card).queryAllByRole("button")).toEqual([]);
     expect(told().filter((c: any) => c.c === "effort")).toEqual([]);
   });
 
-  it("the model card's way to the effort is off, saying why", async () => {
+  it("the model card has no effort control for a model without one, nor words for it", async () => {
     await openWith([]);
     await run("/model");
     const card = await screen.findByRole("dialog", { name: "Choose the model" });
-    const effort = within(card).getByRole("button", { name: "Effort…" }) as HTMLButtonElement;
-    expect(effort.disabled).toBe(true);
-    expect(effort.title).toBe(NO_EFFORT);
+    expect(within(card).queryByRole("radiogroup", { name: "Effort" })).toBeNull();
+    expect(within(card).queryByText(NO_EFFORT)).toBeNull();
+    expect(within(card).queryByRole("button", { name: /Effort/ })).toBeNull();
   });
 
-  it("a model with one: the efforts its session says are offered, and one picked is sent", async () => {
+  it("a model with one: the efforts its session says are its segments, and one picked is sent", async () => {
     await openWith(["low", "xhigh"]);
     await run("/model");
     const card = await screen.findByRole("dialog", { name: "Choose the model" });
-    const effort = within(card).getByRole("button", { name: "Effort…" }) as HTMLButtonElement;
-    expect(effort.disabled).toBe(false);
-    fireEvent.click(effort);
-    const efforts = await screen.findByRole("dialog", { name: "Choose the effort" });
-    expect(within(efforts).getAllByRole("button").map((b) => b.querySelector(".choice-label")?.textContent ?? b.textContent)).toEqual(["low", "xhigh", "Close"]);
-    fireEvent.click(within(efforts).getByText("xhigh"));
+    const efforts = within(card).getByRole("radiogroup", { name: "Effort" });
+    expect(within(efforts).getAllByRole("radio").map((b) => b.textContent)).toEqual(["low", "xhigh"]);
+    fireEvent.click(within(efforts).getByRole("radio", { name: "xhigh" }));
     await waitFor(() => expect(told().slice(-1)).toEqual([{ c: "effort", effort: "xhigh" }]));
+    // The card stays, the new one checked.
+    await waitFor(() => expect(within(efforts).getByRole("radio", { name: "xhigh" }).getAttribute("aria-checked")).toBe("true"));
   });
 
   it("an error from before the chat opened isn't told again as it opens; one while it's open is", async () => {

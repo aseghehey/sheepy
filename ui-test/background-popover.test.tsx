@@ -213,7 +213,7 @@ describe("the background tasks' popover", () => {
 });
 
 describe("the model picker", () => {
-  it("with 40 models: held to the popovers' cap, only its list scrolls, its heading and Close outside the list", async () => {
+  it("with 40 models: held to the popovers' cap, only its list scrolls, its heading and efforts outside the list", async () => {
     const models = Array.from({ length: 40 }, (_, i) => ({ slug: `model-${i}`, name: `Model ${i}`, efforts: ["low", "high"] }));
     handlers.agent_models = () => ({ models });
     const host = document.createElement("div");
@@ -222,22 +222,23 @@ describe("the model picker", () => {
     layOut();
     try {
       // A machine of its own: the models an agent offers are asked once a machine.
-      render(<PickCard what="model" agent="codex" machine="forty-models" current={{ model: "model-3", effort: null }} onPick={async () => {}} onClose={() => {}} />, { container: host });
+      render(<PickCard what="model" agent="codex" machine="forty-models" current={{ model: "model-3", effort: "low" }} onPick={async () => {}} onClose={() => {}} />, { container: host });
       const card = await screen.findByRole("dialog", { name: "Choose the model" });
-      await waitFor(() => expect(within(card).getAllByRole("button").length).toBe(41));
+      await waitFor(() => expect(within(card).getAllByRole("option").length).toBe(40));
       // 40% of the chat's 700 px, under 24rem.
       expect(card.style.maxHeight).toBe("280px");
       const list = card.querySelector(".popover-scroll") as HTMLElement;
-      expect(list.classList.contains("choices")).toBe(true);
-      expect(within(list).getAllByRole("button").length).toBe(40);
-      const head = card.querySelector(".question-head") as HTMLElement;
-      const close = within(card).getByRole("button", { name: "Close" });
-      // The heading and Close are the card's own parts, around the list, not in it.
-      for (const kept of [head, close]) expect(list.contains(kept)).toBe(false);
+      expect(list.classList.contains("pick-list")).toBe(true);
+      expect(within(list).getAllByRole("option").length).toBe(40);
+      const head = card.querySelector(".pick-head") as HTMLElement;
+      const efforts = within(card).getByRole("radiogroup", { name: "Effort" });
+      // The heading and the efforts are the card's own parts, around the list, not in it; no Close.
+      for (const kept of [head, efforts]) expect(list.contains(kept)).toBe(false);
       expect(head.parentElement).toBe(card);
-      expect(close.closest(".question-keys")!.parentElement).toBe(card);
+      expect(efforts.parentElement).toBe(card);
       expect([...card.children].indexOf(head)).toBeLessThan([...card.children].indexOf(list));
-      expect([...card.children].indexOf(close.closest(".question-keys")!)).toBeGreaterThan([...card.children].indexOf(list));
+      expect([...card.children].indexOf(efforts)).toBeGreaterThan([...card.children].indexOf(list));
+      expect(within(card).queryByRole("button", { name: "Close" })).toBeNull();
     } finally { host.remove(); }
   });
 });

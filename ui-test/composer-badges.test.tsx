@@ -107,7 +107,7 @@ describe("the model's badge", () => {
     expect(modelBadge({ agent: "kiro", state: "idle", model: "fast-model", effort: "high", efforts: null })[0].label).toBe("fast-model · high");
   });
 
-  it("in a Kiro chat on a model without an effort: no effort, why on hover; pressed, the picker, whose effort says why too", async () => {
+  it("in a Kiro chat on a model without an effort: no effort, why on hover; pressed, the picker with no effort control; /effort says why", async () => {
     serve("kiro", { model: "fast-model", effort: null, efforts: [] });
     const row = await open();
     const model = within(row).getByRole("button", { name: "fast-model" });
@@ -115,9 +115,9 @@ describe("the model's badge", () => {
     expect(toneOfBadge(model)).toBe("neutral");
     fireEvent.click(model);
     const card = await screen.findByRole("dialog", { name: "Choose the model" });
-    const effort = within(card).getByRole("button", { name: "Effort…" });
-    expect(effort.hasAttribute("disabled")).toBe(true);
-    expect(effort.title).toBe(NO_EFFORT);
+    expect(within(card).queryByRole("radiogroup", { name: "Effort" })).toBeNull();
+    expect(within(card).queryByText(NO_EFFORT), "no words taking room: the badge's tooltip says it").toBeNull();
+    fireEvent.keyDown(document.activeElement!, { key: "Escape" });
     // Typed, /effort with a value isn't sent: the card says why there's none.
     const box = screen.getByPlaceholderText(/^Message /) as HTMLTextAreaElement;
     fireEvent.change(box, { target: { value: "/effort high" } });
@@ -133,10 +133,9 @@ describe("the model's badge", () => {
     const row = await open();
     fireEvent.click(within(row).getByRole("button", { name: "deep-model · low" }));
     const card = await screen.findByRole("dialog", { name: "Choose the model" });
-    fireEvent.click(within(card).getByRole("button", { name: "Effort…" }));
-    const efforts = await screen.findByRole("dialog", { name: "Choose the effort" });
-    expect(within(efforts).getAllByRole("button").map((b) => b.textContent)).toEqual(["1low", "2high", "Close"]);
-    fireEvent.click(within(efforts).getByText("high"));
+    const efforts = within(card).getByRole("radiogroup", { name: "Effort" });
+    expect(within(efforts).getAllByRole("radio").map((b) => [b.textContent, b.getAttribute("aria-checked")])).toEqual([["low", "true"], ["high", "false"]]);
+    fireEvent.click(within(efforts).getByRole("radio", { name: "high" }));
     await waitFor(() => expect(callsOf("agent_command").map((c) => c.command)).toContainEqual({ c: "effort", effort: "high" }));
   });
 });
@@ -272,7 +271,7 @@ describe("a badge's card", () => {
     const was = HTMLElement.prototype.getBoundingClientRect;
     HTMLElement.prototype.getBoundingClientRect = function (this: HTMLElement) {
       if (!this.classList.contains("badge-popover")) return was.call(this);
-      const height = 40 + 50 * this.querySelectorAll(".choice").length;
+      const height = 40 + 50 * this.querySelectorAll(".pick-row").length;
       return ({ left: 0, top: 0, right: 280, bottom: height, width: 280, height, x: 0, y: 0, toJSON() {} }) as DOMRect;
     };
     try {
@@ -292,7 +291,7 @@ describe("a badge's card", () => {
       expect(screen.queryByRole("dialog", { name: "Choose the model" }), "not yet: its size isn't known").toBeNull();
       answer(null);
       const card = await screen.findByRole("dialog", { name: "Choose the model" });
-      expect(card.querySelectorAll(".choice").length).toBe(2);
+      expect(card.querySelectorAll(".pick-row").length).toBe(2);
       expect(card.style.top).toBe(`${500 - 6 - 140}px`);
     } finally { unmeasure(was); }
   });
@@ -303,7 +302,7 @@ describe("a badge's card", () => {
     const model = within(row).getByRole("button", { name: "deep-model · low" });
     fireEvent.click(model);
     const card = await screen.findByRole("dialog", { name: "Choose the model" });
-    fireEvent.pointerDown(within(card).getByRole("button", { name: "Effort…" }));
+    fireEvent.pointerDown(within(card).getByRole("radio", { name: "high" }));
     expect(screen.getByRole("dialog", { name: "Choose the model" })).toBeTruthy();
     fireEvent.pointerDown(screen.getByPlaceholderText(/^Message /));
     expect(screen.queryByRole("dialog", { name: "Choose the model" })).toBeNull();
@@ -313,20 +312,59 @@ describe("a badge's card", () => {
     expect(screen.queryByRole("dialog", { name: "Choose the model" })).toBeNull();
   });
 
-  it("the model's: its effort opens in its place, above the same badge", async () => {
-    const restore = sized(280, 120);
-    try {
-      serve("kiro", { model: "deep-model", effort: "low", efforts: ["low", "high"] });
-      const row = await open();
-      const model = within(row).getByRole("button", { name: "deep-model · low" });
-      at(model, 300, 500);
-      fireEvent.click(model);
-      fireEvent.click(within(await screen.findByRole("dialog", { name: "Choose the model" })).getByRole("button", { name: "Effort…" }));
-      const efforts = await screen.findByRole("dialog", { name: "Choose the effort" });
-      expect(efforts.parentElement).toBe(document.body);
-      expect(efforts.style.top).toBe(`${500 - 6 - 120}px`);
-      expect(screen.queryByRole("dialog", { name: "Choose the model" })).toBeNull();
-    } finally { restore(); }
+  it("the model's: compact rows, the current one checked and in focus; the keys move along them, Enter picks one and closes it", async () => {
+    serve("claude", { model: "sonnet", effort: "high" });
+    const row = await open();
+    fireEvent.click(within(row).getByRole("button", { name: /^Sonnet/ }));
+    const card = await screen.findByRole("dialog", { name: "Choose the model" });
+    const options = within(card).getAllByRole("option");
+    expect(options.map((o) => [o.querySelector(".pick-name")!.textContent, o.querySelector(".pick-more")?.textContent ?? null]))
+      .toEqual([["Opus", null], ["Opus", "1M context"], ["Fable", null], ["Sonnet", null], ["Sonnet", "1M context"], ["Haiku", null]]);
+    const sonnet = within(card).getByRole("option", { name: "Sonnet" });
+    expect(sonnet.getAttribute("aria-selected")).toBe("true");
+    expect(sonnet.querySelector(".pick-check svg"), "a check on the current one").toBeTruthy();
+    expect(options.filter((o) => o.querySelector(".pick-check svg"))).toHaveLength(1);
+    await waitFor(() => expect(document.activeElement).toBe(sonnet));
+    // No heading of its own beyond a small one, no Close, no Effort… button.
+    expect(card.querySelector(".pick-head")!.textContent).toBe("Model");
+    expect(within(card).queryByRole("button", { name: /^(Close|Effort…)$/ })).toBeNull();
+    fireEvent.keyDown(document.activeElement!, { key: "ArrowDown" });
+    expect(document.activeElement).toBe(options[4]);
+    fireEvent.keyDown(document.activeElement!, { key: "End" });
+    expect(document.activeElement).toBe(options[5]);
+    fireEvent.keyDown(document.activeElement!, { key: "ArrowDown" });
+    expect(document.activeElement, "the last stays").toBe(options[5]);
+    fireEvent.keyDown(document.activeElement!, { key: "Home" });
+    expect(document.activeElement).toBe(options[0]);
+    fireEvent.keyDown(document.activeElement!, { key: "ArrowUp" });
+    expect(document.activeElement, "the first stays").toBe(options[0]);
+    // The pointer moves the highlight with it.
+    fireEvent.mouseEnter(options[2]);
+    expect(document.activeElement).toBe(options[2]);
+    // The efforts the current model takes, under the list, the current one checked; along them with ← →.
+    const efforts = within(card).getByRole("radiogroup", { name: "Effort" });
+    expect(within(efforts).getAllByRole("radio").map((r) => [r.textContent, r.getAttribute("aria-checked")]))
+      .toEqual([["low", "false"], ["med", "false"], ["high", "true"], ["xhigh", "false"], ["max", "false"]]);
+    within(efforts).getByRole("radio", { name: "high" }).focus();
+    fireEvent.keyDown(document.activeElement!, { key: "ArrowRight" });
+    expect(document.activeElement).toBe(within(efforts).getByRole("radio", { name: "xhigh" }));
+    // Enter on a row picks it, through the helper, and closes the card.
+    options[2].focus();
+    fireEvent.keyDown(options[2], { key: "Enter" });
+    await waitFor(() => expect(callsOf("agent_command").map((c) => c.command)).toContainEqual({ c: "model", model: "fable" }));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Choose the model" })).toBeNull());
+    expect(callsOf("agent_command").filter((c) => c.command?.c === "model")).toHaveLength(1);
+  });
+
+  it("the model's: an effort picked changes it in place, the card staying open, the new one checked", async () => {
+    serve("claude", { model: "sonnet", effort: "high" });
+    const row = await open();
+    fireEvent.click(within(row).getByRole("button", { name: /^Sonnet/ }));
+    const card = await screen.findByRole("dialog", { name: "Choose the model" });
+    fireEvent.click(within(card).getByRole("radio", { name: "low" }));
+    await waitFor(() => expect(callsOf("agent_command").map((c) => c.command)).toContainEqual({ c: "send", text: "/effort low" }));
+    await waitFor(() => expect(within(card).getByRole("radio", { name: "low" }).getAttribute("aria-checked")).toBe("true"));
+    expect(screen.getByRole("dialog", { name: "Choose the model" })).toBe(card);
   });
 
   it("the agent's it runs as: Switch to…, in a card above the badge, placed again as its list grows; Escape back to it", async () => {
@@ -383,7 +421,7 @@ describe("a badge's card", () => {
   }
   const partsOf = (card: HTMLElement) => [...card.children] as HTMLElement[];
 
-  it("the model's, with 40 models in a short window: capped, its list alone scrolls, its heading, Effort… and Close outside it", async () => {
+  it("the model's, with 40 models in a short window: capped, its list alone scrolls, its heading and efforts outside it", async () => {
     const restore = shortWindow(400);
     try {
       serve("kiro", { model: "model-3", effort: "low", efforts: ["low", "high"] });
@@ -397,22 +435,25 @@ describe("a badge's card", () => {
       at(model, 300, 360);
       fireEvent.click(model);
       const card = await screen.findByRole("dialog", { name: "Choose the model" });
-      await waitFor(() => expect(card.querySelectorAll(".choice").length).toBe(40));
+      await waitFor(() => expect(card.querySelectorAll(".pick-row").length).toBe(40));
       // 40% of the window it's in (no chat laid out here: the window's 400 px).
       expect(card.style.maxHeight).toBe("160px");
       const scrolls = partsOf(card).filter((p) => p.classList.contains("popover-scroll"));
       expect(scrolls).toHaveLength(1);
       const [list] = scrolls;
-      expect(list.classList.contains("choices")).toBe(true);
-      expect(list.querySelectorAll(".choice").length).toBe(40);
-      const head = card.querySelector(".question-head") as HTMLElement, keys = card.querySelector(".question-keys") as HTMLElement;
+      expect(list.classList.contains("pick-list")).toBe(true);
+      expect(list.querySelectorAll(".pick-row").length).toBe(40);
+      const head = card.querySelector(".pick-head") as HTMLElement, efforts = within(card).getByRole("radiogroup", { name: "Effort" });
       expect(head.parentElement, "its heading, outside the list").toBe(card);
-      expect(keys.parentElement, "its buttons, outside the list").toBe(card);
-      expect(list.contains(within(card).getByRole("button", { name: "Effort…" }))).toBe(false);
-      expect(list.contains(within(card).getByRole("button", { name: "Close" }))).toBe(false);
+      expect(efforts.parentElement, "its efforts, outside the list").toBe(card);
       expect(partsOf(card).indexOf(head)).toBeLessThan(partsOf(card).indexOf(list));
-      expect(partsOf(card).indexOf(list)).toBeLessThan(partsOf(card).indexOf(keys));
-      // No scroll of its own beside the popover's (its width and padding only).
+      expect(partsOf(card).indexOf(list)).toBeLessThan(partsOf(card).indexOf(efforts));
+      // Compact: 4 px around and between, 25 px rows of 12.5 px, the list never past 270 px.
+      expect(rule(".badge-popover.pick-pop")).toMatch(/padding:\s*4px;\s*gap:\s*4px;\s*border-radius:\s*10px/);
+      expect(rule(".badge-popover.pick-pop")).toMatch(/min-width:\s*200px;\s*max-width:\s*min\(280px/);
+      expect(rule(".pick-row")).toMatch(/min-height:\s*25px;\s*padding:\s*0 7px;.*font-size:\s*12\.5px/);
+      expect(rule(".pick-list")).toMatch(/max-height:\s*270px/);
+      // No scroll of its own beside the popover's.
       expect(rule(".badge-popover.pick-pop")).not.toMatch(/overflow|max-height/);
     } finally { restore(); }
   });

@@ -85,7 +85,9 @@ describe("a session Sheepy's helper runs", () => {
     const say = (text: string) => { fireEvent.change(box, { target: { value: text } }); fireEvent.keyDown(box, { key: "Escape" }); fireEvent.keyDown(box, { key: "Enter" }); };
     say("/model");
     const card = await screen.findByRole("dialog", { name: "Choose the model" });
-    fireEvent.click(within(card).getByText("Sonnet"));
+    // Each alias a row: its short name, the 1M one's second part beside it.
+    expect(within(card).getAllByRole("option").map((o) => o.textContent)).toEqual(["Opus", "Opus1M context", "Fable", "Sonnet", "Sonnet1M context", "Haiku"]);
+    fireEvent.click(within(card).getByRole("option", { name: "Sonnet" }));
     await waitFor(() => expect(callsOf("agent_command").slice(-1)[0]!.command).toEqual({ c: "model", model: "sonnet" }));
     await waitFor(() => expect(screen.queryByRole("dialog", { name: "Choose the model" })).toBeNull());
     say("/effort low");

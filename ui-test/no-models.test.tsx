@@ -43,6 +43,7 @@ describe("an agent with no models known", () => {
 
   it("leaves Claude Code its aliases", () => {
     render(<PickCard what="model" agent="claude" machine={null} current={{ model: null, effort: null }} onPick={async () => {}} onClose={() => {}} />);
-    expect(screen.getByText("Opus")).toBeTruthy();
+    expect(screen.getByRole("option", { name: "Opus" })).toBeTruthy();
+    expect(screen.getByRole("option", { name: "Opus, 1M context" })).toBeTruthy();
   });
 });
