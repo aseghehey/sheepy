@@ -81,8 +81,10 @@ pub(super) fn v2(id: &str) -> bool {
 /// A v3 session's: by the last of the lines of its log that say a turn
 /// started, one ended, a question was asked or answered. A line's own type
 /// is the first key of its payload, which text inside a message can't look
-/// like (its quotes are escaped). Its newest log: a folder reached by two
-/// paths has two folders here.
+/// like (its quotes are escaped). Only the line's own payload, the first:
+/// one in a tool call's arguments, as JSON, comes after it, and says
+/// nothing of the turn. Its newest log: a folder reached by two paths has
+/// two folders here.
 ///
 /// A v2 session's log has messages only: the person's (`Prompt`), its own
 /// (`AssistantMessage`), its tools' results (`ToolResults`) and others
@@ -102,8 +104,13 @@ const DOING: &str = r#"case $1 in
 sess_*)
   f=$(ls -t "$HOME"/.kiro/sessions/*/"$1"/messages.jsonl 2>/dev/null | sed -n 1p)
   [ -n "$f" ] || exit 0
-  grep -o -E '"payload":\{"type":"(turn_start|turn_end|pending_interaction|interaction_resolved)"' "$f" |
-    sed -n '$s/.*:"\(.*\)"/\1/p' | sed -n 's/^turn_start$/busy/p; s/^interaction_resolved$/busy/p; s/^pending_interaction$/waiting/p' ;;
+  awk '{
+    i = index($0, "\"payload\":{\"type\":\""); if (!i) next
+    t = substr($0, i + 19); sub(/".*/, "", t)
+    if (t == "turn_start" || t == "interaction_resolved") last = "busy"
+    else if (t == "pending_interaction") last = "waiting"
+    else if (t == "turn_end") last = ""
+  } END { if (last != "") print last }' "$f" ;;
 *)
   f=$HOME/.kiro/sessions/cli/$1.jsonl
   j=$HOME/.kiro/sessions/cli/$1.json
@@ -393,9 +400,9 @@ impl Behaviour for Kiro {
 
     /// By its options alone, which end where the message it was started
     /// with begins (its first word after `chat`, or after `--`): that may
-    /// say `-a` too. An option it isn't known to take, or a value of it,
-    /// ends them as well: what follows may be either, and then its chat
-    /// asks, the safe side.
+    /// say `-a` too. An option it isn't known to take, or a value given to
+    /// one that takes none, ends them as well: what follows may be either a
+    /// value or an option, and then its chat asks, the safe side.
     fn trusts_all(&self, args: &[&str]) -> bool {
         let mut in_chat = false;
         // Its options come after its own name, which isn't the first word

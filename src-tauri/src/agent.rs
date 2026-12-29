@@ -99,9 +99,10 @@ trait Behaviour: Sync {
     /// For an agent whose processes don't record what they're doing: a
     /// shell script that prints what its conversation `$1` is doing by its
     /// log's end, `busy` or `waiting` (for the person), or nothing for idle.
-    fn doing(&self) -> Option<&'static str> {
-        None
-    }
+    /// None for one whose process records it, as the look reads it
+    /// (`Held::status`: Claude Code's). No default: a move to the chat ends
+    /// a copy only while it's idle, so each agent says how that's told.
+    fn doing(&self) -> Option<&'static str>;
 
     /// Whether its command line `args` tells it to run any tool without
     /// asking, for an agent that keeps no such choice with the conversation:
@@ -196,12 +197,14 @@ impl Agent {
         self.behaviour().cant_fork(session)
     }
 
-    /// Which agent wrote the log at `path`, and its conversation's id.
+    /// Which agent wrote the log at `path`, and its conversation's id: each
+    /// of `ALL` asked, Claude Code last, as its logs are told only by their
+    /// folder's not being another's.
     pub(crate) fn of_log(path: &str) -> Option<(Agent, String)> {
-        // Claude Code last: its logs are told only by their folder's not
-        // being another's.
-        [Agent::Codex, Agent::Kiro, Agent::Claude]
+        Self::ALL
             .into_iter()
+            .filter(|&a| a != Agent::Claude)
+            .chain([Agent::Claude])
             .find_map(|a| Some((a, a.behaviour().conversation_of(path)?)))
     }
 
@@ -365,6 +368,31 @@ mod tests {
         );
     }
 
+    /// A log of `agent`'s, where it writes one: each agent needs a sample
+    /// here, so one added to `ALL` is asked about by the test below.
+    fn a_log_of(agent: Agent) -> &'static str {
+        match agent {
+            Agent::Claude => {
+                "/home/me/.claude/projects/-srv/0b0e7a52-3f0c-4d0e-9f5e-2f6f0a4f6f10.jsonl"
+            }
+            Agent::Codex => {
+                "/home/me/.codex/sessions/2026/12/01/rollout-2026-12-01T10-00-00-0b0e7a52-3f0c-4d0e-9f5e-2f6f0a4f6f10.jsonl"
+            }
+            Agent::Kiro => "/home/me/.kiro/sessions/0123456789abcdef/sess_0b0e7a52/messages.jsonl",
+        }
+    }
+
+    /// Every agent's log is told as its own: restart and fork find the agent
+    /// of a session by its log, and an agent `of_log` didn't ask would have
+    /// neither.
+    #[test]
+    fn every_agents_log_is_told_as_its_own() {
+        for agent in Agent::ALL {
+            let found = Agent::of_log(a_log_of(agent)).map(|(a, _)| a);
+            assert_eq!(found, Some(agent), "{}", a_log_of(agent));
+        }
+    }
+
     #[test]
     fn each_agents_logs_say_whose_they_are_and_which_conversation() {
         let of = |log: &str| Agent::of_log(log).map(|(a, id)| (a.id(), id));
@@ -526,6 +554,10 @@ mod tests {
             ("kiro-cli chat --agent-engine=v2 --mode spec -a", true),
             ("kiro-cli chat --trust-tools= -a", true),
             ("kiro-cli chat - -a", false),
+            ("kiro-cli chat --unknown -a", false),
+            ("kiro-cli chat --unknown=1 -a", false),
+            ("kiro-cli chat --model=m-1 -a", true),
+            ("kiro-cli chat --no-interactive --resume -a", true),
         ] {
             let words: Vec<&str> = line.split(' ').collect();
             assert_eq!(Agent::Kiro.trusts_all(&words), trusts, "{line}");

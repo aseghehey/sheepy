@@ -212,6 +212,30 @@ test("a tool call it asks about: allowed, always allowed or not, by the choice o
   assert.deepEqual(answersTo(s), [[1, picked("y")], [2, picked("a")], [3, off], [4, off]]);
 });
 
+test("don't ask again only where there's one way not to: of several, none is offered or picked; the one offered is picked by its id", async (t) => {
+  const several = [CHOICES[0], { optionId: "all", name: "Trust every command", kind: "allow_always" }, { optionId: "ls", name: "Always allow ls", kind: "allow_always" }];
+  const s = chat(t, "kiro", { reactions: [
+    { ...PROMPT, say: [permission(1, "c1", several)] },
+    { on: { id: 1 }, say: [permission(2, "c1")] },
+    { on: { id: 2 }, say: [permission(3, "c1")] },
+    { on: { id: 3 }, say: [{ end: "end_turn" }] },
+  ] });
+  await ready(s);
+  await s.command({ c: "send", text: "go" });
+  const ask = (id) => s.event(`ask ${id}`, (e) => e.t === "ask" && e.id === id);
+  await ask(1);
+  await s.command({ c: "answer", id: 1, behavior: "allow", updatedPermissions: [{ option: "ls" }] });
+  await ask(2);
+  await s.command({ c: "answer", id: 2, behavior: "allow", updatedPermissions: [{ option: "other" }] });
+  await ask(3);
+  await s.command({ c: "answer", id: 3, behavior: "allow", updatedPermissions: [{ option: "a" }] });
+  await turns(s, 1);
+  assert.equal(await s.stop(), 0);
+  assert.deepEqual(s.events("ask").map((e) => e.suggestions), [[], [{ option: "a", name: "Always allow ls" }], [{ option: "a", name: "Always allow ls" }]]);
+  const picked = (optionId) => ({ outcome: { outcome: "selected", optionId } });
+  assert.deepEqual(answersTo(s), [[1, picked("y")], [2, picked("y")], [3, picked("a")]], "once, unless it names the one offered");
+});
+
 test("told to run anything without asking (--trust): it's never asked, each time allowed once, and started again it still is", async (t) => {
   const s = chat(t, "kiro", { reactions: [{ ...PROMPT, say: [permission(1, "c1")] }, { on: { id: 1 }, say: [{ end: "end_turn" }] }] },
     { args: ["--trust", "1"], env: { HC_TERMINAL_ID: "t1", OSC7577_TOKEN: "secret" } });
@@ -643,14 +667,16 @@ test("a question about a tool call it hasn't told of says what it is itself; wha
   const about = (id, toolCall) => ({ id, method: "session/request_permission", params: { sessionId: SESSION, toolCall, options: CHOICES } });
   const s = chat(t, "kiro", { reactions: [
     { ...PROMPT, say: [about(1, { toolCallId: "new", kind: "execute", rawInput: { command: "make" } }),
-      calls("c1", { kind: "edit", rawInput: { path: "/srv/a.js" } }), calls("c1", { kind: null, rawInput: null }), about(2, { toolCallId: "c1", kind: null, rawInput: null }), about(3, { toolCallId: "other", title: "Deploy" }), { end: "end_turn" }] },
+      calls("c1", { kind: "edit", rawInput: { path: "/srv/a.js" } }), calls("c1", { kind: null, rawInput: null }), about(2, { toolCallId: "c1", kind: null, rawInput: null }), about(3, { toolCallId: "other", title: "Deploy" }),
+      about(4, { toolCallId: "bare", kind: "execute", title: "rm -rf build" }), about(5, { toolCallId: "none", kind: "execute" }), { end: "end_turn" }] },
   ] });
   await ready(s);
   await s.command({ c: "send", text: "go" });
   await turns(s, 1);
   assert.equal(await s.stop(), 0);
-  assert.deepEqual(s.events("ask").map(({ tool, input }) => [tool, input]), [["Bash", { command: "make" }], ["Edit", { file_path: "/srv/a.js" }], ["Deploy", {}]]);
-  assert.deepEqual(s.events("asked").map(({ id, cancelled }) => [id, cancelled]), [[1, true], [2, true], [3, true]], "left open by the turn: off the screen with it");
+  assert.deepEqual(s.events("ask").map(({ tool, input }) => [tool, input]), [["Bash", { command: "make" }], ["Edit", { file_path: "/srv/a.js" }], ["Deploy", {}],
+    ["rm -rf build", {}], ["Bash", {}]], "a command it doesn't give is shown by its title, not as a blank card");
+  assert.deepEqual(s.events("asked").map(({ id, cancelled }) => [id, cancelled]), [[1, true], [2, true], [3, true], [4, true], [5, true]], "left open by the turn: off the screen with it");
 });
 
 test("Kiro's own question answered with nothing picked is dismissed", async (t) => {
@@ -934,7 +960,7 @@ test("a v2 session's MCP servers: listed by its /mcp as each starts or fails, an
   assert.deepEqual(asks(s, "_kiro.dev/commands/execute").map((p) => p.command), [{ command: "mcp", args: {} }, { command: "mcp", args: {} }]);
 });
 
-test("a v2 session's commands that fail don't end it: each is said, its servers as last said stay listed, and it takes the next message", async (t) => {
+test("a v2 session's commands that fail don't end it: each is said, the list's failures as its error, and it takes the next message", async (t) => {
   const { home } = keptV2(t);
   const servers = [{ name: "github", status: "running", toolCount: 3 }];
   const s = chat2(t, "kiro", {
@@ -951,10 +977,10 @@ test("a v2 session's commands that fail don't end it: each is said, its servers 
   await s.command({ c: "send", text: "go" });
   await turns(s, 1);
   assert.equal(await s.stop(), 0);
-  assert.deepEqual(s.events("error").map((e) => e.text), ["Kiro refused that effort: high", "Kiro couldn't list its MCP servers: MCP is off",
-    "Kiro couldn't list its MCP servers: Internal error", "Kiro couldn't list its MCP servers"]);
+  assert.deepEqual(s.events("error").map((e) => e.text), ["Kiro refused that effort: high"]);
   const listed = [{ name: "github", status: "connected", scope: null, tools: 3, error: null }];
-  assert.deepEqual(s.events("mcp").map((e) => e.servers), [listed, listed, listed, listed]);
+  assert.deepEqual(s.events("mcp").map((e) => e.servers ?? e.error), [listed, "Kiro couldn't list its MCP servers: MCP is off",
+    "Kiro couldn't list its MCP servers: Internal error", "Kiro couldn't list its MCP servers"]);
   assert.deepEqual(pick(s.state(), ["reply", "turns"]), { reply: "Done.", turns: 1 });
 });
 

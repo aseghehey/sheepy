@@ -86,6 +86,30 @@ def mcp_codex(data):
     return out
 
 
+def codex_step(item):
+    """A Codex item that's a step of its turn, as (tool, what): a command,
+    a change to files, an MCP tool, a web search, a sub-agent, a wait, a
+    compaction. None for one that isn't (its words, its reasoning)."""
+    kind = item.get("type")
+    if kind == "commandExecution":
+        cmd = item.get("command")
+        return ("Bash", clip(" ".join(cmd) if isinstance(cmd, list) else cmd or "", 120) or None)
+    if kind == "fileChange":
+        paths = [c.get("path") for c in item.get("changes") or [] if isinstance(c, dict) and c.get("path")]
+        return ("Edit", ", ".join(paths[:3]) or None)
+    if kind == "mcpToolCall":
+        return ("mcp__%s__%s" % (item.get("server") or "", item.get("tool") or ""), None)
+    if kind == "webSearch":
+        return ("WebSearch", item.get("query") or None)
+    if kind == "collabAgentToolCall":
+        return ("Agent", clip(item.get("prompt") or "", 120) or None)
+    if kind == "sleep":
+        return ("Sleep", None)
+    if kind == "contextCompaction":
+        return ("Compact", None)
+    return None
+
+
 class CodexRunner(RpcRunner):
     """Codex, through its app-server (`codex app-server`, JSON-RPC on stdin and stdout)."""
 
@@ -180,6 +204,8 @@ class CodexRunner(RpcRunner):
         self.settings = {"model": plan.model, "effort": plan.effort}
         self.changes = {}   # a proposed change's item id -> the files it touches
         self.others = {}    # other threads' turns in progress (its sub-agents) -> since
+        self.doing = Doing(h)  # what it's doing, for the chat
+        self.agent_names = {}  # a sub-agent's thread -> what it was asked (collabAgentToolCall's prompt)
 
     @classmethod
     def signed_in(cls, program, cwd):
@@ -330,6 +356,36 @@ class CodexRunner(RpcRunner):
         self.queued()
         self.start(rid, text, images)
 
+    def steer(self):
+        """The person's Send now: the queued messages (not /compact) go into
+        the turn that runs (turn/steer, which Codex takes at its next step,
+        as a message typed in its terminal during a turn), oldest first.
+        Each that Codex refuses goes back to the head of the queue
+        (steered). None when no turn runs that a message can go into: the
+        queue then waits for the turn's end, as before. Takes queue_lock."""
+        with self.queue_lock:
+            turn_id = self.running[-1] if self.running and not self.starts and not self.unstarted else None
+            if turn_id is None:
+                return None
+            going = [q for q in self.queue if q[0] != COMPACT]
+            self.queue[:] = [q for q in self.queue if q[0] == COMPACT]
+        self.queued()
+        for text, images in going:
+            inputs = [{"type": "text", "text": text}] if text else []
+            self.request("turn/steer", {"threadId": self.thread, "expectedTurnId": turn_id,
+                                        "input": inputs + [{"type": "localImage", "path": i} for i in images]}, ("steer", (text, images)))
+        return len(going)
+
+    def steered(self, sent, message):
+        """Codex's answer to a steer: taken, or refused (the turn ended, or
+        can't take input), when the message goes back to wait for its turn."""
+        if "error" not in message:
+            return
+        with self.queue_lock:
+            self.queue.insert(0, sent)
+        self.queued()
+        self.next_turn()
+
     def interrupt(self, turn_id, what=None):
         self.request("turn/interrupt", {"threadId": self.thread, "turnId": turn_id}, what)
 
@@ -459,6 +515,9 @@ class CodexRunner(RpcRunner):
         return True
 
     def answered(self, what, message):
+        if isinstance(what, tuple) and what[0] == "steer":
+            self.steered(what[1], message)
+            return
         if "error" in message and what in ("mcp", "mcp_reload"):
             self.h.emit("mcp", error=(message["error"] or {}).get("message") or "Codex refused it")
             return
@@ -535,6 +594,26 @@ class CodexRunner(RpcRunner):
         if method == "item/started" and ((params.get("item") or {}).get("type") == "fileChange"):
             it = params["item"]
             self.changes[it.get("id")] = [c.get("path") for c in it.get("changes") or [] if c.get("path")]
+        if method in ("item/started", "item/completed") and params.get("threadId") in (None, self.thread):
+            it = params.get("item") or {}
+            if it.get("type") == "collabAgentToolCall":
+                for tid in it.get("receiverThreadIds") or []:
+                    self.agent_names.setdefault(tid, clip(it.get("prompt") or "", 120) or None)
+            step = codex_step(it)
+            if step and method == "item/started":
+                self.doing.step(it.get("id"), *step)
+            elif method == "item/completed":
+                self.doing.done(it.get("id"))
+        if method == "thread/tokenUsage/updated" and params.get("threadId") in (None, self.thread):
+            # How full its context is: what its latest request held, of
+            # the window it can use (Codex's own numbers). Where it
+            # compacts isn't said: the window works that out (lib/doing.js).
+            # After a compaction Codex counts what it kept and says so
+            # here too (recompute_token_usage, codex-rs/core/src/session).
+            usage = params.get("tokenUsage") or {}
+            last = usage.get("last") or {}
+            if isinstance(last.get("totalTokens"), int):
+                self.doing.set_context(used=last["totalTokens"], max=usage.get("modelContextWindow"))
         # Another thread's turn: one of its sub-agents at work, not this one.
         if method in ("turn/started", "turn/completed") and params.get("threadId") and self.thread and params["threadId"] != self.thread:
             self.other_turn(method, params)
@@ -569,8 +648,11 @@ class CodexRunner(RpcRunner):
         questions go with it, as the main turn's do."""
         if method == "turn/started":
             self.others[params["threadId"]] = now_ms()
+            self.doing.task(params["threadId"], "agent", self.agent_names.get(params["threadId"]))
         else:
             self.others.pop(params["threadId"], None)
+            status = (params.get("turn") or {}).get("status")
+            self.doing.task_end(params["threadId"], "failed" if status == "failed" else "stopped" if status == "interrupted" else "done")
         with self.asks_lock:
             if method == "turn/completed":
                 self.withdraw_turn((params.get("turn") or {}).get("id"))
@@ -614,6 +696,7 @@ class CodexRunner(RpcRunner):
         self.busy()
 
     def turn_completed(self, params):
+        self.doing.turn_over()
         t = params.get("turn") or {}
         # A turn is over, even one Codex never named (the one that
         # refused a message), and a /compact's start, or a probe's,
@@ -686,6 +769,7 @@ class CodexRunner(RpcRunner):
             text, images = COMPACT, []
         else:
             images = save_images(self.h.dir, cmd.get("images"))
+            self.doing.forget_finished()
             self.sent(text)
         with self.queue_lock:
             start_now = self.thread is not None and not self.queue and not self.own_turn()
@@ -724,6 +808,10 @@ class CodexRunner(RpcRunner):
             self.interrupt(turn_id)
         if unnamed:
             self.interrupt_unnamed()
+
+    def do_steer(self, _cmd):
+        if self.steer() is None:
+            self.h.emit("notice", text="Codex isn't running a turn your messages can go into: they go when it's ready", **{"from": "helper"})
 
     def do_model(self, cmd):
         self.settings["model"] = cmd.get("model")

@@ -3,11 +3,13 @@
 # folder, written and read over herdr-core like any other:
 #
 #   <dir>/inbox/<n>.json   Sheepy's commands, taken in name order, then removed:
-#                          send, answer, interrupt, model, effort, mode, stop;
+#                          send, answer, interrupt, model, effort, mode, stop,
+#                          steer (Codex: the queued messages into the turn that runs);
 #                          and begin, for a held start (see hold)
 #   <dir>/events.jsonl     what happens, one JSON object a line: ready (it takes
 #                          messages), session (its id and log, once known),
-#                          status, ask, asked, commands, queue, notice, error, exit
+#                          status, ask, asked, commands, queue, notice, error, exit;
+#                          doing (what it's doing now: see Doing)
 #   <dir>/state            the latest of it, for the sidebar: agent, state,
 #                          session, log, model, effort, title, turns (finished,
 #                          for unread), pid, updated; and for notifications:
@@ -52,7 +54,7 @@
 # agent's own part is agents/<agent>/run.py, and agents/run.py starts it all.
 # Sheepy joins them into one program (agentd.rs HELPER), so they share these
 # imports and names.
-import base64, collections, glob, hashlib, itertools, json, math, os, pwd, re, select, signal, stat, subprocess, sys, tempfile, threading, time
+import abc, base64, collections, glob, hashlib, itertools, json, math, os, pwd, re, select, signal, stat, subprocess, sys, tempfile, threading, time
 
 POLL = 0.15
 # How many taken command names it remembers: a command sent again comes
@@ -60,7 +62,7 @@ POLL = 0.15
 TAKEN = 1000
 # This helper's version, in its state: Sheepy restarts an idle session's
 # helper on its own when it's older (src/lib/helper.js HELPER_VERSION).
-VERSION = 10
+VERSION = 11
 # When this helper started: how long its agent took to take messages is
 # kept in its state (ready_ms), for Sheepy's timings.
 STARTED = time.time()
@@ -425,6 +427,191 @@ def ask_text(tool, inp, reason=None):
     return clip(reason or "Wants to use %s" % (tool or "a tool"))
 
 
+# ------------------------------------------------------------ what it's doing
+
+# How often, at most, the helper says it still hears from its agent when
+# nothing it does has changed (a `doing` event with only `heard` new). Half of
+# Claude Code's heartbeat (a tool_progress line every 30 s while a tool runs,
+# measured with Claude Code 2.1.358), so the chat's "no word for…" is never
+# more than this behind; at most four events a minute.
+BEAT_SECS = 15
+# How many background tasks it lists, the running and the latest finished:
+# the terminal lists a handful; a long session's finished ones would
+# otherwise pile up.
+TASKS_KEPT = 20
+
+
+def beat_secs():
+    """BEAT_SECS, or less when one of Sheepy's tests asks (SHEEPY_BEAT_SECS
+    beside SHEEPY_TEST_PROCESS, as `patience`): a test of the beat needn't
+    wait a quarter of a minute for each."""
+    if os.environ.get("SHEEPY_TEST_PROCESS"):
+        try:
+            asked = float(os.environ.get("SHEEPY_BEAT_SECS") or BEAT_SECS)
+            if math.isfinite(asked) and asked > 0:
+                return asked
+        except ValueError:
+            pass
+    return BEAT_SECS
+
+
+def now_ms():
+    return int(time.time() * 1000)
+
+
+def what_of(tool, inp):
+    """What a tool call is about, in its own words: a command's description
+    (else its first line), a sub-agent's description, the file it reads or
+    changes, what it searches for, the address it fetches. None for none."""
+    inp = inp if isinstance(inp, dict) else {}
+    for key in ("description", "file_path", "notebook_path", "pattern", "query", "url", "path", "skill", "command", "prompt"):
+        v = inp.get(key)
+        if isinstance(v, list):
+            v = " ".join(str(x) for x in v)
+        if isinstance(v, str) and v.strip():
+            return clip(v.strip().splitlines()[0], 120)
+    return None
+
+
+class Doing:
+    """What the agent is doing, for the chat: the steps of its turn that run
+    now (tool calls: what each is about, since when), its background tasks
+    (commands and sub-agents: running, done, failed or stopped), how full its
+    context is, and when it last said anything (`heard`). Said whole, as a
+    `doing` event, whenever any of it changes, and every BEAT_SECS while the
+    agent says anything else. Used from the reader's thread and the
+    commands' (Codex's steer), so under its own lock; never while holding
+    the helper's other locks."""
+
+    def __init__(self, h):
+        self.h = h
+        self.lock = threading.Lock()
+        self.steps = {}   # id -> {"id", "tool", "what", "since", "now"}: in the order they started
+        self.tasks = {}   # id -> {"id", "kind", "what", "state", "since", "ended", "now"}
+        self.context = None
+        self.heard = None
+        self.told = 0
+        self.last = None
+        self.beat = beat_secs()
+
+    def snapshot(self):
+        return {"steps": [dict(x) for x in self.steps.values()], "tasks": [dict(x) for x in self.tasks.values()],
+                "context": dict(self.context) if self.context else None}
+
+    def tell(self):
+        """The doing event, if anything changed or a beat is due. Under self.lock."""
+        now = now_ms()
+        snap = self.snapshot()
+        if snap == self.last and now - self.told < self.beat * 1000:
+            return
+        self.last, self.told = snap, now
+        self.h.emit("doing", heard=self.heard, **snap)
+
+    def heard_now(self):
+        """The agent said something."""
+        with self.lock:
+            self.heard = now_ms()
+            self.tell()
+
+    def step(self, sid, tool, what):
+        with self.lock:
+            if sid and sid not in self.steps:
+                self.steps[sid] = {"id": sid, "tool": tool, "what": what, "since": now_ms(), "now": None}
+                self.tell()
+
+    def step_now(self, sid, now):
+        """What a step's own work is doing (a sub-agent's latest step)."""
+        with self.lock:
+            if sid in self.steps and self.steps[sid].get("now") != now:
+                self.steps[sid]["now"] = now
+                self.tell()
+
+    def done(self, sid):
+        with self.lock:
+            if self.steps.pop(sid, None) is not None:
+                self.tell()
+
+    def turn_over(self):
+        """The turn ended: none of its steps runs any more."""
+        with self.lock:
+            if self.steps:
+                self.steps.clear()
+                self.tell()
+
+    def task(self, tid, kind, what, since=None):
+        with self.lock:
+            t = self.tasks.get(tid)
+            if t is None:
+                self.tasks[tid] = {"id": tid, "kind": kind, "what": what, "state": "running", "since": since or now_ms(),
+                                   "ended": None, "now": None}
+                self.prune()
+                self.tell()
+            elif what and not t.get("what"):
+                t["what"] = what
+                self.tell()
+
+    def task_now(self, tid, now):
+        with self.lock:
+            t = self.tasks.get(tid)
+            if t is not None and t["state"] == "running" and t.get("now") != now:
+                t["now"] = now
+                self.tell()
+
+    def task_end(self, tid, state, ended=None):
+        """A task is over: done, failed or stopped. A task never listed
+        running (a foreground one's end) isn't one of these."""
+        with self.lock:
+            t = self.tasks.get(tid)
+            if t is not None and t["state"] == "running":
+                t.update(state=state, ended=ended or now_ms(), now=None)
+                self.tell()
+
+    def running(self, listed):
+        """The tasks the agent says still run (`listed`: id -> (kind, what,
+        since)): one not known yet is added, and a running one it no longer
+        lists has ended, done."""
+        with self.lock:
+            changed = False
+            for tid, (kind, what, since) in listed.items():
+                if tid not in self.tasks:
+                    self.tasks[tid] = {"id": tid, "kind": kind, "what": what, "state": "running", "since": since or now_ms(),
+                                       "ended": None, "now": None}
+                    changed = True
+            for tid, t in self.tasks.items():
+                if t["state"] == "running" and tid not in listed:
+                    t.update(state="done", ended=now_ms(), now=None)
+                    changed = True
+            if changed:
+                self.prune()
+                self.tell()
+
+    def forget_finished(self):
+        """The person went on: the tasks that have ended go from the list."""
+        with self.lock:
+            kept = {tid: t for tid, t in self.tasks.items() if t["state"] == "running"}
+            if len(kept) != len(self.tasks):
+                self.tasks = kept
+                self.tell()
+
+    def prune(self):
+        """At most TASKS_KEPT: the oldest finished go first. Under self.lock."""
+        while len(self.tasks) > TASKS_KEPT:
+            gone = next((tid for tid, t in self.tasks.items() if t["state"] != "running"), None)
+            if gone is None:
+                break
+            del self.tasks[gone]
+
+    def set_context(self, **fields):
+        """How full its context is: `used` tokens, of `max`, compacting at
+        `threshold` (None: it doesn't compact on its own), as the agent says."""
+        with self.lock:
+            ctx = dict(self.context or {})
+            ctx.update({k: v for k, v in fields.items()})
+            if ctx != self.context:
+                self.context = ctx
+                self.tell()
+
+
 def say(text):
     """What a person attached to this terminal sees."""
     to_terminal(text + "\n")
@@ -573,7 +760,7 @@ def now_ms():
     return int(time.time() * 1000)
 
 
-class Runner:
+class Runner(abc.ABC):
     """Runs one agent for a session. The order of things is the same for
     every agent and is here (`run`): start its program, connect to it, act on
     each of Sheepy's commands, read all it says, end it and say why. What
@@ -588,6 +775,11 @@ class Runner:
       after_ask        its state once its questions have changed
       closing          the last thing before it's ended
       signed_in        whether the person is signed in to it there
+      ask_mcp          its MCP servers, for /mcp
+
+    The steps without a body here are abstract: a class that leaves one out
+    can't be made, so a new agent's helper fails at once, by name, never at
+    the first command that needs the step (agent-runners.test.js).
     """
 
     # Its name as the person knows it, and what signs them in to it.
@@ -613,43 +805,49 @@ class Runner:
         self.refused = None  # why it won't start or resume the conversation: this helper is done
         self.mcp_rechecks = 0
         self.beside = Beside()
+        # What it's doing, for the chat (Doing): an agent that says it sets
+        # one up; each line it says is then heard (its `heard`).
+        self.doing = None
 
     # ---- the steps
 
+    @abc.abstractmethod
     def argv(self):
-        raise NotImplementedError
+        """Its program and arguments."""
 
     def env(self):
         """Its environment; None for the helper's own."""
         return None
 
+    @abc.abstractmethod
     def connect(self):
-        raise NotImplementedError
+        """The first thing said to it."""
 
+    @abc.abstractmethod
     def heard(self, message):
-        raise NotImplementedError
+        """A message from it."""
 
+    @abc.abstractmethod
     def reply(self, rid, ask, cmd):
         """Tells the agent the person's answer (`cmd`) to its question `rid`."""
-        raise NotImplementedError
 
+    @abc.abstractmethod
     def after_ask(self):
         """The state's fields once its questions have changed. Under asks_lock."""
-        raise NotImplementedError
 
+    @abc.abstractmethod
     def ask_mcp(self):
         """Asks for its MCP servers, for show_mcp."""
-        raise NotImplementedError
 
     def closing(self):
         pass
 
     @classmethod
+    @abc.abstractmethod
     def signed_in(cls, program, cwd):
         """Whether the person is signed in to it there: "yes", "no", or
         "unknown" when it can't be told (an answer Sheepy doesn't know, or
         none in time)."""
-        raise NotImplementedError
 
     # ---- the order of things
 
@@ -682,6 +880,8 @@ class Runner:
                 except (BrokenPipeError, OSError) as e:
                     h.emit("error", text="%s stopped taking input: %s" % (self.NAME, e))
                     break
+                except Exception as e:  # one command that fails isn't the end of the session
+                    h.emit("error", text="couldn't do %s: %r" % (cmd.get("c"), e))
         finally:
             self.closing()
             stop(p)
@@ -697,6 +897,8 @@ class Runner:
                 message = json.loads(line)
             except ValueError:
                 continue
+            if self.doing:
+                self.doing.heard_now()
             try:
                 self.heard(message)
             except Exception as e:  # one it can't take isn't the end of reading: the agent would wait on us
@@ -815,17 +1017,17 @@ class RpcRunner(Runner):
         elif not self.asked_to(method, message["id"], message.get("params") or {}):
             self.write({"jsonrpc": "2.0", "id": message["id"], "error": {"code": -32601, "message": "not supported by Sheepy"}})
 
+    @abc.abstractmethod
     def told(self, method, params):
         """It says something happened."""
-        raise NotImplementedError
 
+    @abc.abstractmethod
     def answered(self, what, message):
         """Its answer to our request, which was `what`."""
-        raise NotImplementedError
 
+    @abc.abstractmethod
     def asked_to(self, method, rid, params):
         """It asks for something: whether this helper does that."""
-        raise NotImplementedError
 
     def sent(self, text):
         """The person sent `text`: the first one titles a session without a
@@ -835,9 +1037,9 @@ class RpcRunner(Runner):
         self.first = False
         self.h.set(input_at=now_ms(), stopped=False, failed=None)
 
+    @abc.abstractmethod
     def own_turn(self):
         """Whether a turn of this conversation runs, or was asked for."""
-        raise NotImplementedError
 
     def now(self):
         """What it's doing: waiting while it lists a question, else working

@@ -14,6 +14,7 @@
     },
     "features": {
       "asksForModels": false,
+      "modelAliases": true,
       "keepsSavedList": false,
       "subAgentLogs": true,
       "forkSharesLog": true,
@@ -45,6 +46,7 @@
     },
     "features": {
       "asksForModels": true,
+      "modelAliases": false,
       "keepsSavedList": true,
       "subAgentLogs": false,
       "forkSharesLog": false,
@@ -76,6 +78,7 @@
     },
     "features": {
       "asksForModels": true,
+      "modelAliases": false,
       "keepsSavedList": true,
       "subAgentLogs": false,
       "forkSharesLog": false,

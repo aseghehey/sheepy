@@ -10,6 +10,7 @@ import { core, machineOf, type Terminal, type SubAgent } from "../lib/core";
 import { logReader, sessionOfLog, whyNot } from "../lib/logs.js";
 import { DEFAULT_AGENT, agentId, agentNamed, can } from "../lib/agents.js";
 import type { AgentId } from "../lib/agents.js";
+import { hasModelMenu } from "../lib/models.js";
 import { statusOf, activityOf, subagentRow, agentOf, lockedElsewhere, isLeftShell } from "../lib/sessions.js";
 import { Markdown, copyToClipboard, FilePlace, filesMayHaveChanged } from "./Markdown";
 import { Composer } from "./Composer";
@@ -37,6 +38,8 @@ import { StatusCard, contextText } from "./StatusCard";
 import { TerminalView } from "./TerminalView";
 import { useDraftMirror } from "./draftMirror";
 import { notYet } from "../lib/elsewhere.js";
+import { type ChatView } from "../lib/badges";
+import { ChatBadges, TasksCard, WaitingWhy } from "./Busy";
 
 type Entry = any;
 
@@ -483,6 +486,15 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
     }, 140);
   }, [scroller, stopSettling]);
   const status = terminal ? statusOf(terminal) : "idle";
+  // The badges above the message box (lib/badges.ts): one row, from every
+  // provider. What it's doing and how full its context is come from its
+  // helper (lib/doing.js); a terminal's session has its log's context only.
+  const doing = helper ? helped.doing : null;
+  const usage = doing?.context ?? transcript?.context ?? null;
+  const badgeView: ChatView = useMemo(() => ({ agent, agentName, model: model.model, effort: model.effort, state: status, activity: activityOf(terminal), doing, usage }),
+    [agent, agentName, model.model, model.effort, status, activityOf(terminal), doing, usage?.used, usage?.max, usage?.window, usage?.threshold]);
+  const [tasksOpen, setTasksOpen] = useState(false);
+  useEffect(() => { setTasksOpen(false); }, [target.address]);
   const title = isSub ? target.title : (transcript?.title ?? target.title);
 
   // Find in the conversation (⌘F): every entry with all the words; Enter goes
@@ -540,6 +552,7 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
   // says, and what was sent from here) until they're in the conversation.
   const [pending, setPending] = useState<{ id: string; text: string; at: number; working: boolean }[]>([]);
   const busy = status === "working" || status === "blocked";
+  const queued = queuedView(pending, entries, transcript?.queue ?? [], busy, helper ? helped.queue : []);
   useEffect(() => { setPending((p) => { const keep = stillPending(p, transcript?.entries ?? [], Date.now(), busy); return keep.length === p.length ? p : keep; }); }, [version, busy]);
   // Comments published in the viewer are messages to this session too: shown
   // as queued here, like the message box's (App's tellSession sends them).
@@ -712,6 +725,14 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
   const [renaming, setRenaming] = useState(false);
   const [newName, setNewName] = useState("");
   const [renameError, setRenameError] = useState<string | null>(null);
+  // Stop the agent, as the message box's stop button does: from a badge saying it may be stuck.
+  const stopAgent = () => { (helper ? tell({ c: "interrupt" }) : core.interrupt(target.address)).catch((e) => setRenameError(plainError(e))); };
+  // What a badge's button does, by its `action` (lib/badges.ts BadgeSpec):
+  // the background tasks' list, and Stop for an agent that may be stuck.
+  const badgeActions: Record<string, () => void> = { tasks: () => setTasksOpen((o) => !o), stop: stopAgent };
+  // Send what waits at once (lib/doing.js waitingWhy): Claude Code takes it as
+  // the step that runs is stopped; Codex's helper steers it into the turn.
+  const sendNow = helper ? () => { tell(agent === "codex" ? { c: "steer" } : { c: "interrupt" }).catch((e) => setRenameError(plainError(e))); } : undefined;
   const rename = async () => {
     const name = newName.replace(/\s+/g, " ").trim();
     setRenaming(false);
@@ -800,8 +821,9 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
     if (t === "/mcp") { setMcpOpen(true); askMcp(); return true; }
     if (t === "/config" && can(agent, "settingsFile")) { window.dispatchEvent(new Event("sheepy:agent-settings")); return true; }
     // /model and /effort: their choices as a card; with a name, that one.
+    // An agent with no model menu gets them as typed.
     const m = /^\/(model|effort)(?:\s+(\S+))?$/.exec(t);
-    if (m) {
+    if (m && hasModelMenu(agent)) {
       const what = m[1] as "model" | "effort";
       if (m[2]) applyModel(what === "model" ? { model: m[2] } : { effort: m[2] }).catch((e) => setRenameError(plainError(e)));
       else setPicking(what);
@@ -991,7 +1013,7 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
             footer: (
               <div className="queued-list">
                 {forkedAt != null && forkedAt > 0 && forkedAt >= entries.length && forkedFrom}
-                {queuedView(pending, entries, transcript?.queue ?? [], busy, helper ? helped.queue : []).map((m: any) => (
+                {queued.map((m: any) => (
                   <div key={m.id} className="entry">
                     <div className="msg-row mine">
                       <div className={`bubble queued ${m.state}`}>
@@ -1006,6 +1028,9 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
                     </div>
                   </div>
                 ))}
+                {status === "working" && queued.some((m: any) => m.state === "queued") && (
+                  <div className="entry"><WaitingWhy doing={doing} agent={agent} agentName={agentName} onSendNow={sendNow} onStop={stopAgent} notice={helper ? helped.notice?.text : null} /></div>
+                )}
                 <div className="dock-space" />
               </div>
             ),
@@ -1025,7 +1050,8 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
       </div>)}
       {docked && terminal && (
         <div className="dock" ref={dock}>
-          {status === "working" && <div className="activity" role="status" aria-live="polite"><span className="spinner" aria-hidden="true" /> {activityOf(terminal) ?? "Working…"}</div>}
+          <ChatBadges view={badgeView} onAction={(action) => badgeActions[action]?.()} />
+          {tasksOpen && <TasksCard tasks={doing?.tasks ?? []} agentName={agentName} onClose={() => setTasksOpen(false)} />}
           {helper ? (helped.asks[0] && <AskCard key={String(helped.asks[0].id)} ask={helped.asks[0]} agentName={agentName}
             onAnswer={(a) => tell({ c: "answer", ...a })} />)
             : (status === "blocked" || menuOpen) && <QuestionCard address={target.address} transcript={transcript} version={version}
@@ -1037,7 +1063,7 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
           {helper && statusOpen && <StatusCard onClose={() => setStatusOpen(false)} rows={[
             ["Session", title], ["Session ID", helper.session ?? helped.session], ["Model", model.model ?? helper.model], ["Effort", model.effort ?? helper.effort],
             ["Permissions", transcript?.mode ?? null], ["Folder", cwdHere], ["Machine", machine ?? "This computer"],
-            ["Context", contextText(transcript?.context)], ["Agent", agentLabel],
+            ["Context", contextText(usage && { used: usage.used, window: (usage as any).max ?? (usage as any).window, percent: (usage as any).percent })], ["Agent", agentLabel],
           ]} />}
           {helper && mcpOpen && <McpCard agent={agent} servers={helped.mcp?.servers ?? null} error={mcpError} refreshing={mcpAsking}
             onRefresh={askMcp}

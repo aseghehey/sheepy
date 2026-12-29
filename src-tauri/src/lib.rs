@@ -2528,10 +2528,12 @@ async fn still_as_it_was(
 
 /// Why a session can't be moved to the chat now, by what it's doing
 /// (`Held::status`, `doing`): it's working, or waiting for the person
-/// to answer it there (decision 7: only while it's idle). None: it's idle,
-/// or nothing says.
+/// to answer it there (decision 7: only while it's idle), or it says what
+/// Sheepy can't tell (can't tell is not idle). None: it's idle, or nothing
+/// says.
 fn not_idle(doing: Option<&str>, place: &str) -> Option<String> {
     match doing? {
+        "idle" => None,
         "busy" => Some(format!(
             "It's working on {place} now, so it was left running there: move it to the chat \
              once it's idle."
@@ -2540,7 +2542,10 @@ fn not_idle(doing: Option<&str>, place: &str) -> Option<String> {
             "It's waiting for an answer on {place}, so it was left running there: answer it \
              there, then move it to the chat."
         )),
-        _ => None,
+        other => Some(format!(
+            "Sheepy can't tell whether it's working on {place} (it says \"{other}\"), so it \
+             was left running there."
+        )),
     }
 }
 
@@ -4111,12 +4116,14 @@ fn copies_in(listing: &str, session: &str, except: &[u64]) -> Copies {
     // One that runs others too isn't ended for this one.
     let holds_another = |pid: u64| leased.get(&pid).is_some_and(|ids| ids.len() > 1);
     // A Codex app-server's that has it loaded, the shared server's aside,
-    // runs it too.
+    // runs it too. Each agent named: a new one must say how it's told,
+    // not be told as these are (clippy holds the match to that).
+    #[deny(clippy::wildcard_enum_match_arm)]
     let runs: Vec<u64> = agents
         .iter()
         .filter(|a| match a.agent {
             Agent::Kiro => holds_lease(a.pid, a.resumes_it),
-            _ => {
+            Agent::Claude | Agent::Codex => {
                 runs_it(a.pid, a.resumes_it)
                     || (locks.contains(&a.pid) && !servers.contains(&a.pid))
             }
@@ -10304,6 +10311,30 @@ echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --
                 "{line}: {out}"
             );
         }
+    }
+
+    /// What a copy to move is doing, as its record or its log says: idle, or
+    /// nothing said, moves; working or waiting for the person doesn't; and
+    /// what Sheepy can't tell isn't idle either, so a turn it doesn't know
+    /// of is never ended by a move.
+    #[test]
+    fn what_sheepy_cant_tell_of_a_copy_isnt_idle() {
+        assert_eq!(not_idle(None, "vps"), None);
+        assert_eq!(not_idle(Some("idle"), "vps"), None);
+        let busy = not_idle(Some("busy"), "vps").unwrap();
+        assert!(busy.starts_with("It's working on vps now"), "{busy}");
+        let waiting = not_idle(Some("waiting"), "vps").unwrap();
+        assert!(
+            waiting.starts_with("It's waiting for an answer on vps"),
+            "{waiting}"
+        );
+        assert_eq!(
+            not_idle(Some("compacting"), "vps").as_deref(),
+            Some(
+                "Sheepy can't tell whether it's working on vps (it says \"compacting\"), so it \
+                 was left running there."
+            )
+        );
     }
 
     /// macOS's `B <pid> <start>` is the start of a process named, as STOP
