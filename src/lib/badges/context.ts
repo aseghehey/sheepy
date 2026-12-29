@@ -17,5 +17,5 @@ export default function context(view: ChatView): BadgeSpec[] {
     lines.push(c.level === "full" ? `${name} compacts the conversation now: it's past ${n(c.threshold)}`
       : `${name} compacts the conversation at ${n(c.threshold)} (${Math.round((100 * c.threshold) / c.max)}%)`);
   }
-  return [{ id: "context", tone: TONES[c.level], label, title: lines.join("\n"), order: ORDER.context }];
+  return [{ id: "context", tone: TONES[c.level], label, title: lines.join("\n"), order: ORDER.context, priority: c.level === "ok" ? 25 : 80 }];
 }
