@@ -294,7 +294,8 @@ export default function pinned(row: RowView): RowBadgeSpec[] {
 ```
 
 - Every row badge is icon-only and one size (`components/RowBadges.tsx`
-  draws each as the shared `Badge`, `size="sm"` and compact): `icon` is
+  draws each as the shared `Badge`, `size="sm"` and compact, which
+  styles.css's `.row-badge > .badge` makes a 16 px rounded tile): `icon` is
   required, `label` is what it says on hover and to assistive tech (tests
   find it by that name: `getByRole("img", { name: "Pinned" })`), and
   `title` adds more on hover.

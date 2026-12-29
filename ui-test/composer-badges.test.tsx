@@ -611,7 +611,8 @@ describe("each agent's tone", () => {
   // themes agents.json names (`badge.logo.colourOn`), each one where its
   // colours that meet the badge's tint (`outer`) read 3:1 on it over every
   // row it's on, and every such theme named; in the others in its tone, as
-  // the test above checks.
+  // the test above checks. A logo that is a tile of its own (`tile`) is
+  // never in its colours: on the row's tile it would be a square in a square.
   it("shows an agent's logo in its own colours just where they read 3:1, in its tone elsewhere", () => {
     const sel = styles.indexOf("--sel:");
     const look = { ...varsOf(styles.slice(styles.lastIndexOf(":root {", sel), styles.indexOf("}", sel))), ...varsOf(block(styles, ":root, [data-theme-preview]")) };
@@ -629,15 +630,48 @@ describe("each agent's tone", () => {
           const tint = over(colour(t[`--badge-agent-${id}-bg`] ?? all[`--badge-agent-${id}-bg`], t), under);
           return (AGENTS as any)[id].badge.logo.outer.map((outer: string) => contrast(hex(outer), tint));
         }));
+        const { tile } = (AGENTS as any)[id].badge.logo;
         if (inColour) {
           shown.add(id);
+          expect(tile, `${id}'s logo is a tile of its own: never in its colours on the row's tile`).toBe(false);
           expect(least, `${id}'s logo in ${name}`).toBeGreaterThanOrEqual(3);
-        } else expect(least, `${id}'s logo reads in ${name}: name it in colourOn`).toBeLessThan(3);
+        } else if (!tile) expect(least, `${id}'s logo reads in ${name}: name it in colourOn`).toBeLessThan(3);
       }
     }
-    // Every agent's shows in its own colours in some theme.
-    expect([...shown].sort()).toEqual([...AGENT_IDS].sort());
+    // Every agent's whose logo isn't a tile of its own shows in its own colours in some theme.
+    expect([...shown].sort()).toEqual(AGENT_IDS.filter((id) => !(AGENTS as any)[id].badge.logo.tile).sort());
+    // Kiro's and Codex's are tiles (a purple, a white one): their glyphs alone, in the tone, so no square sits in a square.
+    expect(AGENT_IDS.filter((id) => (AGENTS as any)[id].badge.logo.tile).sort()).toEqual(["codex", "kiro"]);
     expect(tones).toContain('.agent-logo[data-logo="kiro"] > .logo-colour { display: var(--agent-kiro-logo-colour, none); }');
+  });
+
+  // Each row badge is a small rounded tile (styles.css .row-badge > .badge):
+  // one size (16 px wide, and as tall: its least height over its 12 px icon), its icon centred; the tile itself seen on the sidebar and on a
+  // chosen row by its edge (a share of its text colour), 1.5:1 in every theme.
+  it("draws a row's badges as tiles, one size, each seen on the sidebar and on a chosen row", () => {
+    const rule = (selector: string) => { const at = styles.indexOf(`\n${selector} {`); expect(at, selector).toBeGreaterThan(-1); return styles.slice(at, styles.indexOf("}", at)); };
+    const tile = rule(".row-badge > .badge");
+    for (const want of [/width:\s*16px/, /min-height:\s*16px/, /padding:\s*0/, /border-radius:\s*4px/, /justify-content:\s*center/]) expect(tile).toMatch(want);
+    const share = Number(/border-color:\s*color-mix\(in srgb, var\(--b-fg\) (\d+)%, transparent\)/.exec(tile)![1]) / 100;
+    const sel = styles.indexOf("--sel:");
+    const look = { ...varsOf(styles.slice(styles.lastIndexOf(":root {", sel), styles.indexOf("}", sel))), ...varsOf(block(styles, ":root, [data-theme-preview]")) };
+    let least = 99;
+    for (const [name, theme] of themes) {
+      const t = { ...look, ...theme };
+      const sidebar = colour(t["--sidebar"], t);
+      for (const [where, under] of [["the sidebar", sidebar], ["a chosen row", over(colour(t["--sel"], t), sidebar)]] as [string, Rgba][]) {
+        for (const tone of [...AGENT_IDS.map((id) => `agent-${id}`), "neutral"]) {
+          const tint = over(colour(t[`--badge-${tone}-bg`] ?? all[`--badge-${tone}-bg`], t), under);
+          const fg = colour(t[`--badge-${tone}-fg`] ?? all[`--badge-${tone}-fg`], t);
+          const edge = over([fg[0], fg[1], fg[2], fg[3] * share] as Rgba, under);
+          const r = contrast(edge, under);
+          least = Math.min(least, r);
+          expect(r, `${tone}'s tile on ${where} in ${name}`).toBeGreaterThanOrEqual(1.5);
+          expect(lum(tint), `${tone}'s tint on ${where} in ${name}`).not.toBe(lum(under));
+        }
+      }
+    }
+    expect(least).toBeGreaterThanOrEqual(1.5);
   });
 
   it("is quiet: a soft tint, its text near the theme's own", () => {

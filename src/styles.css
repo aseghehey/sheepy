@@ -1298,6 +1298,11 @@ html, body, .app { background: var(--sidebar); }
 .row-badges { flex: none; display: inline-flex; align-items: center; gap: 3px; margin: 0 auto 0 -4px; }
 .result-head .row-badges { margin: 0 auto 0 -2px; }
 .row-badge { display: inline-flex; }
+/* Each a small rounded tile, like a mini app icon: one size, its tone's tint
+   and its icon centred (12 px, RowBadges.tsx), its edge a share of its own
+   text colour so a neutral tile is seen on the sidebar and on a chosen row
+   too. The badges above the message box stay pills. */
+.row-badge > .badge { width: 16px; min-height: 16px; padding: 0; gap: 0; border-radius: 4px; justify-content: center; border-color: color-mix(in srgb, var(--b-fg) 35%, transparent); }
 @container sidebar (max-width: 250px) { .row-badge.gives-way { display: none; } }
 
 /* What a badge opens, each in badges/BadgePopover.tsx (above it, anchored

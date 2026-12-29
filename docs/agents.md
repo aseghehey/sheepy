@@ -73,7 +73,8 @@ log, never the agent's screen.
    Code's is its own mark, the pixel figure its terminal greets you with,
    not Claude's spark. Add a new agent's the same way, from its owner's
    published logo or Lobe Icons, with its source in THIRD_PARTY_NOTICES.
-   The badge is that logo alone, its name on hover and to assistive tech.
+   The badge is that logo alone on a small rounded tile of its tone, its
+   name on hover and to assistive tech.
    `hue` is its colour, `{ "light": "#rrggbb", "dark": "#rrggbb" }`, or
    `null` for the theme's own text colour. Its tone
    (`--badge-agent-<id>-fg`, `-bg`, `-border`) is made from that hue and
@@ -83,7 +84,10 @@ log, never the agent's screen.
    logo's own colours where it meets that tint (a tile's colour, or the
    mark's), and `logo.colourOn` the themes (`"light"`, `"dark"`, a colour
    theme's id) where it's drawn in them: just those where they read 3:1,
-   which the tests check both ways. In the rest it's in the tone.
+   which the tests check both ways. In the rest it's in the tone. A logo
+   that is a tile itself (`logo.tile`: Kiro's purple one, Codex's white one)
+   is never in its colours, so no square sits in the badge's square: its
+   glyph alone, in the tone.
 2. Add it to `enum Agent` (`agent.rs`) and write `agent/<agent>.rs`. Its
    `conversation_of` tells its logs from the others' (which log is whose,
    by its path), and `Agent::of_log` asks every agent in `Agent::ALL`, so

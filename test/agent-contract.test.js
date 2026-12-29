@@ -68,6 +68,10 @@ test("the manifest says the same things of every agent", () => {
     const themes = ["light", "dark", ...PALETTES.map((p) => p.id)];
     assert.ok(Array.isArray(a.badge.logo.colourOn) && a.badge.logo.colourOn.every((t) => themes.includes(t)), id);
     assert.ok(a.badge.logo.outer.length && a.badge.logo.outer.every((c) => /^#[0-9a-f]{6}$/.test(c)), id);
+    // A logo that is a tile of its own is never drawn in its colours on the
+    // row's tile (a square in a square): its glyph alone, in the tone.
+    assert.equal(typeof a.badge.logo.tile, "boolean", id);
+    if (a.badge.logo.tile) assert.deepEqual(a.badge.logo.colourOn, [], id);
   }
   assert.equal(new Set(AGENT_IDS.map((id) => AGENTS[id].badge.icon)).size, AGENT_IDS.length, "an icon each");
 });
