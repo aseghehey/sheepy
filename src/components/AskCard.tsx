@@ -3,6 +3,7 @@ import { describeAsk } from "../lib/asks.js";
 import { answerFor } from "../lib/helper.js";
 import { Markdown } from "./Markdown";
 import { plainError } from "../lib/errors.js";
+import { openUrl } from "@tauri-apps/plugin-opener";
 
 // `plain`: `tool` is only a name to show (an ACP tool call's title), never a card's.
 type Ask = { id: string | number; tool: string; kind: string | null; input: any; suggestions: any[]; reason: string | null; plain?: boolean };
@@ -45,17 +46,28 @@ export function AskCard({ ask, agentName, onAnswer }: { ask: Ask; agentName: str
   const said = ask.plain ? { title: ask.tool, code: JSON.stringify(ask.input ?? {}, null, 2), note: "" }
     : ask.kind ? codexAsk(ask) : describeAsk({ tool: ask.tool, input: ask.input });
   const reason = ask.reason ?? ask.input?.reason ?? null;
+  // An MCP server's sign-in (URL mode): its page, shown whole, opened in
+  // the browser by the person's Allow; accepted without it, nothing signs
+  // in, and the server asks again at its next start.
+  const page = pageOf(ask);
+  const allow = async () => {
+    if (page) {
+      try { await openUrl(page); } catch (e) { setError(plainError(e)); return; }
+    }
+    await answer("allow");
+  };
   return (
     <div className="question">
       {head}
       <div className="ask">
         <div className="ask-title">{said.title}{said.note && <span className="ask-note"> · {said.note}</span>}</div>
         {said.code && <pre className="ask-code">{said.code}</pre>}
+        {page && <p className="ask-line ask-page">{page}</p>}
         {reason && <p className="ask-line">{typeof reason === "string" ? reason : JSON.stringify(reason)}</p>}
       </div>
       <div className="question-keys">
-        <button className="primary" disabled={busy} onClick={() => answer("allow")}>Allow</button>
-        {(ask.kind || ask.suggestions?.length > 0) && (
+        <button className="primary" disabled={busy} onClick={allow} title={page ? `Opens ${page}` : undefined}>{page ? "Open the page" : "Allow"}</button>
+        {!page && (ask.kind || ask.suggestions?.length > 0) && (
           <button disabled={busy} onClick={() => answer("always")} title={ask.kind ? "Allow it for the rest of this session" : "Allow it, and the rules the agent suggested, so it doesn't ask again"}>
             {ask.kind ? "Allow for this session" : "Allow and don't ask again"}
           </button>
@@ -79,6 +91,18 @@ function codexAsk(ask: Ask) {
   if (ask.tool === "Permissions") return { title: "Allow more", code: JSON.stringify(i.permissions ?? i, null, 2), note: "" };
   if (ask.kind === "mcpServer/elicitation/request") return { title: `${i.serverName ?? "An MCP server"} is asking`, code: String(i.message ?? ""), note: "" };
   return { title: ask.tool, code: JSON.stringify(i, null, 2), note: "" };
+}
+
+/** The page an MCP server's URL-mode request asks the person to open (a web address only), else null. */
+export function pageOf(ask: Ask): string | null {
+  const i = ask.input ?? {};
+  if (ask.kind !== "mcpServer/elicitation/request" || i.mode !== "url" || typeof i.url !== "string") return null;
+  try {
+    const u = new URL(i.url);
+    return u.protocol === "https:" || u.protocol === "http:" ? u.href : null;
+  } catch {
+    return null;
+  }
 }
 
 // Claude Code's AskUserQuestion; Codex's questions have an id, and may be secret.
