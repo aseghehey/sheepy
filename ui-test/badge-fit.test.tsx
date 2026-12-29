@@ -2,12 +2,13 @@
 // (lib/badgeFit.ts), the row that measures and draws it (BadgeRow.tsx) at
 // several widths and zooms, its "+N" list, and the popover a badge anchors.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { Profiler, type ReactNode } from "react";
 import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import { fitBadges, givingWay, type FitInput, type FitItem } from "../src/lib/badgeFit";
 import { priorityOf, PRIORITY, type BadgeSpec } from "../src/lib/badges";
 import { BadgeRow } from "../src/components/badges/BadgeRow";
 import { Badge, toneStyle } from "../src/components/badges/Badge";
-import { BadgePopover, placePopover } from "../src/components/badges/BadgePopover";
+import { BadgePopover, placePopover, popoverMaxHeight, POPOVER_ROOM } from "../src/components/badges/BadgePopover";
 
 const item = (id: string, full: number, more: Partial<FitItem> = {}): FitItem => ({ id, order: 0, priority: 50, full, min: Math.min(full, 40), ...more });
 const fit = (width: number, items: FitItem[], more: Partial<FitInput> = {}) => fitBadges({ width, gap: 6, more: 30, items, ...more });
@@ -428,6 +429,154 @@ describe("a popover anchored to a badge", () => {
     render(<BadgePopover anchor={anchor} label="Card" onClose={() => {}}>hi</BadgePopover>);
     expect(screen.getByRole("dialog").classList.contains("below")).toBe(true);
     anchor.remove();
+  });
+
+  // jsdom lays nothing out: a badge 22 px tall at y `top` in a chat
+  // `chat` px tall, in a window 1000 px tall, and a popover __popH px tall.
+  function laidOut(top: number, chat = 700) {
+    const host = document.createElement("div");
+    host.className = "chat";
+    host.getBoundingClientRect = () => rect(0, 0, 900, chat);
+    const anchor = document.createElement("button");
+    anchor.textContent = "anchor";
+    host.appendChild(anchor);
+    document.body.appendChild(host);
+    anchor.getBoundingClientRect = () => rect(40, top, 80, 22);
+    const was = HTMLElement.prototype.getBoundingClientRect;
+    HTMLElement.prototype.getBoundingClientRect = function (this: HTMLElement) {
+      return this.classList.contains("badge-popover") ? rect(0, 0, 200, G.__popH ?? 100) : was.call(this);
+    };
+    Object.defineProperty(window, "innerHeight", { configurable: true, value: 1000 });
+    return { anchor, restore: () => { HTMLElement.prototype.getBoundingClientRect = was; host.remove(); delete G.__popH; Object.defineProperty(window, "innerHeight", { configurable: true, value: 768 }); } };
+  }
+  const rect = (left: number, top: number, width: number, height: number) =>
+    ({ left, top, width, height, right: left + width, bottom: top + height, x: left, y: top, toJSON() {} }) as DOMRect;
+  // Frames, run by the test: the next one at a time.
+  const frame = () => act(() => { vi.advanceTimersToNextFrame(); });
+  const frames = () => { vi.useFakeTimers({ toFake: ["requestAnimationFrame", "cancelAnimationFrame"] }); return vi.spyOn(globalThis, "requestAnimationFrame"); };
+  afterEach(() => { vi.restoreAllMocks(); vi.useRealTimers(); });
+
+  it("is never taller than 40% of its chat, 24rem, or the room beside its badge", () => {
+    // 40% of 700; 24rem of 16 px is under 40% of 1200; the room above a badge at y 100 (86) is less than below it (866).
+    expect(popoverMaxHeight({ top: 600, bottom: 622 }, 700, 1000)).toBe(280);
+    expect(popoverMaxHeight({ top: 600, bottom: 622 }, 1200, 1000)).toBe(384);
+    expect(popoverMaxHeight({ top: 600, bottom: 622 }, 1200, 1000, 20)).toBe(480);
+    expect(popoverMaxHeight({ top: 300, bottom: 322 }, 2000, 500)).toBe(286);
+    expect(popoverMaxHeight({ top: 300, bottom: 322 }, 0, 500)).toBe(0);
+    expect(POPOVER_ROOM).toEqual({ share: 0.4, capRem: 24 });
+    const { anchor, restore } = laidOut(600);
+    try {
+      render(<BadgePopover anchor={anchor} label="Card" onClose={() => {}}>hi</BadgePopover>);
+      expect(screen.getByRole("dialog").style.maxHeight).toBe("280px");
+    } finally { restore(); }
+  });
+
+  it("places itself again when its content grows after it opens, above its badge while there's room; once a frame, only when a size changed", async () => {
+    const wasRO = G.ResizeObserver;
+    const seen = new Map<Element, () => void>();
+    let live = 0;
+    G.ResizeObserver = class { cb: () => void; constructor(cb: () => void) { this.cb = cb; live++; } observe(el: Element) { seen.set(el, this.cb); } unobserve() {} disconnect() { seen.clear(); live--; } };
+    const { anchor, restore } = laidOut(600);
+    const asked = frames();
+    try {
+      G.__popH = 100;
+      let commits = 0;
+      const counted = (pop: ReactNode) => <Profiler id="pop" onRender={() => { commits++; }}>{pop}</Profiler>;
+      const { rerender } = render(counted(<BadgePopover anchor={anchor} label="Switch to" onClose={() => {}}><p>Loading…</p></BadgePopover>));
+      const card = screen.getByRole("dialog");
+      expect(card.style.top).toBe(`${600 - 6 - 100}px`);
+      // It watches its own size (and its anchor's and the chat's).
+      expect(seen.has(card)).toBe(true);
+      expect(seen.has(anchor)).toBe(true);
+      // The list it shows loads: it grows to 300 px, still room above the badge.
+      G.__popH = 300;
+      rerender(counted(<BadgePopover anchor={anchor} label="Switch to" onClose={() => {}}><p>Sonnet</p><p>Haiku</p></BadgePopover>));
+      asked.mockClear();
+      seen.get(card)!(); seen.get(card)!(); seen.get(card)!();
+      expect(asked).toHaveBeenCalledTimes(1);
+      await frame();
+      expect(card.style.top).toBe(`${600 - 6 - 300}px`);
+      expect(card.classList.contains("below")).toBe(false);
+      // Told again with nothing changed: placed as it was, nothing drawn again.
+      const style = card.getAttribute("style");
+      const drawn = commits;
+      seen.get(card)!();
+      await frame();
+      expect(card.getAttribute("style")).toBe(style);
+      expect(commits).toBe(drawn);
+      // Closed: it stops watching.
+      rerender(<></>);
+      expect(live).toBe(0);
+    } finally { restore(); G.ResizeObserver = wasRO; }
+  });
+
+  describe("opening and closing", () => {
+    const motion = (reduce: boolean) => { G.matchMedia = (q: string) => ({ matches: reduce && /reduced-motion: reduce/.test(q), addEventListener() {}, removeEventListener() {} }); };
+    let style: HTMLStyleElement;
+    const wasMM = G.matchMedia;
+    beforeEach(() => {
+      // As styles.css has it (vitest gives a test no CSS).
+      style = document.createElement("style");
+      style.textContent = ".badge-popover { transition: opacity 0.14s ease-out, transform 0.14s ease-out; }";
+      document.head.appendChild(style);
+    });
+    afterEach(() => { style.remove(); G.matchMedia = wasMM; });
+    const card = () => document.querySelector(".badge-popover") as HTMLElement | null;
+
+    it("fades in on the next frame, and out before it's gone, when its owner closes it", async () => {
+      motion(false);
+      frames();
+      const anchor = document.createElement("button");
+      document.body.appendChild(anchor);
+      const { rerender } = render(<BadgePopover anchor={anchor} label="Card" onClose={() => {}}><button>inside</button></BadgePopover>);
+      expect(card()!.hasAttribute("data-open")).toBe(false);
+      await frame();
+      expect(card()!.hasAttribute("data-open")).toBe(true);
+      expect(document.activeElement).toBe(screen.getByRole("button", { name: "inside" }));
+      rerender(<BadgePopover open={false} anchor={anchor} label="Card" onClose={() => {}}><button>inside</button></BadgePopover>);
+      // Closing: still drawn, fading, out of reach and hidden from assistive tech, the focus back on its anchor.
+      const out = card()!;
+      expect(out.hasAttribute("data-open")).toBe(false);
+      expect(out.hasAttribute("data-closing")).toBe(true);
+      expect(out.getAttribute("aria-hidden")).toBe("true");
+      expect(screen.queryByRole("dialog")).toBeNull();
+      expect(document.activeElement).toBe(anchor);
+      fireEvent.transitionEnd(out);
+      expect(card()).toBeNull();
+      // Opened again while closing, it's back.
+      rerender(<BadgePopover anchor={anchor} label="Card" onClose={() => {}}>hi</BadgePopover>);
+      rerender(<BadgePopover open={false} anchor={anchor} label="Card" onClose={() => {}}>hi</BadgePopover>);
+      rerender(<BadgePopover open anchor={anchor} label="Card" onClose={() => {}}>hi</BadgePopover>);
+      expect(screen.getByRole("dialog")).toBe(card());
+      await frame();
+      expect(card()!.hasAttribute("data-open")).toBe(true);
+      anchor.remove();
+    });
+
+    it("with reduced motion: shown at once, and gone at once", () => {
+      motion(true);
+      const anchor = document.createElement("button");
+      document.body.appendChild(anchor);
+      const { rerender } = render(<BadgePopover anchor={anchor} label="Card" onClose={() => {}}>hi</BadgePopover>);
+      expect(card()!.hasAttribute("data-open")).toBe(true);
+      rerender(<BadgePopover open={false} anchor={anchor} label="Card" onClose={() => {}}>hi</BadgePopover>);
+      expect(card()).toBeNull();
+      anchor.remove();
+    });
+
+    it("closed with no transition in its style, it's gone at once; never opened, it isn't drawn", () => {
+      motion(false);
+      style.textContent = "";
+      const anchor = document.createElement("button");
+      document.body.appendChild(anchor);
+      const { rerender } = render(<BadgePopover open={false} anchor={anchor} label="Card" onClose={() => {}}>hi</BadgePopover>);
+      expect(card()).toBeNull();
+      rerender(<BadgePopover anchor={anchor} label="Card" onClose={() => {}}>hi</BadgePopover>);
+      expect(card()).not.toBeNull();
+      rerender(<BadgePopover open={false} anchor={anchor} label="Card" onClose={() => {}}>hi</BadgePopover>);
+      expect(card()).toBeNull();
+      anchor.remove();
+    });
   });
 });
 

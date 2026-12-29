@@ -1,15 +1,18 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import type { AgentId } from "../lib/agents.js";
 import { NO_EFFORT } from "../lib/models.js";
 import { useOffers } from "./ModelMenu";
-import { BadgePopover } from "./badges/BadgePopover";
+import { BadgePopover, useCapHeight } from "./badges/BadgePopover";
 
 type Pick = "model" | "effort";
 type Choice = { id: string; label: string; note?: string };
 
 // /model and /effort in Sheepy's chat: the choices as a card (Claude Code's
 // aliases, the models another agent offers on that machine; the efforts each takes), the
-// current one marked. Picking one applies it; Esc or Close leaves it.
+// current one marked. Picking one applies it; Esc or Close leaves it. It's
+// never taller than a badge's popover (useCapHeight: 40% of the chat, 24rem
+// at most; BadgePopover caps itself), and only its list scrolls
+// (.popover-scroll): its heading, Effort… and Close stay.
 // `efforts`: the ones its model takes now, as its session says ([] for a
 // model with no effort setting), where it says. `onEffort`: the model card's
 // way to the effort card, off (saying why) for a model with none. `anchor`:
@@ -26,6 +29,8 @@ export function PickCard({ what, agent, machine, current, efforts = null, onPick
   const [error, setError] = useState<string | null>(null);
   const choices: Choice[] = what === "model" ? models : (efforts ?? effortsOf(current.model)).map((e) => ({ id: e, label: e }));
   const on = what === "model" ? current.model : current.effort;
+  const card = useRef<HTMLDivElement>(null);
+  const max = useCapHeight(card);
   const pick = async (id: string) => {
     setBusy(true);
     setError(null);
@@ -35,7 +40,7 @@ export function PickCard({ what, agent, machine, current, efforts = null, onPick
   const body = (
     <>
       <div className="question-head"><span>{what === "model" ? "Model" : "Effort"}</span></div>
-      <div className="choices">
+      <div className="choices popover-scroll">
         {choices.map((c, n) => (
           <button key={c.id} className={`choice ${c.id === on || c.label === on ? "on" : ""}`} disabled={busy} autoFocus={n === 0} onClick={() => pick(c.id)}>
             <span className="choice-n">{n + 1}</span>
@@ -58,7 +63,7 @@ export function PickCard({ what, agent, machine, current, efforts = null, onPick
   if (anchor) return asking && !choices.length ? null
     : <BadgePopover key={what} anchor={anchor} label={label} onClose={onClose} className="pick-pop">{body}</BadgePopover>;
   return (
-    <div className="question pick-card" role="dialog" aria-label={label}
+    <div ref={card} className="question pick-card" style={max != null ? { maxHeight: max } : undefined} role="dialog" aria-label={label}
       onKeyDown={(e) => { if (e.key === "Escape") { e.preventDefault(); onClose(); } }}>
       {body}
     </div>

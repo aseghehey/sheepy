@@ -185,10 +185,30 @@ button.badge-more:hover, button.badge-more[aria-expanded="true"] { background: c
 .badge-ghost .badge-label::before { content: attr(data-label); }
 .badge-ghost .badge-busy { animation: none; }
 .badge-floor { display: block; flex: none; width: 56px; height: 1px; }
-/* A card anchored to a badge (BadgePopover), over the chat; the "+N" list. */
-.badge-popover { position: fixed; z-index: 60; max-width: min(360px, calc(100vw - 16px)); padding: 6px; border-radius: 12px; border: 1px solid var(--border); background: var(--card); box-shadow: 0 6px 24px rgba(0, 0, 0, 0.12); }
+/* A card anchored to a badge (BadgePopover), over the chat; the "+N" list.
+   Its max-height is set by BadgePopover (popoverMaxHeight: the least of 40%
+   of the chat's height, 24rem and the room beside its badge); this one is
+   only until it's placed. Past it, it scrolls inside itself, and a scroll
+   that reaches its end stops there rather than moving the conversation.
+   It fades in and slides 4px towards its badge as it opens ([data-open]),
+   and back out as it closes; with reduced motion it doesn't move (below). */
+.badge-popover { position: fixed; z-index: 60; display: flex; flex-direction: column; max-width: min(360px, calc(100vw - 16px)); max-height: min(40vh, 24rem); overflow-y: auto; overscroll-behavior: contain;
+  padding: 6px; border-radius: 12px; border: 1px solid var(--border); background: var(--card); color: var(--fg); box-shadow: var(--float, var(--shadow));
+  opacity: 0; transform: translateY(4px); transition: opacity 0.14s ease-out, transform 0.14s ease-out; }
+.badge-popover.below { transform: translateY(-4px); }
+.badge-popover[data-open] { opacity: 1; transform: none; }
+.badge-popover[data-closing] { pointer-events: none; }
 .badge-popover:focus { outline: none; }
-.badge-more-list { display: flex; flex-wrap: wrap; gap: var(--badge-gap, 6px); }
+/* A popover (or the model picker) is a column held to its max-height: its
+   parts keep their size, and the one part content marks .popover-scroll (a
+   list) takes what room is left and scrolls, so the heading and buttons
+   around it stay in view. With one marked the card itself doesn't scroll;
+   with none, it does (as it always has). */
+.badge-popover > *, .question.pick-card > * { flex: none; }
+.badge-popover:has(> .popover-scroll) { overflow-y: hidden; }
+:is(.badge-popover, .question.pick-card) > .popover-scroll { flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
+@media (prefers-reduced-motion: reduce) { .badge-popover, .badge-popover.below { transition: none; transform: none; } }
+.badge-more-list { display: flex; flex-direction: row; flex-wrap: wrap; gap: var(--badge-gap, 6px); }
 .badge-icon { display: inline-flex; flex: none; }
 /* An agent's logo (icons.tsx): its mono drawing until its theme says (lib/agentTones.js). */
 .agent-logo { display: inline-flex; }
@@ -445,10 +465,15 @@ button.badge:focus-visible { outline: 2px solid var(--accent); outline-offset: 1
 .waiting-why { display: flex; justify-content: flex-end; align-items: baseline; gap: 8px; font-size: 11.5px; color: var(--muted); text-align: right; }
 .waiting-why .link { flex: none; font-size: 11.5px; }
 .waiting-why.stuck { color: var(--badge-danger-fg, var(--blocked)); }
-/* The agent's background tasks */
-.tasks-card .status-row dt { width: auto; flex: 1; min-width: 0; color: var(--fg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.tasks-card .status-row dd { flex: none; color: var(--muted); }
-.tasks-card .task-failed dd { color: var(--badge-danger-fg, var(--blocked)); }
+/* The agent's background tasks, in a popover over the background badge
+   (Busy.tsx BackgroundTasks): its heading stays at the top as the list scrolls. */
+.tasks-pop { width: min(360px, calc(100vw - 16px)); padding: 0 6px 6px; }
+.tasks-pop .tasks-head { padding: 8px 6px 6px; color: var(--badge-accent-fg); font-size: 12px; font-weight: 600; }
+.tasks-pop .status-rows { margin: 0; }
+.tasks-pop .hint { padding: 2px 6px 4px; color: color-mix(in srgb, var(--muted) 75%, var(--fg)); }
+.tasks-pop .status-row dt { width: auto; flex: 1; min-width: 0; color: var(--fg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tasks-pop .status-row dd { flex: none; color: color-mix(in srgb, var(--muted) 75%, var(--fg)); }
+.tasks-pop .task-failed dd { color: var(--badge-danger-fg, var(--blocked)); }
 
 /* Copying a whole message */
 .msg-row.mine { flex-direction: column; align-items: flex-end; }
@@ -733,6 +758,8 @@ kbd { display: inline-block; min-width: 18px; padding: 0 4px; margin-right: 2px;
 
 /* A card never takes over the conversation: tall ones scroll inside. */
 .question { max-height: min(60vh, 620px); overflow-y: auto; overscroll-behavior: contain; }
+/* The model picker: a column whose list alone scrolls (PickCard holds its max-height). */
+.question.pick-card { display: flex; flex-direction: column; overflow-y: hidden; }
 .question .ask-line, .question .md p { overflow-wrap: anywhere; }
 
 /* A settings list (/config): names and values in two columns. */
@@ -1277,11 +1304,14 @@ html, body, .app { background: var(--sidebar); }
    to it, over the chat): the model and effort card (PickCard.tsx), and the
    list to switch to another agent of its own (AgentPicker.tsx's AgentList,
    `inside`). */
-.badge-popover.pick-pop { width: 280px; padding: 10px 12px; max-height: calc(100vh - 16px); overflow-y: auto; overscroll-behavior: contain; }
+.badge-popover.pick-pop { width: 280px; padding: 10px 12px; }
 .pick-pop .question-head { color: var(--muted); }
 .pick-pop .choices { margin-top: 4px; }
 .badge-popover.switch-pop { width: min(360px, calc(100vw - 16px)); padding: 6px; }
-.agent-picker.inside { display: flex; flex-direction: column; max-height: min(380px, 60vh); }
+/* "Switch to…" in a badge's popover: the popover's one .popover-scroll part, a
+   column whose list alone scrolls (min-height 0), its search and foot kept. */
+.agent-picker.inside { display: flex; flex-direction: column; }
+.agent-picker.inside > :not(.agent-rows) { flex: none; }
 
 /* Motion: quick and quiet. Reduced motion turns it all off (above). */
 .virtuoso { transition: opacity 0.14s ease; animation: chat-in 0.22s ease-out; }

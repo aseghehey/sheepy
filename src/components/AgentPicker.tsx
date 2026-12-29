@@ -85,7 +85,8 @@ export function AgentChoice({ machine, folder, value, onChange, disabled = false
  * `align`: its left edge with the anchor's (and at least as wide), or its
  * right edge just inside the palette's or the anchor's. `inside`: it's in a
  * card that places it (badges/BadgePopover.tsx, from a badge), so it's drawn
- * where it is, not placed by its anchor.
+ * where it is, not placed by its anchor: the card's one .popover-scroll part,
+ * where only its list scrolls as the card's height is capped.
  */
 export function AgentList({ anchor, machine, folder, place, value, onPick, onClose, title = null, align = "right", inside = false }: {
   anchor: React.RefObject<HTMLElement | null>; machine: string | null; folder: string; place: string; value: string | null;
@@ -163,7 +164,7 @@ export function AgentList({ anchor, machine, folder, place, value, onPick, onClo
 
   let heading = "";
   const drawn = (
-    <div ref={box} className={inside ? "agent-picker inside" : "agent-picker popover"} role={inside ? undefined : "dialog"} aria-label={inside ? undefined : title ?? "Claude agents"}
+    <div ref={box} className={inside ? "agent-picker inside popover-scroll" : "agent-picker popover"} role={inside ? undefined : "dialog"} aria-label={inside ? undefined : title ?? "Claude agents"}
       style={inside ? undefined : at ? { left: at.left, top: at.top, width: at.width } : { visibility: "hidden" }}
       onMouseDown={(e) => e.stopPropagation()}>
       {title && <div className="pop-heading agent-title">{title}</div>}

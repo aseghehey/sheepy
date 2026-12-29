@@ -62,7 +62,7 @@ describe("a busy agent, as its helper says", () => {
     await waitFor(() => expect(label.textContent).not.toBe(before), { timeout: 2500 });
   });
 
-  it("lists its background tasks: how many run, and a card with each one's state, closed with Escape", async () => {
+  it("lists its background tasks: how many run, and a popover with each one's state, closed with Escape", async () => {
     serve();
     await openIt();
     const now = Date.now();

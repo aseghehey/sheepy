@@ -29,7 +29,8 @@ Everything Sheepy does, part by part. For a first look, see the [README](../READ
   into the turn. Answer its questions in the card, or type your own answer.
   Stop with Esc. Above the message box, badges show what the agent is doing
   (the command, file or sub-agent, and for how long), its background tasks
-  (press for the list), how full its context is (the tokens and where it
+  (press for the list, which opens over the chat and scrolls when it's
+  long; Esc or a click elsewhere closes it), how full its context is (the tokens and where it
   compacts in the tooltip), and that it may be stuck once it has been quiet
   for longer than it would while working (press to stop it). ⌘F finds in the
   conversation; select text to quote it with a comment. The header shows the
@@ -60,6 +61,18 @@ Everything Sheepy does, part by part. For a first look, see the [README](../READ
     that isn't Claude Code's (Codex, Kiro, a shell).
   - Sheepy never types into the terminal or changes the message box for
     this, so a send from the chat goes as it always does.
+  - The terminal stays running when its view goes: leaving *Terminal* only
+    stops showing it. If the view is cut off while the terminal still runs
+    (herdr-core restarting, as an update does), Sheepy shows it again by
+    itself, up to three times a minute; past that it says the view keeps
+    being cut off, with *Attach again*. It says the terminal ended only
+    when herdr-core says so, with why (its program exited, it was stopped).
+    Each end is in Sheepy's log (*Show logs*): how the view ended, after how
+    long, and herdr-core's note on it (never what the agent's screen showed).
+  - ⌃\ does nothing in a session's terminal. It's herdr-core's key to
+    detach, so the agent would never get it: it would only cut off Sheepy's
+    view. Use *Chat* to leave the terminal. In the bottom panel's shell, ⌃\
+    goes to the shell as usual.
 - **Outline**: hover the conversation, then the ticks at its right edge,
   for a list of your prompts; the one in view is marked, and clicking one
   goes to it.

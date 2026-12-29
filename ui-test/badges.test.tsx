@@ -292,6 +292,32 @@ describe("the tones' colours", () => {
     }
   });
 
+  it("a badge's popover reads in light, dark and every colour theme: the background tasks' heading, names, states and a failure, on its card", () => {
+    // styles.css: .badge-popover is var(--card) with var(--fg); in .tasks-pop the
+    // heading is the accent badge's text, a task's name var(--fg), its state and "None now." QUIET,
+    // a failed one's state the danger badge's text. Muted alone is too faint on
+    // some themes' cards (4.3:1 in Frappé): a quarter of the text colour in it.
+    const QUIET = "color-mix(in srgb, var(--muted) 75%, var(--fg))";
+    const rule = (sel: string) => { const at = css.search(new RegExp(`(^|\\n)${sel.replace(/[.[\]]/g, "\\$&")} \\{`)); return at < 0 ? "" : css.slice(at, css.indexOf("}", at)); };
+    const prop = (sel: string, name: string) => new RegExp(`(?:^|[;{\\s])${name}:\\s*([^;]+);`).exec(rule(sel))?.[1].trim() ?? "";
+    expect(prop(".badge-popover", "background")).toBe("var(--card)");
+    const parts: [string, string][] = [
+      ["popover text", prop(".badge-popover", "color")],
+      ["heading", prop(".tasks-pop .tasks-head", "color")],
+      ["task", prop(".tasks-pop .status-row dt", "color")],
+      ["state", prop(".tasks-pop .status-row dd", "color")],
+      ["none", prop(".tasks-pop .hint", "color")],
+      ["failed", prop(".tasks-pop .task-failed dd", "color").replace(/^var\((--[\w-]+), .+\)$/, "var($1)")],
+    ];
+    expect(parts.map(([, v]) => v)).toEqual(["var(--fg)", "var(--badge-accent-fg)", "var(--fg)", QUIET, QUIET, "var(--badge-danger-fg)"]);
+    for (const [name, theme] of themes) {
+      const card = over(colour(theme["--card"], theme), colour(theme["--bg"], theme));
+      for (const [part, v] of parts) {
+        expect(contrast(over(colour(v, theme), card), card), `${part} in ${name}`).toBeGreaterThanOrEqual(4.5);
+      }
+    }
+  });
+
   it("read in light, dark and every colour theme: a badge's text on its background, over the window's", () => {
     for (const [name, theme] of themes) {
       for (const tone of ["neutral", "accent", "warn", "danger"]) {

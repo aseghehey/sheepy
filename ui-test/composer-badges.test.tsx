@@ -320,13 +320,97 @@ describe("a badge's card", () => {
       expect(card.style.top).toBe(`${520 - 6 - 100}px`);
       answer();
       await waitFor(() => expect(card.querySelectorAll(".agent-row").length).toBe(3));
+      // Its size watched: placed again on the next frame (BadgePopover batches it).
       act(() => seen.forEach((f) => f()));
-      expect(card.style.top).toBe(`${520 - 6 - 180}px`);
+      await waitFor(() => expect(card.style.top).toBe(`${520 - 6 - 180}px`));
       expect(card.contains(document.activeElement), "the focus in it").toBe(true);
       fireEvent.keyDown(document.activeElement!, { key: "Escape" });
       expect(screen.queryByRole("dialog", { name: "Switch to…" })).toBeNull();
       expect(document.activeElement).toBe(as);
     } finally { unmeasure(was); (globalThis as any).ResizeObserver = RO; }
+  });
+
+  // A long list in a short window: the card is held to BadgePopover's cap
+  // (popoverMaxHeight) and its one .popover-scroll part, the list, is all
+  // that scrolls (styles.css): its heading and buttons stay in view.
+  const styles: string = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "../src/styles.css"), "utf8");
+  const rule = (selector: string) => {
+    const at = styles.indexOf(`\n${selector} {`);
+    expect(at, selector).toBeGreaterThan(-1);
+    return styles.slice(at, styles.indexOf("}", at));
+  };
+  function shortWindow(height: number) {
+    const was = Object.getOwnPropertyDescriptor(window, "innerHeight")!;
+    Object.defineProperty(window, "innerHeight", { configurable: true, value: height });
+    return () => Object.defineProperty(window, "innerHeight", was);
+  }
+  const partsOf = (card: HTMLElement) => [...card.children] as HTMLElement[];
+
+  it("the model's, with 40 models in a short window: capped, its list alone scrolls, its heading, Effort… and Close outside it", async () => {
+    const restore = shortWindow(400);
+    try {
+      serve("kiro", { model: "model-3", effort: "low", efforts: ["low", "high"] });
+      // On a machine of its own: its models are asked once while Sheepy runs (ModelMenu.tsx).
+      const terms = handlers.terminals;
+      handlers.terminals = (a: any) => ({ terminals: terms(a).terminals.map((t: any) => ({ ...t, address: "bigbox/t7" })) });
+      handlers.machines = () => ({ machines: [{ name: "bigbox", state: "connected" }] });
+      handlers.agent_models = () => ({ models: Array.from({ length: 40 }, (_, i) => ({ slug: `model-${i}`, name: `model-${i}`, efforts: ["low", "high"], effort: null })), default: null });
+      const row = await open();
+      const model = within(row).getByRole("button", { name: "model-3 · low" });
+      at(model, 300, 360);
+      fireEvent.click(model);
+      const card = await screen.findByRole("dialog", { name: "Choose the model" });
+      await waitFor(() => expect(card.querySelectorAll(".choice").length).toBe(40));
+      // 40% of the window it's in (no chat laid out here: the window's 400 px).
+      expect(card.style.maxHeight).toBe("160px");
+      const scrolls = partsOf(card).filter((p) => p.classList.contains("popover-scroll"));
+      expect(scrolls).toHaveLength(1);
+      const [list] = scrolls;
+      expect(list.classList.contains("choices")).toBe(true);
+      expect(list.querySelectorAll(".choice").length).toBe(40);
+      const head = card.querySelector(".question-head") as HTMLElement, keys = card.querySelector(".question-keys") as HTMLElement;
+      expect(head.parentElement, "its heading, outside the list").toBe(card);
+      expect(keys.parentElement, "its buttons, outside the list").toBe(card);
+      expect(list.contains(within(card).getByRole("button", { name: "Effort…" }))).toBe(false);
+      expect(list.contains(within(card).getByRole("button", { name: "Close" }))).toBe(false);
+      expect(partsOf(card).indexOf(head)).toBeLessThan(partsOf(card).indexOf(list));
+      expect(partsOf(card).indexOf(list)).toBeLessThan(partsOf(card).indexOf(keys));
+      // No scroll of its own beside the popover's (its width and padding only).
+      expect(rule(".badge-popover.pick-pop")).not.toMatch(/overflow|max-height/);
+    } finally { restore(); }
+  });
+
+  it("Switch to…, with many agents in a short window: capped, its list alone scrolls, its search outside it", async () => {
+    const restore = shortWindow(400);
+    try {
+      serve("claude", { model: "claude-opus-5-5", effort: "high", agent_name: "agent-0" });
+      // On a machine of its own: a list of agents its own, not one read for an earlier test.
+      const terms = handlers.terminals;
+      handlers.terminals = (a: any) => ({ terminals: terms(a).terminals.map((t: any) => ({ ...t, address: "manybox/t7" })) });
+      handlers.machines = () => ({ machines: [{ name: "manybox", state: "connected" }] });
+      handlers.claude_agents = () => ({ agents: Array.from({ length: 30 }, (_, i) => ({ name: `agent-${i}`, description: `Agent ${i}`, source: "user" })), skipped: [], partial: false });
+      const row = await open();
+      const as = within(row).getByRole("button", { name: "agent-0" });
+      at(as, 200, 360);
+      fireEvent.click(as);
+      const card = await screen.findByRole("dialog", { name: "Switch to…" });
+      await waitFor(() => expect(card.querySelectorAll(".agent-row").length).toBe(31));
+      expect(card.style.maxHeight).toBe("160px");
+      // Its one .popover-scroll part is the list's column: in it, the rows alone scroll.
+      const scrolls = partsOf(card).filter((p) => p.classList.contains("popover-scroll"));
+      expect(scrolls).toHaveLength(1);
+      const [part] = scrolls;
+      expect(part.classList.contains("agent-picker")).toBe(true);
+      const rows = part.querySelector(":scope > .agent-rows") as HTMLElement;
+      expect(rows.querySelectorAll(".agent-row").length).toBe(31);
+      const search = within(card).getByRole("combobox", { name: "Find an agent" });
+      expect(search.parentElement).toBe(part);
+      expect(rows.contains(search)).toBe(false);
+      expect(rule(".agent-picker.inside")).toMatch(/display:\s*flex;\s*flex-direction:\s*column/);
+      expect(rule(".agent-picker.inside")).not.toMatch(/max-height|overflow/);
+      expect(rule(".agent-picker.inside > :not(.agent-rows)")).toMatch(/flex:\s*none/);
+      expect(rule(".agent-rows")).toMatch(/min-height:\s*0;\s*overflow-y:\s*auto/);
+    } finally { restore(); }
   });
 });
 
