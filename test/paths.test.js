@@ -63,7 +63,7 @@ const kinds = (items) => items.map((i) => i.kind);
 
 test("picker: in an existing folder, start there first, then its folders, then recent ones", () => {
   const listing = { state: "dir", path: "/home/me/code", dirs: ["shop", "blog", ".git"] };
-  const items = folderItems(listing, "~/code/", ["/w/api", "~/code"], "devdesk");
+  const items = folderItems(listing, "~/code/", ["/w/api", "~/code"], "devhost");
   assert.deepEqual(kinds(items), ["start", "dir", "dir", "recent"]);
   assert.deepEqual(items[0], { kind: "start", path: "~/code", create: false, label: "Start in ~/code", detail: "/home/me/code" });
   assert.deepEqual(items.slice(1, 3).map((i) => i.name), ["blog", "shop"]);
@@ -88,9 +88,9 @@ test("picker: a folder that isn't there offers to create it; problems are notes,
   assert.equal(folderItems(null, "~/")[0].label, "Looking…");
   assert.match(folderItems({ state: "file", path: "/etc/hosts", dirs: [] }, "/etc/hosts/")[0].label, /is a file/);
   assert.match(folderItems({ state: "denied", path: "/root", dirs: [] }, "/root/")[0].label, /Can't open/);
-  const err = folderItems({ state: "error", error: "devdesk is unreachable" }, "/w/", [], "devdesk");
+  const err = folderItems({ state: "error", error: "devhost is unreachable" }, "/w/", [], "devhost");
   assert.deepEqual(kinds(err), ["note"]);
-  assert.match(err[0].label, /Couldn't list \/w\/ on devdesk: devdesk is unreachable/);
+  assert.match(err[0].label, /Couldn't list \/w\/ on devhost: devhost is unreachable/);
 });
 
 test("picker: recent folders skip blanks and repeats", () => {

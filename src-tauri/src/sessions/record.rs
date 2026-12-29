@@ -1310,7 +1310,7 @@ pub(crate) mod tests {
     pub(crate) fn archived(asid: &str, closed: bool) -> Archived {
         Archived {
             agent: "claude".into(),
-            machine: "devdesk".into(),
+            machine: "devhost".into(),
             cwd: "/srv/shop".into(),
             agent_session_id: asid.into(),
             title: Some("Fix the build".into()),
@@ -1350,16 +1350,16 @@ pub(crate) mod tests {
         r.archive_put(&there, By::Reconciler, 3).unwrap();
         assert_eq!(r.archived().unwrap().len(), 2);
         let a = r
-            .archived_conversation("devdesk", "claude", "c1")
+            .archived_conversation("devhost", "claude", "c1")
             .unwrap()
             .unwrap();
         assert!(a.closed);
         assert!(
-            r.archive_remove("devdesk", "claude", "c1", "resumed", By::Person, 4)
+            r.archive_remove("devhost", "claude", "c1", "resumed", By::Person, 4)
                 .unwrap()
         );
         assert!(
-            !r.archive_remove("devdesk", "claude", "c1", "resumed", By::Person, 5)
+            !r.archive_remove("devhost", "claude", "c1", "resumed", By::Person, 5)
                 .unwrap()
         );
         assert_eq!(r.archived().unwrap().len(), 1);
@@ -1426,7 +1426,7 @@ pub(crate) mod tests {
             .unwrap();
         let waits = begun(&mut r, "s4", "vps", 1);
         r.action_failed(waits, "no", 99, false, 40).unwrap();
-        let elsewhere = begun(&mut r, "s5", "devdesk", 1);
+        let elsewhere = begun(&mut r, "s5", "devhost", 1);
         r.action_finished(elsewhere, "acted", &json!({}), By::Person, 50)
             .unwrap();
         r.note(
@@ -1661,9 +1661,9 @@ CREATE TABLE events (id INTEGER PRIMARY KEY, at INTEGER NOT NULL, session_id TEX
 PRAGMA user_version = 1;
 INSERT INTO sessions VALUES ('p', 'claude', '', '/a', 'c-p', 'closed', 'Parent', 0, NULL, 0, NULL, NULL, 1, 1);
 INSERT INTO sessions VALUES ('f', 'claude', '', '/a', 'c-f', 'open', 'Fork', 0, 'G', 0, 'p', 'm1', 2, 1);
-INSERT INTO sessions VALUES ('r', 'codex', 'devdesk', '/b', 'c-r', 'open', NULL, 0, NULL, 0, NULL, NULL, 3, 1);
+INSERT INTO sessions VALUES ('r', 'codex', 'devhost', '/b', 'c-r', 'open', NULL, 0, NULL, 0, NULL, NULL, 3, 1);
 INSERT INTO runs VALUES (1, 'f', '', 't1', 'h', NULL, NULL, 'sheepy', 1, 9, 'quit', NULL, 9);
-INSERT INTO runs VALUES (2, 'r', 'devdesk', 't2', 'h', NULL, NULL, 'sheepy', 1, NULL, NULL, 'idle', 9);
+INSERT INTO runs VALUES (2, 'r', 'devhost', 't2', 'h', NULL, NULL, 'sheepy', 1, NULL, NULL, 'idle', 9);
 INSERT INTO sessions VALUES ('n', 'claude', '', '/c', NULL, 'closed', NULL, 0, NULL, 0, NULL, NULL, 4, 1);
 INSERT INTO events VALUES (1, 1, 'p', '', 'created', '{}', 'person', 'old');
 "#;
@@ -1838,7 +1838,7 @@ INSERT INTO events VALUES (1, 1, 'p', '', 'created', '{}', 'person', 'old');
         r.action_step(id, "ended").unwrap();
         r.note(
             None,
-            "devdesk",
+            "devhost",
             "violation",
             &json!({"kind": "two_copies"}),
             By::Reconciler,

@@ -13,10 +13,10 @@ import { PickCard } from "../src/components/PickCard";
 const KEY = "6b133875abcd";
 const LOG = "/h/.claude/projects/-srv-shop/s1.jsonl";
 function serve() {
-  handlers.terminals = () => ({ terminals: [{ address: "devdesk/t7", state: "live", agent: null, title: "", status: null,
+  handlers.terminals = () => ({ terminals: [{ address: "devhost/t7", state: "live", agent: null, title: "", status: null,
     labels: { "sheepy.helper": KEY, "sheepy.agent": "claude", "sheepy.title": "Fix checkout", "sheepy.group": "Shop" },
     foreground: { name: "Python", pid: 70, cwd: "/srv/shop" } }] });
-  handlers.machines = () => ({ machines: [{ name: "devdesk", state: "connected" }] });
+  handlers.machines = () => ({ machines: [{ name: "devhost", state: "connected" }] });
   handlers.ssh_hosts = () => [];
   handlers.models = () => [];
   handlers.codex_models = () => ({ models: [] });
@@ -26,7 +26,7 @@ function serve() {
   handlers.agent_command = () => null;
 }
 // Each call is the whole of the events file so far (first: true).
-const events = (...es: any[]) => emit("log", { id: `agent:devdesk:${KEY}`, first: true, from: 0, to: 10, lines: es.map((e, i) => ({ at: i, line: JSON.stringify(e) })) });
+const events = (...es: any[]) => emit("log", { id: `agent:devhost:${KEY}`, first: true, from: 0, to: 10, lines: es.map((e, i) => ({ at: i, line: JSON.stringify(e) })) });
 const doing = (tasks: any[]) => ({ t: "doing", heard: Date.now(), steps: [], tasks, context: null });
 const task = (i: number, state = "running", now = Date.now()) => ({ id: `b${i}`, kind: i % 3 ? "command" : "agent", what: `Task number ${i}`, state,
   since: now - 5000 - i * 1000, ended: state === "running" ? null : now - 1000, now: null });
@@ -40,7 +40,7 @@ async function openChat() {
   fireEvent.click(await within(document.querySelector("aside.sidebar") as HTMLElement).findByText("Fix checkout"));
   await waitFor(() => expect(callsOf("follow").some((f) => f.file === `/h/.sheepy/agents/${KEY}/events.jsonl`)).toBe(true));
   await waitFor(() => expect(callsOf("follow").some((f) => f.file === LOG)).toBe(true));
-  emit("log", { id: "session:devdesk/t7", first: true, from: 0, to: 0, lines: [] });
+  emit("log", { id: "session:devhost/t7", first: true, from: 0, to: 0, lines: [] });
 }
 const badge = async (label: RegExp | string) => (await screen.findByText(label, { selector: ".badge-label" })).closest("button") as HTMLButtonElement;
 
