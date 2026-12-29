@@ -30,7 +30,7 @@ export type MenuNavOptions = {
 
 /**
  * The active row and the handlers that move it: ↑ and ↓ (round the list),
- * Home and End, Enter to pick, Tab when `onTab` takes it, Escape to close,
+ * Home and End (in a list holding the focus), Enter to pick, Tab when `onTab` takes it, Escape to close,
  * type-ahead by `labelOf`, and the pointer over a row making it active,
  * all passing over `disabled` rows. The active row is kept scrolled into
  * view. `onKeyDown` says whether it took the key (and then prevents its
@@ -83,8 +83,9 @@ export function useMenuNav({ count, onPick, onClose, onTab, labelOf, disabled, i
     switch (e.key) {
       case "ArrowDown": return take(() => setActive(next(active, 1)));
       case "ArrowUp": return take(() => setActive(next(active, -1)));
-      case "Home": return take(() => setActive(next(count - 1, 1)));
-      case "End": return take(() => setActive(next(0, -1)));
+      // In a box that keeps the focus, Home and End move its caret.
+      case "Home": return holdsFocus ? take(() => setActive(next(count - 1, 1))) : false;
+      case "End": return holdsFocus ? take(() => setActive(next(0, -1))) : false;
       case "Enter": return e.shiftKey ? false : take(() => { if (pickable) onPick(active); });
       case "Tab": return onTab && !e.shiftKey ? take(() => { if (pickable) onTab(active); }) : false;
       default: {

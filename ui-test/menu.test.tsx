@@ -220,6 +220,8 @@ describe("a menu the message box drives", () => {
     expect(box.getAttribute("aria-activedescendant")).toBe(activeRow().id);
     expect(activeRow()).toBe(row("Sonnet"));
     expect(key(box, "s"), "typing is the box's").toBe(true);
+    expect(key(box, "Home"), "and Home and End move its caret").toBe(true);
+    expect(key(box, "End")).toBe(true);
     expect(activeRow()).toBe(row("Sonnet"));
     key(box, "Tab");
     expect(onTab).toHaveBeenCalledWith(2);
