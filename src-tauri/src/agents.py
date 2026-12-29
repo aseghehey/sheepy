@@ -14,9 +14,10 @@
 #   python3 agents.py models <pid>...   -> pid<TAB>model<TAB>effort<TAB>time per line
 #   python3 agents.py discover          -> {"sessions": [...]} as JSON
 #   python3 agents.py saved <agent>     -> {"sessions": [...]}: the conversations it keeps
-#   python3 agents.py offers <agent> <program>
-#                                       -> {"models": [{slug, name, efforts, effort}], "default": slug}
-import abc, functools, glob, json, math, os, re, subprocess, sys, time
+#   python3 agents.py offers <agent> <program> [<stamp>]
+#                                       -> {"models": [{slug, name, efforts, effort}], "default": slug, "stamp": stamp}
+#                                          or, while its version's stamp is still <stamp>, {"stamp": stamp, "same": true}
+import abc, functools, glob, hashlib, json, math, os, re, subprocess, sys, time
 from datetime import datetime, timezone
 
 # ps gives a process's age in whole seconds, and some filesystems keep a file's
@@ -66,9 +67,10 @@ def patience(limit):
 # column with the rest as its heading).
 
 
-def run(*a, limit=10, env=None):
+def run(*a, limit=10, env=None, given=None):
+    """What a program prints, given `given` as its input; "" when it fails to run or runs out of time."""
     try:
-        return subprocess.run(a, capture_output=True, text=True, timeout=patience(limit), env=env).stdout
+        return subprocess.run(a, input=given, capture_output=True, text=True, timeout=patience(limit), env=env).stdout
     except Exception:
         return ""
 
@@ -292,6 +294,27 @@ class Finder(abc.ABC):
         return {"models": [], "default": None}
 
 
+def version_stamp(program):
+    """A short stamp of what `program --version` says, or None when it says
+    nothing or fails: the window keeps an agent's models under it and asks for them
+    again once it changes (src/lib/modelSource.js)."""
+    try:
+        done = subprocess.run([program, "--version"], capture_output=True, text=True, timeout=patience(10))
+    except Exception:
+        return None
+    said = done.stdout.strip() if done.returncode == 0 else ""
+    return hashlib.sha1(said.encode()).hexdigest()[:16] if said else None
+
+
+def offers(finder, program, known=None):
+    """The models `finder`'s agent offers, with its version's stamp; only the
+    stamp, said to be the same, while it's still `known`."""
+    stamp = version_stamp(program)
+    if known and stamp == known:
+        return {"stamp": stamp, "same": True}
+    return dict(finder.models(program), stamp=stamp)
+
+
 def session(agent, pid, cwd, sid, log, title=None, status=None, app=None):
     """A running session, as discovery gives it: `ancestors`, the processes
     above it (which terminal it's in), and `app`, what it runs in."""
@@ -346,5 +369,6 @@ def main(argv):
         live = {s["session"]: {"pid": s["pid"], "ancestors": s["ancestors"]} for s in finder.running() if s["session"]}
         print(json.dumps({"sessions": [dict(c, agent=rest[0], live=live.get(c["session"])) for c in finder.saved()]}))
     elif mode == "offers":
-        print(json.dumps(FINDERS[rest[0]].models(rest[1] if len(rest) > 1 else "")))
+        program, known = (rest[1:] + ["", ""])[:2]
+        print(json.dumps(offers(FINDERS[rest[0]], program, known or None)))
     return 0
