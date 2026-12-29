@@ -997,6 +997,8 @@ mod tests {
 
     /// Where ps can't be asked at all, a helper whose pid runs is taken to
     /// run: never a second copy of its conversation, never its folder lost.
+    /// Where there's a /proc (Linux), the command line is read there
+    /// whatever ps does, so the stand-in, no helper, is told apart.
     #[tokio::test]
     async fn without_ps_a_helper_whose_pid_runs_is_taken_to_run() {
         let home = hc::fake::Home::new();
@@ -1025,11 +1027,23 @@ mod tests {
                 .unwrap();
             String::from_utf8_lossy(&out.stdout).into_owned()
         };
-        assert_eq!(script(RUNNING_WITH, &["s-d"]).trim(), "dddd0001");
-        assert!(!script(STATE_OF, &["dddd0001"]).contains("gone"));
-        assert_eq!(script(CLEAN, &[]).trim(), "");
-        assert!(home.join(".sheepy/agents/dddd0001").exists());
+        let proc = std::path::Path::new(&format!("/proc/{}/cmdline", other.pid())).exists();
+        let (running, state, cleared) = (
+            script(RUNNING_WITH, &["s-d"]),
+            script(STATE_OF, &["dddd0001"]),
+            script(CLEAN, &[]),
+        );
         other.end();
+        if proc {
+            assert_eq!(running.trim(), "", "/proc says it's no helper");
+            assert!(state.trim_end().ends_with("gone"), "{state}");
+            assert_eq!(cleared.trim(), "dddd0001");
+        } else {
+            assert_eq!(running.trim(), "dddd0001");
+            assert!(!state.contains("gone"), "{state}");
+            assert_eq!(cleared.trim(), "");
+            assert!(home.join(".sheepy/agents/dddd0001").exists());
+        }
     }
 
     #[test]
