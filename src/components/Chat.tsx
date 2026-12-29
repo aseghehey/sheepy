@@ -41,6 +41,7 @@ import { notYet } from "../lib/elsewhere.js";
 import { type ChatView } from "../lib/badges";
 import { ChatBadges, BackgroundTasks, WaitingWhy } from "./Busy";
 import { BadgePopover, badgeAnchor } from "./badges/BadgePopover";
+import { AT_END, keepEnd } from "../lib/keepEnd";
 import type { BadgeSpec } from "../lib/badges";
 
 type Entry = any;
@@ -791,9 +792,13 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
   }, []);
   const dock = useRef<HTMLDivElement>(null);
   const docked = !isSub && Boolean(terminal) && !showTerminal;
+  // A conversation at its end stays there as the dock grows (a longer
+  // message, a card): its last message stays clear above the dock.
+  const scrollerNow = useRef<HTMLElement | null>(null);
+  scrollerNow.current = scroller;
   useLayoutEffect(() => {
     const el = dock.current;
-    const set = (h: number) => chatEl.current?.style.setProperty("--dock-h", `${h}px`);
+    const set = (h: number) => keepEnd(scrollerNow.current, () => chatEl.current?.style.setProperty("--dock-h", `${h}px`));
     if (!el) { set(0); return; }
     set(el.offsetHeight);
     const ro = new ResizeObserver(() => set(el.offsetHeight));
@@ -1003,7 +1008,7 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
           followOutput={(bottom) => (bottom ? "smooth" : false)}
           atBottomStateChange={setAtBottom}
           scrollerRef={scrollerRef}
-          atBottomThreshold={80}
+          atBottomThreshold={AT_END}
           // Drawn well ahead, above most: a fast scroll up (WebKit scrolls
           // ahead of what's drawn) doesn't come to blank space.
           increaseViewportBy={{ top: 3000, bottom: 800 }}

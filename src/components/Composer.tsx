@@ -10,6 +10,7 @@ import { slashMatches, unfinishedSlash } from "../lib/slash.js";
 import { plainError } from "../lib/errors.js";
 import { continueList, indentList, toggleMark, pasteLink, applyEdit } from "../lib/editing.js";
 import { imageFiles, readImage, withImagePaths } from "../lib/images.js";
+import { useAutoGrow } from "./useAutoGrow";
 
 export type PastedImage = { ext: string; data: string };
 
@@ -86,18 +87,8 @@ export function Composer({ agent = DEFAULT_AGENT, agentName = agentNamed(agent).
     else localStorage.removeItem(key);
   }, [key, text]);
 
-  // Grows with what's typed, up to a third of the window. A scroll bar only
-  // once the text is taller than that: the chat's zoom makes the measured
-  // height a pixel off, which alone would show one.
-  useLayoutEffect(() => {
-    const el = box.current;
-    if (!el) return;
-    const max = window.innerHeight / 3;
-    el.style.height = "auto";
-    const needed = el.scrollHeight + 2;
-    el.style.height = `${Math.min(needed, max)}px`;
-    el.style.overflowY = needed > max ? "auto" : "hidden";
-  }, [text]);
+  // Grows with what's typed, up to TEXT_ROOM of the chat, then scrolls.
+  useAutoGrow(box, text);
 
   useEffect(() => { box.current?.focus(); }, [address]);
 

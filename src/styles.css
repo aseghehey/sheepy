@@ -223,8 +223,10 @@ button.badge:focus-visible { outline: 2px solid var(--accent); outline-offset: 1
 /* Message box */
 .composer-wrap { max-width: 820px; width: 100%; margin: 0 auto; padding: 8px 20px 18px; }
 .composer { display: flex; align-items: flex-end; gap: 8px; background: var(--card); border: 1px solid var(--border); border-radius: 18px; padding: 8px 8px 8px 16px; box-shadow: var(--shadow); }
-.composer textarea { flex: 1; border: 0; outline: 0; resize: none; background: none; color: var(--fg); font: inherit; font-size: 14px; line-height: 1.45; padding: 6px 0; max-height: 33vh; overflow-y: hidden; }
-.composer-images { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 8px; }
+.composer textarea { flex: 1; border: 0; outline: 0; resize: none; background: none; color: var(--fg); font: inherit; font-size: 14px; line-height: 1.45; padding: 6px 0; overflow-y: hidden; }
+/* Images to send: a row and a half of thumbnails at most (the cut row says there are more), then they
+   scroll; the padding is room for each one's × at its corner. */
+.composer-images { display: flex; flex-wrap: wrap; gap: 8px; margin: -6px 0 2px; padding: 6px 6px 0 0; max-height: 110px; overflow-y: auto; overscroll-behavior: contain; }
 .composer-image { position: relative; }
 .composer-image img { display: block; height: 64px; max-width: 160px; object-fit: cover; border-radius: 10px; border: 1px solid var(--border); }
 .composer-image button { position: absolute; top: -6px; right: -6px; width: 20px; height: 20px; border-radius: 50%; border: 1px solid var(--border); background: var(--card); color: var(--fg); font-size: 13px; line-height: 1; padding: 0; cursor: pointer; box-shadow: var(--shadow); }
@@ -935,19 +937,40 @@ html, body, .app { background: var(--sidebar); }
 .md blockquote { border-left: 3px solid var(--line); }
 
 /* The dock: what sits under the conversation (the activity line, a card the
-   agent asks with, quotes, the message box) floats over its bottom; the
-   conversation keeps room for it (--dock-h, set by Chat) and fades under it. */
-.dock { position: absolute; left: 0; right: 0; bottom: 0; z-index: 3; display: flex; flex-direction: column; padding-top: 28px; pointer-events: none;
-  background: linear-gradient(to bottom, color-mix(in srgb, var(--bg) 0%, transparent), var(--bg) 26px); }
-.dock > * { pointer-events: auto; }
+   agent asks with, quotes, the message box) floats over its bottom, and the
+   conversation scrolls on under it. The conversation keeps room for it
+   (--dock-h, set by Chat), so its last message scrolls clear above it. A
+   scrim fades the text passing behind it: still there, plainly behind.
+   Only its parts take clicks; beside them, and on the scrim, they go through
+   to the conversation.
+   It never covers more than 60% of the chat: the conversation keeps at least
+   40% (with a long message, a card, quotes and images at once it reached
+   1119px in a 904px chat, and the card's question went off the top). Its
+   badges, banners and message box keep their size; the quotes give way
+   first and a card the agent asks with after (flex-shrink 6 to 1), each
+   scrolling inside itself, and never below a floor that keeps it in view
+   and reachable. In a chat too short for even that, the dock grows up,
+   not down: the message box stays put. */
+.dock { position: absolute; left: 0; right: 0; bottom: 0; z-index: 3; display: flex; flex-direction: column; justify-content: flex-end; max-height: 60%; padding-top: 28px; pointer-events: none;
+  background: linear-gradient(to bottom, color-mix(in srgb, var(--bg) 0%, transparent), color-mix(in srgb, var(--bg) 84%, transparent) 28px); }
+.dock > * { pointer-events: auto; flex: none; }
+.dock > .question { flex: 0 1 auto; min-height: 6rem; }
+.dock > .tray { display: flex; flex-direction: column; }
+.dock > .tray:has(> .tray-list) { flex: 0 6 auto; min-height: 6rem; }
+.dock > .tray > .tray-head { flex: none; }
+.dock > .tray > .tray-list { flex: 1 1 auto; min-height: 0; }
 .dock-space { height: calc(var(--dock-h, 0px) / var(--zoom, 1) + 4px); }
 .chat.docked .to-latest { bottom: calc(var(--dock-h, 0px) / var(--zoom, 1) + 10px); }
 .to-latest { right: 50%; transform: translateX(50%); padding: 5px 12px; border-radius: 999px; box-shadow: var(--float); color: var(--muted); font-size: 12px; font-weight: 500; }
 .to-latest:hover { color: var(--fg); }
 .badge-row { padding: 0 34px 6px; }
 .composer-wrap { padding: 2px 20px 14px; }
-.composer { border-radius: 22px; border: 0; box-shadow: var(--float); padding: 7px 7px 7px 18px; background: var(--card); }
-.composer:focus-within { box-shadow: 0 0 0 1px color-mix(in srgb, var(--fg) 22%, transparent), 0 2px 4px rgba(0, 0, 0, 0.04), 0 10px 30px rgba(0, 0, 0, 0.1); }
+/* The message box is a card floating over the text: the theme's own edge and shadow (--shadow is set
+   for light, dark and every palette), a firmer edge while it has the focus, and a plain one with
+   the system's increased contrast. */
+.composer { border-radius: 22px; border: 0; box-shadow: 0 0 0 1px var(--line), var(--shadow); padding: 7px 7px 7px 18px; background: var(--card); }
+.composer:focus-within { box-shadow: 0 0 0 1px color-mix(in srgb, var(--fg) 22%, transparent), var(--shadow); }
+@media (prefers-contrast: more) { .composer, .composer:focus-within { border: 1px solid var(--fg); } }
 .composer textarea { padding: 7px 0; }
 .send { width: 32px; height: 32px; background: var(--fg); color: var(--bg); }
 .send.stop { background: var(--fg); color: var(--bg); }
