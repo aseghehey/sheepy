@@ -71,8 +71,7 @@ function useHelperEvents(machine: string | null, key: string | null) {
     const off = core.onLog((e) => {
       if (!alive || e.id !== id || !Array.isArray(e.lines)) return;
       const events = e.lines.map((l: any) => { try { return JSON.parse(l.line); } catch { return null; } });
-      // The first read is what it wrote before: its errors are the past.
-      setState((s) => readEvents(e.first ? NO_EVENTS : s, events, { replay: Boolean(e.first) }));
+      setState((s) => readEvents(e.first ? NO_EVENTS : s, events));
     });
     core.agentEvents(machine, key).then((file) => { if (alive) core.follow(id, machine, file, true); }).catch(() => {});
     return () => { alive = false; off.then((u) => u()); core.unfollow(id); };

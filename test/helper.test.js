@@ -90,14 +90,17 @@ test("events: questions waiting until answered, commands, the queue, the latest 
   assert.deepEqual(readEvents(NO_EVENTS, [null, "x", { t: "nope" }]), NO_EVENTS);
 });
 
-test("events: an error written before the window read them is the past, not told again each time the chat opens", () => {
-  const past = [{ t: "ready", session: "s1" }, { t: "error", text: "Kiro doesn't let its effort be changed here" }, { t: "status", state: "idle" }];
-  const opened = readEvents(NO_EVENTS, past, { replay: true });
-  assert.equal(opened.error, null);
+test("events: an error written before the window read them is still told, as the chat opens", () => {
+  // A chat that couldn't start says why before the window reads anything.
+  const failed = [{ t: "error", text: "Kiro couldn't start: kiro-cli isn't installed there" }, { t: "exit", code: 1 }];
+  assert.equal(readEvents(NO_EVENTS, failed).error, "Kiro couldn't start: kiro-cli isn't installed there");
+  // A turn that failed while the chat wasn't open (another session was).
+  const limited = [{ t: "ready", session: "s1" }, { t: "status", state: "working" }, { t: "error", text: "usage limit reached" }, { t: "status", state: "idle" }];
+  const opened = readEvents(NO_EVENTS, limited);
+  assert.equal(opened.error, "usage limit reached");
   assert.equal(opened.session, "s1", "the rest of what it said is read as ever");
-  // One while the window reads them is told.
-  assert.equal(readEvents(opened, [{ t: "error", text: "rate limited" }]).error, "rate limited");
-  assert.equal(readEvents(NO_EVENTS, past).error, "Kiro doesn't let its effort be changed here", "read as they come, it's the latest error");
+  // Its next turn clears it.
+  assert.equal(readEvents(opened, [{ t: "status", state: "working" }]).error, null);
 });
 
 test("events: what it's doing, the latest of it, gone once it exits; the helper's notices until the next status", () => {

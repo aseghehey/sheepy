@@ -194,18 +194,19 @@ describe("a Kiro model without an effort setting", () => {
     await waitFor(() => expect(told().slice(-1)).toEqual([{ c: "effort", effort: "xhigh" }]));
   });
 
-  it("an error from before the chat opened isn't told again as it opens; one while it's open is", async () => {
+  it("an error from before the chat opened is told as it opens: a turn that failed, a chat that couldn't start", async () => {
     await openWith([]);
     const id = `agent::${KEY}`;
     await waitFor(() => expect(callsOf("follow").some((f) => f.id === id)).toBe(true));
-    emit("log", { id, first: true, from: 0, to: 3, lines: [{ t: "ready" }, { t: "error", text: "Kiro doesn't let its effort be changed here" }, { t: "status", state: "idle" }]
+    emit("log", { id, first: true, from: 0, to: 4, lines: [{ t: "ready" }, { t: "status", state: "working" }, { t: "error", text: "usage limit reached" }, { t: "status", state: "idle" }]
       .map((e, i) => ({ at: i, line: JSON.stringify(e) })) });
-    // Read and drawn: nothing told for it.
-    await new Promise((r) => setTimeout(r, 50));
-    expect(screen.queryByRole("alert")).toBeNull();
-    emit("log", { id, first: false, from: 3, to: 4, lines: [{ at: 3, line: JSON.stringify({ t: "error", text: "Out of credits" }) }] });
-    expect((await screen.findByRole("alert")).textContent).toBe("Out of credits");
+    expect((await screen.findByRole("alert")).textContent).toBe("usage limit reached");
+    // Read again from the start (the chat opened anew): a chat that couldn't start says why.
+    emit("log", { id, first: true, from: 0, to: 2, lines: [{ t: "error", text: "Kiro couldn't start: kiro-cli isn't installed there" }, { t: "exit", code: 1 }]
+      .map((e, i) => ({ at: i, line: JSON.stringify(e) })) });
+    await waitFor(() => expect(screen.getByRole("alert").textContent).toBe("Kiro couldn't start: kiro-cli isn't installed there"));
   });
+
 
   it("an older helper, which says nothing of efforts: its no-effort error isn't one, and no effort is offered after it", async () => {
     await openWith(undefined);
