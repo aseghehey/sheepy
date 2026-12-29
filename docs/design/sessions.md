@@ -493,7 +493,12 @@ lib.rs). A journaled one refuses while another action runs on the session:
     helper, or one whose processes can't be listed is left as it is, said,
     and nothing starts. A holder the sidebar shows is never ended this
     way. A dismissed notice of a hidden holder isn't said again with each
-    automatic try; it goes once the session runs.
+    automatic try; it goes once the session runs. "Running for" counts
+    from the helper's start (its state's `started`); a helper older than
+    that field says when its state last changed instead. One working on a
+    turn, or waiting on a question to the person (its state's `state`),
+    says so, as ending it ends that turn or drops that question, and the
+    window asks before it ends it ("End it anyway").
 
   A chat readied for a move whose begin never came is begun by the resume;
   one that can't begin (its helper gone) is removed, and the conversation

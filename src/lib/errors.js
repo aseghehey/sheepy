@@ -58,6 +58,7 @@ export function holderOf(e) {
     const h = JSON.parse(text.slice(at))?.error?.holder;
     if (!h || typeof h.key !== "string" || !/^[0-9a-f]{8,48}$/i.test(h.key)) return null;
     return { machine: typeof h.machine === "string" && h.machine ? h.machine : null, key: h.key,
-      since: Number.isFinite(h.since) ? h.since : null, sure: h.sure !== false };
+      since: Number.isFinite(h.since) ? h.since : null, sure: h.sure !== false,
+      busy: h.busy === "working" || h.busy === "waiting" ? h.busy : null };
   } catch { return null; }
 }

@@ -37,9 +37,11 @@ import type { Machine } from "./lib/core";
 type Conversation = { machine: string; agent: string; agent_session_id: string; cwd: string; title: string | null; grp: string | null };
 /** A resume refused because a helper nothing shows holds it (errors.js `holderOf`): what it asked, and that helper's key. */
 // `take`: a Move to chat refused (core.ts `takeOver`), of the copy with that pid; else a resume.
-type Held = { machine: string | null; project: string; session: string; title?: string; agent?: string; key: string; take?: { pid: number } };
+// `busy`: the helper is working on a turn or waiting on a question, which
+// ending it ends: asked about first.
+type Held = { machine: string | null; project: string; session: string; title?: string; agent?: string; key: string; take?: { pid: number }; busy?: "working" | "waiting" | null };
 /** A notice in the window: Sheepy's own, or the reconciler's, an end's with Resume, or a refusal with its way through (`held`). */
-type Notice = { id: string; text: string; failed: boolean; resume?: Conversation | null; resuming?: boolean; error?: string | null; held?: Held };
+type Notice = { id: string; text: string; failed: boolean; resume?: Conversation | null; resuming?: boolean; error?: string | null; held?: Held; asking?: boolean };
 
 export default function App() {
   const [facts, setFacts] = useState<Facts | null>(null);
@@ -582,7 +584,7 @@ export default function App() {
       if (!h || !d.session) return;
       if (heldDismissed.current.has(heldId({ machine: d.machine ?? null, session: d.session, key: h.key }))) return;
       const id = `held:${d.machine ?? ""}:${d.session}`;
-      const it: Held = { machine: d.machine ?? null, project: d.project ?? "", session: d.session, title: d.title, agent: d.agent, key: h.key, take: d.take };
+      const it: Held = { machine: d.machine ?? null, project: d.project ?? "", session: d.session, title: d.title, agent: d.agent, key: h.key, take: d.take, busy: h.busy };
       setNotices((x) => [...x.filter((y) => y.id !== id), { id, text: plainError(d.error), failed: true, held: it }]);
     };
     window.addEventListener("sheepy:held", held);
@@ -811,7 +813,14 @@ export default function App() {
               {n.text}
               {n.error && <> Couldn't resume it: {n.error}</>}
               {n.resume && <button disabled={n.resuming} onClick={() => resumeEnded(n.id, n.resume!)}>{n.resuming ? "Resuming…" : "Resume"}</button>}
-              {n.held && <button disabled={n.resuming} onClick={() => endHolder(n.id, n.held!)}>{n.resuming ? "Ending it…" : n.held.take ? "End that helper and move it" : "End that helper and resume"}</button>}
+              {n.held && !n.asking && <button disabled={n.resuming} onClick={() => (n.held!.busy
+                ? setNotices((x) => x.map((y) => (y.id === n.id ? { ...y, asking: true } : y)))
+                : endHolder(n.id, n.held!))}>{n.resuming ? "Ending it…" : n.held.take ? "End that helper and move it" : "End that helper and resume"}</button>}
+              {n.held && n.asking && <>
+                {" "}{n.held.busy === "working" ? "Its turn ends with it." : "The question it's waiting on goes with it."}
+                {" "}<button disabled={n.resuming} onClick={() => endHolder(n.id, n.held!)}>{n.resuming ? "Ending it…" : "End it anyway"}</button>
+                <button className="link" disabled={n.resuming} onClick={() => setNotices((x) => x.map((y) => (y.id === n.id ? { ...y, asking: false } : y)))}>Cancel</button>
+              </>}
               {n.failed && <button className="link" onClick={() => dismissNotice(n)}>Dismiss</button>}
             </div>
           ))}

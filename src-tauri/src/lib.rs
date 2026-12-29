@@ -3121,10 +3121,20 @@ fn open_already(machine: Option<&str>, holder: &Holder, so: Option<&str>, now: i
 /// so it can offer to end that helper and go on.
 fn unseen_error(machine: Option<&str>, c: &agentd::Claim, so: &str, now: i64) -> String {
     let place = machine.unwrap_or("this computer");
-    let since = c
-        .since
-        .map(|at| format!(", running for {}", for_how_long(now - at)))
-        .unwrap_or_default();
+    // From its start; else (a helper older than `started`) its state's last
+    // change, said as that.
+    let since = match (c.since, c.started) {
+        (Some(at), true) => format!(", running for {}", for_how_long(now - at)),
+        (Some(at), false) => format!(", its state last changed {} ago", for_how_long(now - at)),
+        (None, _) => String::new(),
+    };
+    // Busy: ending it ends what it's doing, which the window asks about
+    // first (`busy` in the JSON).
+    let busy = match c.busy.as_deref() {
+        Some("working") => " It's working on a turn now: ending it ends that turn.",
+        Some("waiting") => " It's waiting on a question to you now: ending it drops that question.",
+        _ => "",
+    };
     let unsure = if c.sure {
         ""
     } else {
@@ -3132,8 +3142,8 @@ fn unseen_error(machine: Option<&str>, c: &agentd::Claim, so: &str, now: i64) ->
     };
     let message = format!(
         "It's open in Sheepy already, but in nothing Sheepy shows: chat helper {} on {place} \
-         has it{since}, with no terminal of its own{unsure}{so}. End that helper to go on with \
-         it here",
+         has it{since}, with no terminal of its own{unsure}{so}.{busy} End that helper to go on \
+         with it here",
         c.key
     );
     serde_json::json!({
@@ -3144,6 +3154,7 @@ fn unseen_error(machine: Option<&str>, c: &agentd::Claim, so: &str, now: i64) ->
                 "key": c.key,
                 "since": c.since,
                 "sure": c.sure,
+                "busy": c.busy,
             },
         }
     })
@@ -7001,6 +7012,60 @@ mod tests {
     use crate::hc::fake::answer::{Answer, Exec, Kind};
     use crate::hc::fake::{self, Herdr};
     use serde_json::json;
+
+    /// A hidden holder is said as it is: how long it has run when its
+    /// state says its start, else when its state last changed (a helper
+    /// older than `started`), never "running for"; and when it's working or
+    /// waiting on a question, that ending it ends that (`busy`, which the
+    /// window asks about first).
+    #[test]
+    fn a_hidden_holder_says_since_what_and_whether_ending_it_ends_a_turn() {
+        let now = 1_700_000_000_000 + 3 * 3_600_000;
+        let claim = |started, busy: Option<&str>| crate::agentd::Claim {
+            key: "abcd1234abcd".into(),
+            pid: 42,
+            sure: true,
+            since: Some(1_700_000_000_000),
+            started,
+            busy: busy.map(String::from),
+        };
+        let said = |c: &crate::agentd::Claim| -> serde_json::Value {
+            serde_json::from_str(&super::unseen_error(Some("vps"), c, "", now)).unwrap()
+        };
+        let idle = said(&claim(true, None));
+        assert_eq!(
+            idle["error"]["message"],
+            "It's open in Sheepy already, but in nothing Sheepy shows: chat helper abcd1234abcd on \
+             vps has it, running for 3 hours, with no terminal of its own. End that helper to go on \
+             with it here"
+        );
+        assert_eq!(idle["error"]["holder"]["busy"], serde_json::Value::Null);
+        let older = said(&claim(false, None));
+        assert!(
+            older["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("has it, its state last changed 3 hours ago, with no terminal"),
+            "{older}"
+        );
+        let working = said(&claim(true, Some("working")));
+        assert!(
+            working["error"]["message"].as_str().unwrap().contains(
+                "of its own. It's working on a turn now: ending it ends that turn. End that helper"
+            ),
+            "{working}"
+        );
+        assert_eq!(working["error"]["holder"]["busy"], "working");
+        let waiting = said(&claim(true, Some("waiting")));
+        assert!(
+            waiting["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("It's waiting on a question to you now: ending it drops that question."),
+            "{waiting}"
+        );
+        assert_eq!(waiting["error"]["holder"]["busy"], "waiting");
+    }
 
     #[test]
     fn a_chat_is_waited_for_well_past_the_slowest_start_seen() {

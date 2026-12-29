@@ -1660,7 +1660,7 @@ async fn a_conversation_held_by_a_helper_nothing_shows_can_be_had_back() {
     );
     assert_eq!(
         said["error"]["holder"],
-        serde_json::json!({"machine": null, "key": key, "since": since, "sure": true})
+        serde_json::json!({"machine": null, "key": key, "since": since, "sure": true, "busy": null})
     );
     assert_eq!(starts(&herdr), Vec::<Vec<String>>::new(), "nothing started");
     // Another key than the one that holds it ends nothing.

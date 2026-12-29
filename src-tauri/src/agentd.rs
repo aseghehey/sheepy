@@ -557,9 +557,10 @@ pub(crate) const RUNNING_WITH: &str = concat!(
   case "$s" in *'"state": "exited"'*) continue ;; esac
   pid=$(printf '%s' "$s" | sed -n 's/.*"pid": *\([0-9][0-9]*\).*/\1/p'); k=${f%/state}; k=${k##*/}
   [ -n "$pid" ] && helper_runs "$pid" "$k" "$(boot_of "$s")" || continue
-  since=$(printf '%s' "$s" | sed -n 's/.*"started": *\([0-9][0-9]*\).*/\1/p')
-  [ -n "$since" ] || since=$(printf '%s' "$s" | sed -n 's/.*"updated": *\([0-9][0-9]*\).*/\1/p')
-  echo "$k $pid ${unsure:-0} ${since:-0}"
+  since=$(printf '%s' "$s" | sed -n 's/.*"started": *\([0-9][0-9]*\).*/\1/p') from=s
+  [ -n "$since" ] || { since=$(printf '%s' "$s" | sed -n 's/.*"updated": *\([0-9][0-9]*\).*/\1/p'); from=u; }
+  st=$(printf '%s' "$s" | sed -n 's/.*"state": *"\([a-z]*\)".*/\1/p')
+  echo "$k $pid ${unsure:-0} ${since:-0} $from ${st:-unknown}"
 done"#
 );
 
@@ -573,8 +574,14 @@ pub struct Claim {
     /// Whether its process could be told to be the helper's (false where ps
     /// can't be asked: then it's only taken to be).
     pub sure: bool,
-    /// Since when it runs (ms), when its state says.
+    /// Since when (ms), when its state says: its start (`started`), else,
+    /// from a helper older than that, when its state last changed.
     pub since: Option<i64>,
+    /// Whether `since` is its start (else its state's last change).
+    pub started: bool,
+    /// What it's doing, when it's more than waiting for a message:
+    /// "working" (on a turn) or "waiting" (on a question to the person).
+    pub busy: Option<String>,
 }
 
 /// What RUNNING_WITH says: the helpers running the conversation.
@@ -586,11 +593,18 @@ pub fn claims_in(out: &str) -> Vec<Claim> {
             let pid = w.next()?.parse().ok()?;
             let sure = w.next() != Some("1");
             let since = w.next().and_then(|s| s.parse().ok()).filter(|&s| s > 0);
+            let started = w.next() != Some("u");
+            let busy = w
+                .next()
+                .filter(|s| *s == "working" || *s == "waiting")
+                .map(String::from);
             Some(Claim {
                 key,
                 pid,
                 sure,
                 since,
+                started,
+                busy,
             })
         })
         .collect()
@@ -1402,6 +1416,8 @@ sleep 300; :"#,
             pid: u64::from(helper.pid()) + 1,
             sure: true,
             since: None,
+            started: true,
+            busy: None,
         };
         let r = retire(None, &earlier).await;
         assert_eq!(
@@ -1479,6 +1495,8 @@ sleep 300; :"#,
                 pid: helpers[1].pid().into(),
                 sure: true,
                 since: Some(1_700_000_000_000),
+                started: true,
+                busy: None,
             }]
         );
         assert_eq!(
@@ -1516,25 +1534,80 @@ sleep 300; :"#,
     }
 
     /// RUNNING_WITH's lines read as claims: a key that isn't one, or a
-    /// line cut short, is passed over; no `since` (0) is none.
+    /// line cut short, is passed over; no `since` (0) is none; a `since`
+    /// from its state's last change (`u`) isn't its start; working and
+    /// waiting are said, any other state isn't.
     #[test]
     fn running_with_says_each_helper_and_since_when() {
+        let claim = |key: &str, pid, sure, since, started, busy: Option<&str>| Claim {
+            key: key.into(),
+            pid,
+            sure,
+            since,
+            started,
+            busy: busy.map(String::from),
+        };
         assert_eq!(
-            claims_in("abcd1234 42 0 1700000000000\n../x 1 0 0\nabcd5678\nabcd9999 7 1 0\n"),
+            claims_in(
+                "abcd1234 42 0 1700000000000 s idle\n../x 1 0 0 s idle\nabcd5678\n\
+                 abcd9999 7 1 0 u working\nabcd0001 8 0 1700000000000 u waiting\n\
+                 abcd0002 9 0 0 s starting\n"
+            ),
             [
-                Claim {
-                    key: "abcd1234".into(),
-                    pid: 42,
-                    sure: true,
-                    since: Some(1_700_000_000_000)
-                },
-                Claim {
-                    key: "abcd9999".into(),
-                    pid: 7,
-                    sure: false,
-                    since: None
-                },
+                claim("abcd1234", 42, true, Some(1_700_000_000_000), true, None),
+                claim("abcd9999", 7, false, None, false, Some("working")),
+                claim(
+                    "abcd0001",
+                    8,
+                    true,
+                    Some(1_700_000_000_000),
+                    false,
+                    Some("waiting")
+                ),
+                claim("abcd0002", 9, true, None, true, None),
             ]
+        );
+    }
+
+    /// What RUNNING_WITH says of a helper's state: since its start, else
+    /// since its state last changed (an older helper's), and what it's doing.
+    #[tokio::test]
+    async fn running_with_says_whether_since_is_a_start_and_what_it_does() {
+        let home = hc::fake::Home::new();
+        let mut helpers = [
+            StandIn::helper(&home, "dddd1001"),
+            StandIn::helper(&home, "dddd1002"),
+        ];
+        home.write(
+            ".sheepy/agents/dddd1001/state",
+            &format!(
+                "{{\"state\": \"working\", \"session\": \"s-w\", \"pid\": {}, \"started\": 1700000000000, \"updated\": 1700000500000, \"state_at\": 1700000500000}}",
+                helpers[0].pid()
+            ),
+        );
+        home.write(
+            ".sheepy/agents/dddd1002/state",
+            &format!(
+                "{{\"state\": \"waiting\", \"session\": \"s-q\", \"pid\": {}, \"updated\": 1700000600000}}",
+                helpers[1].pid()
+            ),
+        );
+        let working = running_with(None, "s-w").await.unwrap();
+        let waiting = running_with(None, "s-q").await.unwrap();
+        helpers.iter_mut().for_each(StandIn::end);
+        assert_eq!(
+            working
+                .iter()
+                .map(|c| (c.since, c.started, c.busy.as_deref()))
+                .collect::<Vec<_>>(),
+            [(Some(1_700_000_000_000), true, Some("working"))]
+        );
+        assert_eq!(
+            waiting
+                .iter()
+                .map(|c| (c.since, c.started, c.busy.as_deref()))
+                .collect::<Vec<_>>(),
+            [(Some(1_700_000_600_000), false, Some("waiting"))]
         );
     }
 

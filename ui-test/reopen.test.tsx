@@ -180,6 +180,25 @@ describe("sessions that couldn't come back after a restart", () => {
     await waitFor(() => expect(screen.queryByText(/couldn't come back after the restart yet/)).toBeNull());
   });
 
+  it("held by a helper that's working: the way through asks first, as ending it ends that turn", async () => {
+    base([], "H1");
+    const BUSY = JSON.stringify({ error: {
+      message: "It's open in Sheepy already, but in nothing Sheepy shows: chat helper abcd1234abcd on devdesk has it, running for 1 hour, with no terminal of its own. It's working on a turn now: ending it ends that turn. End that helper to go on with it here",
+      holder: { machine: "devdesk", key: "abcd1234abcd", since: 1700000000000, sure: true, busy: "working" } } });
+    handlers.resume = ({ session, clear }: any) => { if (clear !== "abcd1234abcd") throw BUSY; return `devdesk/n-${session}`; };
+    store([rec("s1")]);
+    render(<App />);
+    await pastGrace();
+    expect(await screen.findByText(/It's working on a turn now: ending it ends that turn/)).toBeTruthy();
+    fireEvent.click(screen.getByText("End that helper and resume"));
+    expect(await screen.findByText(/Its turn ends with it/)).toBeTruthy();
+    expect(callsOf("resume").some((c: any) => c.clear)).toBe(false);
+    fireEvent.click(screen.getByText("Cancel"));
+    fireEvent.click(await screen.findByText("End that helper and resume"));
+    fireEvent.click(await screen.findByText("End it anyway"));
+    await waitFor(() => expect(callsOf("resume").slice(-1)[0]).toMatchObject({ session: "s1", clear: "abcd1234abcd" }));
+  });
+
   it("a Resume that fails before the tries are done leaves them going", async () => {
     base([], "H1");
     handlers.resume = () => { throw CANT_TELL; };
