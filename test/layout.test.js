@@ -103,3 +103,53 @@ test("a small badge is only smaller: the same tones, so the same contrast", () =
   assert.match(sm, /font-size:\s*\d/);
   assert.doesNotMatch(sm, /(^|[;\s])(color|background|border(-color)?|--b-[a-z]+):/);
 });
+
+test("a badge's popover never takes much of the window, scrolls inside itself, and opens and closes with a short fade that reduced motion stops", () => {
+  const pop = bodyOf(".badge-popover");
+  // Until BadgePopover places it and sets its own (popoverMaxHeight: 40% of the chat, 24rem, the room by its badge).
+  assert.match(pop, /max-height:\s*min\(40vh,\s*24rem\)/);
+  assert.match(pop, /overflow-y:\s*auto/);
+  assert.match(pop, /overscroll-behavior:\s*contain/);
+  assert.doesNotMatch(pop, /overflow(-y)?:\s*(hidden|visible|clip)/);
+  // Closed (until [data-open]): see-through, 4px towards its badge; a short fade and slide between.
+  assert.match(pop, /opacity:\s*0/);
+  assert.match(pop, /transform:\s*translateY\(4px\)/);
+  const transition = /transition:\s*([^;]+)/.exec(pop)?.[1] ?? "";
+  assert.match(transition, /opacity\s+0?\.\d+s/);
+  assert.match(transition, /transform\s+0?\.\d+s/);
+  for (const s of transition.matchAll(/(\d*\.?\d+)s/g)) assert.ok(Number(s[1]) <= 0.2, `${s[0]}: short`);
+  const open = all.filter((r) => /(^|,)\s*\.badge-popover\[data-open\]\s*(,|$)/.test(r.full)).map((r) => r.body).join(";");
+  assert.match(open, /opacity:\s*1/);
+  assert.match(open, /transform:\s*none/);
+  // Below its badge it slides from the other side.
+  assert.match(all.filter((r) => /(^|,)\s*\.badge-popover\.below\s*(,|$)/.test(r.full)).map((r) => r.body).join(";"), /translateY\(-4px\)/);
+  // Reduced motion: no transition, and nowhere to slide from.
+  const reduced = [...css.matchAll(/@media \(prefers-reduced-motion: reduce\) \{((?:[^{}]*\{[^}]*\}\s*)+)\}/g)].map((m) => m[1]).join("\n");
+  const still = [...reduced.matchAll(/([^{}]+)\{([^}]*)\}/g)].filter((m) => m[1].split(",").some((s) => s.trim() === ".badge-popover")).map((m) => m[2]).join(";");
+  assert.match(still, /transition:\s*none/);
+  assert.match(still, /transform:\s*none/);
+});
+
+test("a badge's popover and the model picker are columns whose one marked list scrolls: their heading and buttons stay in view", () => {
+  const rulesFor = (re) => all.filter((r) => re.test(r.full)).map((r) => r.body).join(";");
+  const pop = bodyOf(".badge-popover");
+  assert.match(pop, /display:\s*flex/);
+  assert.match(pop, /flex-direction:\s*column/);
+  // Nothing marked: the card itself scrolls, as before. A list marked: only it.
+  assert.match(pop, /overflow-y:\s*auto/);
+  assert.match(rulesFor(/^\.badge-popover:has\(> \.popover-scroll\)$/), /overflow-y:\s*hidden/);
+  const region = rulesFor(/^:is\(\.badge-popover, \.question\.pick-card\) > \.popover-scroll$/);
+  assert.match(region, /flex:\s*1 1 auto/);
+  assert.match(region, /min-height:\s*0/);
+  assert.match(region, /overflow-y:\s*auto/);
+  assert.match(region, /overscroll-behavior:\s*contain/);
+  // Every other part keeps its size, so it never shrinks out of view.
+  assert.match(rulesFor(/^\.badge-popover > \*, \.question\.pick-card > \*$/), /flex:\s*none/);
+  // The model picker: a column that doesn't scroll as a whole (PickCard sets its max-height).
+  const pick = rulesFor(/^\.question\.pick-card$/);
+  assert.match(pick, /display:\s*flex/);
+  assert.match(pick, /flex-direction:\s*column/);
+  assert.match(pick, /overflow-y:\s*hidden/);
+  // The "+N" list stays a row of badges in its column card.
+  assert.match(bodyOf(".badge-more-list"), /flex-direction:\s*row/);
+});
