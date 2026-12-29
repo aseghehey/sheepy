@@ -455,10 +455,6 @@ def beat_secs():
     return BEAT_SECS
 
 
-def now_ms():
-    return int(time.time() * 1000)
-
-
 def what_of(tool, inp):
     """What a tool call is about, in its own words: a command's description
     (else its first line), a sub-agent's description, the file it reads or
@@ -928,10 +924,16 @@ class Runner(abc.ABC):
 
     # ---- its questions
 
-    def ask(self, rid, tool, inp, reason=None, blocking=True, about=None, **event):
+    def ask(self, rid, tool, inp, reason=None, blocking=True, about=None, plain=False, **event):
         """The agent asks the person: into the events, and the state's list
-        when it waits for the answer (`blocking`)."""
-        shown = {"text": ask_text(tool, inp, reason), "at": now_ms(), "kind": ask_kind(tool)} if blocking else None
+        when it waits for the answer (`blocking`). `plain`: `tool` is only
+        a name to show (an ACP tool call's title), not one a card knows; the
+        window then shows it with its whole input."""
+        if plain:
+            shown = {"text": clip(reason or "Wants to use %s" % tool), "at": now_ms(), "kind": "permission"} if blocking else None
+            event["plain"] = True
+        else:
+            shown = {"text": ask_text(tool, inp, reason), "at": now_ms(), "kind": ask_kind(tool)} if blocking else None
         with self.asks_lock:
             self.asks[rid] = Ask(about, shown)
             self.h.emit("ask", id=rid, tool=tool, input=inp, reason=reason, blocking=blocking, **event)

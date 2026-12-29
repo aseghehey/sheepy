@@ -99,3 +99,19 @@ test("a bare ACP agent's held start: it can't tell whether the person is signed 
   assert.equal(s.state().signin, "unknown");
   assert.equal(await s.stop(), 0);
 });
+
+// The helper is one script joined from its files (agentd.rs HELPER): a name
+// defined twice there is one Python quietly replaces with the other.
+import { readFileSync as readSource } from "node:fs";
+
+test("the joined helper defines each of its names once", () => {
+  const seen = new Map();
+  for (const part of HELPER_PARTS) {
+    const text = readSource(part, "utf8");
+    for (const [, name] of text.matchAll(/^(?:def|class) (\w+)/gm)) {
+      assert.equal(seen.get(name), undefined, `${name}: in ${seen.get(name)} and ${part}`);
+      seen.set(name, part);
+    }
+  }
+  assert.ok(seen.size > 50, `found ${seen.size}`);
+});
