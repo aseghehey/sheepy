@@ -14,7 +14,7 @@ import { composerBadges, type ChatView } from "../src/lib/badges";
 import modelBadge from "../src/lib/badges/model";
 import runsAsBadge from "../src/lib/badges/runs-as";
 import { AGENTS, AGENT_IDS } from "../src/lib/agents.js";
-import { NO_EFFORT } from "../src/lib/models.js";
+import { NO_EFFORT, defaultModelLabel } from "../src/lib/models.js";
 import * as Icons from "../src/components/icons";
 import { agentToneCss, logoInColour } from "../src/lib/agentTones.js";
 import { PALETTES, paletteVars } from "../src/lib/themes.js";
@@ -139,6 +139,43 @@ describe("the model's badge", () => {
     fireEvent.click(within(efforts).getByText("high"));
     await waitFor(() => expect(callsOf("agent_command").map((c) => c.command)).toContainEqual({ c: "effort", effort: "high" }));
   });
+});
+
+// A chat whose model isn't known yet (Claude Code says it only with its
+// first turn's init, so a new chat on its default has none at first) still
+// has the badge where it can pick one: its agent's default, as New session
+// says it; without a picker (no helper) there's nothing to press, so the
+// model alone where it's known.
+describe("the model's badge before the model is known", () => {
+  it("is the agent's default, as New session names it, where the chat can pick one; else none", () => {
+    const view: ChatView = { agent: "claude", state: "idle", model: null, effort: null, pickModel: true };
+    expect(defaultModelLabel("claude")).toBe("Claude's default");
+    expect(defaultModelLabel("kiro")).toBe("Kiro's default");
+    expect(modelBadge(view)).toEqual([{ id: "model", tone: "neutral", icon: "ModelIcon", label: "Claude's default", action: "pick-model",
+      title: "Model: Claude's default, which Claude Code says with its first reply\nClick to change", order: 1, priority: 35 }]);
+    expect(modelBadge({ ...view, agent: "codex" })[0].label).toBe("Codex's default");
+    expect(modelBadge({ ...view, effort: "high" })[0].label).toBe("Claude's default · high");
+    // No picker (a terminal's session, no helper): nothing to press, so nothing until it's known; known, the model without the action.
+    expect(modelBadge({ ...view, pickModel: false })).toEqual([]);
+    const known = modelBadge({ ...view, pickModel: false, model: "claude-opus-5-5" })[0];
+    expect(known.label).toBe("Opus 5.5");
+    expect(known.action).toBeUndefined();
+  });
+
+  it("in a new Claude Code chat on its default: Claude's default, pressed the picker; its model once its first turn says it", async () => {
+    serve("claude", { model: null, effort: null, turns: 0 });
+    const row = await open();
+    const model = within(row).getByRole("button", { name: "Claude's default" });
+    expect(model.title).toBe("Model: Claude's default, which Claude Code says with its first reply\nClick to change");
+    fireEvent.click(model);
+    expect(await screen.findByRole("dialog", { name: "Choose the model" })).toBeTruthy();
+    fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+    // Its first turn's init says the model: the helper's state has it.
+    const states = handlers.agent_states;
+    handlers.agent_states = (a: any) => states(a).map((s: any) => ({ ...s, model: "claude-opus-5-5", turns: 1 }));
+    await waitFor(() => expect(within(row).getByRole("button", { name: "Opus 5.5" })).toBeTruthy(), { timeout: 6000 });
+    expect(within(row).queryByRole("button", { name: "Claude's default" })).toBeNull();
+  }, 15000);
 });
 
 describe("as the row narrows", () => {

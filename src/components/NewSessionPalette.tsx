@@ -7,7 +7,7 @@ import type { AgentModel } from "../lib/core";
 import { AGENT_IDS, agentId, agentNamed, can } from "../lib/agents.js";
 import type { AgentId } from "../lib/agents.js";
 import { splitPath, intoDir, upDir, baseName, folderItems, finalPath } from "../lib/paths.js";
-import { hasModelMenu, knownModels } from "../lib/models.js";
+import { defaultModelLabel, hasModelMenu, knownModels } from "../lib/models.js";
 import { rememberAgent, recentAgents, RECENT_KEY } from "../lib/claudeAgents.js";
 import { AgentChoice } from "./AgentPicker";
 
@@ -61,7 +61,7 @@ export function NewSessionPalette({ hosts, initial, folders, groups, onDone, onS
   const [naming, setNaming] = useState(false);
   // Which agent (the last one chosen), and the model and effort chosen for each.
   const [agent, setAgent] = useState<AgentId>(() => agentId(localStorage.getItem("new.agent")));
-  const { short, label } = agentNamed(agent);
+  const { label } = agentNamed(agent);
   const [choices, setChoices] = useState<Partial<Record<AgentId, { model: string; effort: string }>>>({});
   const chosen = choices[agent] ?? { model: localStorage.getItem(choiceKey(agent, "model")) ?? "", effort: localStorage.getItem(choiceKey(agent, "effort")) ?? "" };
   const choose = (c: { model?: string; effort?: string }) => setChoices((all) => ({ ...all, [agent]: { ...chosen, ...c } }));
@@ -228,13 +228,13 @@ export function NewSessionPalette({ hosts, initial, folders, groups, onDone, onS
           </label>
           {menu && <label>Model
             <span className="select"><select value={model} disabled={busy} onChange={(e) => choose({ model: e.target.value })}>
-              <option value="">{asks && !offer ? "Looking…" : `${short}'s default${standard ? ` (${standard})` : ""}`}</option>
+              <option value="">{asks && !offer ? "Looking…" : `${defaultModelLabel(agent)}${standard ? ` (${standard})` : ""}`}</option>
               {models.map((m) => <option key={m.id} value={m.id}>{m.label}</option>)}
             </select></span>
           </label>}
           {menu && <label>Effort
             <span className="select"><select value={effort} disabled={busy} onChange={(e) => choose({ effort: e.target.value })}>
-              <option value="">{picked?.effort ? `Default (${picked.effort})` : `${short}'s default`}</option>
+              <option value="">{picked?.effort ? `Default (${picked.effort})` : defaultModelLabel(agent)}</option>
               {efforts.map((x) => <option key={x} value={x}>{x}</option>)}
             </select></span>
           </label>}

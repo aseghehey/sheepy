@@ -2,9 +2,16 @@
 // (every reply records them), or as just changed from here. Plain functions,
 // tested in test/models.test.js.
 
-import { can } from "./agents.js";
+import { agentNamed, can } from "./agents.js";
 
 export const EFFORTS = ["low", "medium", "high", "xhigh", "max"];
+
+/**
+ * An agent's own default model, as New session and the model's badge name
+ * it while it isn't known: "Claude's default".
+ * @param {unknown} agent
+ */
+export const defaultModelLabel = (agent) => `${agentNamed(agent).short}'s default`;
 
 /** Why a model's effort can't be chosen or shown: it has none. */
 export const NO_EFFORT = "This model has no effort setting";
