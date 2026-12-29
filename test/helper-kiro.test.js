@@ -8,7 +8,7 @@ import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { chatWith, pick } from "./chat.js";
+import { IN_HERDR, chatWith, pick, without } from "./chat.js";
 import { HELPER } from "./python.js";
 import { PATIENT, until } from "./patience.js";
 import { readEvents } from "../src/lib/helper.js";
@@ -748,11 +748,21 @@ def asks(id): runner.heard({"id": id, "method": "session/request_permission", "p
 ${script}
 state = runner.h.state
 print(json.dumps({"sent": [m.get("method") or [m["id"], m["result"]] for m in sent[1:]], "stopped": state["stopped"], "asks": [a["id"] for a in state["asks"]]}))`;
-  const ran = spawnSync("python3", ["-c", py, HELPER, folder], { encoding: "utf8" });
+  // Outside herdr-core, as the tests run anywhere: in one of its terminals
+  // (HC_TERMINAL_ID) the helper writes its status (OSC 7501) on stdout, the
+  // terminal, where this script writes what it found.
+  const ran = spawnSync("python3", ["-c", py, HELPER, folder], { encoding: "utf8", env: without(process.env, IN_HERDR) });
   assert.equal(ran.stderr, "");
   return JSON.parse(ran.stdout);
 }
 const CALLED_OFF = { outcome: { outcome: "cancelled" } };
+
+test("run in a herdr-core terminal, the helper's own code still runs as outside one: its status isn't mixed into what it found", (t) => {
+  const was = process.env.HC_TERMINAL_ID;
+  process.env.HC_TERMINAL_ID = "t1";
+  t.after(() => { if (was === undefined) delete process.env.HC_TERMINAL_ID; else process.env.HC_TERMINAL_ID = was; });
+  assert.deepEqual(inOrder(t, `send("one")`), { sent: ["session/prompt"], stopped: false, asks: [] });
+});
 
 test("the turn ends just as a Stop is sent: its question is still answered, the next message goes after the Stop, and that one's question stays", (t) => {
   assert.deepEqual(inOrder(t, `
