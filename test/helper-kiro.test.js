@@ -775,7 +775,9 @@ ends("end_turn")`).sent, ["session/prompt"]);
 // 2.36's answers: its models in session/load's answer, changed by
 // session/set_model; its effort by its /effort command
 // (`_kiro.dev/commands/execute`), and said in `_kiro.dev/metadata`; its MCP
-// servers by its /mcp command; no config options, fork or rename. It keeps a
+// servers by its /mcp command; no config options, fork or rename. Its plan's
+// `effortAnswer` answers each /effort, and `mcpAnswers` each /mcp in turn,
+// as given. It keeps a
 // session in $HOME/.kiro/sessions/cli/<id>.json, which `{ title }` in a
 // reaction names. Otherwise as KIRO.
 const V2 = "0b0e7a52-3f0c-4d0e-9f5e-2f6f0a4f6f10";
@@ -812,6 +814,10 @@ def answer(method, p):
         return {"result": {}}
     if method == "_kiro.dev/commands/execute":
         c = p["command"]
+        if c["command"] == "effort" and "effortAnswer" in plan:
+            return plan["effortAnswer"]
+        if c["command"] == "mcp" and plan.get("mcpAnswers"):
+            return plan["mcpAnswers"].pop(0)
         if c["command"] == "effort":
             if c["args"]["level"] not in levels:
                 return {"result": {"success": False, "message": "Invalid effort level: " + c["args"]["level"]}}
@@ -926,6 +932,30 @@ test("a v2 session's MCP servers: listed by its /mcp as each starts or fails, an
     { name: "docs", status: "starting", scope: null, tools: 0, error: null }];
   assert.deepEqual(s.events("mcp").map((e) => e.servers), [listed, listed]);
   assert.deepEqual(asks(s, "_kiro.dev/commands/execute").map((p) => p.command), [{ command: "mcp", args: {} }, { command: "mcp", args: {} }]);
+});
+
+test("a v2 session's commands that fail don't end it: each is said, its servers as last said stay listed, and it takes the next message", async (t) => {
+  const { home } = keptV2(t);
+  const servers = [{ name: "github", status: "running", toolCount: 3 }];
+  const s = chat2(t, "kiro", {
+    effortAnswer: { error: {}, result: "odd" },
+    mcpAnswers: [{ result: { success: true, message: "", data: { servers } } }, { result: { success: false, message: "MCP is off" } },
+      { error: { code: -32603, message: "Internal error" } }, { result: { success: true, data: { servers: "none" } } }],
+    reactions: [{ ...PROMPT, say: [updateV2({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Done." } }), { end: "end_turn" }] }],
+  }, { home, args: ["--resume", V2, "--effort", "high"] });
+  await ready(s);
+  for (let n = 1; n <= 4; n++) {
+    await s.command({ c: "mcp" });
+    await until(`list ${n}`, () => s.events("mcp").length === n);
+  }
+  await s.command({ c: "send", text: "go" });
+  await turns(s, 1);
+  assert.equal(await s.stop(), 0);
+  assert.deepEqual(s.events("error").map((e) => e.text), ["Kiro refused that effort: high", "Kiro couldn't list its MCP servers: MCP is off",
+    "Kiro couldn't list its MCP servers: Internal error", "Kiro couldn't list its MCP servers"]);
+  const listed = [{ name: "github", status: "connected", scope: null, tools: 3, error: null }];
+  assert.deepEqual(s.events("mcp").map((e) => e.servers), [listed, listed, listed, listed]);
+  assert.deepEqual(pick(s.state(), ["reply", "turns"]), { reply: "Done.", turns: 1 });
 });
 
 test("a v3 session still goes on with the v3 engine", async (t) => {
