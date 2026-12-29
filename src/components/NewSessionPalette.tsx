@@ -3,11 +3,12 @@ import { randomName } from "../lib/names.js";
 import { parseView } from "../lib/view.js";
 import { useReturnFocus } from "./focus";
 import { core } from "../lib/core";
-import type { AgentModel } from "../lib/core";
-import { AGENT_IDS, agentId, agentNamed, can } from "../lib/agents.js";
+import { AGENT_IDS, DEFAULT_AGENT, agentId, agentNamed } from "../lib/agents.js";
 import type { AgentId } from "../lib/agents.js";
 import { splitPath, intoDir, upDir, baseName, folderItems } from "../lib/paths.js";
-import { hasModelMenu, knownModels } from "../lib/models.js";
+import { hasModelMenu, modelName } from "../lib/models.js";
+import { modelIn, namedModels } from "../lib/modelSource.js";
+import { useOffers } from "./ModelMenu";
 
 type Listing = { key: string; state: "dir" | "missing" | "file" | "denied" | "error"; path?: string; dirs: string[]; error?: string };
 type Item =
@@ -30,9 +31,9 @@ function Icon({ kind }: { kind: string }) {
 const folderKey = (machine: string) => `new.folder:${machine || "local"}`;
 const lastFolder = (machine: string | null) => localStorage.getItem(folderKey(machine ?? "")) ?? "";
 
-// Where the last model and effort chosen for an agent are kept: Claude
-// Code's under the names they had before there were other agents.
-const choiceKey = (agent: AgentId, what: "model" | "effort") => (can(agent, "modelAliases") ? `new.${what}` : `new.${agent}.${what}`);
+// Where the last model and effort chosen for an agent are kept: the first
+// agent's (Claude Code's) under the names they had before there were others.
+const choiceKey = (agent: AgentId, what: "model" | "effort") => (agent === DEFAULT_AGENT ? `new.${what}` : `new.${agent}.${what}`);
 
 /**
  * A new session, from a palette at the top of the window: type a
@@ -62,30 +63,17 @@ export function NewSessionPalette({ hosts, initial, folders, groups, onDone, onS
   const [choices, setChoices] = useState<Partial<Record<AgentId, { model: string; effort: string }>>>({});
   const chosen = choices[agent] ?? { model: localStorage.getItem(choiceKey(agent, "model")) ?? "", effort: localStorage.getItem(choiceKey(agent, "effort")) ?? "" };
   const choose = (c: { model?: string; effort?: string }) => setChoices((all) => ({ ...all, [agent]: { ...chosen, ...c } }));
-  // The models its program offers on the chosen host (asked once per agent
-  // and host), where that's how they're known.
-  const asks = can(agent, "asksForModels");
-  const offerKey = `${agent}:${machine}`;
-  const [offers, setOffers] = useState<Record<string, { models: AgentModel[]; standard: string | null }>>({});
-  useEffect(() => {
-    if (!asks || offerKey in offers) return;
-    let alive = true;
-    const keep = (r: any) => { if (alive) setOffers((all) => ({ ...all, [offerKey]: { models: Array.isArray(r?.models) ? r.models : [], standard: typeof r?.default === "string" ? r.default : null } })); };
-    core.agentModels(machine || null, agent).then(keep).catch(() => keep(null));
-    return () => { alive = false; };
-  }, [asks, offerKey]);
-  const offer = offers[offerKey];
-  const offered = offer?.models ?? [];
-  const known = knownModels(agent);
-  const models = asks ? offered.map((m) => ({ id: m.slug, label: m.name })) : known.models;
-  const picked = offered.find((m) => m.slug === chosen.model);
-  const efforts = asks ? picked?.efforts ?? [...new Set(offered.flatMap((m) => m.efforts))] : known.efforts;
+  // The models its program lists on the chosen host (lib/offers.ts).
+  const offer = useOffers(agent, machine || null);
+  const models = namedModels(offer.models);
+  const picked = modelIn(models, chosen.model);
+  const efforts = offer.effortsOf(chosen.model || null);
   // An agent with no models known has no model or effort menu.
   const menu = hasModelMenu(agent);
   // A model or effort only when it's one the agent offers there.
   const model = models.some((m) => m.id === chosen.model) ? chosen.model : "";
   const effort = efforts.includes(chosen.effort) ? chosen.effort : "";
-  const standard = offer?.standard ? models.find((m) => m.id === offer.standard)?.label ?? offer.standard : null;
+  const standard = offer.standard ? models.find((m) => m.id === offer.standard)?.label ?? modelName(offer.standard) : null;
   const [sel, setSel] = useState(0);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -213,7 +201,7 @@ export function NewSessionPalette({ hosts, initial, folders, groups, onDone, onS
           </label>
           {menu && <label>Model
             <span className="select"><select value={model} disabled={busy} onChange={(e) => choose({ model: e.target.value })}>
-              <option value="">{asks && !offer ? "Looking…" : `${short}'s default${standard ? ` (${standard})` : ""}`}</option>
+              <option value="">{offer.asking ? "Looking…" : `${short}'s default${standard ? ` (${standard})` : ""}`}</option>
               {models.map((m) => <option key={m.id} value={m.id}>{m.label}</option>)}
             </select></span>
           </label>}

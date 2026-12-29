@@ -15,6 +15,14 @@ NOT_WATCHED_RESUME = ("--fork-session", "-p", "--print")
 TRANSCRIPT_TAIL = 3_000_000
 # The JavaScript runtimes Claude Code's npm install runs under (lib.rs INTERPRETERS).
 JS_RUNTIMES = ("node", "nodejs", "bun")
+# How Claude Code is asked for its models: its stream-json control protocol's
+# `initialize`, whose answer lists them as its /model menu does (its Agent
+# SDK's supportedModels), the ones its settings add too. Without MCP servers
+# or hooks it answers in a second or two, keeps no session, and ends with its
+# input.
+CLAUDE_ASK_MODELS = ("-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
+                     "--no-session-persistence", "--strict-mcp-config", "--settings", '{"disableAllHooks": true}')
+CLAUDE_INITIALIZE = {"type": "control_request", "request_id": "sheepy-models", "request": {"subtype": "initialize", "hooks": None}}
 
 
 def claude_log(session):
@@ -147,6 +155,26 @@ def transcript_folder(log):
     return None
 
 
+def claude_models(program):
+    """Claude Code's own list of models (CLAUDE_ASK_MODELS): each one's id
+    for --model and /model, its name, the efforts it takes ([] for one without
+    an effort setting), and the model an alias stands for now. [] when it
+    can't be asked."""
+    said = run(program, *CLAUDE_ASK_MODELS, given=json.dumps(CLAUDE_INITIALIZE) + "\n", limit=30) if program else ""
+    for line in said.splitlines():
+        try:
+            d = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(d, dict) and d.get("type") == "control_response":
+            answer = (d.get("response") or {}).get("response") or {}
+            return [{"slug": m["value"], "name": m.get("displayName") or m["value"],
+                     "efforts": (m.get("supportedEffortLevels") or []) if m.get("supportsEffort") else [],
+                     "effort": None, "resolved": m.get("resolvedModel") or None}
+                    for m in answer.get("models") or [] if isinstance(m, dict) and m.get("value")]
+    return []
+
+
 class ClaudeFinder(Finder):
     def runs(self, words):
         return is_claude(words)
@@ -193,3 +221,9 @@ class ClaudeFinder(Finder):
             return None
         resumed = resumed_claude(pid, command_line(pid))
         return resumed[1] if resumed else None
+
+    def models(self, program):
+        """Claude Code's list. What a session gets without --model is what its
+        "default" entry stands for now."""
+        models = claude_models(program)
+        return {"models": models, "default": next((m["resolved"] for m in models if m["slug"] == "default"), None)}

@@ -10,7 +10,7 @@ function serve(files: Record<string, string>) {
     return { path: agent === "codex" ? "/h/.codex/config.toml" : "/h/.claude/settings.json", text: files[key] ?? "", exists: key in files };
   };
   handlers.agent_settings_write = ({ machine, agent, text }: any) => { files[`${machine ?? ""}:${agent}`] = text; return "saved"; };
-  handlers.agent_models = () => ({ models: [{ slug: "openai.gpt-5.6-sol", name: "GPT-5.6 Sol", efforts: ["high"] }] });
+  handlers.agent_models = () => ({ models: [{ slug: "default", name: "Default", efforts: ["high"] }, { slug: "openai.gpt-5.6-sol", name: "GPT-5.6 Sol", efforts: ["high"] }] });
 }
 
 describe("agent settings", () => {
@@ -20,6 +20,8 @@ describe("agent settings", () => {
     render(<AgentSettings machines={[null, "devdesk"]} onClose={() => {}} />);
     const model = await screen.findByLabelText("Default model") as HTMLSelectElement;
     expect(model.value).toBe("opus");
+    await waitFor(() => expect([...model.options].map((o) => o.value)).toContain("openai.gpt-5.6-sol"));
+    expect([...model.options].map((o) => o.value), "the list's own Default isn't a second one").not.toContain("default");
     const mode = screen.getByLabelText("Permission mode") as HTMLSelectElement;
     expect(mode.value).toBe("auto");
     fireEvent.change(mode, { target: { value: "plan" } });
