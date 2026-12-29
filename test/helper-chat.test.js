@@ -332,6 +332,36 @@ test("a state that can't be written (a full disk) leaves the last one whole; the
   assert.equal(s.state().session, SESSION, "with what happened meanwhile");
 });
 
+// An event written after one that couldn't be (a full disk, which may
+// leave half a line) starts on a line of its own, so it can be read: by
+// calling the helper's emit.
+test("an event after a write that failed is on a line of its own, past what that write left", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "sheepy-events-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const py = `import json, os, sys, threading
+sys.path.insert(0, sys.argv[1])
+import sheepy_agent as a
+a.to_terminal = lambda text: None
+h = a.Helper.__new__(a.Helper)
+h.lock, h.dir, h.unsent = threading.Lock(), sys.argv[2], 0
+events = os.path.join(h.dir, "events.jsonl")
+os.mkdir(events)
+a.Helper.emit(h, "status", state="working")
+os.rmdir(events)
+with open(events, "w") as f:
+    f.write('{"t": "status", "sta')
+a.Helper.emit(h, "status", state="idle")
+a.Helper.emit(h, "status", state="waiting")
+print(json.dumps(open(events).read()))
+`;
+  const out = spawnSync("python3", ["-c", py, HELPER.replace(/\/[^/]+$/, ""), dir], { encoding: "utf8", timeout: 30000, env: { ...process.env, PYTHONDONTWRITEBYTECODE: "1" } });
+  assert.equal(out.status, 0, out.stderr);
+  const lines = JSON.parse(out.stdout).split("\n");
+  const read = lines.map((l) => { try { return JSON.parse(l); } catch { return null; } });
+  assert.equal(read[0], null, "the half line, alone");
+  assert.deepEqual(read.filter(Boolean).map((e) => e.state), ["idle", "waiting"], "each event after it, whole");
+});
+
 test("Claude Code: a title still being made when the session stops ends with the helper, so nothing it started runs on or is saved after", async (t) => {
   const { home } = homeWith(t, firstMessages);
   const s = chat(t, "claude", { answers: READY, reactions: [{ on: { type: "user" }, say: [init(), reply("Found it."), result()] }] }, { home });

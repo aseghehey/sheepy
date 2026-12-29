@@ -61,7 +61,7 @@ POLL = 0.15
 TAKEN = 1000
 # This helper's version, in its state: Sheepy restarts an idle session's
 # helper on its own when it's older (src/lib/helper.js HELPER_VERSION).
-VERSION = 10
+VERSION = 11
 # When this helper started: how long its agent took to take messages is
 # kept in its state (ready_ms), for Sheepy's timings.
 STARTED = time.time()
@@ -358,7 +358,11 @@ class Helper:
         with self.lock:
             try:
                 with open(os.path.join(self.dir, "events.jsonl"), "a") as f:
-                    f.write(json.dumps(event) + "\n")
+                    # After a write that failed, which may have left half a
+                    # line, this one starts on a line of its own: that half
+                    # can't be read, this one can (readers pass over a line
+                    # that isn't an event, and an empty one).
+                    f.write(("\n" if self.unsent else "") + json.dumps(event) + "\n")
             except OSError as e:
                 # A full disk: the event is lost, the helper and its agent
                 # go on (its state says what's so once it can be written).
