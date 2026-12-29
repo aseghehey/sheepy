@@ -20,6 +20,8 @@ export type MenuNavOptions = {
   onTab?: (i: number) => void;
   /** A row's words, for type-ahead (a menu holding the focus); without, typing isn't the menu's. */
   labelOf?: (i: number) => string;
+  /** Rows that can't be picked: the keys and the pointer pass over them, and Enter doesn't pick one. */
+  disabled?: (i: number) => boolean;
   /** The row active at first. */
   initial?: number;
   /** The menu's list takes the focus (else another control keeps it). */
@@ -29,14 +31,25 @@ export type MenuNavOptions = {
 /**
  * The active row and the handlers that move it: ↑ and ↓ (round the list),
  * Home and End, Enter to pick, Tab when `onTab` takes it, Escape to close,
- * type-ahead by `labelOf`, and the pointer over a row making it active. The
- * active row is kept scrolled into view. `onKeyDown` says whether it took the
- * key (and then prevents its default).
+ * type-ahead by `labelOf`, and the pointer over a row making it active,
+ * all passing over `disabled` rows. The active row is kept scrolled into
+ * view. `onKeyDown` says whether it took the key (and then prevents its
+ * default).
  */
-export function useMenuNav({ count, onPick, onClose, onTab, labelOf, initial = 0, holdsFocus = false }: MenuNavOptions) {
+export function useMenuNav({ count, onPick, onClose, onTab, labelOf, disabled, initial = 0, holdsFocus = false }: MenuNavOptions) {
   const listId = useId();
   const [chosen, setActive] = useState(initial);
-  const active = count > 0 ? Math.max(0, Math.min(chosen, count - 1)) : -1;
+  const off = (i: number) => disabled?.(i) ?? false;
+  /** The first row after `from`, `step` at a time round the list, that isn't disabled; `from` itself when none is. */
+  const next = (from: number, step: 1 | -1) => {
+    for (let n = 1; n <= count; n++) {
+      const i = (((from + step * n) % count) + count) % count;
+      if (!off(i)) return i;
+    }
+    return from;
+  };
+  const kept = Math.max(0, Math.min(chosen, count - 1));
+  const active = count === 0 ? -1 : off(kept) ? next(kept, 1) : kept;
   const optionId = (i: number) => `${listId}-option-${i}`;
   const typed = useRef({ text: "", at: 0 });
 
@@ -54,23 +67,26 @@ export function useMenuNav({ count, onPick, onClose, onTab, labelOf, initial = 0
     const again = [...want].every((ch) => ch === want[0]);
     const prefix = again ? want[0] : want;
     for (let step = again ? 1 : 0; step <= count; step++) {
-      const i = (active + step + count) % count;
-      if (labelOf!(i).toLowerCase().startsWith(prefix)) return i;
+      const i = (active + step) % count;
+      if (!off(i) && labelOf!(i).toLowerCase().startsWith(prefix)) return i;
     }
     return -1;
   };
 
   const onKeyDown = (e: KeyboardEvent): boolean => {
-    if (e.nativeEvent?.isComposing || count === 0) return false;
+    if (e.nativeEvent?.isComposing) return false;
     const take = (then: () => void) => { e.preventDefault(); then(); return true; };
+    // Escape closes even an empty menu (filtered to nothing, or still loading).
+    if (e.key === "Escape") return onClose ? take(onClose) : false;
+    if (count === 0) return false;
+    const pickable = !off(active);
     switch (e.key) {
-      case "ArrowDown": return take(() => setActive((active + 1) % count));
-      case "ArrowUp": return take(() => setActive((active - 1 + count) % count));
-      case "Home": return take(() => setActive(0));
-      case "End": return take(() => setActive(count - 1));
-      case "Enter": return e.shiftKey ? false : take(() => onPick(active));
-      case "Escape": return onClose ? take(onClose) : false;
-      case "Tab": return onTab && !e.shiftKey ? take(() => onTab(active)) : false;
+      case "ArrowDown": return take(() => setActive(next(active, 1)));
+      case "ArrowUp": return take(() => setActive(next(active, -1)));
+      case "Home": return take(() => setActive(next(count - 1, 1)));
+      case "End": return take(() => setActive(next(0, -1)));
+      case "Enter": return e.shiftKey ? false : take(() => { if (pickable) onPick(active); });
+      case "Tab": return onTab && !e.shiftKey ? take(() => { if (pickable) onTab(active); }) : false;
       default: {
         if (!labelOf || e.key.length !== 1 || e.metaKey || e.ctrlKey || e.altKey || (e.key === " " && !typed.current.text)) return false;
         const i = typeAhead(e.key, Date.now());
@@ -85,8 +101,11 @@ export function useMenuNav({ count, onPick, onClose, onTab, labelOf, initial = 0
     active,
     setActive,
     onKeyDown,
-    /** A row's MenuItem props: its id, whether it's active, and the pointer's way to make it so and pick it. */
-    itemProps: (i: number) => ({ id: optionId(i), active: i === active, onHover: () => { if (i !== active) setActive(i); }, onPick: () => onPick(i) }),
+    /** A row's MenuItem props: its id, whether it's active or disabled, and the pointer's way to make it active and pick it. */
+    itemProps: (i: number) => ({
+      id: optionId(i), active: i === active, disabled: off(i),
+      onHover: () => { if (i !== active && !off(i)) setActive(i); }, onPick: () => onPick(i),
+    }),
     /** The list's: its id and active row, and with `holdsFocus` the focus and keys. */
     listProps: {
       id: listId,

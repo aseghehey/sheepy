@@ -286,10 +286,12 @@ Don't build another.
   when the row is narrow), then a `hint` at the end, or a check when it's
   `selected` (the current choice, `aria-selected`). Its name is its words and
   detail joined by a comma ("Opus, 1M context"); the hint describes it.
-- `useMenuNav({ count, onPick, onClose?, onTab?, labelOf?, initial?, holdsFocus? })`
+- `useMenuNav({ count, onPick, onClose?, onTab?, labelOf?, disabled?, initial?, holdsFocus? })`
   gives the `active` row and `onKeyDown`: ↑ and ↓ round the list, Home and
-  End, Enter picks, Escape closes, Tab completes when `onTab` is given (else
-  it moves the focus on), and with `labelOf` typing jumps to a row. Spread
+  End, Enter picks, Escape closes (an empty menu too), Tab completes when
+  `onTab` is given (else it moves the focus on), and with `labelOf` typing
+  jumps to a row. Rows `disabled(i)` says are off are passed over by the
+  keys and the pointer, and never picked. Spread
   `itemProps(i)` on each row (the pointer over a row makes it active) and
   `listProps` on the menu. With `holdsFocus` the list takes the focus and its
   keys. Without, another control keeps the focus (the message box, its caret

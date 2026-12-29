@@ -10,7 +10,7 @@ import { BadgePopover } from "../src/components/badges/BadgePopover";
 import { TYPE_AHEAD_MS, useMenuNav } from "../src/components/useMenuNav";
 import { cardOf, colour, contrast, derived, over, prop, themes } from "./cssColours";
 
-type Row = { label: string; detail?: string; hint?: string; selected?: boolean };
+type Row = { label: string; detail?: string; hint?: string; selected?: boolean; off?: boolean };
 const MODELS: Row[] = [
   { label: "Default", hint: "recommended" }, { label: "Opus", detail: "1M context", selected: true }, { label: "Sonnet" },
   { label: "Haiku" }, { label: "Sonnet Large" },
@@ -20,7 +20,7 @@ const MODELS: Row[] = [
 function Picker({ rows = MODELS, onPick = () => {}, onClose = () => {}, onTab }: {
   rows?: Row[]; onPick?: (i: number) => void; onClose?: () => void; onTab?: (i: number) => void;
 }) {
-  const nav = useMenuNav({ count: rows.length, onPick, onClose, onTab, labelOf: (i) => rows[i].label, holdsFocus: true });
+  const nav = useMenuNav({ count: rows.length, onPick, onClose, onTab, labelOf: (i) => rows[i].label, disabled: (i) => !!rows[i].off, holdsFocus: true });
   return (
     <Menu label="Models" header="Claude's models" footer={<button>Effort</button>} listProps={nav.listProps}>
       <MenuSection title="Models">
@@ -152,6 +152,48 @@ describe("a menu", () => {
     expect(activeRow()).toBe(haiku);
     fireEvent.click(haiku);
     expect(onPick).toHaveBeenCalledWith(3);
+  });
+
+  it("passes over disabled rows: the first active row, the arrows, Home and End, type-ahead and the pointer; Enter and Tab never pick one", () => {
+    const onPick = vi.fn(), onTab = vi.fn();
+    const rows = MODELS.map((r, i) => ({ ...r, off: i === 0 || i === 2 || i === 4 }));
+    render(<Picker rows={rows} onPick={onPick} onTab={onTab} />);
+    const l = list();
+    expect(activeRow(), "the first row is off").toBe(row("Opus, 1M context"));
+    key(l, "ArrowDown");
+    expect(activeRow()).toBe(row("Haiku"));
+    key(l, "ArrowDown");
+    expect(activeRow(), "round, past the last and the first").toBe(row("Opus, 1M context"));
+    key(l, "ArrowUp");
+    expect(activeRow()).toBe(row("Haiku"));
+    key(l, "Home");
+    expect(activeRow()).toBe(row("Opus, 1M context"));
+    key(l, "End");
+    expect(activeRow()).toBe(row("Haiku"));
+    key(l, "s");
+    expect(activeRow(), "no Sonnet to type to").toBe(row("Haiku"));
+    fireEvent.mouseMove(row("Default"));
+    expect(activeRow(), "the pointer over a disabled row leaves the active one").toBe(row("Haiku"));
+    expect(row("Sonnet").getAttribute("aria-disabled")).toBe("true");
+    key(l, "Enter");
+    expect(onPick).toHaveBeenCalledWith(3);
+    onPick.mockClear();
+    const { container } = render(<Picker rows={MODELS.map((r) => ({ ...r, off: true }))} onPick={onPick} onTab={onTab} />);
+    const all = container.querySelector("[role=listbox]")!;
+    key(all, "Enter");
+    key(all, "Tab");
+    key(all, "ArrowDown");
+    key(all, "Enter");
+    expect(onPick, "with every row off, nothing is picked").not.toHaveBeenCalled();
+    expect(onTab).not.toHaveBeenCalled();
+  });
+
+  it("closes with Escape when it has no rows (filtered to nothing, or still loading)", () => {
+    const onClose = vi.fn();
+    render(<Picker rows={[]} onClose={onClose} />);
+    expect(key(list(), "Escape")).toBe(false);
+    expect(onClose).toHaveBeenCalledOnce();
+    expect(key(list(), "ArrowDown"), "nothing else is the menu's").toBe(true);
   });
 
   it("doesn't pick a disabled row with a click", () => {
