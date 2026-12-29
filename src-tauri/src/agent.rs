@@ -63,6 +63,13 @@ trait Behaviour: Sync {
         vec![]
     }
 
+    /// Its flags to run as one of its own agents, `name` (one
+    /// `agentd::valid_agent_name` takes), for an agent that has them; None
+    /// for one that hasn't.
+    fn as_agent_flags(&self, _name: &str) -> Option<Vec<String>> {
+        None
+    }
+
     /// The flags that have it run any tool without asking, where that's not
     /// how it always starts (`trusts_all`).
     fn trust_flags(&self) -> Vec<String> {
@@ -77,6 +84,18 @@ trait Behaviour: Sync {
 
     /// The conversation whose log is at `path`, when it's one of its logs.
     fn conversation_of(&self, path: &str) -> Option<String>;
+
+    /// The flags before its resume's (`About::resume`) that conversation
+    /// `session` goes on with: the engine that keeps it, for an agent with
+    /// more than one.
+    fn engine_flags(&self, _session: &str) -> Vec<String> {
+        vec![]
+    }
+
+    /// Why conversation `session` can't be forked, where it can't.
+    fn cant_fork(&self, _session: &str) -> Option<&'static str> {
+        None
+    }
 
     /// Whether a program called `name` (lowercase, no folder or `.js`) is
     /// this agent, whichever build of it.
@@ -172,7 +191,17 @@ impl Agent {
     /// The arguments that go on with conversation `session`.
     pub(crate) fn resume_args(self, session: &str) -> Vec<String> {
         let args = self.about().resume.iter();
-        args.map(|a| a.replace("{session}", session)).collect()
+        let args = args.map(|a| a.replace("{session}", session));
+        self.behaviour()
+            .engine_flags(session)
+            .into_iter()
+            .chain(args)
+            .collect()
+    }
+
+    /// Why conversation `session` can't be forked, where it can't.
+    pub(crate) fn cant_fork(self, session: &str) -> Option<&'static str> {
+        self.behaviour().cant_fork(session)
     }
 
     /// Which agent wrote the log at `path`, and its conversation's id: each
@@ -218,6 +247,26 @@ impl Agent {
 
     pub(crate) fn name_flags(self, name: &str) -> Vec<String> {
         self.behaviour().name_flags(name)
+    }
+
+    /// Whether it has agents of its own to run as (Claude Code's `--agent`).
+    pub(crate) fn has_agents(self) -> bool {
+        self.behaviour().as_agent_flags("agent").is_some()
+    }
+
+    /// Whether it runs as an agent of its own called `name`: it has agents
+    /// (Claude Code's `--agent`), and `name` is one Sheepy passes on.
+    pub(crate) fn takes_agent(self, name: &str) -> bool {
+        crate::agentd::valid_agent_name(name) && self.behaviour().as_agent_flags(name).is_some()
+    }
+
+    /// Its flags to run as its agent `name`; none where it doesn't take it
+    /// (`takes_agent`).
+    pub(crate) fn as_agent_flags(self, name: &str) -> Vec<String> {
+        if !crate::agentd::valid_agent_name(name) {
+            return vec![];
+        }
+        self.behaviour().as_agent_flags(name).unwrap_or_default()
     }
 
     pub(crate) fn trust_flags(self) -> Vec<String> {
@@ -421,9 +470,52 @@ mod tests {
         for log in [
             format!("/home/me/.kiro/sessions/0123456789abcdef/sess_{id}/session.json"),
             format!("/home/me/.kiro/sessions/0123456789abcdef/{id}/messages.jsonl"),
+            format!("/home/me/.kiro/sessions/cli/{id}.json"),
+            format!("/home/me/.kiro/sessions/cli/{id}.lock"),
+            format!("/home/me/.kiro/other/cli/{id}.jsonl"),
+            "/home/me/.kiro/sessions/cli/history.jsonl".into(),
+            "/home/me/.kiro/sessions/cli/0b0e7a52-3f0c-4d0e-9f5e.jsonl".into(),
+            format!("/home/me/.kiro/sessions/cli/sess_{id}.jsonl"),
         ] {
             let kiros = Agent::Kiro.behaviour().conversation_of(&log);
             assert_eq!(kiros, None, "{log}");
+        }
+    }
+
+    /// Kiro's v2 engine keeps a session's log beside its other files, named
+    /// by its id; Claude Code's are in a folder of their own.
+    #[test]
+    fn a_kiro_v2_log_is_kiros_not_claude_codes() {
+        let id = "0b0e7a52-3f0c-4d0e-9f5e-2f6f0a4f6f10";
+        let log = format!("/home/me/.kiro/sessions/cli/{id}.jsonl");
+        assert_eq!(
+            Agent::of_log(&log).map(|(a, id)| (a.id(), id)),
+            Some(("kiro", id.to_string()))
+        );
+        let claudes = format!("/home/me/.claude/projects/cli/{id}.jsonl");
+        assert_eq!(Agent::of_log(&claudes).map(|(a, _)| a), Some(Agent::Claude));
+    }
+
+    /// A v2 session goes on with its own engine; a v3 one, as before, with
+    /// kiro-cli's own choice. Only a v3 one is forked.
+    #[test]
+    fn a_kiro_session_goes_on_with_the_engine_that_keeps_it() {
+        let v2 = "0b0e7a52-3f0c-4d0e-9f5e-2f6f0a4f6f10";
+        let v3 = format!("sess_{v2}");
+        assert_eq!(Agent::Kiro.resume_args(v2), ["--v2", "--resume-id", v2]);
+        assert_eq!(Agent::Kiro.resume_args(&v3), ["--resume-id", v3.as_str()]);
+        assert_eq!(Agent::Claude.resume_args(v2), ["--resume", v2]);
+        let why = Agent::Kiro.cant_fork(v2).unwrap();
+        assert!(why.contains("v2") && why.contains("--v3"), "{why}");
+        assert_eq!(Agent::Kiro.cant_fork(&v3), None);
+        assert_eq!(Agent::Claude.cant_fork(v2), None);
+        for id in [
+            "",
+            "0b0e7a52",
+            "0b0e7a52-3f0c-4d0e-9f5e-2f6f0a4f6f1g",
+            "0b0e7a52_3f0c_4d0e_9f5e_2f6f0a4f6f10",
+        ] {
+            assert_eq!(Agent::Kiro.resume_args(id), ["--resume-id", id], "{id:?}");
         }
     }
 
@@ -451,6 +543,14 @@ mod tests {
             ("kiro-cli chat -ra", true),
             ("kiro-cli chat -r", false),
             ("kiro-cli chat chat -a", false),
+            ("kiro-cli chat --agent-engine v2 -a", true),
+            ("kiro-cli chat --mode spec -a", true),
+            (
+                "kiro-cli chat --v2 --resume-id 0b0e7a52-3f0c-4d0e-9f5e-2f6f0a4f6f10 -a",
+                true,
+            ),
+            ("kiro-cli --v2 chat -a", true),
+            ("kiro-cli chat --agent-engine -a", false),
             ("kiro-cli acp -a", false),
             ("/bin/sh /home/me/bin/kiro-cli chat -a", true),
             ("/bin/sh -a /home/me/bin/kiro-cli chat", false),
@@ -458,10 +558,31 @@ mod tests {
             ("kiro-cli chat", false),
             ("kiro-cli chat why does ls -a fail", false),
             ("kiro-cli chat --model -a", false),
+            // Where its options end: `--`, and what it isn't known to take
+            // (that may take a value), with v2's command lines among them.
             ("kiro-cli chat -- -a is what I typed", false),
+            ("kiro-cli chat --v2 -- -a", false),
+            (
+                "kiro-cli chat --v2 --resume-id 0b0e7a52-3f0c-4d0e-9f5e-2f6f0a4f6f10 -- -a",
+                false,
+            ),
+            ("kiro-cli chat --new-thing -a", false),
+            ("kiro-cli chat --v2 --new-thing=1 -a", false),
+            ("kiro-cli chat --v2=yes -a", false),
+            ("kiro-cli chat --trust-all-tools=false", false),
+            ("kiro-cli chat -x -a", false),
+            ("kiro-cli chat -fa", false),
+            ("kiro-cli chat -w -a", false),
+            ("kiro-cli chat -f json -a", true),
+            ("kiro-cli chat -fjson -a", true),
+            ("kiro-cli chat --v2 -a", true),
+            ("kiro-cli chat --v3 -va", true),
+            ("kiro-cli --v2 --resume chat --legacy-ui -a", true),
+            ("kiro-cli chat --agent-engine=v2 --mode spec -a", true),
+            ("kiro-cli chat --trust-tools= -a", true),
+            ("kiro-cli chat - -a", false),
             ("kiro-cli chat --unknown -a", false),
             ("kiro-cli chat --unknown=1 -a", false),
-            ("kiro-cli chat -x -a", false),
             ("kiro-cli chat -xa", false),
             ("kiro-cli chat -ax", false),
             ("kiro-cli chat -ar", true),
@@ -483,5 +604,25 @@ mod tests {
             Err("Sheepy doesn't edit Kiro's settings".into())
         );
         assert_eq!(Agent::Kiro.check_settings("anything"), Ok(()));
+    }
+
+    /// Only Claude Code runs as one of its own agents (`claude --agent`):
+    /// Kiro's `--agent` is something else, so it's never passed one; and
+    /// only by a name Sheepy passes on.
+    #[test]
+    fn only_claude_code_runs_as_an_agent_of_its_own() {
+        assert!(Agent::Claude.has_agents());
+        assert!(Agent::Claude.takes_agent("shop:oncall"));
+        assert_eq!(
+            Agent::Claude.as_agent_flags("oncall"),
+            ["--agent", "oncall"]
+        );
+        assert!(!Agent::Claude.takes_agent("--help"));
+        assert!(Agent::Claude.as_agent_flags("../x").is_empty());
+        for agent in [Agent::Codex, Agent::Kiro] {
+            assert!(!agent.has_agents(), "{agent:?}");
+            assert!(!agent.takes_agent("oncall"), "{agent:?}");
+            assert!(agent.as_agent_flags("oncall").is_empty(), "{agent:?}");
+        }
     }
 }

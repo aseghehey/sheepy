@@ -2,6 +2,7 @@
   "claude": {
     "label": "Claude Code",
     "short": "Claude",
+    "badge": { "icon": "ClaudeCodeIcon", "hue": { "light": "#c2410c", "dark": "#f0916a" }, "logo": { "tile": false, "colourOn": ["dark", "tokyo-night", "tokyo-night-storm", "rose-pine", "github-dark", "night-owl", "ayu-mirage", "ayu-dark", "kanagawa"], "outer": ["#d97757"] } },
     "program": "claude",
     "processNames": ["claude", "claude-code"],
     "untitled": ["claude", "claude code"],
@@ -31,12 +32,14 @@
       "settingsFile": true,
       "reconnectsMcp": true,
       "reloadsMcp": false,
-      "locksConversation": false
+      "locksConversation": false,
+      "hasAgents": true
     }
   },
   "codex": {
     "label": "Codex",
     "short": "Codex",
+    "badge": { "icon": "CodexIcon", "hue": null, "logo": { "tile": true, "colourOn": [], "outer": ["#ffffff"] } },
     "program": "codex",
     "processNames": ["codex"],
     "untitled": [],
@@ -66,12 +69,14 @@
       "settingsFile": true,
       "reconnectsMcp": false,
       "reloadsMcp": true,
-      "locksConversation": true
+      "locksConversation": true,
+      "hasAgents": false
     }
   },
   "kiro": {
     "label": "Kiro",
     "short": "Kiro",
+    "badge": { "icon": "KiroIcon", "hue": { "light": "#7c3aed", "dark": "#a78bfa" }, "logo": { "tile": true, "colourOn": [], "outer": ["#9046ff"] } },
     "program": "kiro-cli",
     "processNames": ["kiro-cli", "kiro-cli-chat"],
     "untitled": ["kiro", "kiro cli", "kiro-cli"],
@@ -101,7 +106,8 @@
       "settingsFile": false,
       "reconnectsMcp": false,
       "reloadsMcp": false,
-      "locksConversation": false
+      "locksConversation": false,
+      "hasAgents": false
     }
   }
 }

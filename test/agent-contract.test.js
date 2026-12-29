@@ -2,13 +2,16 @@
 // is. A new agent passes these before anything else is written for it.
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { AGENTS, AGENT_IDS, DEFAULT_AGENT, agentId, agentNamed, agentNames, can, isAgent, otherAgent } from "../src/lib/agents.js";
 import { SETTINGS_AGENTS, getSetting, setSetting, settingsOf } from "../src/lib/agentSettings.js";
 import { helperOf } from "../src/lib/helper.js";
 import { logReader, sessionOfLog } from "../src/lib/logs.js";
 import { agentOf, sessionTitle, windows } from "../src/lib/sessions.js";
 import { CHAT_RUNS, GROUPS, registryOf } from "../src/lib/slash.js";
+import { PALETTES } from "../src/lib/themes.js";
 
+const icons = readFileSync(new URL("../src/components/icons.tsx", import.meta.url), "utf8");
 const U = "0412402d-2239-43de-b2a4-2e360538da88";
 
 // Each agent's log of one short conversation: where it is, the session it
@@ -50,7 +53,27 @@ test("the manifest says the same things of every agent", () => {
     assert.ok(a.processNames.includes(a.program), id);
     assert.ok(a.resume.includes("{session}"), id);
     assert.ok(a.install.command && a.install.signIn && a.install.docs.startsWith("https://"), id);
+    // Its badge after a session's title (lib/rowBadges/agent.ts): an icon of
+    // components/icons.tsx, its own, and its hue for light and dark themes,
+    // or none to be drawn in the theme's text colour.
+    assert.match(a.badge.icon, /^[A-Z]\w*Icon$/, id);
+    assert.match(icons, new RegExp(`^export const ${a.badge.icon} = `, "m"), `${id}'s icon is in icons.tsx`);
+    assert.ok(a.badge.hue === null || (/^#[0-9a-f]{6}$/i.test(a.badge.hue.light) && /^#[0-9a-f]{6}$/i.test(a.badge.hue.dark)), id);
+    // Its logo: drawn as the agent's (`logo("<id>", …)`), shown in its own
+    // colours in the themes `colourOn` names ("light", "dark", a colour
+    // theme's id) and else in its tone; `outer` its colours where they meet
+    // the badge's tint, which the tone tests check read 3:1 just there
+    // (ui-test/composer-badges.test.tsx).
+    assert.match(icons, new RegExp(`^export const ${a.badge.icon} = \\([^)]*\\) => logo\\("${id}", `, "m"), `${id}'s icon is its logo`);
+    const themes = ["light", "dark", ...PALETTES.map((p) => p.id)];
+    assert.ok(Array.isArray(a.badge.logo.colourOn) && a.badge.logo.colourOn.every((t) => themes.includes(t)), id);
+    assert.ok(a.badge.logo.outer.length && a.badge.logo.outer.every((c) => /^#[0-9a-f]{6}$/.test(c)), id);
+    // A logo that is a tile of its own is never drawn in its colours on the
+    // row's tile (a square in a square): its glyph alone, in the tone.
+    assert.equal(typeof a.badge.logo.tile, "boolean", id);
+    if (a.badge.logo.tile) assert.deepEqual(a.badge.logo.colourOn, [], id);
   }
+  assert.equal(new Set(AGENT_IDS.map((id) => AGENTS[id].badge.icon)).size, AGENT_IDS.length, "an icon each");
 });
 
 for (const id of AGENT_IDS) {
@@ -91,6 +114,7 @@ for (const id of AGENT_IDS) {
       assert.ok(GROUPS.includes(c.group), `${id} /${c.name}'s group`);
       assert.ok(CHAT_RUNS.includes(c.chat ?? "agent"), `${id} /${c.name} says how it runs in the chat`);
       assert.equal(c.chat === "pick", ["model", "effort"].includes(c.pick), `${id} /${c.name}: a picker says which`);
+      if (c.chat === "switch") assert.ok(can(id, "hasAgents") && c.terminal === false, `${id} /${c.name}: a switch to its own agents is Sheepy's, for an agent that has them`);
     }
     assert.equal(new Set(registry.map((c) => c.name)).size, registry.length, `${id}: each command once`);
   });

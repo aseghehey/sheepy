@@ -40,7 +40,8 @@ export type PastedImage = { ext: string; data: string };
 // Sheepy's chat, the commands Sheepy runs itself (/model, /status and the
 // like): true when it took the text, or what to say when it can't be done.
 export function Composer({ agent = DEFAULT_AGENT, agentName = agentNamed(agent).short, address, working, blocked = false, annos = [], onSentAnnos, onSent, sendVia, stopVia, commands = null, local, narrow = false, note, onDismissNote }: {
-  agent?: AgentId; agentName?: string; address: string; working: boolean; blocked?: boolean; annos?: Anno[];
+  agent?: AgentId; agentName?: string;
+  address: string; working: boolean; blocked?: boolean; annos?: Anno[];
   onSentAnnos?: () => void; onSent?: (text: string, working: boolean) => void;
   sendVia?: (text: string, images: PastedImage[]) => Promise<void>; stopVia?: () => Promise<void>; commands?: SlashCommand[] | null;
   local?: (text: string) => boolean | string; narrow?: boolean;

@@ -29,6 +29,14 @@ export type ChatView = {
   usage?: { used?: number | null; window?: number | null; max?: number | null; threshold?: number | null; percent?: number | null } | null;
   /** Now, in ms since the epoch: for anything that counts time. */
   now?: number;
+  /** The agent of its own it runs as (Claude Code's `--agent`), when it runs as one. */
+  runsAs?: string | null;
+  /** The efforts its model takes, as its session says: [] for a model with no effort setting; null when not said. */
+  efforts?: string[] | null;
+  /** Whether the chat can open its model and effort picker (`pick-model`). */
+  pickModel?: boolean;
+  /** Whether the chat can switch it to another of its agent's own agents (`switch-agent`). */
+  switchAgent?: boolean;
   /** The agent's name in words ("Claude", "Codex"). */
   agentName?: string;
   /** What it's doing, as its helper says (lib/doing.js readDoing): its steps, background tasks, when it last said anything. */
@@ -69,7 +77,8 @@ export const ORDER = { who: 0, doing: 100, context: 200 } as const;
  * folds them into "+N", then truncates labels (lib/badgeFit.ts); equal
  * priorities give way in the reverse of `order`. A danger badge is never
  * folded. As set: activity 90 (stuck: danger), context 80 at warn or
- * danger and 25 else, background 40 while a task runs and 10 once all are done.
+ * danger and 25 else, background 40 while a task runs and 10 once all are
+ * done, the model's 35, the agent of its own it runs as 85.
  */
 export const PRIORITY = { min: 0, default: 50, max: 100 } as const;
 

@@ -9,7 +9,7 @@ import { agentId } from "./agents.js";
 const KEY = "sheepy.helper";
 
 /** The helper this Sheepy comes with (sheepy_agent.py VERSION): older ones are restarted on it. */
-export const HELPER_VERSION = 13;
+export const HELPER_VERSION = 14;
 const AGENT = "sheepy.agent";
 
 /** A helper's terminal: { key, agent }, or null for any other. */
@@ -28,7 +28,7 @@ const STATUS = { working: "working", starting: "working", waiting: "blocked", id
 /**
  * The terminals, a helper's with what its state says: its status (working,
  * blocked when it asks, idle), its title, and `helper` (its key, agent,
- * session, log, model, effort). `states`: { [machine or ""]: [state, …] }
+ * session, log, model, effort, agentName). `states`: { [machine or ""]: [state, …] }
  * as agent_states gives them.
  */
 export function withHelperStates(terminals, states) {
@@ -51,6 +51,13 @@ export function withHelperStates(terminals, states) {
       // `fork`: the session it was forked from; `forkAt`: where in it, when
       // from a point in the conversation.
       helper: { ...h, session: s?.session ?? null, fork: s?.fork ?? null, forkAt: s?.fork_at ?? null, log: s?.log ?? null, model: s?.model ?? null, effort: s?.effort ?? null, state: s?.state ?? null, version: s ? (s.version ?? 1) : null,
+        // The Claude Code agent it runs as (`claude --agent`), null for none
+        // (and for a helper too old to say).
+        agentName: typeof s?.agent_name === "string" && s.agent_name ? s.agent_name : null,
+        // The efforts its model takes now, as its agent says: [] for a model
+        // with no effort setting; null where it doesn't say (and which the
+        // agent's list of models says, ModelMenu useOffers).
+        efforts: Array.isArray(s?.efforts) ? s.efforts.filter((x) => typeof x === "string") : null,
         turns: Number.isFinite(s?.turns) ? s.turns : null,
         // For notifications (helper 7 on; older ones say none of it): when its
         // state last changed, the questions it's waiting on, work still running,
@@ -82,10 +89,15 @@ export function helperMachines(terminals) {
 /**
  * What a helper's events say so far: { asks, commands, queue, error,
  * session, log, mcp, doing (what it's doing now: lib/doing.js), notice }. `asks`: the questions still waiting, oldest first.
+ * `replay`: these are the events written before the window started reading
+ * them (the first read of the file): an error among them is the past, said
+ * when it happened, and isn't told again each time the chat opens; one
+ * while the window reads is.
  * @param {{ asks: any[], commands: any[] | null, queue: string[], error: string | null, session: string | null, log: string | null, mcp?: any, doing?: any, notice?: any }} prev
  * @param {any[]} events
+ * @param {{ replay?: boolean }} [how]
  */
-export function readEvents(prev, events) {
+export function readEvents(prev, events, { replay = false } = {}) {
   const s = { asks: [...(prev?.asks ?? [])], commands: prev?.commands ?? null, queue: prev?.queue ?? [], error: prev?.error ?? null, session: prev?.session ?? null, log: prev?.log ?? null, mcp: prev?.mcp ?? null,
     doing: prev?.doing ?? NO_DOING, notice: prev?.notice ?? null };
   for (const e of events ?? []) {
@@ -96,7 +108,7 @@ export function readEvents(prev, events) {
     else if (e.t === "queue") { s.queue = e.texts ?? []; if (!s.queue.length) s.notice = null; }
     // Its MCP servers (/mcp): the latest list, or why the latest ask failed.
     else if (e.t === "mcp") s.mcp = Array.isArray(e.servers) ? { servers: e.servers, error: null } : { servers: s.mcp?.servers ?? null, error: e.error ?? "Couldn't read its MCP servers" };
-    else if (e.t === "error") s.error = e.text ?? "Something went wrong";
+    else if (e.t === "error") { if (!replay) s.error = e.text ?? "Something went wrong"; }
     else if (e.t === "session" || e.t === "ready") { if (e.session) s.session = e.session; if (e.log) s.log = e.log; }
     // A notice is about the turn it came in: the next status is news of its own.
     else if (e.t === "status") { if (e.state === "working") s.error = null; s.notice = null; }

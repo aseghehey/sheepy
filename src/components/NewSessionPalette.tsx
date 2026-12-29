@@ -3,11 +3,13 @@ import { randomName } from "../lib/names.js";
 import { parseView } from "../lib/view.js";
 import { useReturnFocus } from "./focus";
 import { core } from "../lib/core";
-import { AGENT_IDS, DEFAULT_AGENT, agentId, agentNamed } from "../lib/agents.js";
+import { AGENT_IDS, DEFAULT_AGENT, agentId, agentNamed, can } from "../lib/agents.js";
 import type { AgentId } from "../lib/agents.js";
-import { splitPath, intoDir, upDir, baseName, folderItems } from "../lib/paths.js";
-import { hasModelMenu, modelName } from "../lib/models.js";
+import { splitPath, intoDir, upDir, baseName, folderItems, finalPath } from "../lib/paths.js";
+import { defaultModelLabel, hasModelMenu, modelName } from "../lib/models.js";
 import { modelIn, namedModels } from "../lib/modelSource.js";
+import { rememberAgent, recentAgents, RECENT_KEY } from "../lib/claudeAgents.js";
+import { AgentChoice } from "./AgentPicker";
 import { useOffers } from "./ModelMenu";
 
 type Listing = { key: string; state: "dir" | "missing" | "file" | "denied" | "error"; path?: string; dirs: string[]; error?: string };
@@ -40,7 +42,8 @@ const choiceKey = (agent: AgentId, what: "model" | "effort") => (agent === DEFAU
  * folder's path and pick from the folders in it on the chosen host, as an
  * editor's Open Folder does. Enter on a folder goes into it; Enter on the
  * first row (or ⌘Enter) starts there, creating the folder first when it
- * isn't there. Host, group, model and effort sit under the path.
+ * isn't there. Host, group, model and effort sit under the path, and for
+ * Claude Code the agent it runs as (none, its default, each time).
  */
 export function NewSessionPalette({ hosts, initial, folders, groups, onDone, onStarted, taken = [] }: {
   hosts: string[]; initial: { machine: string | null; folder: string; group: string };
@@ -59,7 +62,7 @@ export function NewSessionPalette({ hosts, initial, folders, groups, onDone, onS
   const [naming, setNaming] = useState(false);
   // Which agent (the last one chosen), and the model and effort chosen for each.
   const [agent, setAgent] = useState<AgentId>(() => agentId(localStorage.getItem("new.agent")));
-  const { short, label } = agentNamed(agent);
+  const { label } = agentNamed(agent);
   const [choices, setChoices] = useState<Partial<Record<AgentId, { model: string; effort: string }>>>({});
   const chosen = choices[agent] ?? { model: localStorage.getItem(choiceKey(agent, "model")) ?? "", effort: localStorage.getItem(choiceKey(agent, "effort")) ?? "" };
   const choose = (c: { model?: string; effort?: string }) => setChoices((all) => ({ ...all, [agent]: { ...chosen, ...c } }));
@@ -74,6 +77,13 @@ export function NewSessionPalette({ hosts, initial, folders, groups, onDone, onS
   const model = models.some((m) => m.id === chosen.model) ? chosen.model : "";
   const effort = efforts.includes(chosen.effort) ? chosen.effort : "";
   const standard = offer.standard ? models.find((m) => m.id === offer.standard)?.label ?? modelName(offer.standard) : null;
+  // The agent of its own to run as (Claude Code's `claude --agent`), for
+  // an agent that has them: none until chosen, and none again on another
+  // host (its agents are its own).
+  const [agentName, setAgentName] = useState<string | null>(null);
+  const hasAgents = can(agent, "hasAgents");
+  // Bumped by ⌘J: opens the agents' list.
+  const [agentOpen, setAgentOpen] = useState(0);
   const [sel, setSel] = useState(0);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -122,11 +132,12 @@ export function NewSessionPalette({ hosts, initial, folders, groups, onDone, onS
       // Its name: a random one (a cheese and an animal), unless the person
       // chose names from the conversation (the agent makes one).
       const name = parseView(localStorage.getItem("view")).naming === "random" ? randomName(taken) : null;
-      const address = await core.newSession(machine || null, target, group || null, model || null, effort || null, create, agent, null, name);
+      const address = await core.newSession(machine || null, target, group || null, model || null, effort || null, create, agent, null, name, hasAgents ? agentName : null);
       localStorage.setItem("new.agent", agent);
       localStorage.setItem(choiceKey(agent, "model"), chosen.model);
       localStorage.setItem(choiceKey(agent, "effort"), chosen.effort);
       localStorage.setItem(folderKey(machine), target);
+      if (hasAgents && agentName) localStorage.setItem(RECENT_KEY, JSON.stringify(rememberAgent(recentAgents(localStorage), agentName)));
       onStarted(address, name ?? baseName(target));
       onDone();
     } catch (e) {
@@ -152,7 +163,11 @@ export function NewSessionPalette({ hosts, initial, folders, groups, onDone, onS
 
   return (
     <div className="palette-backdrop" onMouseDown={(e) => { if (e.target === e.currentTarget && !busy) onDone(); }}>
-      <div className="palette new-session-palette" role="dialog" aria-label={`New ${label} session`}>
+      <div className="palette new-session-palette" role="dialog" aria-label={`New ${label} session`}
+        onKeyDown={(e) => {
+          // ⌘J: the agent of its own it runs as.
+          if (e.metaKey && !e.shiftKey && !e.altKey && !e.ctrlKey && e.key.toLowerCase() === "j" && hasAgents && !busy) { e.preventDefault(); setAgentOpen((n) => n + 1); }
+        }}>
         <div className="palette-title">New {label} session</div>
         <input ref={input} className="palette-input" value={path} spellCheck={false} disabled={busy}
           role="combobox" aria-expanded="true" aria-controls="folder-list" aria-activedescendant={items[sel] ? `folder-${sel}` : undefined}
@@ -172,14 +187,14 @@ export function NewSessionPalette({ hosts, initial, folders, groups, onDone, onS
             } else if (e.key === "Backspace" && e.altKey && !partial && parent !== "/") { e.preventDefault(); setPath(upDir(path)); }
             else if (e.key === "Escape") { e.preventDefault(); if (!busy) onDone(); }
           }} />
-        <div className="new-session-options">
+        <div className={`new-session-options ${hasAgents ? "above-agent" : ""}`}>
           <label>Agent
             <span className="select"><select value={agent} disabled={busy} onChange={(e) => setAgent(agentId(e.target.value))}>
               {AGENT_IDS.map((id) => <option key={id} value={id}>{agentNamed(id).label}</option>)}
             </select></span>
           </label>
           <label>Host
-            <span className="select"><select value={machine} disabled={busy} onChange={(e) => { const m = e.target.value; setMachine(m); setPath(startPath(m || null)); setGroup(""); setNaming(false); }}>
+            <span className="select"><select value={machine} disabled={busy} onChange={(e) => { const m = e.target.value; setMachine(m); setPath(startPath(m || null)); setGroup(""); setNaming(false); setAgentName(null); }}>
               <option value="">This computer</option>
               {hosts.map((m) => <option key={m} value={m}>{m}</option>)}
             </select></span>
@@ -201,17 +216,22 @@ export function NewSessionPalette({ hosts, initial, folders, groups, onDone, onS
           </label>
           {menu && <label>Model
             <span className="select"><select value={model} disabled={busy} onChange={(e) => choose({ model: e.target.value })}>
-              <option value="">{offer.asking ? "Looking…" : `${short}'s default${standard ? ` (${standard})` : ""}`}</option>
+              <option value="">{offer.asking ? "Looking…" : `${defaultModelLabel(agent)}${standard ? ` (${standard})` : ""}`}</option>
               {models.map((m) => <option key={m.id} value={m.id}>{m.label}</option>)}
             </select></span>
           </label>}
           {menu && <label>Effort
             <span className="select"><select value={effort} disabled={busy} onChange={(e) => choose({ effort: e.target.value })}>
-              <option value="">{picked?.effort ? `Default (${picked.effort})` : `${short}'s default`}</option>
+              <option value="">{picked?.effort ? `Default (${picked.effort})` : defaultModelLabel(agent)}</option>
               {efforts.map((x) => <option key={x} value={x}>{x}</option>)}
             </select></span>
           </label>}
         </div>
+        {hasAgents && (
+          <div className="new-session-agent">
+            <AgentChoice machine={machine || null} folder={finalPath(path)} value={agentName} onChange={setAgentName} disabled={busy} openKey={agentOpen} />
+          </div>
+        )}
         {error && <div className="banner">{error}</div>}
         <div className="palette-list" ref={list} role="listbox" id="folder-list" aria-label="Folders">
           {items.map((it, i) => {
@@ -245,6 +265,7 @@ export function NewSessionPalette({ hosts, initial, folders, groups, onDone, onS
           <span><kbd>Tab</kbd> complete</span>
           <span><kbd>⌘</kbd><kbd>↵</kbd> start here</span>
           <span><kbd>⌥</kbd><kbd>⌫</kbd> up a folder</span>
+          {hasAgents && <span><kbd>⌘</kbd><kbd>J</kbd> agent</span>}
           <span><kbd>esc</kbd> close</span>
         </div>
       </div>

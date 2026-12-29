@@ -260,19 +260,19 @@ function actingWith(sessions: () => any[]) {
   handlers.sessions_acting = () => true;
   handlers.sessions_state = () => ({ acting: true, machines: [], sessions: sessions() });
 }
-const forkedRow = (name: string) => Boolean(within(side().getByText(name).closest(".row") as HTMLElement).queryByText("Forked"));
+const forkedRow = (name: string) => Boolean(within(side().getByText(name).closest(".row") as HTMLElement).queryByRole("img", { name: "Forked" }));
 const divider = () => document.querySelector(".forked-from") as HTMLElement | null;
 const shownDivider = () => waitFor(() => { const d = divider(); if (!d) throw new Error("no divider yet"); return d; });
 
 describe("a fork, shown as one", () => {
-  it("its sidebar row says Forked, and its link to its parent is kept once it has its own id", async () => {
+  it("its sidebar row says Forked (its badge, the fork icon), and its link to its parent is kept once it has its own id", async () => {
     localStorage.removeItem("target");
     serveForks();
     render(<App />);
     const row = (await side().findByText("Gouda Heron")).closest(".row") as HTMLElement;
-    await waitFor(() => expect(within(row).getByText("Forked")).toBeTruthy());
+    await waitFor(() => expect(within(row).getByRole("img", { name: "Forked" })).toBeTruthy());
     const parent = side().getByText("Brie Otter").closest(".row") as HTMLElement;
-    expect(within(parent).queryByText("Forked")).toBeNull();
+    expect(within(parent).queryByRole("img", { name: "Forked" })).toBeNull();
     await waitFor(() => expect(callsOf("store_fork")).toEqual([{ fork: { session: F1, machine: "devdesk", parent: P1, at: "a1", agent: "claude", cwd: "/srv/shop", title: "Brie Otter" } }]));
   });
 
@@ -301,7 +301,7 @@ describe("a fork, shown as one", () => {
     serveForks({ forkSession: null });
     render(<App />);
     const row = (await side().findByText("Gouda Heron")).closest(".row") as HTMLElement;
-    await waitFor(() => expect(within(row).getByText("Forked")).toBeTruthy());
+    await waitFor(() => expect(within(row).getByRole("img", { name: "Forked" })).toBeTruthy());
     expect(callsOf("store_fork")).toEqual([]);
   });
 

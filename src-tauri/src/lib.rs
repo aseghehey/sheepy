@@ -1155,6 +1155,200 @@ async fn restart_in_helper(
     Ok(new)
 }
 
+/// Switches a session in Sheepy's chat (terminal `address`, its helper
+/// `key`) to Claude Code's agent `agent_name` (None: none, Claude Code on
+/// its own): its new address.
+///
+/// A switch is a handoff, not a restart. `claude --resume <id> --agent
+/// <new>` (and `--fork-session`) keeps the system prompt the conversation
+/// began with, the old agent's, while taking the new agent's tools: a
+/// session that is neither agent. So the conversation isn't resumed as the
+/// new agent. A fresh one starts as it instead, on the same machine and
+/// folder, in the same group and by the same name, on the model and effort
+/// this one has; its first message is this conversation so far (src/
+/// agents.py `handoff`: what was said, in order, each tool call on a line,
+/// its newest part when it's long), marked so the chat shows this one's
+/// messages above it. Then this one ends, cleanly, and is archived as
+/// switched (kept, and resumable later as the agent it ran as).
+///
+/// Only while it's idle: not while it works, waits on a question, runs
+/// something in the background or has messages queued (`switch_refused`).
+/// Until the new one has its first message, nothing of this one changes;
+/// a new one that can't start is removed.
+#[tauri::command]
+async fn switch_agent(
+    address: String,
+    key: String,
+    agent_name: Option<String>,
+) -> Result<String, String> {
+    switch_to(&address, &key, agent_name).await
+}
+
+async fn switch_to(address: &str, key: &str, agent_name: Option<String>) -> Result<String, String> {
+    let to = agent_name
+        .map(|a| a.trim().to_string())
+        .filter(|a| !a.is_empty());
+    if let Some(a) = &to
+        && !agentd::valid_agent_name(a)
+    {
+        return Err(format!(
+            "not an agent's name: {}",
+            a.chars().take(80).collect::<String>()
+        ));
+    }
+    let machine = hc::machine_of(address);
+    let t = helpers_terminal(address, key).await?;
+    if t["labels"][agentd::AGENT_LABEL].as_str() != Some(Agent::Claude.id()) {
+        return Err("only Claude Code has agents".into());
+    }
+    let states = agentd::states(machine).await?;
+    let h = states
+        .iter()
+        .find(|s| s["key"].as_str() == Some(key))
+        .ok_or("Sheepy couldn't read what its chat is doing, so nothing was changed: try again.")?;
+    if let Some(why) = switch_refused(h) {
+        return Err(why.into());
+    }
+    let was = h["agent_name"]
+        .as_str()
+        .filter(|a| agentd::valid_agent_name(a))
+        .map(String::from);
+    if was == to {
+        return Err(match &to {
+            Some(a) => format!("It runs as {a} already."),
+            None => "It runs as Claude Code on its own already.".into(),
+        });
+    }
+    let session = h["session"].as_str().filter(|s| valid_session_id(s));
+    // Nothing else moves or switches it meanwhile.
+    let _moving = match session {
+        Some(s) => Some(Moving::start(machine, s)?),
+        None => None,
+    };
+    let text = match (session, h["log"].as_str()) {
+        (Some(s), Some(log)) => {
+            if !log.ends_with(&format!("/{s}.jsonl")) {
+                return Err(
+                    "Sheepy couldn't tell where its conversation is, so nothing was changed."
+                        .into(),
+                );
+            }
+            let said = logs::handoff(
+                machine,
+                log,
+                s,
+                (was.as_deref().unwrap_or(""), to.as_deref().unwrap_or("")),
+            )
+            .await
+            .map_err(|e| {
+                format!(
+                    "Sheepy couldn't read the conversation to pass on, so nothing was changed: {e}"
+                )
+            })?;
+            (said["messages"].as_u64().unwrap_or(0) > 0)
+                .then(|| said["text"].as_str().map(String::from))
+                .flatten()
+        }
+        // Nothing said yet: nothing to pass on.
+        _ => None,
+    };
+    let ran = settings_of(Some(h), Agent::Claude, &[], None);
+    // On the model and effort it has, as the agent asked for.
+    let with = RunsWith {
+        model: ran.model,
+        effort: ran.effort,
+        agent_name: to.clone(),
+        ..RunsWith::default()
+    };
+    let cwd = t
+        .pointer("/foreground/cwd")
+        .or(t.get("cwd"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let label = |k: &str| t["labels"][k].as_str();
+    let group = label(GROUP_LABEL).map(String::from);
+    let title = label(TITLE_LABEL)
+        .map(String::from)
+        .or_else(|| t["title"].as_str().map(String::from));
+    let (new, new_key) = start_helper(
+        machine,
+        &cwd,
+        group.as_deref(),
+        Agent::Claude,
+        "",
+        title.as_deref(),
+        Start::Fresh,
+        None,
+        &with,
+    )
+    .await?;
+    let started = async {
+        ready(&mut timing::Clock::new(), machine, &new_key, &new).await?;
+        if let Some(text) = &text {
+            agentd::command(
+                machine,
+                &new_key,
+                &serde_json::json!({ "c": "send", "text": text }),
+            )
+            .await
+            .map_err(|e| format!("couldn't pass the conversation on: {e}"))?;
+        }
+        Ok::<(), String>(())
+    };
+    if let Err(e) = started.await {
+        log::warn!("{new}: {e}");
+        if let Err(x) = remove_terminal(&new).await {
+            log::warn!("{new} may still run: {x}");
+        }
+        return Err(format!("{e} This session goes on as it was."));
+    }
+    // This one ends now: its agent first, as it would itself, then its
+    // terminal, archived as switched.
+    if let Err(e) = agentd::stop(machine, key).await {
+        log::info!("{address}: its helper didn't stop ({e}); closing it");
+    }
+    let why = match &to {
+        Some(a) => format!("switched to the {a} agent"),
+        None => "switched to Claude Code on its own".into(),
+    };
+    if let Err(e) = person::close_here_as(address, &why).await {
+        log::warn!("{address} switched to {new}, but didn't close: {e}");
+    }
+    log::info!(
+        "switched {address} ({}) to {new} ({})",
+        was.as_deref().unwrap_or("no agent"),
+        to.as_deref().unwrap_or("no agent")
+    );
+    Ok(new)
+}
+
+/// Why a session can't switch agents now, as its helper's state `h` says:
+/// None while it's idle, with nothing asked, queued or running in the
+/// background (what it does would be cut off, and isn't in what's passed
+/// on).
+fn switch_refused(h: &Value) -> Option<&'static str> {
+    let any = |field: &str| h[field].as_array().is_some_and(|a| !a.is_empty());
+    match h["state"].as_str() {
+        Some("working") => Some(SWITCH_WORKING),
+        Some("waiting") => Some(SWITCH_WAITING),
+        Some("starting") => Some("It's still starting: switch once it's ready."),
+        Some("idle") if any("asks") => Some(SWITCH_WAITING),
+        Some("idle") if h["queued"].as_u64().unwrap_or(0) > 0 => {
+            Some("Messages to it are still waiting: switch once it has answered them.")
+        }
+        Some("idle") if any("background") => {
+            Some("Something it started still runs in the background: switch once that's finished.")
+        }
+        Some("idle") => None,
+        _ => Some("It isn't running, so there's nothing to switch."),
+    }
+}
+
+const SWITCH_WORKING: &str = "It's working, so it can't switch now: switching passes on what's been said, and what it's doing would be cut off. Switch once it's finished.";
+const SWITCH_WAITING: &str =
+    "It's waiting on your answer, so it can't switch now. Answer it, then switch.";
+
 /// Forks a session: a new one in Sheepy's chat with its conversation so far
 /// (Claude Code's --fork-session, Codex's thread/fork), in the same folder,
 /// machine and group, named `title`. The original goes on as it was.
@@ -1184,6 +1378,9 @@ async fn fork_timed(
     at: Option<String>,
 ) -> Result<String, String> {
     let (agent, session) = Agent::of_log(&log).ok_or("couldn't tell which conversation this is")?;
+    if let Some(why) = agent.cant_fork(&session) {
+        return Err(why.into());
+    }
     let at = at.filter(|a| !a.is_empty());
     if at.as_deref().is_some_and(|a| !valid_point(a)) {
         return Err("not a point in the conversation".into());
@@ -1801,6 +1998,19 @@ async fn setup_install(item: String, machine: Option<String>) -> Result<String, 
 #[tauri::command]
 async fn ensure_encontra(machine: Option<String>) -> Result<Option<String>, String> {
     setup::ensure_encontra(machine.as_deref()).await
+}
+
+/// Claude Code's agents on a machine for a session in `folder` (yours, the
+/// folder's, the enabled plugins'), for the new-session palette:
+/// { agents: [{ name, description, source, plugin, path }], skipped:
+/// [{ path, why }], partial }. Read from their files there (agents.py
+/// `claude-agents`), read-only.
+#[tauri::command]
+async fn claude_agents(machine: Option<String>, folder: String) -> Result<Value, String> {
+    if folder.starts_with('-') || folder.chars().any(char::is_control) || folder.len() > 4096 {
+        return Err("not a folder".into());
+    }
+    logs::claude_agents(machine.as_deref(), &folder).await
 }
 
 /// The models an agent offers on a machine, for picking one; with `stamp`,
@@ -3468,7 +3678,7 @@ macro_rules! proc_root {
 /// Only those are read: on macOS with one lsof for them all
 /// (pr-79-round10.md, defect 3). `K <pid> <id>` for each Kiro process and
 /// the session it runs, `E <pid> <id>` for an engine of Kiro's another
-/// program runs, by Kiro's leases (Linux: `kiro_leases`; macOS: in the same
+/// program runs, by Kiro's leases and v2 locks (Linux: `kiro_leases`; macOS: in the same
 /// awk that reads the listing, `kiro_chains`, and builtins, `kiro_chain`);
 /// the Kiro processes of this conversation are among those with `A` lines.
 /// Exit 3: its processes couldn't be read; 4: xargs, which reads them on
@@ -3584,6 +3794,25 @@ Linux)
   still_under() {
     while read -r id pid parent; do [ "$(parent_of "$pid")" = "$parent" ] && echo "$id $pid $parent"; done
   }
+  # Process $1's age in whole seconds, by its start (stat field 22, in
+  # clock ticks since boot) and the time since boot; nothing when either
+  # can't be read.
+  age() {
+    { read -r s < "$proc/$1/stat" && read -r up _ < "$proc/uptime"; } 2>/dev/null || return 0
+    set -- ${s##*) }
+    hz=$(getconf CLK_TCK 2>/dev/null) || hz=100
+    awk -v up="$up" -v t="${20-}" -v hz="${hz:-100}" 'BEGIN { if (t ~ /^[0-9]+$/ && hz > 0) printf "%d\n", up - t / hz }'
+  }
+  # Whether process $1 started after file $2 was last written (GNU's or
+  # BusyBox's stat, else BSD's), beyond the 2 s a clock in whole seconds can
+  # be off by; false when either can't be told. (macOS: `kiro_chains`.)
+  younger() {
+    up=$(age "$1") now=$(date +%s)
+    at=$(stat -c %Y "$2" 2>/dev/null || stat -f %m "$2" 2>/dev/null)
+    case $up in ''|*[!0-9]*) return 1 ;; esac
+    case $at in ''|*[!0-9]*) return 1 ;; esac
+    [ $((now - up)) -gt $((at + 2)) ]
+  }
   leases=$(kiro_leases)
   [ -z "$leases" ] || printf '%s\n' "$leases"
   hits=$(each cmdline grep -lF -e "$sid" -e app-server)
@@ -3621,14 +3850,20 @@ Linux)
   # on macOS), so no longer start is. A line `<pid> <uid> <how>`, `<uid>`
   # `-` for a process not listed; how to find its program: `=` its first
   # word (`=<word>`); `?<start>` the start of its line to look in, where
-  # it's a path. Then the chains of Kiro's leases (`kiro_chains`), read by
-  # this awk too, from $LEASES: the lease files there are, found by the
-  # shell's own glob.
+  # it's a path. Then the chains of Kiro's leases and v2 locks
+  # (`kiro_chains`), read by this awk too, from $LEASES, the lease files
+  # there are, found by the shell's own glob, and $LOCKS, the lock files
+  # with when each was last written, by one stat for them all (BSD's, else
+  # GNU's), where there are any.
   leased=
   for f in "$HOME"/.kiro/session-leases/*.lease; do [ -f "$f" ] && leased="$leased$f
 "; done
-  picked=$(printf '%s\n' "$all" | LEASES="$leased" LC_ALL=C awk -v sid="$sid" -v named="$recs $named" \
-    -v self="$$" -v runtime_takes="$runtime_takes" '
+  set --
+  for f in "$HOME"/.kiro/sessions/cli/*.lock; do [ -f "$f" ] && set -- "$@" "$f"; done
+  locked=
+  [ $# -eq 0 ] || locked=$(stat -f '%m %N' "$@" 2>/dev/null || stat -c '%Y %n' "$@" 2>/dev/null)
+  picked=$(printf '%s\n' "$all" | LEASES="$leased" LOCKS="$locked" LC_ALL=C awk -v sid="$sid" \
+    -v named="$recs $named" -v self="$$" -v runtime_takes="$runtime_takes" -v now="$now" '
     function name(w) { sub(/.*\//, "", w); w = tolower(w); sub(/\.(js|mjs|cjs)$/, "", w); return w }
     function next_word(i) { for (i++; i <= N && T[i] == ""; i++) ; return i }
     # Each start of the line that may be its program, at most 4096 bytes:
@@ -3698,8 +3933,8 @@ Linux)
     r#"') || exit 3
   # Each one's program, as `argv` finds it (a file's test is the shell's
   # own): `<pid> <uid>`, then ` <program>` where it isn't the first word.
-  # And Kiro's: of the chains of its leases (`kiro_chain`), the K and E
-  # lines, and those of this conversation to be read as well.
+  # And Kiro's: of the chains of its leases and locks (`kiro_chain`), the K
+  # and E lines, and those of this conversation to be read as well.
   progs= listed= ours= leases=
   # The program of a line, as `how` says to find it: $prog.
   prog_of() {
@@ -3731,7 +3966,7 @@ Linux)
 '
   for l in $picked; do
     case $l in
-    [ka]' '*) kiro_chain "$l" && pick "$kp" "$ku" "$prog"; continue ;;
+    [kav]' '*) kiro_chain "$l" && pick "$kp" "$ku" "$prog"; continue ;;
     esac
     p=${l%% *}; l=${l#* }; u=${l%% *}; how=${l#* }
     case $how in
@@ -5218,6 +5453,14 @@ async fn chat_else_terminal(
                 clock.step("start");
                 match ready(clock, machine, &key, &address).await {
                     Ok(()) => return Ok(address),
+                    // Not without its agent, in a terminal either: Claude
+                    // Code would go on there as no agent.
+                    Err(e) if agent_gone(&e) => {
+                        if let Err(x) = remove_terminal(&address).await {
+                            log::warn!("{address} may still run: {x}");
+                        }
+                        return Err(NotStarted::Failed(e));
+                    }
                     Err(e) => {
                         log::warn!("{address}: {e}; resuming in a terminal once it's gone");
                         if let Err(e) = remove_terminal(&address).await {
@@ -5403,9 +5646,10 @@ async fn set_group(address: String, group: String) -> Result<(), String> {
 }
 
 /// Starts a new Claude Code session in `folder` on `machine`, in a
-/// herdr-core terminal that stays alive, in `group` when given. A host from
-/// ~/.ssh/config herdr-core doesn't reach yet is added first (with herdr-core
-/// installed there if it has none). Its address.
+/// herdr-core terminal that stays alive, in `group` when given, as Claude
+/// Code's agent `agent_name` when given (`claude --agent`; Codex has none).
+/// A host from ~/.ssh/config herdr-core doesn't reach yet is added first
+/// (with herdr-core installed there if it has none). Its address.
 #[tauri::command]
 #[allow(clippy::too_many_arguments)] // the window's named fields, one each
 async fn new_session<R: Runtime>(
@@ -5419,11 +5663,13 @@ async fn new_session<R: Runtime>(
     agent: Option<String>,
     structured: Option<bool>,
     title: Option<String>,
+    agent_name: Option<String>,
 ) -> Result<String, String> {
     let mut clock = timing::Clock::new();
     let on = machine.clone();
     let r = start_session(
         &mut clock, machine, folder, group, model, effort, create, agent, structured, title,
+        agent_name,
     )
     .await;
     timing::timed(&app, "new", on.as_deref(), &r, &clock);
@@ -5442,8 +5688,25 @@ async fn start_session(
     agent: Option<String>,
     structured: Option<bool>,
     title: Option<String>,
+    // Claude Code's agent (None: none).
+    agent_name: Option<String>,
 ) -> Result<String, String> {
     let agent = Agent::parse(agent.as_deref())?;
+    // Claude Code's agent, by a name that can only be one (empty: none).
+    let agent_name = agent_name
+        .map(|a| a.trim().to_string())
+        .filter(|a| !a.is_empty());
+    if let Some(a) = &agent_name {
+        if !agent.has_agents() {
+            return Err("only Claude Code has agents".into());
+        }
+        if !agentd::valid_agent_name(a) {
+            return Err(format!(
+                "not an agent's name: {}",
+                a.chars().take(80).collect::<String>()
+            ));
+        }
+    }
     // Its name, when the window gave one (a random one): the agent keeps it.
     let name = title.as_deref().and_then(session_name);
     // Sessions start in Sheepy's chat unless asked otherwise, and fall back
@@ -5540,6 +5803,9 @@ async fn start_session(
     terminal_args.push("--".into());
     terminal_args.extend(program.clone());
     terminal_args.extend(flags);
+    if let Some(a) = &agent_name {
+        terminal_args.extend(agent.as_agent_flags(a));
+    }
     if let Some(n) = &name {
         terminal_args.extend(agent.name_flags(n));
     }
@@ -5560,6 +5826,7 @@ async fn start_session(
             None,
             model.as_deref(),
             effort.as_deref(),
+            agent_name.as_deref(),
             name.as_deref(),
         ));
         let refs: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -5572,6 +5839,12 @@ async fn start_session(
                 Ok(()) => {
                     in_chat = true;
                     address = Some(a);
+                }
+                // Not in a terminal without its agent either.
+                Err(e) if agent_gone(&e) => {
+                    let _ = hc::run(&["kill", &a]).await;
+                    let _ = hc::run(&["rm", &a]).await;
+                    return Err(e);
                 }
                 Err(e) => {
                     log::warn!("{a}: {e}; starting it in a terminal");
@@ -5712,7 +5985,28 @@ async fn ready(
     if let Err(e) = &r {
         gave_up(e);
     }
-    r.map(|_| ())
+    r.map(|_| ()).map_err(|e| match agentd::missing_agent(&e) {
+        Some(name) => agent_gone_text(name, machine),
+        None => e,
+    })
+}
+
+/// How a session that didn't start because Claude Code has no agent
+/// `name` there any more says so: not started without it (decision: a
+/// session never quietly goes on as another agent). `agent_gone` knows it.
+fn agent_gone_text(name: &str, machine: Option<&str>) -> String {
+    format!(
+        "{AGENT_GONE}‘{name}’ on {}, so Sheepy didn't start the session without it. \
+         Put the agent back (or pick another for a new session) and try again.",
+        machine.unwrap_or("this computer")
+    )
+}
+
+const AGENT_GONE: &str = "Claude Code has no agent ";
+
+/// Whether `e` is `agent_gone_text`'s: nothing else is started instead.
+fn agent_gone(e: &str) -> bool {
+    e.starts_with(AGENT_GONE)
 }
 
 /// How long a chat starting is waited for (`ready`, `ready_held`): for
@@ -5822,6 +6116,10 @@ enum Start<'a> {
     Held,
     /// A fork of it: of the whole conversation (""), or through a point in it.
     Fork(&'a str),
+    /// A conversation of its own from the start, its id the agent's to
+    /// give (labelled once known): a switch to another agent (`switch_to`),
+    /// which isn't a resume of the one it leaves.
+    Fresh,
 }
 
 /// What a chat's agent runs with, where not the agent's own choice.
@@ -5832,6 +6130,9 @@ struct RunsWith {
     /// It runs any tool without asking, as it did where it ran before
     /// (`Agent::trusts_all`).
     trusts_all: bool,
+    /// The agent of its own it runs as (Claude Code's `--agent`); None for
+    /// none given, and a resumed conversation runs as the one its log says.
+    agent_name: Option<String>,
 }
 
 /// Starts a helper on `session` in `cwd` on `machine` (in `group` when
@@ -5886,21 +6187,25 @@ async fn start_helper(
             args.extend(["--label".into(), format!("{CONVERSATION_LABEL}={session}")]);
             args.extend(link.map(Link::labels).unwrap_or_default());
         }
+        Start::Fresh => {}
     }
     args.push("--".into());
     let fork = match start {
         Start::Fork(at) => Some(at),
-        Start::Resume | Start::Held => None,
+        Start::Resume | Start::Held | Start::Fresh => None,
     };
+    let fresh = start == Start::Fresh;
     args.extend(agentd::helper_argv(
         &key,
         agent.id(),
         &program[0],
-        Some(session),
+        (!fresh).then_some(session),
         with.model.as_deref(),
         with.effort.as_deref(),
-        // A resumed conversation keeps the name in its log; a fork has its own.
-        if fork.is_some() { title } else { None },
+        with.agent_name.as_deref(),
+        // A resumed conversation keeps the name in its log; a fork, or a
+        // fresh one, has its own.
+        if fork.is_some() || fresh { title } else { None },
     ));
     if let Some(at) = fork {
         args.extend(["--fork".into(), "1".into()]);
@@ -6004,8 +6309,8 @@ fn needs_ready(state: Option<&Value>, agent: Agent) -> bool {
         && state.and_then(|s| s["version"].as_i64()).unwrap_or(1) < SAYS_CODEX_MODEL
 }
 
-/// What a helper ran its agent with, as its last `state` says: its model
-/// and effort each only when it's one the agent takes at start. A Codex
+/// What a helper ran its agent with, as its last `state` says: its model,
+/// effort and agent each only when it's one the agent takes at start. A Codex
 /// helper's from before `SAYS_CODEX_MODEL` ran its turns on the model it
 /// was started with (`argv`, its terminal's command line) unless one was
 /// chosen since: its state's model then differs from the one its `ready`
@@ -6037,6 +6342,7 @@ fn settings_of(
         model: model.filter(|m| takes(Some(m), None)),
         effort: said(state, "effort").filter(|e| takes(None, Some(e))),
         trusts_all: state.is_some_and(|h| h["trust"] == true),
+        agent_name: said(state, "agent_name").filter(|a| agent.takes_agent(a)),
     }
 }
 
@@ -6941,6 +7247,8 @@ pub fn run() {
             take_over,
             end_outside,
             agent_models,
+            claude_agents,
+            switch_agent,
             setup_status,
             setup_install,
             ensure_encontra,
@@ -8431,6 +8739,7 @@ echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --
             None,
             None,
             None,
+            None,
         ));
         run.extend(agentd::HOLD.map(String::from));
         run
@@ -8722,8 +9031,411 @@ echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --
             Some("claude-opus-5-5"),
             Some("high"),
             None,
+            None,
         ));
         assert_eq!(runs[0], &run);
+    }
+
+    /// The agent it ran as goes on with it, as its model and effort do:
+    /// its helper's last state says which (before its first message its
+    /// log has none to say it).
+    #[tokio::test]
+    async fn a_restart_in_sheepys_chat_keeps_the_claude_code_agent_it_runs_as() {
+        let mut cases = closes(
+            "rg/t1",
+            "/srv/shop",
+            labels(&[
+                ("sheepy.helper", "abc12345"),
+                ("sheepy.agent_session_id", CLAUDE_SESSION),
+            ]),
+        );
+        cases.extend(helper_stops_with(
+            "abc12345",
+            r#", "effort": "low", "agent_name": "shop:oncall""#,
+        ));
+        cases.extend([
+            no_process_runs_it(),
+            (LOOKS_FOR_PROGRAM, program_found("claude")),
+            (r#""run "*"#, started_as("rg/t5")),
+            (READS_A_HELPERS_STATE, helper_said("idle", "")),
+        ]);
+        let herdr = core_answering(&cases);
+        let new = restart_timed(
+            &mut timing::Clock::new(),
+            "rg/t1".into(),
+            CLAUDE_LOG.into(),
+            Some("opus".into()),
+            None,
+        )
+        .await;
+        assert_eq!(new, Ok("rg/t5".to_string()));
+        let got = herdr.calls();
+        let run = got.iter().find(|c| c[0] == "run").expect("started");
+        let key = helper_key(&got);
+        let mut want = agentd::helper_argv(
+            &key,
+            "claude",
+            &claude_path(),
+            Some(CLAUDE_SESSION),
+            Some("opus"),
+            Some("low"),
+            Some("shop:oncall"),
+            None,
+        );
+        want.reverse();
+        let mut tail = run.clone();
+        tail.reverse();
+        assert_eq!(
+            tail[..want.len()],
+            want[..],
+            "the model asked for, its effort and agent"
+        );
+    }
+
+    /// agents.py's handoff, as the stand-in answers it (its text is
+    /// agents.py's own, tested in test/handoff.test.js).
+    const READS_THE_HANDOFF: &str = r#"*" handoff /"*"#;
+    const HANDED_OFF: &str = "<sheepy-handoff from=\"0412402d-2239-43de-b2a4-2e360538da88\" was=\"reviewer\" to=\"oncall\" end=\"900\">\nYou: fix the build\n</sheepy-handoff>";
+
+    /// The stand-in for a switch of sw/t1 (helper abc12345, idle as
+    /// `reviewer` on CLAUDE_SESSION, `more` in its state too): at the first
+    /// look at the helpers, as `first` says; after, exited.
+    fn switching(first: &str, more: &str) -> Vec<(&'static str, String)> {
+        let state = |state: &str| {
+            let line = format!(
+                r#"abc12345	{{"agent": "claude", "state": "{state}", "session": "{CLAUDE_SESSION}", "log": "{CLAUDE_LOG}", "model": "claude-opus-5-5", "effort": "high", "agent_name": "reviewer", "pid": 4242, "version": 7{more}}}"#
+            );
+            Exec::exited(0, &format!("{line}\n"), "").answer().script()
+        };
+        let said = json!({ "text": HANDED_OFF, "messages": 1, "left_out": 0, "end": 900 });
+        let mut cases = vec![
+            (
+                READS_THE_HANDOFF,
+                Exec::exited(0, &said.to_string(), "").answer().script(),
+            ),
+            (r#""exec -i "*"#, Exec::exited(0, "", "").raw().script()),
+            (
+                READS_STATES,
+                format!(
+                    r#"if [ -e "$HERDR_STAND_IN/looked" ]; then {}; else touch "$HERDR_STAND_IN/looked"; {}; fi"#,
+                    state("exited"),
+                    state(first)
+                ),
+            ),
+            (LOOKS_FOR_PROGRAM, program_found("claude")),
+            (r#""run "*"#, started_as("sw/t5")),
+            (READS_A_HELPERS_STATE, helper_said("idle", "")),
+        ];
+        cases.extend(closes(
+            "sw/t1",
+            "/srv/shop",
+            labels(&[
+                (agentd::KEY_LABEL, "abc12345"),
+                (agentd::AGENT_LABEL, "claude"),
+                (GROUP_LABEL, "Shop"),
+                (TITLE_LABEL, "Brie"),
+                (CONVERSATION_LABEL, CLAUDE_SESSION),
+            ]),
+        ));
+        cases
+    }
+
+    /// A switch to another agent is a fresh conversation as that agent
+    /// (never `--resume` with `--agent`: that keeps the old agent's system
+    /// prompt), in the same folder, group and name, on the model and
+    /// effort it had, whose first message is the conversation so far. Only
+    /// then does the old one end: stopped, then closed (archived as
+    /// switched, person.rs), its log left where it is.
+    #[tokio::test]
+    async fn a_switch_to_another_agent_starts_a_fresh_session_as_it_handed_the_conversation() {
+        let herdr = core_answering(&switching("idle", ""));
+        let new = switch_to("sw/t1", "abc12345", Some(" oncall ".into())).await;
+        assert_eq!(new, Ok("sw/t5".to_string()));
+        let got = herdr.calls();
+        let runs: Vec<&Vec<String>> = got.iter().filter(|c| c[0] == "run").collect();
+        assert_eq!(runs.len(), 1, "one start: {got:?}");
+        let key = helper_key(&got);
+        assert_ne!(key, "abc12345");
+        let mut run = argv(&[
+            "run",
+            "--bg",
+            "--json",
+            "--no-parent",
+            "--keep",
+            "--cwd",
+            "/srv/shop",
+            "--on",
+            "sw",
+            "--label",
+            "sheepy.group=Shop",
+            "--label",
+            "sheepy.title=Brie",
+            "--label",
+            &format!("sheepy.helper={key}"),
+            "--label",
+            "sheepy.agent=claude",
+            "--",
+        ]);
+        run.extend(agentd::helper_argv(
+            &key,
+            "claude",
+            &claude_path(),
+            None,
+            Some("claude-opus-5-5"),
+            Some("high"),
+            Some("oncall"),
+            Some("Brie"),
+        ));
+        assert_eq!(
+            runs[0], &run,
+            "not labelled with, nor resuming, the old conversation"
+        );
+        assert!(
+            !runs[0]
+                .iter()
+                .any(|a| a == "--resume" || a.contains(CLAUDE_SESSION))
+        );
+        // The handoff read from its log, as the agent it ran as.
+        let read = got
+            .iter()
+            .find(|c| c.iter().any(|a| a == "handoff"))
+            .expect("the conversation was read");
+        assert_eq!(
+            read[read.len() - 5..],
+            ["handoff", CLAUDE_LOG, CLAUDE_SESSION, "reviewer", "oncall"]
+        );
+        // Its first message to the new one, then the old one's stop.
+        let inbox: Vec<usize> = (0..got.len())
+            .filter(|&i| got[i][..2] == ["exec", "-i"])
+            .collect();
+        assert_eq!(inbox.len(), 2, "{got:?}");
+        assert!(
+            got[inbox[0]].iter().any(|a| a.contains(&key)),
+            "to the new helper"
+        );
+        let sent: Value = serde_json::from_slice(&herdr.stdin(inbox[0]).unwrap()).unwrap();
+        assert_eq!(sent, json!({ "c": "send", "text": HANDED_OFF }));
+        assert!(
+            got[inbox[1]].iter().any(|a| a.contains("abc12345")),
+            "then the old one"
+        );
+        assert_eq!(herdr.stdin(inbox[1]).unwrap(), br#"{"c":"stop"}"#);
+        let start = got.iter().position(|c| c[0] == "run").unwrap();
+        let kill = got
+            .iter()
+            .position(|c| c[..2] == ["kill", "sw/t1"])
+            .expect("closed");
+        assert!(start < inbox[0] && inbox[0] < inbox[1] && inbox[1] < kill);
+        assert!(got.iter().any(|c| c[..2] == ["rm", "sw/t1"]));
+        // Nothing of the old conversation is deleted: no command Sheepy runs
+        // there removes a file (the helper's own source, which `run` carries,
+        // is the helper's, and cleans up its own folder).
+        assert!(
+            !got.iter()
+                .filter(|c| c[0] != "run")
+                .any(|c| c.iter().any(|a| a.contains("rm -") || a.contains("unlink"))),
+            "nothing deleted"
+        );
+    }
+
+    /// No agent asked for: Claude Code on its own (no --agent at all).
+    #[tokio::test]
+    async fn a_switch_to_no_agent_starts_claude_code_on_its_own() {
+        let herdr = core_answering(&switching("idle", ""));
+        assert_eq!(
+            switch_to("sw/t1", "abc12345", Some("".into())).await,
+            Ok("sw/t5".into())
+        );
+        let got = herdr.calls();
+        let run = got.iter().find(|c| c[0] == "run").unwrap();
+        assert!(
+            !run.iter().any(|a| a == "--agent" || a == "--resume"),
+            "{run:?}"
+        );
+    }
+
+    /// While it works, waits on a question, runs something in the
+    /// background or has messages queued, nothing is switched: nothing
+    /// starts, nothing is read or stopped, and it says why.
+    #[tokio::test]
+    async fn a_session_thats_busy_isnt_switched() {
+        for (state, more, why) in [
+            ("working", "", SWITCH_WORKING),
+            ("waiting", "", SWITCH_WAITING),
+            ("idle", r#", "asks": [{"id": 1}]"#, SWITCH_WAITING),
+            (
+                "idle",
+                r#", "queued": 2"#,
+                "Messages to it are still waiting: switch once it has answered them.",
+            ),
+            (
+                "idle",
+                r#", "background": [{"id": "b1"}]"#,
+                "Something it started still runs in the background: switch once that's finished.",
+            ),
+            (
+                "starting",
+                "",
+                "It's still starting: switch once it's ready.",
+            ),
+        ] {
+            let herdr = core_answering(&switching(state, more));
+            assert_eq!(
+                switch_to("sw/t1", "abc12345", Some("oncall".into())).await,
+                Err(why.to_string()),
+                "{state} {more}"
+            );
+            let got = herdr.calls();
+            assert!(
+                got.iter().all(|c| c[0] != "run"
+                    && c[0] != "kill"
+                    && c[..2] != ["exec", "-i"]
+                    && !c.iter().any(|a| a == "handoff")),
+                "{state} {more}: {got:?}"
+            );
+        }
+    }
+
+    /// The same agent, a name that isn't one, or a session that isn't
+    /// Claude Code's: refused before anything starts.
+    #[tokio::test]
+    async fn a_switch_to_the_same_agent_or_a_bad_name_does_nothing() {
+        let herdr = core_answering(&switching("idle", ""));
+        assert_eq!(
+            switch_to("sw/t1", "abc12345", Some("reviewer".into())).await,
+            Err("It runs as reviewer already.".into())
+        );
+        assert_eq!(
+            switch_to("sw/t1", "abc12345", Some("../x".into())).await,
+            Err("not an agent's name: ../x".into())
+        );
+        assert!(
+            herdr
+                .calls()
+                .iter()
+                .all(|c| c[0] != "run" && c[0] != "kill")
+        );
+    }
+
+    /// A new session that doesn't take messages is removed, and the one
+    /// it would replace goes on: nothing of it stopped or closed.
+    #[tokio::test]
+    async fn a_switch_whose_new_session_doesnt_start_leaves_the_old_one_running() {
+        let mut cases = switching("idle", "");
+        cases.retain(|(p, _)| *p != READS_A_HELPERS_STATE);
+        cases.insert(
+            0,
+            (
+                READS_A_HELPERS_STATE,
+                helper_said("exited", r#", "error": "Claude Code didn't start""#),
+            ),
+        );
+        let herdr = core_answering(&cases);
+        let r = switch_to("sw/t1", "abc12345", Some("oncall".into())).await;
+        assert!(
+            r.as_ref()
+                .is_err_and(|e| e.ends_with("This session goes on as it was.")),
+            "{r:?}"
+        );
+        let got = herdr.calls();
+        assert!(
+            got.iter().any(|c| c[..2] == ["kill", "sw/t5"]),
+            "the new one removed: {got:?}"
+        );
+        assert!(
+            !got.iter().any(|c| c[..2] == ["kill", "sw/t1"]),
+            "the old one left running"
+        );
+        assert!(
+            !got.iter().any(|c| c[..2] == ["exec", "-i"]),
+            "nothing sent, nothing stopped"
+        );
+    }
+
+    /// Moved to this Sheepy's helper (an update), on the agent it ran as.
+    #[tokio::test]
+    async fn a_helper_restarted_on_this_sheepys_keeps_its_claude_code_agent() {
+        let mut cases = helper_stops_with("abc12345", r#", "agent_name": "reviewer""#);
+        cases.extend(closes(
+            "rh/t3",
+            "/srv/shop",
+            labels(&[(agentd::KEY_LABEL, "abc12345")]),
+        ));
+        cases.extend([
+            no_process_runs_it(),
+            (LOOKS_FOR_PROGRAM, program_found("claude")),
+            (r#""run "*"#, started_as("rh/t6")),
+            (READS_A_HELPERS_STATE, helper_said("idle", "")),
+        ]);
+        let herdr = core_answering(&cases);
+        let new = agent_restart(
+            "rh/t3".into(),
+            "abc12345".into(),
+            "claude".into(),
+            CLAUDE_SESSION.into(),
+            "/srv/shop".into(),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(new, Ok("rh/t6".to_string()));
+        let got = herdr.calls();
+        let run = got.iter().find(|c| c[0] == "run").expect("started");
+        assert!(
+            run.windows(2).any(|w| w == ["--agent", "reviewer"]),
+            "{run:?}"
+        );
+    }
+
+    /// Resumed after it ended, its chat that can't start because its agent
+    /// is gone isn't replaced by a terminal running Claude Code as no agent.
+    #[tokio::test]
+    async fn a_conversation_whose_agent_is_gone_isnt_resumed_in_a_terminal_without_it() {
+        let herdr = core_answering(&[
+            no_process_runs_it(),
+            (LOOKS_FOR_PROGRAM, program_found("claude")),
+            (r#""run "*"#, started_as("rz/t5")),
+            (
+                READS_A_HELPERS_STATE,
+                helper_said(
+                    "exited",
+                    r#", "error": "Claude Code has no agent", "agent_missing": "oncall""#,
+                ),
+            ),
+            (r#""kill "*"#, Answer::ok(&json!({})).script()),
+            (
+                r#""rm "*"#,
+                Answer::ok(&json!({"removed":"rz/t5"})).script(),
+            ),
+        ]);
+        let r = chat_else_terminal(
+            &mut timing::Clock::new(),
+            Some("rz"),
+            "/srv/shop",
+            None,
+            Agent::Claude,
+            CLAUDE_SESSION,
+            Chat::Unnamed,
+            Some("Brie".into()),
+            &[],
+            &RunsWith::default(),
+        )
+        .await;
+        assert!(
+            matches!(&r, Err(NotStarted::Failed(e)) if *e == agent_gone_text("oncall", Some("rz"))),
+            "said plainly"
+        );
+        let got = herdr.calls();
+        assert_eq!(
+            got.iter().filter(|c| c[0] == "run").count(),
+            1,
+            "no terminal: {got:?}"
+        );
+        let run = got.iter().find(|c| c[0] == "run").unwrap();
+        assert!(
+            !run.iter().any(|w| w == "--agent"),
+            "the helper finds its agent in its log"
+        );
     }
 
     #[tokio::test]
@@ -8733,7 +9445,7 @@ echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --
         cases.push((LOOKS_FOR_PROGRAM, program_found("codex")));
         cases.push((r#""run "*"#, started_as("rx/t2")));
         let herdr = core_answering(&cases);
-        let log = "/home/me/.codex/sessions/2026/12/01/rollout-2026-12-01T15-45-27-01a23391-ddb5-7183-a25d-c6052d8c7d86.jsonl";
+        let log = "/home/me/.codex/sessions/2026/12/01/rollout-2026-12-01T15-45-27-01a20000-0000-7000-8000-000000000010.jsonl";
         let new = restart_timed(
             &mut timing::Clock::new(),
             "rx/t1".into(),
@@ -8754,11 +9466,11 @@ echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --
             "--on",
             "rx",
             "--label",
-            "sheepy.agent_session_id=01a23391-ddb5-7183-a25d-c6052d8c7d86",
+            "sheepy.agent_session_id=01a20000-0000-7000-8000-000000000010",
             "--",
             "/home/me/.local/bin/codex",
             "resume",
-            "01a23391-ddb5-7183-a25d-c6052d8c7d86",
+            "01a20000-0000-7000-8000-000000000010",
             "-c",
             "model_reasoning_effort=xhigh",
         ]);
@@ -9037,6 +9749,7 @@ echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --
             Some(CLAUDE_SESSION),
             None,
             None,
+            None,
             Some("Brie Otter fork"),
         ));
         run.extend(argv(&["--fork", "1", "--fork-at", FORK_AT]));
@@ -9136,6 +9849,7 @@ echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --
             "claude",
             &claude_path(),
             Some(CLAUDE_SESSION),
+            None,
             None,
             None,
             Some("Fork"),
@@ -9289,6 +10003,7 @@ echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --
             "claude",
             &claude_path(),
             Some(CLAUDE_SESSION),
+            None,
             None,
             None,
             None,
@@ -9979,6 +10694,7 @@ echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --
             None,
             None,
             None,
+            None,
         ));
         let mut expected = vec![
             argv(&["get", "af/t3", "--json"]),
@@ -10172,6 +10888,7 @@ echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --
             Some(CLAUDE_SESSION),
             Some("claude-opus-5-5"),
             Some("high"),
+            None,
             None,
         ));
         assert_stopped_first(&got, "ar");
@@ -13327,6 +14044,7 @@ echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --
             None,
             None,
             Some("Brie Otter".into()),
+            None,
         )
         .await;
         assert_eq!(r, Ok("ns1/t4".to_string()));
@@ -13359,6 +14077,7 @@ echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --
             None,
             Some("opus"),
             Some("high"),
+            None,
             Some("Brie Otter"),
         ));
         assert_eq!(
@@ -13421,6 +14140,7 @@ echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --
             None,
             Some(true),
             Some("Brie Otter".into()),
+            None,
         )
         .await;
         assert_eq!(r, Ok("ns2/t5".to_string()));
@@ -13452,6 +14172,199 @@ echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --
     }
 
     #[tokio::test]
+    async fn a_new_session_runs_as_the_claude_code_agent_chosen() {
+        let mut cases = programs_found();
+        cases.extend([
+            (
+                r#""machine ls "*"#,
+                Answer::ok(&machine_list(&["na1"])).script(),
+            ),
+            (CHECKS_A_FOLDER, folder_is("dir", "/srv/shop")),
+            (r#""run "*"#, started_as("na1/t4")),
+            (READS_A_HELPERS_STATE, helper_said("idle", "")),
+        ]);
+        let herdr = core_answering(&cases);
+        warmed("na1").await;
+        let r = start_session(
+            &mut timing::Clock::new(),
+            Some("na1".into()),
+            Some("/srv/shop".into()),
+            None,
+            None,
+            Some("high".into()),
+            None,
+            None,
+            None,
+            None,
+            Some(" shop:oncall ".into()),
+        )
+        .await;
+        assert_eq!(r, Ok("na1/t4".to_string()));
+        let got = after(&herdr, WARMING);
+        let key = helper_key(&got);
+        let mut run = argv(&[
+            "run",
+            "--bg",
+            "--json",
+            "--no-parent",
+            "--keep",
+            "--cwd",
+            "/srv/shop",
+            "--on",
+            "na1",
+            "--label",
+            &format!("sheepy.helper={key}"),
+            "--label",
+            "sheepy.agent=claude",
+            "--",
+        ]);
+        run.extend(agentd::helper_argv(
+            &key,
+            "claude",
+            &claude_path(),
+            None,
+            None,
+            Some("high"),
+            Some("shop:oncall"),
+            None,
+        ));
+        assert_eq!(got[2], run);
+        assert!(
+            run.windows(2).any(|w| w == ["--agent", "shop:oncall"]),
+            "the helper is told"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_new_session_whose_chat_cant_start_runs_in_a_terminal_as_its_agent() {
+        let mut cases = programs_found();
+        cases.extend([
+            (
+                r#""machine ls "*"#,
+                Answer::ok(&machine_list(&["na2"])).script(),
+            ),
+            (CHECKS_A_FOLDER, folder_is("dir", "/srv/shop")),
+            (r#""run "*" python3 "*"#, started_as("na2/t4")),
+            (r#""run "*"#, started_as("na2/t5")),
+            (
+                READS_A_HELPERS_STATE,
+                helper_said("exited", r#", "error": "it didn't start""#),
+            ),
+            (r#""kill "*"#, Answer::ok(&json!({})).script()),
+            (
+                r#""rm "*"#,
+                Answer::ok(&json!({"removed":"na2/t4"})).script(),
+            ),
+        ]);
+        let herdr = core_answering(&cases);
+        warmed("na2").await;
+        let r = start_session(
+            &mut timing::Clock::new(),
+            Some("na2".into()),
+            Some("/srv/shop".into()),
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(true),
+            Some("Brie Otter".into()),
+            Some("reviewer".into()),
+        )
+        .await;
+        assert_eq!(r, Ok("na2/t5".to_string()));
+        let got = herdr.calls();
+        let terminal = got.last().unwrap();
+        assert_eq!(
+            terminal[terminal.len() - 4..],
+            argv(&["--agent", "reviewer", "--name", "Brie Otter"])[..],
+            "Claude Code's own screen, as the same agent"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_new_session_whose_agent_claude_code_doesnt_have_isnt_started_without_it() {
+        let mut cases = programs_found();
+        cases.extend([
+            (
+                r#""machine ls "*"#,
+                Answer::ok(&machine_list(&["na3"])).script(),
+            ),
+            (CHECKS_A_FOLDER, folder_is("dir", "/srv/shop")),
+            (r#""run "*"#, started_as("na3/t4")),
+            (
+                READS_A_HELPERS_STATE,
+                helper_said(
+                    "exited",
+                    r#", "error": "Claude Code has no agent", "agent_missing": "oncall""#,
+                ),
+            ),
+            (r#""kill "*"#, Answer::ok(&json!({})).script()),
+            (
+                r#""rm "*"#,
+                Answer::ok(&json!({"removed":"na3/t4"})).script(),
+            ),
+        ]);
+        let herdr = core_answering(&cases);
+        warmed("na3").await;
+        let r = start_session(
+            &mut timing::Clock::new(),
+            Some("na3".into()),
+            Some("/srv/shop".into()),
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(true),
+            None,
+            Some("oncall".into()),
+        )
+        .await;
+        assert_eq!(r, Err(agent_gone_text("oncall", Some("na3"))));
+        let got = after(&herdr, WARMING);
+        let runs = got.iter().filter(|c| c[0] == "run").count();
+        assert_eq!(runs, 1, "no terminal in its place: {got:?}");
+        assert_eq!(
+            got[got.len() - 2..],
+            [argv(&["kill", "na3/t4"]), argv(&["rm", "na3/t4"])],
+            "its chat removed"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_new_session_takes_an_agent_only_for_claude_code_and_by_a_plausible_name() {
+        let herdr = core_answering(&[]);
+        for (agent, name, why) in [
+            (Some("codex"), "reviewer", "only Claude Code has agents"),
+            (None, "--help", "not an agent's name: --help"),
+            (None, "../reviewer", "not an agent's name: ../reviewer"),
+            (None, "a b", "not an agent's name: a b"),
+        ] {
+            let r = start_session(
+                &mut timing::Clock::new(),
+                Some("na4".into()),
+                None,
+                None,
+                None,
+                None,
+                None,
+                agent.map(String::from),
+                None,
+                None,
+                Some(name.into()),
+            )
+            .await;
+            assert_eq!(r, Err(why.to_string()), "{name}");
+        }
+        assert_eq!(
+            herdr.calls(),
+            Vec::<Vec<String>>::new(),
+            "nothing asked of herdr-core"
+        );
+    }
+
+    #[tokio::test]
     async fn a_new_codex_session_asked_for_a_terminal_gets_one_at_once() {
         let mut cases = programs_found();
         cases.extend([
@@ -13474,6 +14387,7 @@ echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --
             Some("codex".into()),
             Some(false),
             Some("Gouda".into()),
+            None,
         )
         .await;
         assert_eq!(r, Ok("ns3/t2".to_string()));
@@ -13532,6 +14446,7 @@ echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --
             None,
             Some(false),
             None,
+            None,
         )
         .await;
         assert_eq!(r, Ok("ns4/t1".to_string()));
@@ -13573,6 +14488,7 @@ echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --
             None,
             None,
             None,
+            None,
         )
         .await;
         assert_eq!(
@@ -13582,6 +14498,7 @@ echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --
         let r = start_session(
             &mut timing::Clock::new(),
             Some("-oProxy=x".into()),
+            None,
             None,
             None,
             None,
@@ -13629,6 +14546,7 @@ echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --
                     None,
                     None,
                     create,
+                    None,
                     None,
                     None,
                     None,
@@ -13698,6 +14616,7 @@ echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --
             Some(true),
             None,
             Some(false),
+            None,
             None,
         )
         .await;
@@ -13770,6 +14689,7 @@ echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --
             None,
             None,
             None,
+            None,
         )
         .await;
         assert_eq!(
@@ -13800,6 +14720,7 @@ echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --
                     effort,
                     None,
                     agent,
+                    None,
                     None,
                     None,
                 )
@@ -14500,6 +15421,7 @@ echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --
                 None,
                 Some("aider".into()),
                 None,
+                None,
                 None
             )
             .await,
@@ -14831,6 +15753,7 @@ echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --
             Some("codex".into()),
             Some(false),
             None,
+            None,
         )
         .await;
         assert_eq!(r, Ok("t2".to_string()));
@@ -14986,6 +15909,149 @@ esac
                 exec_head("dv", "30", RUNS_AGENTS_PY, &[AGENTS_PY, "saved", "codex"]),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn claude_codes_agents_are_read_there_for_the_folder_and_only_for_a_folder() {
+        let listing = r#"{"agents":[{"name":"reviewer","description":"Reviews a change","source":"user","plugin":null,"path":"/home/me/.claude/agents/reviewer.md"}],"skipped":[],"partial":false}"#;
+        let herdr = core_answering(&[
+            (
+                r#"*" claude-agents /srv/shop""#,
+                Exec::exited(0, listing, "").answer().script(),
+            ),
+            (
+                r#"*" claude-agents /srv/broken""#,
+                Exec::exited(1, "", "Traceback…\nOSError: no")
+                    .answer()
+                    .script(),
+            ),
+            (
+                r#"*" claude-agents /srv/bare""#,
+                Exec::exited(127, "", "").answer().script(),
+            ),
+        ]);
+        assert_eq!(
+            claude_agents(Some("vps".into()), "/srv/shop".into()).await,
+            Ok(serde_json::from_str::<Value>(listing).unwrap())
+        );
+        assert_eq!(
+            claude_agents(Some("vps".into()), "/srv/broken".into()).await,
+            Err("OSError: no".into()),
+            "its own words, the last line"
+        );
+        assert_eq!(
+            claude_agents(Some("vps".into()), "/srv/bare".into()).await,
+            Err("python3 isn't installed there, so Sheepy can't read its agents".into())
+        );
+        for not in ["-rf", "/srv/a\nb", "/srv/\u{7}"] {
+            assert_eq!(
+                claude_agents(Some("vps".into()), not.into()).await,
+                Err("not a folder".into()),
+                "{not:?}"
+            );
+        }
+        assert_eq!(
+            exec_heads(&herdr),
+            ["/srv/shop", "/srv/broken", "/srv/bare"].map(|f| exec_head(
+                "vps",
+                "20",
+                RUNS_AGENTS_PY,
+                &[AGENTS_PY, "claude-agents", f]
+            )),
+            "one read-only look each, with a time limit; none for a folder that isn't one"
+        );
+    }
+
+    /// The listing, run here against a home of the test's own: the agents
+    /// script as Sheepy runs it (agents.py; test/claude-agents.test.js has
+    /// the rest of what it reads).
+    #[tokio::test]
+    async fn claude_codes_agents_here_are_read_from_the_fake_home() {
+        let home = hc::fake::Home::new();
+        let none = claude_agents(None, "~".into()).await.unwrap();
+        assert_eq!(none["agents"], serde_json::json!([]));
+        let mine = home.join(".claude/agents");
+        let project = home.join("shop/.claude/agents");
+        std::fs::create_dir_all(&mine).unwrap();
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(
+            mine.join("reviewer.md"),
+            "---\nname: reviewer\ndescription: Reviews a change\n---\nYou review.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            project.join("oncall.md"),
+            "---\nname: oncall\ndescription: \"Answers pages\"\n---\n",
+        )
+        .unwrap();
+        let found = claude_agents(None, home.join("shop").to_string_lossy().into_owned())
+            .await
+            .unwrap();
+        let names: Vec<(&str, &str, &str)> = found["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| {
+                (
+                    a["name"].as_str().unwrap(),
+                    a["description"].as_str().unwrap(),
+                    a["source"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            names,
+            [
+                ("oncall", "Answers pages", "project"),
+                ("reviewer", "Reviews a change", "user")
+            ]
+        );
+    }
+
+    #[test]
+    fn a_helpers_last_state_gives_its_agent_only_for_claude_code_and_only_a_plausible_one() {
+        let state = |agent_name: &str| serde_json::json!({"model": "opus", "effort": "high", "agent_name": agent_name});
+        assert_eq!(
+            settings_of(Some(&state("shop:oncall")), Agent::Claude, &[], None),
+            RunsWith {
+                model: Some("opus".into()),
+                effort: Some("high".into()),
+                agent_name: Some("shop:oncall".into()),
+                ..RunsWith::default()
+            }
+        );
+        assert_eq!(
+            settings_of(
+                Some(&state("--dangerously-skip-permissions")),
+                Agent::Claude,
+                &[],
+                None
+            )
+            .agent_name,
+            None
+        );
+        assert_eq!(
+            settings_of(Some(&state("reviewer")), Agent::Codex, &[], None).agent_name,
+            None,
+            "Codex has none"
+        );
+        assert_eq!(
+            settings_of(None, Agent::Claude, &[], None),
+            RunsWith::default()
+        );
+    }
+
+    #[test]
+    fn a_start_without_its_agent_says_so_and_is_told_apart() {
+        let e = agent_gone_text("shop:oncall", Some("devhost"));
+        assert!(agent_gone(&e), "{e}");
+        assert_eq!(
+            e,
+            "Claude Code has no agent ‘shop:oncall’ on devhost, so Sheepy didn't start the session \
+             without it. Put the agent back (or pick another for a new session) and try again."
+        );
+        assert!(agent_gone_text("reviewer", None).contains("on this computer"));
+        assert!(!agent_gone("the chat stopped as it started: it quit"));
     }
 
     #[tokio::test]

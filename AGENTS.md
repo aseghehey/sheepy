@@ -201,9 +201,10 @@ they wait until something happens (`test/patience.js`).
   at its last merge with `main`, and again if `main` moves first.
   *Why:* Sheepy restarts only helpers older than its own version; a
   branch that lands second at the same number never reaches the helpers
-  already running. `test/helper.test.js` checks the two numbers match;
-  nothing yet checks they're above main's, so compare with `origin/main`
-  before merging.
+  already running. `test/helper.test.js` checks the two numbers match,
+  and, where the clone has `origin/main`, that a helper changed since the
+  branch met main is above main's; a shallow clone (CI's) skips that, so
+  compare with `origin/main` before merging there.
 - **One file per job per agent** (`agents/<agent>/run.py`, `find.py`),
   joined at build time; an agent's own names start with its name
   (`kiro_leases`).

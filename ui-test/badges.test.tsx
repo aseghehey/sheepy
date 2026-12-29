@@ -61,8 +61,8 @@ describe("the badges' registry", () => {
 
   it("finds its providers by their files in src/lib/badges, sorted by name", () => {
     const names = PROVIDERS.map((p) => p.name);
-    expect(names).toEqual(["activity", "background", "context"]);
-    expect(composerBadges({ ...view, state: "working", usage: { used: 10, max: 100 } }).map((s) => s.id)).toEqual(["activity", "context"]);
+    expect(names).toEqual(["activity", "background", "context", "model", "runs-as"]);
+    expect(composerBadges({ ...view, state: "working", usage: { used: 10, max: 100 } }).map((s) => s.id)).toEqual(["model", "activity", "context"]);
   });
 });
 

@@ -13,6 +13,8 @@ export const commands = [
   { name: "config", help: "Open its settings", group: "session", chat: "settings" },
   { name: "permissions", help: "See and change what it may do without asking", group: "session", chat: "terminal" },
   { name: "mcp", help: "Show its MCP servers and reconnect them", group: "session", chat: "mcp" },
+  // Sheepy's own (lib/handoff.js agentCommand): Claude Code's terminal has /agents to manage them, no /agent.
+  { name: "agent", help: "Switch to another of Claude Code's agents", args: "[name|none]", group: "session", chat: "switch", terminal: false },
   { name: "help", help: "List every command", group: "session", chat: "menu" },
   { name: "context", help: "Show what's using the context", group: "context" },
   { name: "compact", help: "Summarize the conversation to free up context", args: "[instructions]", group: "context" },

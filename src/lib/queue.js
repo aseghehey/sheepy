@@ -7,7 +7,8 @@ const norm = (s) => savedImages(String(s ?? "")).text.replace(/<\/?pasted_conten
 
 // What Claude Code queues for itself (a background task's or monitor's
 // notification, another session's message): not the person's.
-const OWN = /^<(task-notification|cross-session-message|system-reminder|local-command|command-)/;
+const OWN = /^<(task-notification|cross-session-message|system-reminder|local-command|command-|sheepy-handoff )/;
+const HANDOFF = /^<sheepy-handoff /;
 
 // A message of the person's in the conversation is this one: the same text,
 // or one holding it (Claude Code wraps a long paste in <pasted_content>).
@@ -40,7 +41,8 @@ export function queuedView(pending, entries, queue, busy = true, held = []) {
     shown.add(text);
     out.push({ id: `q:${text}`, text, state: "queued" });
   }
-  const listed = busy ? (held ?? []).map(String) : [];
+  // Not a switch's handoff, which Sheepy sends (lib/handoff.js).
+  const listed = busy ? (held ?? []).map(String).filter((t) => !HANDOFF.test(t.trimStart())) : [];
   listed.forEach((text, i) => out.push({ id: `h:${i}`, text, state: "queued" }));
   const unclaimed = listed.map(norm);
   for (const p of pending ?? []) {

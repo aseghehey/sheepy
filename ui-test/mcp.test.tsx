@@ -8,13 +8,13 @@ import { HELPER_VERSION } from "../src/lib/helper.js";
 
 const KEY = "6b133875abcd";
 const LOG = "/h/.claude/projects/-srv-shop/s1.jsonl";
-const term = (agent: "claude" | "codex") => ({ address: "devdesk/t7", state: "live", agent: null, title: "", status: null,
+const term = (agent: "claude" | "codex") => ({ address: "devhost/t7", state: "live", agent: null, title: "", status: null,
   labels: { "sheepy.helper": KEY, "sheepy.agent": agent, "sheepy.title": "Fix checkout" },
   foreground: { name: "Python", pid: 70, cwd: "/srv/shop" } });
 
 function serve(agent: "claude" | "codex" = "claude") {
   handlers.terminals = () => ({ terminals: [term(agent)] });
-  handlers.machines = () => ({ machines: [{ name: "devdesk", state: "connected" }] });
+  handlers.machines = () => ({ machines: [{ name: "devhost", state: "connected" }] });
   handlers.ssh_hosts = () => [];
   handlers.models = () => [];
   handlers.discover = () => ({ sessions: [] });
@@ -23,7 +23,9 @@ function serve(agent: "claude" | "codex" = "claude") {
   handlers.agent_command = () => null;
 }
 const side = () => within(document.querySelector("aside.sidebar") as HTMLElement);
-const events = (...es: any[]) => emit("log", { id: `agent:devdesk:${KEY}`, first: true, from: 0, to: 10, lines: es.map((e, i) => ({ at: i, line: JSON.stringify(e) })) });
+const events = (...es: any[]) => emit("log", { id: `agent:devhost:${KEY}`, first: true, from: 0, to: 10, lines: es.map((e, i) => ({ at: i, line: JSON.stringify(e) })) });
+// What it writes while the chat reads it (not the first read, its past).
+const later = (...es: any[]) => emit("log", { id: `agent:devhost:${KEY}`, first: false, from: 10, to: 20, lines: es.map((e, i) => ({ at: 10 + i, line: JSON.stringify(e) })) });
 const commands = () => callsOf("agent_command").map((c) => c.command);
 const SERVERS = [
   { name: "github", status: "connected", scope: "user", tools: 12, error: null },
@@ -130,7 +132,7 @@ describe("/mcp on a session started before Sheepy had it", () => {
   it("says its helper is older, instead of asking forever", async () => {
     serve("claude");
     const card = await slashMcp("Claude");
-    events({ t: "ready" }, { t: "error", text: "unknown command 'mcp'" });
+    later({ t: "error", text: "unknown command 'mcp'" });
     expect((await within(card).findByRole("alert")).textContent).toMatch(/helper is older than this Sheepy/);
     expect(within(card).queryByText(/Asking Claude Code/)).toBeNull();
   });

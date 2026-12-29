@@ -31,6 +31,7 @@ import { newLinks, forkOf, forkedAddresses, forkParents, parentAddress, sessionO
 import { checkDue, UPDATE_EVERY } from "./lib/update.js";
 import { reconcilerLines, conversationName, endedIn, reachOf, checking, violationsOf, runsAgain, loopsOf, windowRole } from "./lib/reconciler.js";
 import { plainError, holderOf } from "./lib/errors.js";
+import { LogoDefs } from "./components/icons";
 import type { Machine } from "./lib/core";
 
 /** A conversation as the reconciler names it (sessions/act.rs `Conversation`): what Resume needs. */
@@ -770,6 +771,7 @@ export default function App() {
     <KeysContext.Provider value={shortcuts.keys}>
     <OpenFile.Provider value={viewer.open}>
     <div className={`app ${view.sidebar ? "" : "no-sidebar"}`}>
+      <LogoDefs />
       {/* The sidebar hidden (⌃⌘S): a button to bring it back, past the window's buttons. */}
       {!view.sidebar && (
         <button className="head-btn sidebar-show" title={`Show sidebar${sidebarHint}`} aria-label="Show sidebar" onClick={() => setView({ sidebar: true })}>

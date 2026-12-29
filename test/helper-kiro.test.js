@@ -2,108 +2,14 @@
 // Client Protocol it speaks (agents/acp/run.py) and what Kiro adds to it
 // (agents/kiro/run.py), against a stand-in shaped as kiro-cli 3.14's own
 // answers. As in helper-chat.test.js, nothing here depends on timing.
-import { test as nodeTest } from "node:test";
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
-import { IN_HERDR, chatWith, pick, without } from "./chat.js";
-import { HELPER } from "./python.js";
-import { PATIENT, until } from "./patience.js";
+import { join } from "node:path";
+import { pick, without } from "./chat.js";
+import { until } from "./patience.js";
 import { readEvents } from "../src/lib/helper.js";
-
-const test = (name, fn) => nodeTest(name, { timeout: 5 * PATIENT }, fn);
-
-const SESSION = "sess_0412402d-2239-43de-b2a4-2e360538da88";
-const FORK = "sess_7777402d-2239-43de-b2a4-2e360538da88";
-
-// `kiro-cli acp`: JSON-RPC, one message a line. It keeps every line it's
-// sent, and answers each request from `answers` (method -> { result } or
-// { error }), else as Kiro would: a session with its options, an option
-// changed. A prompt is answered when its turn ends, which `reactions` say
-// (`{ end: reason }`, or `{ end: null, error }`): the first of them a line
-// matches ({ on: { dotted path: value }, say: [...] }) says its messages.
-// With `holdOpening` it opens a session once <program>.go is there (or quits,
-// for <program>.quit); only model `effortOf` has an effort; `first`, what it says before a new one. `whoami` answers with `account`.
-const KIRO = `#!/usr/bin/env python3
-import json, os, sys, time
-base = sys.argv[0]
-plan = json.load(open(base + ".plan"))
-if sys.argv[1:] == ["--version"]:
-    print("kiro-cli 3.14.0")
-    sys.exit(0)
-if sys.argv[1:] == ["whoami", "--format", "json"]:
-    print(plan["whoami"])
-    sys.exit(plan["whoamiExit"])
-json.dump(sys.argv[1:], open(base + ".args", "w"))
-answers, reactions = plan.get("answers", {}), plan.get("reactions", [])
-seen = open(base + ".requests", "a")
-chosen = {"model": "auto", "effort": "medium"}
-prompt = [None]
-def out(o): print(json.dumps(dict({"jsonrpc": "2.0"}, **o)), flush=True)
-def options():
-    return [{"id": "model", "category": "model", "currentValue": chosen["model"]},
-            *([{"id": "effort", "category": "thought_level", "currentValue": chosen["effort"]}] if plan.get("effortOf") in (None, chosen["model"]) else []),
-            {"id": "mode", "category": "mode", "currentValue": "vibe"}]
-def at(m, path):
-    for key in path.split("."):
-        m = m.get(key) if isinstance(m, dict) else None
-    return m
-def default(method, params):
-    if method == "session/load" and "asksFirst" in plan:
-        out(plan["asksFirst"])
-    while plan.get("holdOpening") and method == "session/load" and not os.path.exists(base + ".go"):
-        if os.path.exists(base + ".quit"): sys.exit(3)
-        time.sleep(0.02)
-    for o in plan.pop("first", []) if method == "session/new" else []:
-        out(o)
-    if method == "session/load":
-        out({"method": "session/update", "params": {"sessionId": params["sessionId"], "update": {"sessionUpdate": "config_option_update", "configOptions": options()}}})
-        return {"result": {"_meta": {"title": plan.get("title", "As it was kept")}}}
-    if method == "session/fork":
-        return {"result": {"sessionId": "${FORK}"}} # and no more: it's to be loaded
-    if method == "session/new":
-        return {"result": {"sessionId": "${SESSION}", "configOptions": options()}}
-    if method == "session/set_config_option":
-        chosen[params["configId"]] = params["value"]
-    return {"result": {"configOptions": options()}}
-for line in sys.stdin:
-    seen.write(line); seen.flush()
-    m = json.loads(line)
-    if m.get("method") == "session/prompt":
-        prompt[0] = m["id"]
-    elif "id" in m and "method" in m:
-        out(dict(answers.get(m["method"]) or default(m["method"], m["params"]), id=m["id"]))
-    if reactions and all(at(m, k) == v for k, v in reactions[0]["on"].items()):
-        for o in reactions.pop(0)["say"]:
-            if "quit" in o:
-                sys.exit(3)
-            elif "end" in o:
-                out(dict({"error": o["error"]} if "error" in o else {"result": {"stopReason": o["end"]}}, id=prompt[0]))
-            else:
-                out(o)
-`;
-const chat = chatWith({ kiro: KIRO });
-
-const PROMPT = { on: { method: "session/prompt" } };
-const PROMPT_SAYS_NOTHING = { ...PROMPT, say: [] };
-const update = (u) => ({ method: "session/update", params: { sessionId: SESSION, update: u } });
-const says = (text) => update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text } });
-const calls = (toolCallId, more) => update({ sessionUpdate: "tool_call", toolCallId, ...more });
-const CHOICES = [{ optionId: "y", name: "Yes", kind: "allow_once" }, { optionId: "a", name: "Always allow ls", kind: "allow_always" }, { optionId: "n", name: "No", kind: "reject_once" }];
-const permission = (id, toolCallId, options = CHOICES) => ({ id, method: "session/request_permission", params: { sessionId: SESSION, toolCall: { toolCallId }, options } });
-const ready = (s) => s.event("the session", (e) => e.t === "ready");
-const turns = (s, n) => until(`turn ${n}'s end`, () => s.state()?.turns === n);
-const answersTo = (s) => s.requests().filter((r) => !r.method).map((r) => [r.id, r.result]);
-const asks = (s, method) => s.requests().filter((r) => r.method === method).map((r) => r.params);
-/** Kiro's log of `session` in the chat's home, as it writes it with the first message. */
-const writeLog = (s, session = SESSION) => {
-  const log = join(s.home, ".kiro/sessions/9f86d081884c7d65", session, "messages.jsonl");
-  mkdirSync(dirname(log), { recursive: true });
-  writeFileSync(log, "{}\n");
-  return log;
-};
+import { test, SESSION, FORK, chat, PROMPT, PROMPT_SAYS_NOTHING, update, says, calls, CHOICES, permission, ready, turns, answersTo, asks, writeLog } from "./kiro-chat.js";
 
 test("a new session: its folder, name, model and effort; its log once it's there; a message with a picture, and its answer", async (t) => {
   const s = chat(t, "kiro", { reactions: [{ ...PROMPT, say: [says("Look"), says("ing.\n"), calls("c1", { kind: "read", title: "Reading" }), says("It's a "), says("cat."), { end: "end_turn" }] }] },
@@ -549,15 +455,17 @@ test("changed in the chat: its model, effort and name; its commands and MCP serv
   assert.deepEqual(s.events("mcp").map((e) => e.servers), [server("starting", 0), server("connected", 2), server("connected", 2)]);
 });
 
-test("a setting this Kiro hasn't says so; one it won't take says why", async (t) => {
+test("an effort where its model has none is no error, and isn't asked for; a model it won't take says why", async (t) => {
   const s = chat(t, "kiro", { answers: { "session/new": { result: { sessionId: SESSION, configOptions: [{ id: "model", currentValue: "auto" }] } }, "session/set_config_option": { error: { message: "No such model" } } } });
   await ready(s);
   await s.command({ c: "effort", effort: "high" });
   await s.command({ c: "model", model: "m-0" });
   await s.event("why not", (e) => e.t === "error" && e.text === "No such model");
   assert.equal(await s.stop(), 0);
-  assert.deepEqual(s.events("error").map((e) => e.text), ["Kiro doesn't let its effort be changed here", "No such model"]);
-  assert.equal(s.state().model, "auto");
+  assert.deepEqual(s.events("error").map((e) => e.text), ["No such model"]);
+  assert.deepEqual(s.events("notice").map((e) => e.text), ["Kiro's model has no effort setting: effort high isn't used"]);
+  assert.deepEqual(asks(s, "session/set_config_option").map((p) => p.configId), ["model"], "no effort asked for");
+  assert.deepEqual(pick(s.state(), ["model", "effort", "efforts"]), { model: "auto", effort: null, efforts: [] });
 });
 
 for (const [what, whoami, whoamiExit, signin, ends] of [
@@ -622,11 +530,43 @@ test("a model it won't start on: it says why, and the session goes on with its o
   assert.deepEqual(pick(s.state(), ["model", "reply"]), { model: "auto", reply: "Fine." });
 });
 
-test("an effort asked for where the model has none: it says it can't be changed", async (t) => {
+test("an effort chosen for a new session whose model has none: dropped quietly as it opens, and none is shown", async (t) => {
   const s = chat(t, "kiro", { effortOf: "m-2" }, { args: ["--effort", "low"] });
   await ready(s);
   assert.equal(await s.stop(), 0);
-  assert.deepEqual(s.events("error").map((e) => e.text), ["Kiro doesn't let its effort be changed here"]);
+  assert.deepEqual(s.events("error"), [], "no error");
+  assert.deepEqual(asks(s, "session/set_config_option"), [], "nothing asked of Kiro");
+  assert.deepEqual(pick(s.state(), ["model", "effort", "efforts", "error"]), { model: "auto", effort: null, efforts: [], error: undefined });
+});
+
+test("the same with a model chosen too that has none: the model is set, the effort dropped", async (t) => {
+  const s = chat(t, "kiro", { effortOf: "m-2" }, { args: ["--model", "m-5", "--effort", "high"] });
+  await ready(s);
+  assert.equal(await s.stop(), 0);
+  assert.deepEqual(s.events("error"), []);
+  assert.deepEqual(asks(s, "session/set_config_option").map((p) => [p.configId, p.value]), [["model", "m-5"]]);
+  assert.deepEqual(pick(s.state(), ["model", "effort", "efforts"]), { model: "m-5", effort: null, efforts: [] });
+});
+
+test("mid-conversation: the efforts its model takes are said; changed on a model with one, none on a model without, and back", async (t) => {
+  const s = chat(t, "kiro", { effortOf: "m-2", reactions: [{ ...PROMPT, say: [says("Done."), { end: "end_turn" }] }] });
+  await ready(s);
+  assert.deepEqual(pick(s.state(), ["model", "effort", "efforts"]), { model: "auto", effort: null, efforts: [] }, "its first model has none");
+  await s.command({ c: "send", text: "go" });
+  await turns(s, 1);
+  await s.command({ c: "model", model: "m-2" });
+  await until("its efforts", () => s.state()?.efforts?.length === 3);
+  assert.deepEqual(pick(s.state(), ["model", "effort", "efforts"]), { model: "m-2", effort: "medium", efforts: ["low", "medium", "high"] });
+  await s.command({ c: "effort", effort: "high" });
+  await until("its effort", () => s.state()?.effort === "high");
+  await s.command({ c: "model", model: "auto" });
+  await until("no efforts", () => s.state()?.efforts?.length === 0);
+  await s.command({ c: "effort", effort: "low" });
+  await s.event("dropped", (e) => e.t === "notice" && /no effort setting/.test(e.text));
+  assert.equal(await s.stop(), 0);
+  assert.deepEqual(asks(s, "session/set_config_option").map((p) => [p.configId, p.value]), [["model", "m-2"], ["effort", "high"], ["model", "auto"]]);
+  assert.deepEqual(s.events("error"), []);
+  assert.deepEqual(pick(s.state(), ["model", "effort", "efforts"]), { model: "auto", effort: null, efforts: [] });
 });
 
 test("a fork of a session whose effort its model no longer has: nothing to say of it", async (t) => {
@@ -731,80 +671,3 @@ test("Kiro quits as it opens: the messages sent are said, a picture too, the oth
  * which its `write` adds to. What was sent after session/new, a request by
  * its method and an answer as [id, result], with the state at the end.
  */
-function inOrder(t, script) {
-  const folder = mkdtempSync(join(tmpdir(), "sheepy-kiro-order-"));
-  t.after(() => rmSync(folder, { recursive: true, force: true }));
-  const py = `import json, runpy, sys
-names = runpy.run_path(sys.argv[1])
-runner = names["KiroRunner"](names["Helper"](sys.argv[2], "kiro"), names["Plan"]("/tmp", "kiro-cli"))
-sent = []
-runner.write = sent.append
-runner.open()
-runner.heard({"id": 1, "result": {"sessionId": "sess_1"}})
-def send(text): runner.obey({"c": "send", "text": text})
-def stop(): runner.obey({"c": "interrupt"})
-def ends(reason): runner.heard({"id": [m["id"] for m in sent if m.get("method") == "session/prompt"][-1], "result": {"stopReason": reason}})
-def asks(id): runner.heard({"id": id, "method": "session/request_permission", "params": {"toolCall": {}, "options": [{"optionId": "y", "kind": "allow_once"}]}})
-${script}
-state = runner.h.state
-print(json.dumps({"sent": [m.get("method") or [m["id"], m["result"]] for m in sent[1:]], "stopped": state["stopped"], "asks": [a["id"] for a in state["asks"]]}))`;
-  // Outside herdr-core, as the tests run anywhere: in one of its terminals
-  // (HC_TERMINAL_ID) the helper writes its status (OSC 7501) on stdout, the
-  // terminal, where this script writes what it found.
-  const ran = spawnSync("python3", ["-c", py, HELPER, folder], { encoding: "utf8", env: without(process.env, IN_HERDR) });
-  assert.equal(ran.stderr, "");
-  return JSON.parse(ran.stdout);
-}
-const CALLED_OFF = { outcome: { outcome: "cancelled" } };
-
-test("run in a herdr-core terminal, the helper's own code still runs as outside one: its status isn't mixed into what it found", (t) => {
-  const was = process.env.HC_TERMINAL_ID;
-  process.env.HC_TERMINAL_ID = "t1";
-  t.after(() => { if (was === undefined) delete process.env.HC_TERMINAL_ID; else process.env.HC_TERMINAL_ID = was; });
-  assert.deepEqual(inOrder(t, `send("one")`), { sent: ["session/prompt"], stopped: false, asks: [] });
-});
-
-test("the turn ends just as a Stop is sent: its question is still answered, the next message goes after the Stop, and that one's question stays", (t) => {
-  assert.deepEqual(inOrder(t, `
-def write(message):
-    if message.get("method") == "session/cancel":
-        ends("cancelled")
-    sent.append(message)
-    if message.get("method") == "session/prompt":
-        asks("of %s" % message["params"]["prompt"][0]["text"])
-runner.write = write
-send("one"); send("two"); stop()`), {
-    sent: ["session/prompt", ["of one", CALLED_OFF], "session/cancel", "session/prompt"], stopped: false, asks: ["of two"],
-  });
-});
-
-test("a Stop just as its message is being sent: Kiro is told again once it has the message, as it had nothing to stop yet", (t) => {
-  assert.deepEqual(inOrder(t, `
-def write(message):
-    if message.get("method") == "session/prompt":
-        stop()
-    sent.append(message)
-runner.write = write
-send("one")`).sent, ["session/cancel", "session/prompt", "session/cancel"]);
-});
-
-test("a Stop just as a question is about to be asked: it's called off, not left on the screen", (t) => {
-  const { sent, asks, stopped } = inOrder(t, `
-send("one")
-was_stopping, first = runner.stopping, [True]
-def stopping():
-    was = was_stopping()
-    if first.pop() if first else False:
-        stop()
-    return was
-runner.stopping = stopping
-asks("q")`);
-  assert.deepEqual({ sent, asks, stopped }, { sent: ["session/prompt", "session/cancel", ["q", CALLED_OFF]], asks: [], stopped: true });
-});
-
-test("the session is ending as a turn does: the message waiting isn't sent, as it's said not to have been", (t) => {
-  assert.deepEqual(inOrder(t, `
-send("one"); send("two")
-runner.closing()
-ends("end_turn")`).sent, ["session/prompt"]);
-});

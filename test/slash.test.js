@@ -27,7 +27,8 @@ test("in a terminal: the agent's own commands, in their groups", () => {
 
 test("in Sheepy's chat: Sheepy's own, the agent's it says it takes, then the rest it takes by name; never its terminal's", () => {
   const chat = commandsFor("claude", { chat: true, said: CLAUDE_SAID });
-  assert.deepEqual(names(chat), ["model", "effort", "status", "rename", "clear", "config", "mcp", "help", "context", "compact", "usage", "goal", "review-pr"]);
+  // Sheepy's /agent among them: a switch to another of Claude Code's agents.
+  assert.deepEqual(names(chat), ["model", "effort", "status", "rename", "clear", "config", "mcp", "agent", "help", "context", "compact", "usage", "goal", "review-pr"]);
   assert.ok(!names(chat).includes("permissions"), "only in its terminal");
   assert.ok(!names(chat).includes("color"), "a terminal's look, nothing in the chat");
   assert.ok(!names(chat).includes("__remote-workflow"), "its internal ones");

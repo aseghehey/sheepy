@@ -17,6 +17,12 @@
 #   python3 agents.py offers <agent> <program> [<stamp>]
 #                                       -> {"models": [{slug, name, efforts, effort}], "default": slug, "stamp": stamp}
 #                                          or, while its version's stamp is still <stamp>, {"stamp": stamp, "same": true}
+#   python3 agents.py claude-agents <folder>
+#                                       -> {"agents": [{name, description, source, plugin, path}],
+#                                           "skipped": [{path, why}], "partial": bool}
+#   python3 agents.py handoff <log> <session> <was> <to> [cap]
+#                                       -> {"text", "messages", "left_out", "end"}: the first
+#                                          message of a conversation that takes over this one
 import abc, functools, glob, hashlib, json, math, os, re, subprocess, sys, time
 from datetime import datetime, timezone
 
@@ -323,6 +329,16 @@ def session(agent, pid, cwd, sid, log, title=None, status=None, app=None):
             "title": title, "status": status, "app": app or app_of(chain, processes())}
 
 
+def read_json(path):
+    """The JSON object in the file at `path` (~ is the home folder); {} when
+    it can't be read or isn't one."""
+    try:
+        with open(os.path.expanduser(path)) as f:
+            d = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    return d if isinstance(d, dict) else {}
+
 def is_agent(words):
     """Whether a command line runs one of the agents as its own program."""
     return any(finder.runs(words) for finder in FINDERS.values())
@@ -371,4 +387,14 @@ def main(argv):
     elif mode == "offers":
         program, known = (rest[1:] + ["", ""])[:2]
         print(json.dumps(offers(FINDERS[rest[0]], program, known or None)))
+    elif mode == "claude-agents":
+        print(json.dumps(claude_agents(rest[0] if rest else "~")))
+    elif mode == "handoff":
+        try:
+            arg = lambda i: rest[i] if len(rest) > i else ""
+            cap = int(rest[4]) if len(rest) > 4 else HANDOFF_CHARS
+            print(json.dumps(handoff(arg(0), arg(1), arg(2), arg(3), cap)))
+        except (OSError, ValueError) as e:
+            sys.stderr.write("couldn't read the conversation: %s\n" % (e.strerror if isinstance(e, OSError) and e.strerror else e))
+            return 1
     return 0

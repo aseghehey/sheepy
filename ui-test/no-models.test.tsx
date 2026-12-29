@@ -41,6 +41,6 @@ describe("an agent with no models known", () => {
   it("leaves Claude Code the models Claude Code lists", async () => {
     handlers.agent_models = ({ agent }: any) => (agent === "claude" ? { models: [{ slug: "opus", name: "Opus", efforts: ["high"] }] } : { models: [] });
     render(<PickCard what="model" agent="claude" machine={null} current={{ model: null, effort: null }} onPick={async () => {}} onClose={() => {}} />);
-    expect(await screen.findByText("Opus")).toBeTruthy();
+    expect(await screen.findByRole("option", { name: "Opus" })).toBeTruthy();
   });
 });

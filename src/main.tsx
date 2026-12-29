@@ -6,6 +6,7 @@ import "./styles.css";
 import "./styles/menu.css";
 import { parseView } from "./lib/view.js";
 import { themeCss } from "./lib/themes.js";
+import { agentToneCss } from "./lib/agentTones.js";
 import { error as logError } from "@tauri-apps/plugin-log";
 
 // The window's own errors go to the log file too (Show logs in ⌘K).
@@ -13,10 +14,11 @@ window.addEventListener("error", (e) => { logError(`window: ${e.message} at ${e.
 window.addEventListener("unhandledrejection", (e) => { logError(`window: unhandled ${String(e.reason?.stack ?? e.reason)}`).catch(() => {}); });
 
 // Light, dark, or as the Mac is set, or a colour theme: before the first
-// frame, so it doesn't flash. The themes' colours come from lib/themes.js.
+// frame, so it doesn't flash. The themes' colours come from lib/themes.js,
+// and each agent's badge's from its hue in agents.json (lib/agentTones.js).
 const themes = document.createElement("style");
 themes.id = "sheepy-themes";
-themes.textContent = themeCss();
+themes.textContent = `${themeCss()}\n${agentToneCss()}`;
 document.head.appendChild(themes);
 document.documentElement.dataset.theme = parseView(localStorage.getItem("view")).theme;
 

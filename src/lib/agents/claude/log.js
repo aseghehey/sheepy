@@ -1,6 +1,7 @@
 // Claude Code's log: ~/.claude/projects/<folder>/<session id>.jsonl.
 
 import { Transcript, cleanMessage, extOf, stripAnsi } from "../../parse.js";
+import { handoffOf, switchedText } from "../../handoff.js";
 
 /** The session a log file is, by its name; null for a file that isn't one. */
 export const idOfLog = (file) => /(?:^|\/)([0-9a-f-]{16,})\.jsonl$/i.exec(file)?.[1] ?? null;
@@ -20,6 +21,13 @@ export class ClaudeLog extends Transcript {
 
   user(text, images = []) {
     text = cleanMessage(text);
+    // The conversation it took over, passed on as its first message: a
+    // divider, the old conversation's own messages above it.
+    const handed = handoffOf(text);
+    if (handed) {
+      this.handoff = handed;
+      return this.push({ kind: "note", handoff: handed, text: switchedText(handed) });
+    }
     // Slash commands and their output, as Claude Code records them.
     const cmd = /<command-name>([^<]*)<\/command-name>/.exec(text);
     if (cmd) {

@@ -210,6 +210,9 @@ button.badge-more:hover, button.badge-more[aria-expanded="true"] { background: c
 @media (prefers-reduced-motion: reduce) { .badge-popover, .badge-popover.below { transition: none; transform: none; } }
 .badge-more-list { display: flex; flex-direction: row; flex-wrap: wrap; gap: var(--badge-gap, 6px); }
 .badge-icon { display: inline-flex; flex: none; }
+/* An agent's logo (icons.tsx): its mono drawing until its theme says (lib/agentTones.js). */
+.agent-logo { display: inline-flex; }
+.agent-logo > .logo-colour { display: none; }
 button.badge:hover { background: color-mix(in srgb, var(--b-fg) 12%, var(--b-bg)); }
 button.badge:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .badge-said { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
@@ -532,6 +535,59 @@ textarea { overflow-y: auto; scrollbar-width: thin; }
 .cmd .slash { color: var(--dim); }
 .cmd.note { display: flex; align-items: center; height: auto; min-height: 30px; padding: 6px 10px; color: var(--dim); cursor: default; font-size: 13px; }
 .new-session-palette .banner { margin: 8px 12px 0; }
+
+/* Run as (New session): Claude Code's agents, picked from a list that opens
+   out of the palette (so its edge doesn't cut it off). Its button looks like
+   the selects beside it; the list like the palette's rows. */
+/* The Claude agent (New session): a row of its own under the choices, as
+   wide as the palette, saying how many there are to choose from. */
+.new-session-options.above-agent { border-bottom: 0; padding-bottom: 8px; }
+.new-session-agent { padding: 0 12px 10px; border-bottom: 1px solid var(--border); }
+.agent-choice { display: flex; align-items: center; gap: 8px; width: 100%; height: 32px; padding: 0 10px; border-radius: 8px; border: 1px solid transparent; background: var(--hover); font-size: 12.5px; color: var(--fg); }
+.agent-choice:hover, .agent-choice[aria-expanded="true"] { border-color: var(--border); }
+.agent-choice:focus-visible { border-color: var(--accent); }
+.agent-choice:disabled { cursor: default; }
+.agent-choice-icon { flex: none; display: flex; color: var(--agent-fg); }
+.agent-choice-label { flex: none; font-size: 10.5px; font-weight: 600; color: var(--dim); text-transform: uppercase; letter-spacing: 0.03em; }
+.agent-choice-value { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); }
+.agent-choice-value b { font-weight: 600; color: var(--fg); }
+.agent-choice-desc { color: var(--dim); }
+.agent-choice.chosen { background: var(--agent-bg); box-shadow: inset 0 0 0 1px var(--agent-line); }
+.agent-choice .keys { flex: none; color: var(--dim); font-size: 11px; }
+.agent-title { padding: 2px 8px 6px; }
+.agent-picker.popover { position: fixed; right: auto; z-index: 60; border: 1px solid color-mix(in srgb, var(--fg) 14%, transparent); box-shadow: var(--shadow); display: flex; flex-direction: column; max-height: min(380px, 60vh); animation: pop-in 0.14s ease-out; transform-origin: top right; }
+.agent-search { flex: none; height: 30px; margin: 0 0 4px; padding: 0 10px; font: inherit; font-size: 13px; border-radius: 8px; border: 1px solid var(--border); background: var(--bg); color: var(--fg); outline: none; }
+.agent-search:focus, .agent-search:focus-visible { outline: none; border-color: var(--accent); }
+.agent-rows { min-height: 0; overflow-y: auto; scrollbar-width: thin; }
+.agent-row.cmd { height: 30px; gap: 8px; font-size: 13px; }
+.agent-name { flex: none; max-width: 55%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; }
+.agent-desc { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; color: var(--dim); }
+.agent-check { flex: none; display: flex; width: 14px; color: var(--accent); }
+.agent-row.chosen .agent-name { color: var(--accent); }
+.agent-note { padding: 10px 10px 8px; font-size: 13px; color: var(--muted); }
+.agent-why { margin-top: 2px; font-size: 12px; color: var(--dim); }
+.agent-again { margin-top: 8px; padding: 3px 10px; border-radius: 7px; font-size: 12.5px; background: var(--hover); color: var(--fg); }
+.agent-again:hover { background: var(--selected); }
+.agent-dot { display: inline-block; width: 6px; height: 6px; margin: 0 8px 1px 0; border-radius: 50%; background: var(--dim); animation: pulse 1.2s ease-in-out infinite; }
+.agent-foot { flex: none; display: flex; flex-wrap: wrap; gap: 2px 12px; margin-top: 4px; padding: 6px 8px 2px; border-top: 1px solid var(--border); font-size: 11px; color: var(--dim); }
+/* The Claude Code agent a session runs as: an accent-tinted pill in the
+   header (above the message box it's a badge, lib/badges/runs-as.ts): the
+   tint and its ring and icon from the theme's accent, the name in its text
+   colour, so it reads in every theme, a pale accent too
+   (test/agent-pill.test.js checks the contrast). */
+:root { --agent-fg: color-mix(in srgb, var(--accent) 70%, var(--fg)); --agent-bg: color-mix(in srgb, var(--accent) 14%, transparent); --agent-line: color-mix(in srgb, var(--accent) 32%, transparent); }
+.agent-pill { display: inline-flex; align-items: center; gap: 4px; flex: 0 1 auto; min-width: 0; max-width: 220px; height: 22px; padding: 0 9px 0 7px; border-radius: 11px; white-space: nowrap; color: var(--fg); background: var(--agent-bg); box-shadow: inset 0 0 0 1px var(--agent-line); font-size: 12px; font-weight: 600; }
+.agent-pill-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.agent-pill svg { flex: none; color: var(--agent-fg); }
+.agent-pill:hover { box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 60%, transparent); }
+.runs-as-note { margin: 4px auto 10px; }
+.runs-as-note b { color: var(--muted); font-weight: 600; }
+/* A session switched to another agent: where the conversation it took over ends. */
+.handoff-divider { display: flex; align-items: center; gap: 10px; margin: 14px 0; color: var(--muted); font-size: 12px; }
+.handoff-divider::before, .handoff-divider::after { content: ""; flex: 1; height: 1px; background: var(--agent-line); }
+.handoff-divider span { flex: none; max-width: 80%; text-align: center; }
+.head-btn.agent-choose svg { color: var(--agent-fg); }
+.switch-note .link { margin-left: 4px; }
 kbd { display: inline-block; min-width: 18px; padding: 0 4px; margin-right: 2px; border-radius: 4px; border: 1px solid var(--border); background: var(--bg); font: inherit; font-size: 10.5px; line-height: 16px; text-align: center; color: var(--muted); }
 .palette-foot { display: flex; flex-wrap: wrap; gap: 4px 14px; padding: 7px 14px 9px; border-top: 1px solid var(--border); font-size: 11px; color: var(--dim); }
 
@@ -1194,8 +1250,6 @@ html, body, .app { background: var(--sidebar); }
 
 /* A fork: a small tag on its sidebar row, and where its conversation begins
    in its chat, linking to the one it came from. */
-.row-tag { flex: none; padding: 0 4px; border: 1px solid var(--line); border-radius: 4px; font-size: 9px; font-weight: 600; line-height: 14px; letter-spacing: 0.06em; text-transform: uppercase; color: var(--muted); }
-.row.on .row-tag { border-color: color-mix(in srgb, var(--fg) 18%, transparent); }
 .forked-from { display: flex; align-items: center; gap: 10px; margin: 14px 0; font-size: 12px; color: var(--muted); }
 .forked-from .line { flex: 1; height: 1px; background: var(--line); }
 .forked-from .link { font-size: 12px; }
@@ -1236,7 +1290,50 @@ html, body, .app { background: var(--sidebar); }
 /* A narrow sidebar: the titles get the room; a fork shows it by where it
    sits and its name. */
 .sidebar { container-type: inline-size; container-name: sidebar; }
-@container sidebar (max-width: 250px) { .row-tag { display: none; } }
+/* A row's badges (components/RowBadges.tsx, lib/rowBadges.ts): just after
+   its title, each icon-only and one size. The title gives way first (it
+   ends in an ellipsis, the badges still after it), then, in a narrow
+   sidebar, those of a low priority (the fork's, the shell's); the agent's
+   stays. Then the rest of the row as it was. */
+.label.with-badges { flex: 0 1 auto; }
+.row-badges { flex: none; display: inline-flex; align-items: center; gap: 3px; margin: 0 auto 0 -4px; }
+.result-head .row-badges { margin: 0 auto 0 -2px; }
+.row-badge { display: inline-flex; }
+/* Each a small rounded tile, like a mini app icon: one size, its tone's tint
+   and its icon centred (12 px, RowBadges.tsx), its edge a share of its own
+   text colour so a neutral tile is seen on the sidebar and on a chosen row
+   too. The badges above the message box stay pills. */
+.row-badge > .badge { width: 16px; min-height: 16px; padding: 0; gap: 0; border-radius: 4px; justify-content: center; border-color: color-mix(in srgb, var(--b-fg) 35%, transparent); }
+@container sidebar (max-width: 250px) { .row-badge.gives-way { display: none; } }
+
+/* What a badge opens, each in badges/BadgePopover.tsx (above it, anchored
+   to it, over the chat): the model and effort card (PickCard.tsx), and the
+   list to switch to another agent of its own (AgentPicker.tsx's AgentList,
+   `inside`). */
+/* The model picker (PickCard.tsx): compact, as wide as its names (200 to
+   280 px), 4 px around, 4 px at most between its parts. Its rows 25 px, a
+   short name and a dim second part cut short, a check on the current one;
+   the highlight follows the pointer and the keys (the focus). Its list is
+   the part that scrolls, never past 270 px (the card's own cap is
+   BadgePopover's); the efforts a segmented control under it. */
+/* The model picker is a Menu (styles/menu.css); here only what's its own:
+   inline, its menu as wide as the card and shrinking to its height; the
+   efforts as a segmented control in the menu's footer; a note there. */
+.question.pick-card { gap: 4px; }
+.question.pick-card > .menu { flex: 1 1 auto; min-height: 0; max-width: none; }
+.pick-note { padding: 2px 0 4px; font-size: 11.5px; color: var(--menu-quiet); }
+.pick-efforts { display: flex; gap: 2px; padding: 2px; border-radius: 7px; background: var(--hover); }
+.pick-efforts button { flex: 1; min-width: 0; min-height: 22px; padding: 0 6px; border-radius: 5px; font-size: 11.5px; line-height: 1.35; color: var(--menu-quiet); }
+.pick-efforts button:hover { color: var(--fg); }
+.pick-efforts button:focus-visible { outline: none; box-shadow: inset 0 0 0 1.5px var(--accent); }
+.pick-efforts button[aria-checked="true"] { background: var(--card); color: var(--fg); font-weight: 600; box-shadow: 0 0 0 1px var(--border); }
+.pick-efforts button:disabled { opacity: 0.6; }
+.pick-error { margin: 4px 0 0; font-size: 12px; }
+.badge-popover.switch-pop { width: min(360px, calc(100vw - 16px)); padding: 6px; }
+/* "Switch to…" in a badge's popover: the popover's one .popover-scroll part, a
+   column whose list alone scrolls (min-height 0), its search and foot kept. */
+.agent-picker.inside { display: flex; flex-direction: column; }
+.agent-picker.inside > :not(.agent-rows) { flex: none; }
 
 /* Motion: quick and quiet. Reduced motion turns it all off (above). */
 .virtuoso { transition: opacity 0.14s ease; animation: chat-in 0.22s ease-out; }

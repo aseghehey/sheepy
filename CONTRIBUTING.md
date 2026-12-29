@@ -264,48 +264,55 @@ export default function effort(view: ChatView): BadgeSpec[] {
 - `busy` draws a spinner (a dot with reduced motion), and what busy badges say
   is told to screen readers as it changes.
 
+The model's badge and the agent of its own it runs as are providers too
+(`model.ts`, `runs-as.ts`). Which agent runs a session isn't a badge here:
+the sidebar's row badge says it (below).
+
 Test a provider as a function, and the row in `ui-test/badges.test.tsx`
-(its fitting in `ui-test/badge-fit.test.tsx`).
+(its fitting in `ui-test/badge-fit.test.tsx`; the model and agent-name
+badges in `ui-test/composer-badges.test.tsx`).
 What the agent is doing comes from its helper's `doing` events, read and
 worded in `src/lib/doing.js`; the chat draws the row through
 `src/components/Busy.tsx`, which ticks its clocks once a second.
 
-## Menus: one dropdown for every list of choices
+## Badges after a session's title: add a row badge
 
-Every list you pick from (the slash menu, the model picker, the agent
-picker, the status cards) is `Menu` from `src/components/Menu.tsx`, moved by
-`useMenuNav` from `src/components/useMenuNav.ts`, so they all look and work alike.
-Don't build another.
+A session's row in the sidebar (and in Archived) has small badges right
+after its title: which agent it is, that it's a fork, that it's a shell
+Sheepy left. They're made the same way as the badges above the message box:
+each kind comes from a **provider**, a file in `src/lib/rowBadges/` whose
+default export is a pure function from what's known of the row (`RowView`
+in `src/lib/rowBadges.ts`: its agent, whether it's a fork, a shell, being
+closed) to a list of `RowBadgeSpec`s. Adding a kind is adding that file
+(and, if it needs data a row doesn't pass yet, a field in `RowView` and
+where the rows are drawn: `Sidebar.tsx`, `Palette.tsx`). The providers are
+found by their files; their badges are sorted by `order` (`ROW_ORDER`: who
+it is, then what it is).
 
-- `<Menu label header? footer? listProps?>` is a column: a small, quiet
-  `.menu-header`, the `.menu-list` (a `listbox` named `label`, the only part
-  that scrolls) and a `.menu-footer` for controls that stay in view (an
-  effort segment). `<MenuSection title>` groups rows under a title.
-- `<MenuItem detail? hint? icon? selected? disabled? onPick>` is one row: its
-  words, then a quieter `detail` ("Opus  1M context"; it's cut short first
-  when the row is narrow), then a `hint` at the end, or a check when it's
-  `selected` (the current choice, `aria-selected`). Its name is its words and
-  detail joined by a comma ("Opus, 1M context"); the hint describes it.
-- `useMenuNav({ count, onPick, onClose?, onTab?, labelOf?, disabled?, initial?, holdsFocus? })`
-  gives the `active` row and `onKeyDown`: ↑ and ↓ round the list, Home and
-  End, Enter picks, Escape closes (an empty menu too), Tab completes when
-  `onTab` is given (else it moves the focus on), and with `labelOf` typing
-  jumps to a row. Rows `disabled(i)` says are off are passed over by the
-  keys and the pointer, and never picked. Spread
-  `itemProps(i)` on each row (the pointer over a row makes it active) and
-  `listProps` on the menu. With `holdsFocus` the list takes the focus and its
-  keys. Without, another control keeps the focus (the message box, its caret
-  staying put): call `onKeyDown` from its handler (it says whether it took
-  the key; Home, End and typing stay the box's) and spread `ownerProps` on
-  it for `aria-activedescendant`. The
-  active row is kept scrolled into view.
-- To float, put it in a `BadgePopover`: by a badge, or by the message box
-  with `focus={false}`. It shrinks to the popover's height.
-- Its size and colours are the `--menu-*` tokens in `src/styles/menu.css`: 26px rows
-  (a macOS menu row is 22 to 24pt, plus room for 12.5px text and a hint),
-  240 to 280px wide, at most 320px tall. The active row and the quiet text
-  are made from the theme's own colours so they read (4.5:1) in every theme;
-  `ui-test/menu.test.tsx` measures them, with `ui-test/cssColours.ts`.
+```ts
+// src/lib/rowBadges/pinned.ts
+import { ROW_ORDER, type RowBadgeSpec, type RowView } from "../rowBadges";
+
+export default function pinned(row: RowView): RowBadgeSpec[] {
+  return row.pinned ? [{ id: "pinned", tone: "neutral", icon: "PinIcon", label: "Pinned", title: "Kept at the top", order: ROW_ORDER.what + 2, priority: 45 }] : [];
+}
+```
+
+- Every row badge is icon-only and one size (`components/RowBadges.tsx`
+  draws each as the shared `Badge`, `size="sm"` and compact, which
+  styles.css's `.row-badge > .badge` makes a 16 px rounded tile): `icon` is
+  required, `label` is what it says on hover and to assistive tech (tests
+  find it by that name: `getByRole("img", { name: "Pinned" })`), and
+  `title` adds more on hover.
+- `tone` is a badge tone, as above (an agent's is `agent-<id>`).
+- `priority`, 0–100, is how long it stays as the sidebar narrows: in a
+  sidebar 250 px wide or less, those below `NARROW_KEEPS` (50) hide. The
+  agent's (80) stays; the fork's (40) and the shell's (30) hide.
+- A row badge is never a button: the row is one.
+
+Test a provider as a function and the drawn badges in
+`ui-test/row-badges.test.tsx`; the contrast of every tone's icon on the
+rows it's on, in every theme, is checked in `ui-test/composer-badges.test.tsx`.
 
 ## Slash commands: one registry per agent
 
@@ -324,7 +331,9 @@ best first), `commandNamed` (what was typed).
   (the default) goes to the agent; `pick` opens Sheepy's model or effort
   picker when given nothing (the same one the model's badge opens), and
   sets what it's given; `status`, `mcp` and `settings` are Sheepy's cards
-  and Agent settings; `menu` (/help) is the menu itself; `terminal` isn't
+  and Agent settings; `switch` (Claude Code's /agent, Sheepy's own) opens
+  the list to switch to another of its agents, or switches to the one
+  named; `menu` (/help) is the menu itself; `terminal` isn't
   offered, and typed says it works only in the agent's terminal and how to
   move there; `off` (a terminal's look) isn't offered. The commands the
   agent's helper lists (Claude Code's skills) are offered too, under "More".
@@ -376,6 +385,43 @@ with the session's own model (`current`) among the choices. Nothing else asks
 An agent lists its models by having `asksForModels` in `agents.json` and a
 `models` in its finder; test it with its program's real output, made generic,
 in `test/fixtures/models/` (`test/agents.test.js`).
+
+## Menus: one dropdown for every list of choices
+
+Every list you pick from (the slash menu, the model picker, the agent
+picker, the status cards) is `Menu` from `src/components/Menu.tsx`, moved by
+`useMenuNav` from `src/components/useMenuNav.ts`, so they all look and work alike.
+Don't build another.
+
+- `<Menu label header? footer? listProps?>` is a column: a small, quiet
+  `.menu-header`, the `.menu-list` (a `listbox` named `label`, the only part
+  that scrolls) and a `.menu-footer` for controls that stay in view (an
+  effort segment). `<MenuSection title>` groups rows under a title.
+- `<MenuItem detail? hint? icon? selected? disabled? onPick>` is one row: its
+  words, then a quieter `detail` ("Opus  1M context"; it's cut short first
+  when the row is narrow), then a `hint` at the end, or a check when it's
+  `selected` (the current choice, `aria-selected`). Its name is its words and
+  detail joined by a comma ("Opus, 1M context"); the hint describes it.
+- `useMenuNav({ count, onPick, onClose?, onTab?, labelOf?, disabled?, initial?, holdsFocus? })`
+  gives the `active` row and `onKeyDown`: ↑ and ↓ round the list, Home and
+  End, Enter picks, Escape closes (an empty menu too), Tab completes when
+  `onTab` is given (else it moves the focus on), and with `labelOf` typing
+  jumps to a row. Rows `disabled(i)` says are off are passed over by the
+  keys and the pointer, and never picked. Spread
+  `itemProps(i)` on each row (the pointer over a row makes it active) and
+  `listProps` on the menu. With `holdsFocus` the list takes the focus and its
+  keys. Without, another control keeps the focus (the message box, its caret
+  staying put): call `onKeyDown` from its handler (it says whether it took
+  the key; Home, End and typing stay the box's) and spread `ownerProps` on
+  it for `aria-activedescendant`. The
+  active row is kept scrolled into view.
+- To float, put it in a `BadgePopover`: by a badge, or by the message box
+  with `focus={false}`. It shrinks to the popover's height.
+- Its size and colours are the `--menu-*` tokens in `src/styles/menu.css`: 26px rows
+  (a macOS menu row is 22 to 24pt, plus room for 12.5px text and a hint),
+  240 to 280px wide, at most 320px tall. The active row and the quiet text
+  are made from the theme's own colours so they read (4.5:1) in every theme;
+  `ui-test/menu.test.tsx` measures them, with `ui-test/cssColours.ts`.
 
 ## Screenshots
 

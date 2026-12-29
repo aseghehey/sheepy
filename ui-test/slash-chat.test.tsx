@@ -46,6 +46,42 @@ describe("slash commands in Claude Code's chat", () => {
     expect(sent()).toEqual([]);
   });
 
+  it("the picker /model and /effort open is the compact one the model's badge opens: a Menu, the current one checked and in focus, its efforts below", async () => {
+    await openChat("claude");
+    enter("/model");
+    const card = await screen.findByRole("dialog", { name: "Choose the model" });
+    const models = await within(card).findByRole("listbox", { name: "Models" });
+    expect(models.classList.contains("menu-list")).toBe(true);
+    // The session's claude-opus-5-5 is what "opus" stands for: that row, checked and active.
+    await waitFor(() => expect(within(models).getAllByRole("option").map((o) => [o.getAttribute("aria-label"), o.getAttribute("aria-selected")]))
+      .toEqual([["Opus", "true"], ["Sonnet", "false"]]));
+    expect(models.querySelector(".menu-item[data-active]")?.getAttribute("aria-label")).toBe("Opus");
+    await waitFor(() => expect(document.activeElement).toBe(models));
+    const efforts = within(card).getByRole("radiogroup", { name: "Effort" });
+    expect(efforts.closest(".menu-footer")).toBeTruthy();
+    expect(within(efforts).getAllByRole("radio").map((r) => [r.textContent, r.getAttribute("aria-checked")])).toEqual([["low", "false"], ["high", "true"]]);
+    expect(within(card).queryByRole("button", { name: /^(Close|Effort…)$/ })).toBeNull();
+    // Esc closes it; /effort opens the efforts as the rows.
+    fireEvent.keyDown(models, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Choose the model" })).toBeNull());
+    enter("/effort");
+    const effort = await screen.findByRole("dialog", { name: "Choose the effort" });
+    expect(within(within(effort).getByRole("listbox", { name: "Efforts" })).getAllByRole("option").map((o) => [o.getAttribute("aria-label"), o.getAttribute("aria-selected")]))
+      .toEqual([["low", "false"], ["high", "true"]]);
+    expect(sent()).toEqual([]);
+  });
+
+  it("/agent is Sheepy's in Claude Code's chat: offered with the session's commands, and from the menu, the list to switch to", async () => {
+    handlers.claude_agents = () => ({ agents: [{ name: "reviewer", description: "Reviews a diff", source: "user", plugin: null, path: "/home/me/.claude/agents/reviewer.md" }], skipped: [], partial: false });
+    await openChat("claude");
+    fireEvent.change(box(), { target: { value: "/age" } });
+    const row = await screen.findByRole("option", { name: "/agent, Switch to another of Claude Code's agents" });
+    expect(row).toBeTruthy();
+    fireEvent.keyDown(box(), { key: "Enter" });
+    expect(await screen.findByRole("dialog", { name: "Switch to…" })).toBeTruthy();
+    expect(sent()).toEqual([]);
+  });
+
   it("/model with an id sets it; one that isn't an id says so and keeps what's typed", async () => {
     await openChat("claude");
     fireEvent.change(box(), { target: { value: "/model sonnet" } });

@@ -25,7 +25,7 @@ function serve(state = "waiting") {
   handlers.agent_states = () => [{ key: KEY, state, session: "s1", log: LOG, model: "claude-opus-5-5", effort: "high", version: HELPER_VERSION }];
   handlers.agent_events = () => `/h/.sheepy/agents/${KEY}/events.jsonl`;
   handlers.agent_command = () => null;
-  handlers.agent_models = () => ({ models: [{ slug: "opus", name: "Opus", efforts: ["low", "high"], resolved: "claude-opus-5-5" }, { slug: "sonnet", name: "Sonnet", efforts: ["low", "high"] }], default: "claude-opus-5-5" });
+  handlers.agent_models = () => ({ models: [{ slug: "opus", name: "Opus", efforts: ["low", "high"], resolved: "claude-opus-5-5" }, { slug: "opus[1m]", name: "Opus (1M context)", efforts: ["low", "high"], resolved: "claude-opus-5-5" }, { slug: "sonnet", name: "Sonnet", efforts: ["low", "high"] }], default: "claude-opus-5-5" });
 }
 const side = () => within(document.querySelector("aside.sidebar") as HTMLElement);
 const events = (...es: any[]) => emit("log", { id: `agent:devdesk:${KEY}`, first: true, from: 0, to: 10, lines: es.map((e, i) => ({ at: i, line: JSON.stringify(e) })) });
@@ -86,7 +86,10 @@ describe("a session Sheepy's helper runs", () => {
     const say = (text: string) => { fireEvent.change(box, { target: { value: text } }); fireEvent.keyDown(box, { key: "Escape" }); fireEvent.keyDown(box, { key: "Enter" }); };
     say("/model");
     const card = await screen.findByRole("dialog", { name: "Choose the model" });
-    fireEvent.click(within(card).getByText("Sonnet"));
+    // Each model Claude Code lists a row: its name, the 1M one's detail beside it, the session's checked.
+    const options = await waitFor(() => { const all = within(card).getAllByRole("option"); expect(all.length).toBe(3); return all; });
+    expect(options.map((o) => [o.getAttribute("aria-label"), o.getAttribute("aria-selected")])).toEqual([["Opus", "true"], ["Opus, 1M context", "false"], ["Sonnet", "false"]]);
+    fireEvent.click(within(card).getByRole("option", { name: "Sonnet" }));
     await waitFor(() => expect(callsOf("agent_command").slice(-1)[0]!.command).toEqual({ c: "model", model: "sonnet" }));
     await waitFor(() => expect(screen.queryByRole("dialog", { name: "Choose the model" })).toBeNull());
     say("/effort low");
