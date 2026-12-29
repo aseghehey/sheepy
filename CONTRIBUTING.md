@@ -265,6 +265,40 @@ What the agent is doing comes from its helper's `doing` events, read and
 worded in `src/lib/doing.js`; the chat draws the row through
 `src/components/Busy.tsx`, which ticks its clocks once a second.
 
+## Models: one source for every list
+
+Every list of models in the window (the picker `/model` opens, the model's
+badge, New session, Agent settings) comes from one function, `modelsFor(agent,
+machine)` in `src/lib/offers.ts` (the logic is `createModelSource` in
+`src/lib/modelSource.js`, tested in `test/model-source.test.js`). A component
+takes it through `useOffers(agent, machine, current)`
+(`src/components/ModelMenu.tsx`): `{ models, effortsOf(model), asking, error,
+standard }`, the last list known at once and the current one when it comes,
+with the session's own model (`current`) among the choices. Nothing else asks
+`core.agentModels`, and Sheepy keeps no list of an agent's models itself.
+
+- **Where a list comes from:** the agent, on its machine (`agents.py offers
+  <agent> <program>`, each `Finder.models`): Claude Code's answer to its
+  stream-json `initialize` (what its `/model` lists, the models its settings
+  add too, each with its efforts), `codex debug models`, and `kiro-cli chat
+  --list-models --format json`. Each answer has a stamp of the agent's
+  `--version`.
+- **When it's asked again:** a list changes with the agent's version (an
+  update brings new models) and with its settings or account, which Sheepy
+  can't watch. So the first time a list is wanted after Sheepy starts, it's
+  asked whole; after that, each time it's wanted, once a minute at most
+  (`RECHECK_MS`), only the version is checked (`offers` given the stamp
+  answers `{ same: true }` while it's still that, in a fraction of a second),
+  and the whole list asked again once it changed.
+- **Fail open:** the last list each agent gave on each machine is kept
+  (localStorage, `models:<agent>:<machine>`). It shows at once, and stays when
+  the agent can't be asked, with `error` saying why; the session's own model
+  is always a choice, and `/model <id>` takes any id typed.
+
+An agent lists its models by having `asksForModels` in `agents.json` and a
+`models` in its finder; test it with its program's real output, made generic,
+in `test/fixtures/models/` (`test/agents.test.js`).
+
 ## Screenshots
 
 The README's screenshots are of the real window, filled with made-up
@@ -299,8 +333,8 @@ herdr-core, and a React window (`src/`) draws the chat in macOS's own WebKit.
   process id in it, so `src-tauri/src/agents.py` finds it on that machine: a
   resumed session's id from its command line, else the log in the process's
   folder that began when the process did. The same script (with each agent's
-  `agents/<agent>/find.py`) lists the models an agent offers and discovers
-  sessions running outside Sheepy.
+  `agents/<agent>/find.py`) lists the models an agent offers (see *Models*
+  above) and discovers sessions running outside Sheepy.
 - **A Kiro session's log** (`~/.kiro/sessions/…/<session>/messages.jsonl`)
   is found by the lease its process holds (`~/.kiro/session-leases`).
 - **Following a log** uses encontra on that machine: the end of the log

@@ -4,18 +4,21 @@ import { useOffers } from "./ModelMenu";
 import { useCapHeight } from "./badges/BadgePopover";
 
 type Pick = "model" | "effort";
+
+// Fail open: any model's id still goes, typed after /model.
+const TYPE_ONE = "Type /model and a model's id to use another.";
 type Choice = { id: string; label: string; note?: string };
 
-// /model and /effort in Sheepy's chat: the choices as a card (Claude Code's
-// aliases, the models another agent offers on that machine; the efforts each takes), the
-// current one marked. Picking one applies it; Esc or Close leaves it. It's
+// /model and /effort in Sheepy's chat: the choices as a card (the models its
+// agent lists on that machine, lib/offers.ts, with the session's own; the
+// efforts each takes), the current one marked. Picking one applies it; Esc or Close leaves it. It's
 // held to the same height as a badge's popover (useCapHeight: 40% of the
 // chat, 24rem at most), and only its list scrolls: its heading and Close stay.
 export function PickCard({ what, agent, machine, current, onPick, onClose }: {
   what: Pick; agent: AgentId; machine: string | null; current: { model: string | null; effort: string | null };
   onPick: (change: { model?: string; effort?: string }) => Promise<void>; onClose: () => void;
 }) {
-  const { models, effortsOf, asking } = useOffers(agent, machine);
+  const { models, effortsOf, asking, error: unasked } = useOffers(agent, machine, current.model);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const choices: Choice[] = what === "model" ? models : effortsOf(current.model).map((e) => ({ id: e, label: e }));
@@ -38,7 +41,8 @@ export function PickCard({ what, agent, machine, current, onPick, onClose }: {
             <span className="choice-body"><span className="choice-label">{c.label}</span>{c.id !== c.label && <span className="choice-desc">{c.id}</span>}</span>
           </button>
         ))}
-        {!choices.length && <div className="hint">{asking ? "Reading the models…" : what === "model" ? "Its models couldn't be read." : "This model has no efforts to choose from."}</div>}
+        {!choices.length && <div className="hint">{asking ? "Reading the models…" : what === "model" ? `Its models couldn't be read. ${TYPE_ONE}` : "This model has no efforts to choose from."}</div>}
+        {what === "model" && unasked && choices.length > 0 && <div className="hint">{`Its models couldn't be read just now: these are the ones it listed last. ${TYPE_ONE}`}</div>}
       </div>
       {error && <div className="banner">{error}</div>}
       <div className="question-keys"><button onClick={onClose}>Close</button></div>

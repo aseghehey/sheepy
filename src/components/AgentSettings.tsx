@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { core } from "../lib/core";
 import { DEFAULT_AGENT, agentId, agentNamed, can } from "../lib/agents.js";
 import type { AgentId } from "../lib/agents.js";
+import { useOffers } from "./ModelMenu";
 import { SETTINGS_AGENTS, getSetting, setSetting, settingsOf } from "../lib/agentSettings.js";
 import { useReturnFocus } from "./focus";
 
@@ -16,7 +17,6 @@ export function AgentSettings({ machines, onClose }: { machines: (string | null)
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [saved, setSaved] = useState<string | null>(null);
-  const [models, setModels] = useState<{ value: string; label: string }[]>([]);
   useReturnFocus(true);
 
   const load = async () => {
@@ -26,10 +26,9 @@ export function AgentSettings({ machines, onClose }: { machines: (string | null)
     try { setFile(await core.agentSettingsRead(machine || null, agent)); } catch (e) { setError(String(e)); }
   };
   useEffect(() => { load(); }, [machine, agent]);
-  useEffect(() => {
-    if (!can(agent, "asksForModels")) return;
-    core.agentModels(machine || null, agent).then((r: any) => setModels((r?.models ?? []).map((m: any) => ({ value: m.slug, label: m.name })))).catch(() => setModels([]));
-  }, [agent, machine]);
+  // The model's choices: the ones its program lists on that machine (lib/offers.ts).
+  const offered = useOffers(agent, machine || null);
+  const models = offered.models.map((m) => ({ value: m.id, label: m.label }));
 
   const save = async (text: string, what: string) => {
     setBusy(true);
