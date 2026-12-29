@@ -3,19 +3,13 @@
 // tones' colours in styles.css, and the row in a working session's chat.
 import { describe, expect, it, vi } from "vitest";
 import { render, screen, fireEvent, within } from "@testing-library/react";
-// @ts-expect-error no @types/node here (as in vite.config.ts and shortcuts.test.tsx)
-import { readFileSync } from "node:fs";
-// @ts-expect-error the same
-import { dirname, join } from "node:path";
-// @ts-expect-error the same
-import { fileURLToPath } from "node:url";
 import { composerBadges, PROVIDERS, ORDER, type BadgeSpec, type ChatView, type Registered } from "../src/lib/badges";
 import activity from "../src/lib/badges/activity";
 import background from "../src/lib/badges/background";
 import context from "../src/lib/badges/context";
 import { Badge, toneStyle } from "../src/components/badges/Badge";
 import { BadgeRow } from "../src/components/badges/BadgeRow";
-import { PALETTES, paletteVars } from "../src/lib/themes.js";
+import { cardOf, colour, contrast, derived, over, prop, themes } from "./cssColours";
 import App from "../src/App";
 import { handlers } from "./tauri";
 
@@ -249,43 +243,9 @@ describe("the row of badges", () => {
 });
 
 // The tones' colours, from styles.css, worked out for Sheepy's light and dark
-// themes and every colour theme, as a browser would: color-mix in sRGB of
-// "#rrggbb", "transparent" and var(--x).
+// themes and every colour theme (cssColours.ts).
 describe("the tones' colours", () => {
-  const css: string = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "../src/styles.css"), "utf8");
-  const block = (selector: string) => {
-    const at = css.indexOf(`${selector} {`);
-    return at < 0 ? "" : css.slice(at, css.indexOf("}", at));
-  };
-  const varsOf = (text: string) => Object.fromEntries([...text.matchAll(/(--[\w-]+):\s*([^;]+);/g)].map((m) => [m[1], m[2].trim()]));
-  const tones = varsOf(block(":root, [data-theme-preview]"));
-  const light = varsOf(block(':root, [data-theme-preview="light"], [data-theme-preview="dark"]'));
-  const dark = { ...light, ...varsOf(block(':root[data-theme="dark"], [data-theme-preview="dark"]')) };
-  type Rgba = [number, number, number, number];
-  const hex = (h: string): Rgba => [parseInt(h.slice(1, 3), 16), parseInt(h.slice(3, 5), 16), parseInt(h.slice(5, 7), 16), 1];
-  const colour = (v: string, theme: Record<string, string>): Rgba => {
-    v = v.trim();
-    if (v === "transparent") return [0, 0, 0, 0];
-    if (/^#[0-9a-f]{6}$/i.test(v)) return hex(v);
-    const ref = /^var\((--[\w-]+)\)$/.exec(v);
-    if (ref) return colour(theme[ref[1]] ?? tones[ref[1]], theme);
-    const mix = /^color-mix\(in srgb, (.+) (\d+)%, (.+)\)$/.exec(v);
-    if (!mix) throw new Error(`can't read ${v}`);
-    const [a, b, p] = [colour(mix[1], theme), colour(mix[3], theme), Number(mix[2]) / 100];
-    // Premultiplied, as CSS mixes colours with transparency.
-    const alpha = a[3] * p + b[3] * (1 - p);
-    const ch = (i: number) => (alpha ? (a[i] * a[3] * p + b[i] * b[3] * (1 - p)) / alpha : 0);
-    return [ch(0), ch(1), ch(2), alpha];
-  };
-  const over = (top: Rgba, under: Rgba): Rgba => [0, 1, 2].map((i) => top[i] * top[3] + under[i] * (1 - top[3])).concat(1) as Rgba;
-  const lum = ([r, g, b]: Rgba) => [r, g, b].map((v) => { const s = v / 255; return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4; })
-    .reduce((n, c, i) => n + c * [0.2126, 0.7152, 0.0722][i], 0);
-  const contrast = (x: Rgba, y: Rgba) => { const [a, b] = [lum(x), lum(y)].sort((m, n) => n - m); return (a + 0.05) / (b + 0.05); };
-  const themes: [string, Record<string, string>][] = [["light", light], ["dark", dark],
-    ...PALETTES.map((p) => [p.id, { ...(p.dark ? dark : light), ...paletteVars(p) }] as [string, Record<string, string>])];
-  // A rule of styles.css by its whole selector, and one of its properties.
-  const rule = (sel: string) => { const at = css.search(new RegExp(`(^|\\n)${sel.replace(/[.[\]]/g, "\\$&")} \\{`)); return at < 0 ? "" : css.slice(at, css.indexOf("}", at)); };
-  const prop = (sel: string, name: string) => new RegExp(`(?:^|[;{\\s])${name}:\\s*([^;]+);`).exec(rule(sel))?.[1].trim() ?? "";
+  const tones = derived;
 
   it("are each three variables, on every element that sets a theme, made from the theme's own colours", () => {
     for (const tone of ["neutral", "accent", "warn", "danger"]) {
@@ -312,7 +272,7 @@ describe("the tones' colours", () => {
     ];
     expect(parts.map(([, v]) => v)).toEqual(["var(--fg)", "var(--badge-accent-fg)", "var(--fg)", QUIET, QUIET, "var(--badge-danger-fg)"]);
     for (const [name, theme] of themes) {
-      const card = over(colour(theme["--card"], theme), colour(theme["--bg"], theme));
+      const card = cardOf(theme);
       for (const [part, v] of parts) {
         expect(contrast(over(colour(v, theme), card), card), `${part} in ${name}`).toBeGreaterThanOrEqual(4.5);
       }
@@ -327,7 +287,7 @@ describe("the tones' colours", () => {
     const line = prop(".tasks-pop .status-rows, .tasks-pop .status-row", "border-color");
     expect(line, "the dividers' colour, from the theme's").toMatch(/var\(--/);
     for (const [name, theme] of themes) {
-      const card = over(colour(theme["--card"], theme), colour(theme["--bg"], theme));
+      const card = cardOf(theme);
       const seen = contrast(over(colour(line, theme), card), card);
       expect(seen, `dividers in ${name}`).toBeGreaterThanOrEqual(1.15);
       expect(seen, `dividers in ${name}`).toBeLessThanOrEqual(1.5);

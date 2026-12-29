@@ -3,6 +3,7 @@ import ReactDOM from "react-dom/client";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import App from "./App";
 import "./styles.css";
+import "./styles/menu.css";
 import { parseView } from "./lib/view.js";
 import { themeCss } from "./lib/themes.js";
 import { agentToneCss } from "./lib/agentTones.js";

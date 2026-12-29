@@ -354,6 +354,42 @@ An agent lists its models by having `asksForModels` in `agents.json` and a
 `models` in its finder; test it with its program's real output, made generic,
 in `test/fixtures/models/` (`test/agents.test.js`).
 
+## Menus: one dropdown for every list of choices
+
+Every list you pick from (the slash menu, the model picker, the agent
+picker, the status cards) is `Menu` from `src/components/Menu.tsx`, moved by
+`useMenuNav` from `src/components/useMenuNav.ts`, so they all look and work alike.
+Don't build another.
+
+- `<Menu label header? footer? listProps?>` is a column: a small, quiet
+  `.menu-header`, the `.menu-list` (a `listbox` named `label`, the only part
+  that scrolls) and a `.menu-footer` for controls that stay in view (an
+  effort segment). `<MenuSection title>` groups rows under a title.
+- `<MenuItem detail? hint? icon? selected? disabled? onPick>` is one row: its
+  words, then a quieter `detail` ("Opus  1M context"; it's cut short first
+  when the row is narrow), then a `hint` at the end, or a check when it's
+  `selected` (the current choice, `aria-selected`). Its name is its words and
+  detail joined by a comma ("Opus, 1M context"); the hint describes it.
+- `useMenuNav({ count, onPick, onClose?, onTab?, labelOf?, disabled?, initial?, holdsFocus? })`
+  gives the `active` row and `onKeyDown`: ↑ and ↓ round the list, Home and
+  End, Enter picks, Escape closes (an empty menu too), Tab completes when
+  `onTab` is given (else it moves the focus on), and with `labelOf` typing
+  jumps to a row. Rows `disabled(i)` says are off are passed over by the
+  keys and the pointer, and never picked. Spread
+  `itemProps(i)` on each row (the pointer over a row makes it active) and
+  `listProps` on the menu. With `holdsFocus` the list takes the focus and its
+  keys. Without, another control keeps the focus (the message box, its caret
+  staying put): call `onKeyDown` from its handler (it says whether it took
+  the key) and spread `ownerProps` on it for `aria-activedescendant`. The
+  active row is kept scrolled into view.
+- To float, put it in a `BadgePopover`: by a badge, or by the message box
+  with `focus={false}`. It shrinks to the popover's height.
+- Its size and colours are the `--menu-*` tokens in `src/styles/menu.css`: 26px rows
+  (a macOS menu row is 22 to 24pt, plus room for 12.5px text and a hint),
+  240 to 280px wide, at most 320px tall. The active row and the quiet text
+  are made from the theme's own colours so they read (4.5:1) in every theme;
+  `ui-test/menu.test.tsx` measures them, with `ui-test/cssColours.ts`.
+
 ## Screenshots
 
 The README's screenshots are of the real window, filled with made-up
