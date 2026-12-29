@@ -1716,6 +1716,70 @@ async fn a_conversation_held_by_a_helper_nothing_shows_can_be_had_back() {
     );
 }
 
+/// Move to chat of a conversation that a helper nothing shows holds: the
+/// refusal says that helper (for the window's way through), as a resume's
+/// does, and a move that clears it ends that helper, then moves it: its
+/// copy outside Sheepy is ended and it goes on in a new chat.
+#[tokio::test]
+async fn a_move_to_chat_held_by_a_helper_nothing_shows_can_end_that_helper() {
+    let home = Home::new();
+    agents_in(&home);
+    let herdr = Herdr::with_terminals("");
+    let w = home.join("w");
+    let key = "abcd5678abcd";
+    let folder = home.join(format!(".sheepy/agents/{key}"));
+    // A stuck helper's process (no commands taken); 300 s outlasts a
+    // loaded run, and the clear ends it.
+    let mut stuck = fake::command("sh")
+        .args(["-c", "sleep 300; :", "sh", folder.to_str().unwrap()])
+        .spawn()
+        .unwrap();
+    std::fs::create_dir_all(folder.join("inbox")).unwrap();
+    std::fs::write(
+        folder.join("state"),
+        format!(
+            "{{\"state\": \"idle\", \"session\": \"{SID}\", \"pid\": {}, \"started\": {}}}",
+            stuck.id(),
+            sessions::record::now_ms() - 3_600_000
+        ),
+    )
+    .unwrap();
+    let mut outside = Outside::start(&home, &home.join("bin/claude"), &["--resume", SID]);
+    let e = take_over_of(None, &outside, "claude", SID, &w)
+        .await
+        .unwrap_err();
+    let said: Value = serde_json::from_str(&e).unwrap_or_else(|_| panic!("{e}"));
+    assert_eq!(said["error"]["holder"]["key"], key, "{e}");
+    assert!(
+        said["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("so it was left running there"),
+        "{e}"
+    );
+    assert!(outside.running(), "left running there");
+    assert_eq!(starts(&herdr), Vec::<Vec<String>>::new(), "nothing started");
+    let moved = crate::take_over_through(
+        &mut timing::Clock::new(),
+        None,
+        outside.pid(),
+        "claude".into(),
+        SID.into(),
+        w.to_str().unwrap().into(),
+        Some("API work".into()),
+        Some(key),
+    )
+    .await;
+    assert_eq!(moved.as_deref(), Ok("t1"));
+    assert!(stuck.try_wait().unwrap().is_some(), "that helper was ended");
+    let cleared = state_of(&home, key);
+    assert_eq!(
+        (cleared["state"].as_str(), cleared["cleared"].as_bool()),
+        (Some("exited"), Some(true))
+    );
+    assert_eq!(starts(&herdr).len(), 1, "moved once");
+}
+
 /// The agent's program goes as the session there ends (an update replaced
 /// it): neither the chat nor a terminal can start it, and the person reads
 /// that the program is missing, not its folder, in whole sentences, with

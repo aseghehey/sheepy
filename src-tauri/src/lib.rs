@@ -2091,6 +2091,7 @@ async fn codex_tasks(machine: Option<String>) -> Result<Value, String> {
 /// (`chat_else_terminal`), and else says the exact command that goes on
 /// with it. The new address.
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 async fn take_over<R: Runtime>(
     app: AppHandle<R>,
     machine: Option<String>,
@@ -2099,14 +2100,26 @@ async fn take_over<R: Runtime>(
     session: String,
     cwd: String,
     title: Option<String>,
+    clear: Option<String>,
 ) -> Result<String, String> {
     let mut clock = timing::Clock::new();
     let on = machine.clone();
-    let r = take_over_noted(&mut clock, machine, pid, agent, session, cwd, title).await;
+    let r = take_over_noted_through(
+        &mut clock,
+        machine,
+        pid,
+        agent,
+        session,
+        cwd,
+        title,
+        clear.as_deref(),
+    )
+    .await;
     timing::timed(&app, "resume", on.as_deref(), &r, &clock);
     r
 }
 
+#[cfg(test)]
 /// `take_over_timed`, written to the session record's journal while it
 /// runs (person.rs): one that ended the copy there and couldn't go on stays
 /// in it, for the reconciler to finish.
@@ -2119,6 +2132,22 @@ async fn take_over_noted(
     cwd: String,
     title: Option<String>,
 ) -> Result<String, String> {
+    take_over_noted_through(clock, machine, pid, agent, session, cwd, title, None).await
+}
+
+/// `take_over_noted`, first ending helper `clear` when it holds the
+/// conversation though nothing shows it (`clear_unseen`).
+#[allow(clippy::too_many_arguments)]
+async fn take_over_noted_through(
+    clock: &mut timing::Clock,
+    machine: Option<String>,
+    pid: u64,
+    agent: String,
+    session: String,
+    cwd: String,
+    title: Option<String>,
+    clear: Option<&str>,
+) -> Result<String, String> {
     let doing = person::conversation(
         act::TAKE_OVER,
         &act::Conversation {
@@ -2130,7 +2159,7 @@ async fn take_over_noted(
             grp: None,
         },
     )?;
-    let r = take_over_timed(clock, machine, pid, agent, session, cwd, title).await;
+    let r = take_over_through(clock, machine, pid, agent, session, cwd, title, clear).await;
     person::ended(doing, &r, ended_there(&r));
     r
 }
@@ -2164,6 +2193,7 @@ pub(crate) fn may_have_started(e: &str) -> bool {
     e.contains("Its chat may still be") || e.contains("can't tell whether its chat started")
 }
 
+#[cfg(test)]
 async fn take_over_timed(
     clock: &mut timing::Clock,
     machine: Option<String>,
@@ -2172,6 +2202,44 @@ async fn take_over_timed(
     session: String,
     cwd: String,
     title: Option<String>,
+) -> Result<String, String> {
+    take_over_through(clock, machine, pid, agent, session, cwd, title, None).await
+}
+
+/// Ends helper `key` on `machine` when it holds `session` though nothing
+/// shows it (`Holder::Unseen`), at the person's word (the way through the
+/// refusal `open_already` says); nothing when another holds it, or none.
+async fn clear_unseen(
+    machine: Option<&str>,
+    session: &str,
+    key: &str,
+    taken_over: &[u64],
+    then: &Then,
+) -> Result<(), String> {
+    let found = open_in(machine, session, taken_over)
+        .await
+        .map_err(|e| cant_tell(machine, &e, then))?;
+    if let Some(Holder::Unseen(c)) = &found.open
+        && c.key == key
+    {
+        agentd::retire(machine, c).await?;
+        log::info!("ended helper {key}, which held {session} unseen");
+    }
+    Ok(())
+}
+
+/// `take_over_timed`, first ending helper `clear` when it holds the
+/// conversation though nothing shows it (`clear_unseen`).
+#[allow(clippy::too_many_arguments)]
+async fn take_over_through(
+    clock: &mut timing::Clock,
+    machine: Option<String>,
+    pid: u64,
+    agent: String,
+    session: String,
+    cwd: String,
+    title: Option<String>,
+    clear: Option<&str>,
 ) -> Result<String, String> {
     let kind = Agent::parse(Some(&agent))?;
     if pid < 2 {
@@ -2183,6 +2251,9 @@ async fn take_over_timed(
     test_build_may_move(option_env!("SHEEPY_TEST_BUILD") == Some("1"), &cwd)?;
     let machine = machine.as_deref();
     let _moving = Moving::start(machine, &session)?;
+    if let Some(key) = clear {
+        clear_unseen(machine, &session, key, &[pid], &TAKING_OVER).await?;
+    }
     let taking = can_take_over(machine, kind, &session, &cwd, pid).await?;
     // It goes ahead: before it ends anything there.
     untie(machine, &session, &taking.leftovers, &TAKING_OVER).await?;
@@ -9500,6 +9571,7 @@ echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --
                 CLAUDE_SESSION.into(),
                 "/w".into(),
                 Some("Gouda".into()),
+                None,
             )
             .await;
             assert_eq!(r, Err(why), "{code}");
@@ -9582,6 +9654,7 @@ echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --
             codex_id.into(),
             "/srv/api".into(),
             Some("Gouda".into()),
+            None,
         )
         .await;
         assert_eq!(new, Ok("tt/t5".to_string()));
@@ -13890,6 +13963,7 @@ echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --
             codex_id.into(),
             "/srv/api".into(),
             Some("Gouda".into()),
+            None,
         )
         .await;
         assert_eq!(new, Ok("tv/t6".to_string()));
@@ -13950,6 +14024,7 @@ echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --
                 agent.into(),
                 CLAUDE_SESSION.into(),
                 "/w".into(),
+                None,
                 None,
             )
         };
