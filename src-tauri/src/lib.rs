@@ -5294,17 +5294,33 @@ fn helper_labels(key: &str, agent: Agent) -> Vec<String> {
 
 /// How long a chat's helper has to take messages before Sheepy gives up
 /// on it (`ready`), or a held one to say it's ready to begin
-/// (`ready_held`). The helper's own limit on what it reads of the person's
-/// shell first (sheepy_agent.py `shell_env`, 10 s, for a shell that hangs),
-/// with the slowest start seen past it: 5.5 s for a whole start (helper,
-/// shell, agent), with the computer's load at 24; the agents themselves
-/// take messages within 0.2 s (Claude Code 2.1.358's initialize, Codex
-/// 0.180's thread/start; 0.5 s the first time, measured). A held helper's
+/// (`ready_held`), and starts the session in a terminal instead. Twice the
+/// slowest start seen through this wait that got there (`SLOWEST_START_MS`,
+/// 29.5 s), because the ones that took longer aren't known: the old limit,
+/// 20 s, cut them off. Measured on one computer, with the person's own
+/// Claude Code and Codex configs, over 41 starts there: half were ready in
+/// 7.2 s, nine in ten in 17.9 s; the agent itself took up to 17.5 s of it
+/// (the helper's "agent" time); 12 more were given up on at 20 to 23 s, 6
+/// of them at once among others that took 17 to 18 s, with the computer's
+/// load at 100 to 200. The helper's own parts before its agent: its limit
+/// on the person's shell (sheepy_agent.py `shell_env`, 10 s) and Python
+/// itself, up to 5.2 s at a load of 330 (measured with a bare Claude Code
+/// and Codex, which were ready within 5.4 s then: the slowness is the
+/// agents' configs and the load, not the helper). Those parts at their
+/// slowest add up to 32.7 s, under this limit too. A longer limit costs
+/// only where a helper hangs without a word: one that fails or ends says
+/// so, and Sheepy gives up at once (`wait_ready`); a limit that's short
+/// starts a second copy of a session that was only slow. A held helper's
 /// checks may each take 15 s more where one hangs (`CHECK_SECS`): Sheepy
 /// gives up first, the copy there left running, and that limit only ends
 /// the check. (Tests set their own: `ready_watch`.)
 #[cfg_attr(test, allow(dead_code))]
-const READY_SECS: u64 = 20;
+const READY_SECS: u64 = 60;
+
+/// The slowest start seen through `ready` that got there (READY_SECS):
+/// 29481 ms, ready, of which the agent took 16710 ms.
+#[cfg(test)]
+const SLOWEST_START_MS: u64 = 29_481;
 
 /// Waits for a helper (in terminal `address`) to take messages
 /// (`READY_SECS` at most), timing it: "ready", of which "agent" was its
@@ -6667,6 +6683,16 @@ mod tests {
     use crate::hc::fake::answer::{Answer, Exec, Kind};
     use crate::hc::fake::{self, Herdr};
     use serde_json::json;
+
+    #[test]
+    fn a_chat_is_waited_for_well_past_the_slowest_start_seen() {
+        // Twice the slowest start seen (its derivation: READY_SECS). Both
+        // checked as the tests build: a shorter limit doesn't build.
+        const { assert!(super::READY_SECS * 1000 >= 2 * super::SLOWEST_START_MS) };
+        // And past the helper's own parts at their slowest, measured: its
+        // limit on the shell, Python under load, the slowest agent.
+        const { assert!(super::READY_SECS * 1000 >= 10_000 + 5_241 + 17_475) };
+    }
 
     #[test]
     fn an_ended_agents_last_screen_line_is_the_reason() {
