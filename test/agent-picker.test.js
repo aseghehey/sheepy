@@ -122,24 +122,24 @@ test("the agents are kept per machine and folder a short while, asked once at a 
   const asked = [];
   let answer = { agents: [{ name: "oncall", source: "project" }] };
   const store = agentStore(async (m, f) => { asked.push(agentsKey(m, f)); return answer; }, () => t);
-  assert.deepEqual(store.look("devdesk", "/srv/shop"), { list: null, stale: true });
+  assert.deepEqual(store.look("devhost", "/srv/shop"), { list: null, stale: true });
   // Two asks at once (the picker opened twice): one question.
-  const [a, b] = await Promise.all([store.ask("devdesk", "/srv/shop"), store.ask("devdesk", "/srv/shop")]);
-  assert.deepEqual(asked, ["devdesk|/srv/shop"]);
+  const [a, b] = await Promise.all([store.ask("devhost", "/srv/shop"), store.ask("devhost", "/srv/shop")]);
+  assert.deepEqual(asked, ["devhost|/srv/shop"]);
   assert.deepEqual(a, b);
   assert.deepEqual(a.list.agents.map((x) => x.name), ["oncall"]);
-  assert.deepEqual(store.look("devdesk", "/srv/shop"), { list: a.list, stale: false });
+  assert.deepEqual(store.look("devhost", "/srv/shop"), { list: a.list, stale: false });
   // Another folder, or the same folder here, is another question.
-  assert.equal(store.look("devdesk", "/srv/other").list, null);
+  assert.equal(store.look("devhost", "/srv/other").list, null);
   assert.equal(store.look(null, "/srv/shop").list, null);
   t += AGENTS_FRESH_MS + 1;
-  assert.deepEqual(store.look("devdesk", "/srv/shop"), { list: a.list, stale: true });
+  assert.deepEqual(store.look("devhost", "/srv/shop"), { list: a.list, stale: true });
   answer = { agents: [] };
-  const again = await store.ask("devdesk", "/srv/shop");
-  assert.deepEqual(asked, ["devdesk|/srv/shop", "devdesk|/srv/shop"]);
+  const again = await store.ask("devhost", "/srv/shop");
+  assert.deepEqual(asked, ["devhost|/srv/shop", "devhost|/srv/shop"]);
   assert.deepEqual(again.list.agents, []);
   t += AGENTS_KEPT_MS + 1;
-  assert.deepEqual(store.look("devdesk", "/srv/shop"), { list: null, stale: true });
+  assert.deepEqual(store.look("devhost", "/srv/shop"), { list: null, stale: true });
 });
 
 test("a failed ask says why and keeps what was known", async () => {

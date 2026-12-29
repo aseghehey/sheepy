@@ -32,12 +32,12 @@ test("a helper's state becomes its terminal's status, title and details", () => 
   assert.equal(withHelperStates([ts[0]], { devdesk: [{ key: "aaaa1111", title: "Checkout fix", named: true }] })[0].helper.named, true, "a name the person gave");
   assert.equal(withHelperStates([ts[0]], { devdesk: [{ key: "aaaa1111", title: "Checkout fix", named: "yes" }] })[0].helper.named, false, "only true says so");
   // The Claude Code agent it runs as: a name, else none (an older helper says nothing).
-  const as = (agent_name) => withHelperStates([ts[0]], { devdesk: [{ key: "aaaa1111", agent_name }] })[0].helper.agentName;
+  const as = (agent_name) => withHelperStates([ts[0]], { devhost: [{ key: "aaaa1111", agent_name }] })[0].helper.agentName;
   assert.equal(as("oncall"), "oncall");
   assert.equal(as("demo:reviewer"), "demo:reviewer");
   for (const none of [null, undefined, "", 3, ["oncall"]]) assert.equal(as(none), null, String(none));
   // The efforts its model takes now: [] for a model with none; null where it doesn't say.
-  const efforts = (e) => withHelperStates([ts[0]], { devdesk: [{ key: "aaaa1111", efforts: e }] })[0].helper.efforts;
+  const efforts = (e) => withHelperStates([ts[0]], { devhost: [{ key: "aaaa1111", efforts: e }] })[0].helper.efforts;
   assert.deepEqual(efforts([]), [], "none");
   assert.deepEqual(efforts(["low", "high"]), ["low", "high"]);
   assert.deepEqual(efforts(["low", 3, null, "max"]), ["low", "max"], "only names");

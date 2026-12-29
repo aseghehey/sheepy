@@ -33,8 +33,8 @@ const term = (address: string, key: string) => ({ address, state: "live", agent:
 
 function serve(agentName: string | null, state = "idle") {
   const now = { agentName, state };
-  handlers.terminals = () => ({ terminals: [term("devdesk/t7", KEY)] });
-  handlers.machines = () => ({ machines: [{ name: "devdesk", state: "connected" }] });
+  handlers.terminals = () => ({ terminals: [term("devhost/t7", KEY)] });
+  handlers.machines = () => ({ machines: [{ name: "devhost", state: "connected" }] });
   handlers.ssh_hosts = () => [];
   handlers.models = () => [];
   handlers.discover = () => ({ sessions: [] });
@@ -47,9 +47,9 @@ function serve(agentName: string | null, state = "idle") {
   handlers.agent_command = () => null;
   // The switch: a new session as the agent, the old one gone from the list.
   handlers.switch_agent = () => {
-    handlers.terminals = () => ({ terminals: [term("devdesk/t8", NEW_KEY)] });
-    emit("terminals", { terminals: [term("devdesk/t8", NEW_KEY)] });
-    return "devdesk/t8";
+    handlers.terminals = () => ({ terminals: [term("devhost/t8", NEW_KEY)] });
+    emit("terminals", { terminals: [term("devhost/t8", NEW_KEY)] });
+    return "devhost/t8";
   };
   // The old conversation's log, read for what came before the handoff.
   handlers.page = ({ file }: any) => file === `${DIR}/${OLD}.jsonl`
@@ -77,8 +77,8 @@ async function openChat() {
   render(<App />);
   fireEvent.click(await side().findByText("Fix checkout"));
   const box = await one(".composer textarea");
-  await waitFor(() => expect(callsOf("follow").some((f) => f.id === "session:devdesk/t7")).toBe(true));
-  emit("log", { id: "session:devdesk/t7", first: true, from: 0, to: 1, lines: [{ at: 0, line: JSON.stringify({ type: "user", message: { role: "user", content: "Fix checkout" } }) }] });
+  await waitFor(() => expect(callsOf("follow").some((f) => f.id === "session:devhost/t7")).toBe(true));
+  emit("log", { id: "session:devhost/t7", first: true, from: 0, to: 1, lines: [{ at: 0, line: JSON.stringify({ type: "user", message: { role: "user", content: "Fix checkout" } }) }] });
   await screen.findByText("Fix checkout", { selector: ".bubble *" });
   return box as HTMLTextAreaElement;
 }
@@ -98,7 +98,7 @@ describe("switching a session to another agent", () => {
     await waitFor(() => expect(within(list).getByText("oncall")).toBeTruthy());
     expect(agentRow("reviewer").className).toContain("chosen");
     expect(within(list).getByText("— Claude Code on its own")).toBeTruthy();
-    expect(callsOf("claude_agents").slice(-1)[0]).toEqual({ machine: "devdesk", folder: "/srv/shop" });
+    expect(callsOf("claude_agents").slice(-1)[0]).toEqual({ machine: "devhost", folder: "/srv/shop" });
   });
 
   it("asks first, then starts the new one and opens it: its earlier messages above a divider, its pill and box the new agent's", async () => {
@@ -114,11 +114,11 @@ describe("switching a session to another agent", () => {
     // Nothing is lost: the app's primary button, not the destructive one.
     expect(within(ask).getByText("Switch").className).toBe("primary");
     fireEvent.click(within(ask).getByText("Switch"));
-    await waitFor(() => expect(callsOf("switch_agent")).toEqual([{ address: "devdesk/t7", key: KEY, agentName: "oncall" }]));
+    await waitFor(() => expect(callsOf("switch_agent")).toEqual([{ address: "devhost/t7", key: KEY, agentName: "oncall" }]));
     // The new session, in the same place: its log begins with the handoff.
-    await waitFor(() => expect(callsOf("follow").some((f) => f.id === "session:devdesk/t8")).toBe(true));
+    await waitFor(() => expect(callsOf("follow").some((f) => f.id === "session:devhost/t8")).toBe(true));
     const handoff = `<sheepy-handoff from="${OLD}" was="reviewer" to="oncall" end="300">\nYou're taking over…\n</sheepy-handoff>\nThat's the conversation so far.`;
-    emit("log", { id: "session:devdesk/t8", first: true, from: 0, to: 2, lines: [
+    emit("log", { id: "session:devhost/t8", first: true, from: 0, to: 2, lines: [
       { at: 0, line: JSON.stringify({ type: "user", sessionId: NEW, message: { role: "user", content: handoff } }) },
       { at: 1, line: JSON.stringify({ type: "assistant", sessionId: NEW, message: { role: "assistant", content: [{ type: "text", text: "I have it." }] } }) },
     ] });
@@ -160,7 +160,7 @@ describe("switching a session to another agent", () => {
     await new Promise((r) => setTimeout(r, 300));
     expect(callsOf("switch_agent")).toEqual([]);
     now.state = "idle";
-    await waitFor(() => expect(callsOf("switch_agent")).toEqual([{ address: "devdesk/t7", key: KEY, agentName: "oncall" }]), { timeout: 6000 });
+    await waitFor(() => expect(callsOf("switch_agent")).toEqual([{ address: "devhost/t7", key: KEY, agentName: "oncall" }]), { timeout: 6000 });
   });
 
   it("waiting on a question, says so; and Don't switch takes back a switch asked for", async () => {
@@ -189,7 +189,7 @@ describe("switching a session to another agent", () => {
     let ask = await screen.findByRole("alertdialog");
     expect(within(ask).getByText("Switch to Claude Code on its own?")).toBeTruthy();
     fireEvent.click(within(ask).getByText("Switch"));
-    await waitFor(() => expect(callsOf("switch_agent")).toEqual([{ address: "devdesk/t7", key: KEY, agentName: null }]));
+    await waitFor(() => expect(callsOf("switch_agent")).toEqual([{ address: "devhost/t7", key: KEY, agentName: null }]));
   });
 
   it("/agent with a name it already runs as, or none an agent can have, says so and sends nothing", async () => {
@@ -218,7 +218,7 @@ describe("switching a session to another agent", () => {
 
   it("a switch that fails says why, and the session stays as it was", async () => {
     serve("reviewer");
-    handlers.switch_agent = () => { throw "Claude Code has no agent ‘oncall’ on devdesk, so Sheepy didn't start the session without it. This session goes on as it was."; };
+    handlers.switch_agent = () => { throw "Claude Code has no agent ‘oncall’ on devhost, so Sheepy didn't start the session without it. This session goes on as it was."; };
     await openChat();
     fireEvent.click(await one(".chat-head .agent-pill"));
     await waitFor(() => expect(within(switchList()).getByText("oncall")).toBeTruthy());

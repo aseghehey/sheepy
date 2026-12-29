@@ -9445,7 +9445,7 @@ echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --
         cases.push((LOOKS_FOR_PROGRAM, program_found("codex")));
         cases.push((r#""run "*"#, started_as("rx/t2")));
         let herdr = core_answering(&cases);
-        let log = "/home/me/.codex/sessions/2026/12/01/rollout-2026-12-01T15-45-27-01a23391-ddb5-7183-a25d-c6052d8c7d86.jsonl";
+        let log = "/home/me/.codex/sessions/2026/12/01/rollout-2026-12-01T15-45-27-01a20000-0000-7000-8000-000000000010.jsonl";
         let new = restart_timed(
             &mut timing::Clock::new(),
             "rx/t1".into(),
@@ -9466,11 +9466,11 @@ echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --
             "--on",
             "rx",
             "--label",
-            "sheepy.agent_session_id=01a23391-ddb5-7183-a25d-c6052d8c7d86",
+            "sheepy.agent_session_id=01a20000-0000-7000-8000-000000000010",
             "--",
             "/home/me/.local/bin/codex",
             "resume",
-            "01a23391-ddb5-7183-a25d-c6052d8c7d86",
+            "01a20000-0000-7000-8000-000000000010",
             "-c",
             "model_reasoning_effort=xhigh",
         ]);
@@ -16043,11 +16043,11 @@ esac
 
     #[test]
     fn a_start_without_its_agent_says_so_and_is_told_apart() {
-        let e = agent_gone_text("shop:oncall", Some("devdesk"));
+        let e = agent_gone_text("shop:oncall", Some("devhost"));
         assert!(agent_gone(&e), "{e}");
         assert_eq!(
             e,
-            "Claude Code has no agent ‘shop:oncall’ on devdesk, so Sheepy didn't start the session \
+            "Claude Code has no agent ‘shop:oncall’ on devhost, so Sheepy didn't start the session \
              without it. Put the agent back (or pick another for a new session) and try again."
         );
         assert!(agent_gone_text("reviewer", None).contains("on this computer"));

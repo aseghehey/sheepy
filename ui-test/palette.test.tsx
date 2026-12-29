@@ -89,7 +89,7 @@ describe("the new session palette", () => {
     const { title, ...rest } = callsOf("new_session")[0];
     expect(title).toMatch(/^[A-Z][a-z]+ [A-Z][a-z]+$/);
     expect(onStarted).toHaveBeenCalledWith("devdesk/t9", title);
-    expect(rest).toEqual({ machine: "devdesk", folder: "~/code/shop", group: null, model: "opus[1m]", effort: "xhigh", create: false, agent: "claude", structured: null, agentName: null });
+    expect(rest).toEqual({ machine: "devhost", folder: "~/code/shop", group: null, model: "opus[1m]", effort: "xhigh", create: false, agent: "claude", structured: null, agentName: null });
     expect(localStorage.getItem("new.folder:devdesk")).toBe("~/code/shop");
   });
 

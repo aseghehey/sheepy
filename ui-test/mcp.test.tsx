@@ -25,7 +25,7 @@ function serve(agent: "claude" | "codex" = "claude") {
 const side = () => within(document.querySelector("aside.sidebar") as HTMLElement);
 const events = (...es: any[]) => emit("log", { id: `agent:devdesk:${KEY}`, first: true, from: 0, to: 10, lines: es.map((e, i) => ({ at: i, line: JSON.stringify(e) })) });
 // What it writes while the chat reads it (not the first read, its past).
-const later = (...es: any[]) => emit("log", { id: `agent:devdesk:${KEY}`, first: false, from: 10, to: 20, lines: es.map((e, i) => ({ at: 10 + i, line: JSON.stringify(e) })) });
+const later = (...es: any[]) => emit("log", { id: `agent:devhost:${KEY}`, first: false, from: 10, to: 20, lines: es.map((e, i) => ({ at: 10 + i, line: JSON.stringify(e) })) });
 const commands = () => callsOf("agent_command").map((c) => c.command);
 const SERVERS = [
   { name: "github", status: "connected", scope: "user", tools: 12, error: null },
