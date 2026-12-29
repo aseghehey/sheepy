@@ -5369,10 +5369,14 @@ fn helper_labels(key: &str, agent: Agent) -> Vec<String> {
 /// slowest add up to 32.7 s, under this limit too. A longer limit costs
 /// only where a helper hangs without a word: one that fails or ends says
 /// so, and Sheepy gives up at once (`wait_ready`); a limit that's short
-/// starts a second copy of a session that was only slow. A held helper's
-/// checks may each take 15 s more where one hangs (`CHECK_SECS`): Sheepy
-/// gives up first, the copy there left running, and that limit only ends
-/// the check. (Tests set their own: `ready_watch`.)
+/// starts a second copy of a session that was only slow. A held helper
+/// first runs two checks (its program's `--version`, then its sign-in),
+/// each ended after 15 s if it hangs (sheepy_agent.py `CHECK_SECS`): both
+/// hanging, after the shell's 10 s and Python's 5.2 s, end by 45.2 s,
+/// within this limit. So a hung check ends before Sheepy would give up: a
+/// hung `--version` is told as why the chat can't start, a hung sign-in
+/// check counts as not known and the helper goes on to be held. (Tests set
+/// their own: `ready_watch`.)
 #[cfg_attr(test, allow(dead_code))]
 const READY_SECS: u64 = 60;
 
