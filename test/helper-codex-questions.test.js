@@ -25,11 +25,14 @@ const idOf = (item, place) => JSON.stringify(["request_user_input_async", item, 
 const reply = (entries) => `<send_user_message_question_reply>\n[${entries.map((e) => JSON.stringify({ answer: e.answer, question: e.question, questionItemId: e.id })).join(",")}]\n</send_user_message_question_reply>`;
 const replies = (requests, method) => requests.filter((r) => r.method === method).map((r) => r.params.input?.[0]?.text);
 
-test("Codex: more permissions are granted as asked, for the turn or the session, or none; a request it doesn't know is a card, declined", async (t) => {
+test("Codex: more permissions are granted as asked, for the turn or the session, or none; a request it doesn't know is a card, declined; one for what Sheepy never offers is refused at once", async (t) => {
   const permissions = { fileSystem: { write: ["/srv/shop/dist"] }, network: { enabled: true } };
   const perm = (id) => ask(id, "item/permissions/requestApproval", { threadId: "thread-1", turnId: "T1", itemId: `p${id}`, cwd: "/srv/shop", startedAtMs: 1, permissions, reason: "Build into dist" });
   const unknown = ask(73, "item/plan/requestApproval", { threadId: "thread-1", turnId: "T1", plan: "1. Ship it", message: "Approve the plan?" });
-  const s = chat(t, "codex", { reactions: [{ on: { method: "turn/start" }, say: [started("T1"), perm(70), perm(71), perm(72), unknown] }] });
+  // Asked only of a client that offered them (ServerRequest.json at 0.180).
+  const notOffered = [ask(74, "item/tool/call", { threadId: "thread-1", turnId: "T1", callId: "c1", tool: "lookup", arguments: {} }),
+    ask(75, "account/chatgptAuthTokens/refresh", { reason: "unauthorized" }), ask(76, "attestation/generate", {})];
+  const s = chat(t, "codex", { reactions: [{ on: { method: "turn/start" }, say: [started("T1"), perm(70), perm(71), perm(72), ...notOffered, unknown] }] });
   await s.event("ready", (e) => e.t === "ready");
   await s.command({ c: "send", text: "Build it" });
   await until("four cards", () => s.state()?.asks.length === 4);
@@ -42,11 +45,15 @@ test("Codex: more permissions are granted as asked, for the turn or the session,
   await until("the last answer", () => s.requests().some((r) => r.id === 73 && !r.method));
   assert.equal(await s.stop(), 0);
   assert.deepEqual(s.requests().filter((r) => !r.method), [
+    { jsonrpc: "2.0", id: 74, error: { code: -32601, message: "Sheepy gives Codex no tools of its own" } },
+    { jsonrpc: "2.0", id: 75, error: { code: -32601, message: "Sheepy keeps no ChatGPT tokens for Codex" } },
+    { jsonrpc: "2.0", id: 76, error: { code: -32601, message: "Sheepy doesn't attest" } },
     { jsonrpc: "2.0", id: 70, result: { permissions, scope: "turn" } },
     { jsonrpc: "2.0", id: 71, result: { permissions, scope: "session" } },
     { jsonrpc: "2.0", id: 72, result: { permissions: {}, scope: "turn" } },
     { jsonrpc: "2.0", id: 73, error: { code: -32601, message: "The person declined it in Sheepy's chat" } },
-  ], "permissions in the shape Codex reads (a decision alone grants nothing); the unknown one declined, so the turn goes on");
+  ], "refused at once, with why, what Sheepy never offers; permissions in the shape Codex reads (a decision alone grants nothing); the unknown one declined, so the turn goes on");
+  assert.deepEqual(s.events("ask").map((e) => e.id), [70, 71, 72, 73], "no card for what Sheepy never offers");
   assert.deepEqual(s.events("ask").at(-1), { t: "ask", id: 73, tool: "item/plan/requestApproval", input: unknown.params, reason: "Approve the plan?",
     blocking: true, plain: true, kind: "item/plan/requestApproval", unknown: true }, "the card has its raw request");
 });

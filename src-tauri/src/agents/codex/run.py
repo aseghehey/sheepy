@@ -10,6 +10,18 @@ CODEX_ASKS = {
     "mcpServer/elicitation/request": "Question",
 }
 
+# Requests Codex makes only of a client that offered it something Sheepy
+# never offers (ServerRequest.json at 0.180): tools of the client's own
+# (thread/start's dynamicTools), ChatGPT tokens the client keeps
+# (account/login/start's chatgptAuthTokens), attestation (initialize's
+# opt-in). Nothing the person could answer: refused at once, with why, so the
+# turn goes on.
+NOT_OFFERED = {
+    "item/tool/call": "Sheepy gives Codex no tools of its own",
+    "account/chatgptAuthTokens/refresh": "Sheepy keeps no ChatGPT tokens for Codex",
+    "attestation/generate": "Sheepy doesn't attest",
+}
+
 # The one Codex slash command Sheepy's chat runs: its own request
 # (thread/compact/start), a turn of its own once Codex starts it.
 COMPACT = "/compact"
@@ -526,6 +538,9 @@ class CodexRunner(RpcRunner):
     def asked_to(self, method, rid, params):
         params = dict(params)
         about = CodexAsk(method, params.get("turnId"), params)
+        if method in NOT_OFFERED:
+            self.refuse(rid, NOT_OFFERED[method])
+            return True
         if method not in CODEX_ASKS:
             # One this helper doesn't know yet still reaches the person, in
             # its raw words, to decline or to take to a terminal.

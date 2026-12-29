@@ -34,7 +34,9 @@ def gate(step):
 `;
 
 // What a stand-in asks once it has played its last script: something the
-// helper refuses. The helper reads its agent's lines in order, so its refusal
+// helper refuses at once (of Codex, a call of a tool of the client's own,
+// which Sheepy never offers: NOT_OFFERED in agents/codex/run.py; any other
+// request is a card for the person). The helper reads its agent's lines in order, so its refusal
 // says it has read and acted on every line before it; the stand-in then
 // writes <program>.drained, which run waits for. The refusal isn't kept
 // with what the stand-in was sent.
@@ -450,7 +452,7 @@ while True:
     last = len(scripts) == 1
     play(m, scripts.pop(0) if scripts else [])
     if last:
-        out({"jsonrpc": "2.0", "id": "${DRAINED}", "method": "${DRAINED}"})
+        out({"jsonrpc": "2.0", "id": "${DRAINED}", "method": "item/tool/call", "params": {"tool": "${DRAINED}"}})
 `;
 
 // The helper under a harness that makes a meeting of its two threads (the

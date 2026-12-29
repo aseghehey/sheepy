@@ -104,6 +104,9 @@ as for the agent, and never ends them outright.
   form, a field a question, or its page to open. A request the helper doesn't
   know still reaches the person, in its raw words, to decline or to take to
   a terminal; so does one a card can't answer, such as a device's proof.
+  Only what Codex asks of a client that offered it something Sheepy never
+  offers (tools of its own, ChatGPT tokens, attestation) is refused at once,
+  with why.
 - Its own questions (its `request_user_input_async` tool, Codex 0.180 on)
   aren't a request: they're a message of its turn with `questions`, which it
   works on past, and its terminal folds them away until Shift+Left. Sheepy
