@@ -3,7 +3,7 @@
 // test/elsewhere.test.js.
 
 import { terminalOfLive } from "./palette.js";
-import { AGENTS } from "./sessions.js";
+import { AGENTS } from "./agents.js";
 
 /**
  * The sessions to list for `machine` (null: this computer) from its

@@ -168,9 +168,20 @@ until_settled() {
   say "settled in $(($(date +%s) - started))s"
 }
 
+# Process $1's command line, whole: from /proc where there's one, as ps
+# cuts it at 131071 bytes on Linux, and a helper's runs to more (its source
+# comes before its folder); else from ps (macOS, which has no /proc).
+proc=/proc
+args_of() {
+  if [ -r "$proc/$1/cmdline" ]; then
+    tr '\0' ' ' < "$proc/$1/cmdline" 2>/dev/null
+  else
+    ps -o args= -p "$1" 2>/dev/null
+  fi
+}
 # Whether process $1 is this setup's: its command line names its folder.
 ours() {
-  case $(ps -o args= -p "$1" 2>/dev/null) in *"$top/"*) return 0 ;; esac
+  case $(args_of "$1") in *"$top/"*) return 0 ;; esac
   return 1
 }
 kill_helper() { # $1: here or vps; its chats in turn
@@ -180,7 +191,7 @@ kill_helper() { # $1: here or vps; its chats in turn
   [ -n "$at" ] || { say "no terminal for $pick"; return 1; }
   pid=$(hc get "$at" --json | field 'v["pid"]')
   ours "$pid" || { say "not killing $pid ($at): it isn't this setup's"; return 1; }
-  kill -KILL "$pid"
+  kill -KILL "$pid" || { say "couldn't kill $pid ($at)"; return 1; }
   say "killed $pid, the helper of $pick in $at"
 }
 cut_line() {
@@ -189,7 +200,7 @@ cut_line() {
     [ -e "$f" ] || continue
     p=${f##*/}
     parent=$(ps -o ppid= -p "$p" 2>/dev/null | tr -d ' ')
-    case $(ps -o args= -p "${parent:-0}" 2>/dev/null) in
+    case $(args_of "${parent:-0}") in
       *"$top/via"*) kill -KILL "$p" 2>/dev/null && say "cut vps's line (pid $p)" ;;
     esac
   done
@@ -230,10 +241,12 @@ rounds=0 bad=0
 end=$(($(date +%s) + minutes * 60))
 while [ "$(date +%s)" -lt "$end" ]; do
   rounds=$((rounds + 1))
+  # A round that killed no helper tested nothing: it counts as bad.
+  missed=
   case $((rounds % 5)) in
-    1) what="a helper killed here"; kill_helper here || true ;;
+    1) what="a helper killed here"; kill_helper here || missed=1 ;;
     2) what="vps's line cut"; cut_line ;;
-    3) what="a helper killed on vps"; kill_helper vps || true ;;
+    3) what="a helper killed on vps"; kill_helper vps || missed=1 ;;
     4) what="herdr-core restarted here"; restart here ;;
     0) what="herdr-core restarted on vps"; restart vps ;;
   esac
@@ -246,10 +259,11 @@ while [ "$(date +%s)" -lt "$end" ]; do
     sed -n "$((notices + 1)),${total}p" "$top/notices" | sed 's/^/  notice: /' >> "$log"
     notices=$total
   fi
-  if [ "$(printf '%s' "$checked" | tr -d ' \n')" = "[]" ] && [ -z "$found" ]; then
+  if [ -z "$missed" ] && [ "$(printf '%s' "$checked" | tr -d ' \n')" = "[]" ] && [ -z "$found" ]; then
     say "round $rounds ($what): check empty, no violation"
   else
     bad=$((bad + 1))
+    [ -z "$missed" ] || say "round $rounds ($what): no helper was killed, so it tested nothing"
     say "round $rounds ($what): check $checked"
     [ -z "$found" ] || printf '%s\n' "$found" | sed 's/^/  violation: /' >> "$log"
     sed 's/^/  /' "$top/show" >> "$log"

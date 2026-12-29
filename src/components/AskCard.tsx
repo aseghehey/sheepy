@@ -5,7 +5,8 @@ import { Markdown } from "./Markdown";
 import { plainError } from "../lib/errors.js";
 import { openUrl } from "@tauri-apps/plugin-opener";
 
-type Ask = { id: string | number; tool: string; kind: string | null; input: any; suggestions: any[]; reason: string | null };
+// `plain`: `tool` is only a name to show (an ACP tool call's title), never a card's.
+type Ask = { id: string | number; tool: string; kind: string | null; input: any; suggestions: any[]; reason: string | null; plain?: boolean };
 type Answer = ReturnType<typeof answerFor>;
 
 // What the agent asks, in a session Sheepy's helper runs: from its request
@@ -13,7 +14,8 @@ type Answer = ReturnType<typeof answerFor>;
 // an edit or a page to fetch: allow, allow and don't ask again (the rules
 // the agent suggested), or deny. Claude Code's questions (AskUserQuestion):
 // each with its choices, several when it takes several, or the person's own
-// words. A plan (ExitPlanMode): approve it, or keep planning.
+// words. A plan (ExitPlanMode): approve it, or keep planning. A plain one
+// (a tool the agent names itself): its name and its whole input.
 export function AskCard({ ask, agentName, onAnswer }: { ask: Ask; agentName: string; onAnswer: (a: Answer) => Promise<void> }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -24,10 +26,10 @@ export function AskCard({ ask, agentName, onAnswer }: { ask: Ask; agentName: str
   };
   const head = <div className="question-head"><span>{agentName} is asking</span></div>;
 
-  if (ask.tool === "AskUserQuestion" && Array.isArray(ask.input?.questions)) {
+  if (!ask.plain && ask.tool === "AskUserQuestion" && Array.isArray(ask.input?.questions)) {
     return <Questions ask={ask} head={head} busy={busy} error={error} onDone={(a) => answer("allow", a)} onSkip={() => answer("deny")} />;
   }
-  if (ask.tool === "ExitPlanMode") {
+  if (!ask.plain && ask.tool === "ExitPlanMode") {
     return (
       <div className="question">
         {head}
@@ -41,7 +43,8 @@ export function AskCard({ ask, agentName, onAnswer }: { ask: Ask; agentName: str
       </div>
     );
   }
-  const said = ask.kind ? codexAsk(ask) : describeAsk({ tool: ask.tool, input: ask.input });
+  const said = ask.plain ? { title: ask.tool, code: JSON.stringify(ask.input ?? {}, null, 2), note: "" }
+    : ask.kind ? codexAsk(ask) : describeAsk({ tool: ask.tool, input: ask.input });
   const reason = ask.reason ?? ask.input?.reason ?? null;
   // An MCP server's sign-in (URL mode): its page, shown whole, opened in
   // the browser by the person's Allow; accepted without it, nothing signs

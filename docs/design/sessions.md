@@ -339,7 +339,7 @@ The plans:
   the link is written.
 - **Tidy**: a conversation that runs again loses its ended archive row
   ("it runs again"), and its old finished terminals are removed.
-- **MoveHelper**: a session on an older helper (its `VERSION`, now 11)
+- **MoveHelper**: a session on an older helper (its `VERSION`, now 12)
   moves to the current one while idle: idle in the helper's state, and
   idle or no status in herdr-core's. It goes on with the model and effort
   its turns ran on ("Restart in the chat" below).
@@ -450,13 +450,17 @@ lib.rs). A journaled one refuses while another action runs on the session:
   kept terminal of its own (`resume_in_terminal`), in its folder and
   group, with its title and conversation labels and `where=Resumed /
   <name>` (`resumed_name`: its title, else its folder, else its agent).
-  Once it runs, its archive row goes.
+  Once it runs, its archive row goes. A chat's helper, new or resumed,
+  that doesn't take messages within 60 s (lib.rs `READY_SECS`, twice the
+  slowest start measured; its derivation is there) is stopped and the
+  session starts in a terminal; one that fails or ends says so and is
+  given up on at once.
 - **Restart in the chat** with another model or effort: through its
   helper, never into a plain terminal (lib.rs `restart_in_helper`,
   journaled as the person's `move_helper`). A restart and a helper move
   keep the model and effort the helper ran with, as its last state says; a
   restart's own choice wins (question 14). A Codex helper's state says the
-  model its turns run on from helper 11; before it, it said the one Codex
+  model its turns run on from helper 12; before it, it said the one Codex
   answered with as the thread began (its config's for a new thread, its
   last turn's for a resumed one), while the turns ran on the one the helper
   was started with. So for those, the model is its terminal's `--model`,

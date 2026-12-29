@@ -8,8 +8,8 @@ import { writeFileSync, readFileSync, chmodSync, existsSync, statSync } from "no
 import { join } from "node:path";
 import { PATIENCE_ENV, until } from "./patience.js";
 import { scratch } from "./scratch.js";
+import { HELPER } from "./python.js";
 
-const HELPER = new URL("../src-tauri/src/sheepy_agent.py", import.meta.url).pathname;
 
 // A Codex that answers initialize, then refuses the thread (or quits).
 const CODEX = (thread) => `#!/usr/bin/env python3
@@ -175,8 +175,7 @@ class Quit:
 
 agent.subprocess.Popen = Quit
 h = agent.Helper(sys.argv[2], sys.argv[3])
-run = agent.run_codex if sys.argv[3] == "codex" else agent.run_claude
-run(h, sys.argv[2], sys.argv[3], "0412402d-2239-43de-b2a4-2e360538da88", None, None)
+agent.RUNNERS[sys.argv[3]](h, agent.Plan(sys.argv[2], sys.argv[3], resume="0412402d-2239-43de-b2a4-2e360538da88")).run()
 print(json.dumps(h.state))
 `;
 for (const [agent, said] of [["codex", "codex: not signed in; run codex login"], ["claude", "error: unknown option --input-format"]]) {

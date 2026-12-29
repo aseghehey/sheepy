@@ -224,13 +224,30 @@ export default function effort(view: ChatView): BadgeSpec[] {
   theme's colours so they follow every theme). A new tone sets its three the
   same way; a tone without them is drawn as neutral.
 - `icon` is the name of an icon in `src/components/icons.tsx`
-  (`"TerminalIcon"`); when the row is too narrow, badges with an icon show it
-  alone, with their label in the tooltip.
-- `action` makes it a button; the chat's `onAction` is told the action's name.
+  (`"TerminalIcon"`); when the row is short of room, a badge with an icon can
+  show it alone, with its label in the tooltip.
+- `priority`, 0 to 100 (default 50), says what gives way when the row is short
+  of room, apart from where a badge sits (`order`): higher keeps its full form
+  longer. Lowest first, the row shrinks badges to their icons, then folds them
+  into a "+N" button that lists them (on hover, or pressed), then truncates
+  labels with an ellipsis (the whole label in the tooltip). Equal priorities
+  give way in the reverse of `order`. A `danger` badge is never folded. As set
+  now: activity 90, context 80 at warn or danger and 25 else, background 40
+  while a task runs and 10 once all are done. The fitting is a pure function,
+  `fitBadges` in `src/lib/badgeFit.ts`, tested on its own; a label is never
+  wider than 24em, and nothing in the row clips (it's fitted instead).
+- `action` makes it a button; the chat's `onAction` is told the action's name,
+  the spec and the badge's element (for one folded into "+N", that button), to
+  anchor a popover to: `BadgePopover` (`src/components/badges/`) floats above
+  it (below when there's no room), closes on Escape and a press outside, and
+  takes the focus and gives it back. Each badge's root has `data-badge-id`.
+- `<Badge size="sm">` is the same badge smaller, for tags in a list (the
+  sidebar's rows): the same tones and behaviour.
 - `busy` draws a spinner (a dot with reduced motion), and what busy badges say
   is told to screen readers as it changes.
 
-Test a provider as a function, and the row in `ui-test/badges.test.tsx`.
+Test a provider as a function, and the row in `ui-test/badges.test.tsx`
+(its fitting in `ui-test/badge-fit.test.tsx`).
 What the agent is doing comes from its helper's `doing` events, read and
 worded in `src/lib/doing.js`; the chat draws the row through
 `src/components/Busy.tsx`, which ticks its clocks once a second.
@@ -259,15 +276,20 @@ herdr-core, and a React window (`src/`) draws the chat in macOS's own WebKit.
 - **Sessions** come from `herdr-core events --json`, which sends every
   terminal (its program, status, labels) whenever anything changes. A
   session's group is its `sheepy.group` label.
+- **Each agent** (Claude Code, Codex, Kiro) is a set of answers to the same
+  questions, in files of its own: [docs/agents.md](docs/agents.md) has the
+  pattern, and how to add one.
 - **A Claude Code session's log** is found from its process
   (`~/.claude/sessions/<pid>.json` names the session; its log is
   `~/.claude/projects/*/<session>.jsonl`), on whichever machine it runs.
 - **A Codex session's log** (`~/.codex/sessions/…/rollout-*.jsonl`) has no
   process id in it, so `src-tauri/src/agents.py` finds it on that machine: a
   resumed session's id from its command line, else the log in the process's
-  folder that began when the process did. The same script lists Codex's
-  models (`codex debug models`) and discovers sessions running outside
-  Sheepy.
+  folder that began when the process did. The same script (with each agent's
+  `agents/<agent>/find.py`) lists the models an agent offers and discovers
+  sessions running outside Sheepy.
+- **A Kiro session's log** (`~/.kiro/sessions/…/<session>/messages.jsonl`)
+  is found by the lease its process holds (`~/.kiro/session-leases`).
 - **Following a log** uses encontra on that machine: the end of the log
   first, then `follow --wait`, which returns as soon as new lines are written
   (a plain `tail` every two seconds without encontra, and for Codex).

@@ -20,7 +20,8 @@ Everything Sheepy does, part by part. For a first look, see the [README](../READ
 - **New session** (**+** or ⌘K): a palette. Type a folder's path and pick
   from the folders on that host; Tab or Enter goes in, ⌥⌫ goes up, and a
   folder that isn't there can be created. Choose the host, group, agent
-  (Claude Code or Codex), model and effort.
+  (Claude Code, Codex or Kiro), model and effort. Codex's and Kiro's models
+  are the ones each says it offers on that host.
 - **Conversation**: send with Enter (Shift+Enter for a new line); messages
   sent while the agent works show as queued, with why they wait. Claude
   Code reads one at its next step: *Send now* stops the step that runs so it
@@ -34,7 +35,8 @@ Everything Sheepy does, part by part. For a first look, see the [README](../READ
   conversation; select text to quote it with a comment. The header shows the
   model and effort, and for Claude Code changes them (`/model`, `/effort`). In
   the chat, `/mcp` lists the session's MCP servers (state, tools, errors)
-  and reconnects them, on any machine, without switching to its terminal.
+  and reconnects them (Kiro's are only listed), on any machine, without
+  switching to its terminal.
 - **Chat and Terminal**: a session Sheepy runs in a terminal shows as a
   chat or as the agent's own screen (the header's *Chat* and *Terminal*).
   For Claude Code, when you go back to *Chat* after typing in the terminal
@@ -75,8 +77,8 @@ Everything Sheepy does, part by part. For a first look, see the [README](../READ
   conversation so far, in the same folder, machine and group, with a
   random name of its own (its sidebar row says Forked and sits under its
   parent's); the original goes on as it was (Claude Code's
-  `--fork-session`, Codex's `thread/fork`). Or from any point: **Fork** on
-  a reply (hover it) forks through that reply (Codex: through its turn);
+  `--fork-session`, Codex's `thread/fork`, Kiro's `session/fork`). Or from any point: **Fork** on
+  a reply (hover it) forks through that reply (Codex and Kiro: through its turn);
   on a message of yours, from before it, with the message in the fork's
   message box to send again or change. A fork's sidebar row says
   **Forked**, and its chat shows where it began, linking to the
@@ -89,11 +91,17 @@ Everything Sheepy does, part by part. For a first look, see the [README](../READ
   fork from.
 - **Sub-agents** fold under their session to the running ones; unfold for
   the newest, or all.
-- **Sessions outside Sheepy**: Claude Code and Codex sessions running outside Sheepy (a
-  terminal app, an editor, tmux) are listed under their host. Read one, or
+- **Sessions outside Sheepy**: Claude Code, Codex and Kiro sessions running
+  outside Sheepy (a terminal app, an editor, tmux) are listed under their host. Read one, or
   *Move to chat* while it's idle: Sheepy readies its chat first, then ends
   it there and resumes it here, same conversation. If anything fails before
   it ends, it goes on running there.
+- **Kiro**: sessions of its command line, `kiro-cli`, version 3 of its
+  engine (older engines keep their conversations another way, and aren't
+  listed). The sessions other programs run through Kiro aren't listed
+  either: they're their own work, not conversations of yours. Kiro starts a
+  session's log with its first message, so there's nothing to read of one
+  just opened elsewhere until you've sent it something.
 - **Search** (⇧⌘F): what was said in every session on every machine, and
   *Archived* to resume a finished one.
 - **Back and forward** (⌘[ and ⌘], the ‹ › at the top left of the

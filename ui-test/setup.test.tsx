@@ -4,7 +4,7 @@ import { render, screen, fireEvent, waitFor } from "@testing-library/react";
 import App from "../src/App";
 import { handlers, callsOf } from "./tauri";
 
-const ready = { herdr_core: { installed: true, version: "hc 0.1.21" }, encontra: { installed: true, path: "/h/.local/bin/encontra" }, claude: "/h/bin/claude", codex: null, arch: "aarch64" };
+const ready = { herdr_core: { installed: true, version: "hc 0.1.21" }, encontra: { installed: true, path: "/h/.local/bin/encontra" }, agents: { claude: "/h/bin/claude", codex: null, kiro: null }, arch: "aarch64" };
 function base() {
   handlers.terminals = () => ({ terminals: [] });
   handlers.machines = () => ({ machines: [{ name: "devdesk", state: "connected" }] });
@@ -34,7 +34,7 @@ describe("setting Sheepy up", () => {
 
   it("points to Claude Code when no agent is installed, and says what failed", async () => {
     base();
-    handlers.setup_status = () => ({ ...ready, claude: null, herdr_core: { installed: false, version: null } });
+    handlers.setup_status = () => ({ ...ready, agents: {}, herdr_core: { installed: false, version: null } });
     handlers.setup_install = () => { throw "herdr-core didn't install: cannot reach releases.herdr.dev"; };
     render(<App />);
     expect(await screen.findByText(/npm install -g @anthropic-ai\/claude-code/)).toBeTruthy();
