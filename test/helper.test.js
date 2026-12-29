@@ -134,16 +134,19 @@ test("a session on an older helper is moved to this one only when a restart woul
     t("old, unused", { version: 6, turns: 0 }), t("old, used", { version: 6 }), t("unversioned", { version: null, turns: 0 }),
   ];
   assert.deepEqual(outdatedHelpers(next, 8).map((x) => x.address), ["idle", "old, unused"]);
-  // This version (12: records its machine's boot and its own start, and
-  // writes its state whole, through a full disk; 11: each agent's part of
-  // the helper is its own, Kiro is one of them; 10: says what the agent is
-  // doing, its background tasks and how full its context is, and steers
-  // Codex): 11's, 10's, 9's, 8's and 7's sessions, as they are when this
-  // Sheepy is installed, moved once each is idle with nothing running, and
-  // 6's only before their first turn.
-  assert.equal(HELPER_VERSION, 12);
-  assert.deepEqual(outdatedHelpers([t("11, idle", { version: 11 }), t("11, working", { version: 11, state: "working" }), t("10, idle", { version: 10 }), t("10, working", { version: 10, state: "working" }), t("9, idle", { version: 9 }), t("9, working", { version: 9, state: "working" }), t("8, idle", { version: 8 }), t("8, working", { version: 8, state: "working" }), t("7, idle"), t("7, working", { state: "working" }), t("old, unused", { version: 6, turns: 0 }), t("old, used", { version: 6 }), t("this", { version: 12 })]).map((x) => x.address),
-    ["11, idle", "10, idle", "9, idle", "8, idle", "7, idle", "old, unused"]);
+  // This version (13: records its machine's boot and its own start, and
+  // writes its state whole, through a full disk; 12: a Codex chat's state
+  // says the model its turns run on, and a resumed thread keeps its name as
+  // the person's; 11: each agent's part of the helper is its own, Kiro is
+  // one of them; 10: says what the agent is doing, its background tasks and
+  // how full its context is, and steers Codex; 9: commands taken are
+  // remembered across a restart, its folder is the person's alone): 12's,
+  // 11's, 10's, 9's, 8's and 7's sessions, as they are when this Sheepy is
+  // installed, moved once each is idle with nothing running, and 6's only
+  // before their first turn.
+  assert.equal(HELPER_VERSION, 13);
+  assert.deepEqual(outdatedHelpers([t("12, idle", { version: 12 }), t("12, working", { version: 12, state: "working" }), t("11, idle", { version: 11 }), t("11, working", { version: 11, state: "working" }), t("10, idle", { version: 10 }), t("10, working", { version: 10, state: "working" }), t("9, idle", { version: 9 }), t("9, working", { version: 9, state: "working" }), t("8, idle", { version: 8 }), t("8, working", { version: 8, state: "working" }), t("7, idle"), t("7, working", { state: "working" }), t("old, unused", { version: 6, turns: 0 }), t("old, used", { version: 6 }), t("this", { version: 13 })]).map((x) => x.address),
+    ["12, idle", "11, idle", "10, idle", "9, idle", "8, idle", "7, idle", "old, unused"]);
 });
 
 test("Codex's questions are answered by each question's id; an MCP server's request accepted or declined", () => {

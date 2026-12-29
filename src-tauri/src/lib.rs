@@ -1121,7 +1121,7 @@ async fn restart_in_helper(
     // anything ends.
     before_ending(machine, session, address).await?;
     let last = agentd::stop(machine, key).await?;
-    let ran = settings_of(last.as_ref(), agent);
+    let ran = settings_after(machine, key, agent, t, last.as_ref()).await;
     let with = RunsWith {
         model: flags.0.map(String::from).or(ran.model),
         effort: flags.1.map(String::from).or(ran.effort),
@@ -5673,10 +5673,14 @@ fn helper_labels(key: &str, agent: Agent) -> Vec<String> {
 /// slowest add up to 32.7 s, under this limit too. A longer limit costs
 /// only where a helper hangs without a word: one that fails or ends says
 /// so, and Sheepy gives up at once (`wait_ready`); a limit that's short
-/// starts a second copy of a session that was only slow. A held helper's
-/// checks may each take 15 s more where one hangs (`CHECK_SECS`): Sheepy
-/// gives up first, the copy there left running, and that limit only ends
-/// the check. (Tests set their own: `ready_watch`.)
+/// starts a second copy of a session that was only slow. A held helper
+/// first runs two checks (its program's `--version`, then its sign-in),
+/// each ended after 15 s if it hangs (sheepy_agent.py `CHECK_SECS`): both
+/// hanging, after the shell's 10 s and Python's 5.2 s, end by 45.2 s,
+/// within this limit. So a hung check ends before Sheepy would give up: a
+/// hung `--version` is told as why the chat can't start, a hung sign-in
+/// check counts as not known and the helper goes on to be held. (Tests set
+/// their own: `ready_watch`.)
 #[cfg_attr(test, allow(dead_code))]
 const READY_SECS: u64 = 60;
 
@@ -5979,17 +5983,85 @@ async fn agent_clean(machine: Option<String>, running: Vec<String>) -> Result<Ve
     agentd::clean(machine.as_deref(), &running).await
 }
 
+/// The first helper whose state says the model a Codex chat's turns run on
+/// (sheepy_agent.py VERSION 12). Before it, a Codex helper's state said the
+/// model Codex answered with as the thread began (its config's for a new
+/// thread, its last turn's for a resumed one), while each turn ran on the
+/// model the helper was started with (`--model`), or the one chosen since.
+const SAYS_CODEX_MODEL: i64 = 12;
+
+/// Whether a restart of the helper whose last state is `state` must read
+/// its `ready` event too (`settings_of`): a Codex helper from before
+/// `SAYS_CODEX_MODEL`.
+fn needs_ready(state: Option<&Value>, agent: Agent) -> bool {
+    agent == Agent::Codex
+        && state.and_then(|s| s["version"].as_i64()).unwrap_or(1) < SAYS_CODEX_MODEL
+}
+
 /// What a helper ran its agent with, as its last `state` says: its model
-/// and effort each only when it's one the agent takes at start.
-fn settings_of(state: Option<&Value>, agent: Agent) -> RunsWith {
+/// and effort each only when it's one the agent takes at start. A Codex
+/// helper's from before `SAYS_CODEX_MODEL` ran its turns on the model it
+/// was started with (`argv`, its terminal's command line) unless one was
+/// chosen since: its state's model then differs from the one its `ready`
+/// event gave (Codex's own, which the state said until then). Read so, an
+/// update's restart goes on with the person's model, not Codex's.
+fn settings_of(
+    state: Option<&Value>,
+    agent: Agent,
+    argv: &[String],
+    ready: Option<&Value>,
+) -> RunsWith {
     let takes =
         |model: Option<&str>, effort: Option<&str>| agent.settings_flags(model, effort).is_ok();
-    let said = |field: &str| state.and_then(|h| h[field].as_str()).map(String::from);
+    let said =
+        |of: Option<&Value>, field: &str| of.and_then(|h| h[field].as_str()).map(String::from);
+    let model = said(state, "model");
+    let model =
+        if needs_ready(state, agent) && ready.is_none_or(|r| said(Some(r), "model") == model) {
+            let started = argv
+                .iter()
+                .rposition(|a| a == "--model")
+                .and_then(|i| argv.get(i + 1))
+                .cloned();
+            started.or(model)
+        } else {
+            model
+        };
     RunsWith {
-        model: said("model").filter(|m| takes(Some(m), None)),
-        effort: said("effort").filter(|e| takes(None, Some(e))),
+        model: model.filter(|m| takes(Some(m), None)),
+        effort: said(state, "effort").filter(|e| takes(None, Some(e))),
         trusts_all: state.is_some_and(|h| h["trust"] == true),
     }
+}
+
+/// A terminal's command line, as herdr-core gives it (`argv`).
+fn argv_of(t: &Value) -> Vec<String> {
+    t["argv"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .map(String::from)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// `settings_of` the helper of `key`, stopped, its last state `last`, in
+/// terminal `t`: its `ready` event read when that's needed (`needs_ready`).
+async fn settings_after(
+    machine: Option<&str>,
+    key: &str,
+    agent: Agent,
+    t: &Value,
+    last: Option<&Value>,
+) -> RunsWith {
+    let ready = if needs_ready(last, agent) {
+        agentd::ready_said(machine, key).await
+    } else {
+        None
+    };
+    settings_of(last, agent, &argv_of(t), ready.as_ref())
 }
 
 /// Restarts a session's helper on this Sheepy's (an update brought a newer
@@ -6021,7 +6093,7 @@ async fn agent_restart(
     )
     .await?;
     let last = agentd::stop(machine.as_deref(), &key).await?;
-    let with = settings_of(last.as_ref(), kind);
+    let with = settings_after(machine.as_deref(), &key, kind, &t, last.as_ref()).await;
     remove_if_same(&address, t["created_ms"].as_i64())
         .await
         .map_err(|e| not_closed(&e))?;
@@ -10113,6 +10185,232 @@ echo '{"error":{"kind":"blocked","message":"t73 is blocked (auth)","hint":"or --
             .await,
             Err("not a session".to_string())
         );
+    }
+
+    /// A Codex chat on a helper from before SAYS_CODEX_MODEL, restarted on
+    /// this Sheepy's (an update): its state says the model Codex answered
+    /// with as its thread began, while its turns ran on the one it was
+    /// started with (its command line's `--model`). The new helper starts
+    /// on that one, with the effort its state says: the person's, not
+    /// Codex's own.
+    #[tokio::test]
+    async fn an_updates_restart_of_a_codex_chat_keeps_the_model_its_turns_ran_on() {
+        let key = "abc12345";
+        let state = |state: &str| {
+            let line = format!(
+                r#"{key}	{{"agent": "codex", "state": "{state}", "pid": 4242, "version": 10, "model": "codex-own", "effort": "medium"}}"#
+            );
+            Exec::exited(0, &format!("{line}\n"), "").answer().script()
+        };
+        let ready =
+            r#"{"session": "s", "model": "codex-own", "effort": "high", "t": "ready", "at": 1}"#;
+        let started = [
+            "python3",
+            "-I",
+            "/home/me/.sheepy/agents/abc12345/helper.py",
+            "~/.sheepy/agents/abc12345",
+            "codex",
+            ".",
+            "/home/me/.local/bin/codex",
+            "--resume",
+            CLAUDE_SESSION,
+            "--model",
+            "chosen-model",
+            "--effort",
+            "medium",
+        ];
+        let mut terminal = answers::terminal_running(
+            "python3",
+            "ar/t3",
+            "live",
+            "/srv/shop",
+            labels(&[(agentd::KEY_LABEL, key), (agentd::AGENT_LABEL, "codex")]),
+            working(),
+        );
+        terminal["argv"] = json!(started);
+        let mut finished = terminal.clone();
+        finished["state"] = json!("finished");
+        let herdr = core_answering(&[
+            (r#""exec -i "*"#, Exec::exited(0, "", "").raw().script()),
+            (
+                READS_STATES,
+                format!(
+                    r#"if [ -e "$HERDR_STAND_IN/looked" ]; then {}; else touch "$HERDR_STAND_IN/looked"; {}; fi"#,
+                    state("exited"),
+                    state("working")
+                ),
+            ),
+            (
+                r#"*'"t": "ready"'*"#,
+                Exec::exited(0, &format!("{ready}\n"), "").answer().script(),
+            ),
+            (
+                r#""kill "*"#,
+                format!(
+                    r#"touch "$HERDR_STAND_IN/killed"; {}"#,
+                    Answer::ok(&finished).script()
+                ),
+            ),
+            (
+                r#""get "*"#,
+                format!(
+                    r#"if [ -e "$HERDR_STAND_IN/killed" ]; then {}; else {}; fi"#,
+                    Answer::ok(&finished).script(),
+                    Answer::ok(&terminal).script()
+                ),
+            ),
+            (
+                r#""rm "*"#,
+                Answer::ok(&json!({ "removed": "ar/t3" })).script(),
+            ),
+            no_process_runs_it(),
+            (LOOKS_FOR_PROGRAM, program_found("codex")),
+            (r#""run "*"#, started_as("ar/t6")),
+            (READS_A_HELPERS_STATE, helper_said("idle", "")),
+        ]);
+        let new = agent_restart(
+            "ar/t3".into(),
+            key.into(),
+            "codex".into(),
+            CLAUDE_SESSION.into(),
+            "/srv/shop".into(),
+            Some("Brie".into()),
+            None,
+        )
+        .await;
+        assert_eq!(new, Ok("ar/t6".to_string()));
+        let got = herdr.calls();
+        assert!(
+            got.iter().any(|c| c.last().map(String::as_str) == Some(key)
+                && c.iter().any(|a| a == agentd::READY_SAID)),
+            "its ready event read: {got:?}"
+        );
+        let run = got.iter().find(|c| c[0] == "run").expect("started again");
+        let flag = |name: &str| {
+            let at = run.iter().rposition(|a| a == name).expect(name);
+            run[at + 1].clone()
+        };
+        assert_eq!(
+            flag("--model"),
+            "chosen-model",
+            "the model its turns ran on"
+        );
+        assert_eq!(flag("--effort"), "medium");
+    }
+
+    /// What a restart carries of a helper's settings (`settings_of`).
+    #[test]
+    fn a_restart_carries_the_model_and_effort_the_turns_ran_on() {
+        fn model_effort(
+            state: Option<&serde_json::Value>,
+            agent: Agent,
+            argv: &[String],
+            ready: Option<&serde_json::Value>,
+        ) -> (Option<String>, Option<String>) {
+            let with = settings_of(state, agent, argv, ready);
+            (with.model, with.effort)
+        }
+        let argv = |model: Option<&str>| -> Vec<String> {
+            let mut a: Vec<String> = [
+                "python3",
+                "-I",
+                "helper.py",
+                "dir",
+                "codex",
+                ".",
+                "codex",
+                "--resume",
+                "s",
+            ]
+            .map(String::from)
+            .to_vec();
+            if let Some(m) = model {
+                a.extend(["--model".to_string(), m.to_string()]);
+            }
+            a
+        };
+        let state = |version: i64, model: &str| json!({ "agent": "codex", "version": version, "model": model, "effort": "medium" });
+        let ready = json!({ "t": "ready", "model": "codex-own" });
+        let some = |m: &str| (Some(m.to_string()), Some("medium".to_string()));
+        let codex = Agent::Codex;
+        // This helper's own state says what its turns run on.
+        assert_eq!(
+            model_effort(
+                Some(&state(12, "codex-own")),
+                codex,
+                &argv(Some("started")),
+                Some(&ready)
+            ),
+            some("codex-own")
+        );
+        // An older one's said Codex's model: the one it started with ran.
+        assert_eq!(
+            model_effort(
+                Some(&state(11, "codex-own")),
+                codex,
+                &argv(Some("started")),
+                Some(&ready)
+            ),
+            some("started")
+        );
+        assert_eq!(
+            model_effort(
+                Some(&state(9, "codex-own")),
+                codex,
+                &argv(Some("started")),
+                None
+            ),
+            some("started"),
+            "its ready event unread: the same"
+        );
+        // Unless one was chosen since it was ready.
+        assert_eq!(
+            model_effort(
+                Some(&state(10, "picked")),
+                codex,
+                &argv(Some("started")),
+                Some(&ready)
+            ),
+            some("picked")
+        );
+        // Started without one: Codex's own was what ran.
+        assert_eq!(
+            model_effort(
+                Some(&state(10, "codex-own")),
+                codex,
+                &argv(None),
+                Some(&ready)
+            ),
+            some("codex-own")
+        );
+        // Claude Code's state says the model it runs, at any version.
+        let claude = json!({ "agent": "claude", "version": 9, "model": "claude-opus-5-5", "effort": "high" });
+        assert_eq!(
+            model_effort(
+                Some(&claude),
+                Agent::Claude,
+                &argv(Some("other")),
+                Some(&ready)
+            ),
+            (
+                Some("claude-opus-5-5".to_string()),
+                Some("high".to_string())
+            )
+        );
+        // Kiro's state says what its session runs (as Kiro answers its
+        // options, once the helper set them), at any version.
+        let kiro =
+            json!({ "agent": "kiro", "version": 11, "model": "kiro-model", "effort": "high" });
+        assert_eq!(
+            model_effort(Some(&kiro), Agent::Kiro, &argv(Some("other")), None),
+            (Some("kiro-model".to_string()), Some("high".to_string()))
+        );
+        // Only what the agent takes at start; nothing when nothing says.
+        assert_eq!(
+            model_effort(Some(&state(10, "x")), codex, &argv(Some("-rf")), None),
+            (None, Some("medium".to_string()))
+        );
+        assert_eq!(model_effort(None, Agent::Claude, &[], None), (None, None));
     }
 
     /// A leftover that herdr-core refuses to untie, can't reach, or whose

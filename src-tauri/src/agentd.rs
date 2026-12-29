@@ -393,6 +393,21 @@ pub async fn clean(machine: Option<&str>, running: &[String]) -> Result<Vec<Stri
         .collect())
 }
 
+// What helper $1 said the last time it became ready (its last `ready`
+// event, as sheepy_agent.py writes it), or nothing.
+pub(crate) const READY_SAID: &str = r#"f="$HOME/.sheepy/agents/$1/events.jsonl"; [ -f "$f" ] || exit 0; grep '"t": "ready"' "$f" | tail -n 1; exit 0"#;
+
+/// What helper `key` on `machine` said the last time it became ready (its
+/// `ready` event: the model and effort Codex answered with), if it did and
+/// that can be read.
+pub async fn ready_said(machine: Option<&str>, key: &str) -> Option<Value> {
+    if !valid_key(key) {
+        return None;
+    }
+    let out = hc::sh(machine, READY_SAID, &[key], 20).await.ok()?;
+    serde_json::from_str(out.stdout.trim()).ok()
+}
+
 // One helper's state ($1, a key), or nothing yet.
 /// A helper's state, and "gone" on the next line when its process isn't
 /// running any more (it crashed, or was killed, before saying so).
@@ -2062,6 +2077,37 @@ exit 5"#,
                 "sh"
             ]])
         );
+    }
+
+    /// The last `ready` event of a helper, read on its machine from the
+    /// events it wrote (sheepy_agent.py's `json.dumps`); nothing for one
+    /// that never said it, or has no events, or isn't a helper's key.
+    #[tokio::test]
+    async fn a_helpers_last_ready_event_is_read_from_its_events() {
+        let herdr = Herdr::machine("");
+        let dir = herdr.home().join(".sheepy/agents/abc12345");
+        std::fs::create_dir_all(&dir).unwrap();
+        let line = |v: Value| {
+            serde_json::to_string(&v)
+                .unwrap()
+                .replace("\":", "\": ")
+                .replace(",\"", ", \"")
+        };
+        let events = [
+            line(json!({ "model": "first", "t": "ready", "at": 1 })),
+            line(json!({ "state": "idle", "t": "status", "at": 2 })),
+            line(json!({ "model": "codex-own", "effort": "high", "t": "ready", "at": 3 })),
+            line(json!({ "text": "said \"t\": \"ready\" in words", "t": "notice", "at": 4 })),
+        ];
+        std::fs::write(dir.join("events.jsonl"), events.join("\n") + "\n").unwrap();
+        assert_eq!(
+            ready_said(Some("vps"), "abc12345").await,
+            Some(json!({ "model": "codex-own", "effort": "high", "t": "ready", "at": 3 }))
+        );
+        std::fs::create_dir_all(herdr.home().join(".sheepy/agents/abc12346")).unwrap();
+        assert_eq!(ready_said(Some("vps"), "abc12346").await, None, "no events");
+        assert_eq!(ready_said(Some("vps"), "x y").await, None, "not a key");
+        assert_eq!(herdr.calls().len(), 2, "nothing asked for a bad key");
     }
 
     #[tokio::test]
