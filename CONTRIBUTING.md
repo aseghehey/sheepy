@@ -307,6 +307,36 @@ Don't build another.
   are made from the theme's own colours so they read (4.5:1) in every theme;
   `ui-test/menu.test.tsx` measures them, with `ui-test/cssColours.ts`.
 
+## Slash commands: one registry per agent
+
+Each agent's commands are one list, `src/lib/agents/<agent>/slash.js`: an
+entry per command with its `name`, `help` (a few words), `args` (`<x>` it
+needs, `[x]` it may take), `aliases`, `group` (Session, Context, Project) and
+`chat`, how it runs in Sheepy's chat. Adding a command is adding its entry.
+`src/lib/slash.js` says what each field means and does the rest:
+`commandsFor` (what the menu offers), `slashMenu` (what matches what's typed,
+best first), `commandNamed` (what was typed).
+
+- **In a terminal** every command is typed into the agent, which draws its
+  own menu (QuestionCard shows it). One the agent's terminal lacks has
+  `terminal: false`.
+- **In Sheepy's chat** a command runs by its `chat` (`CHAT_RUNS`): `agent`
+  (the default) goes to the agent; `pick` opens Sheepy's model or effort
+  picker when given nothing (the same one the model's badge opens), and
+  sets what it's given; `status`, `mcp` and `settings` are Sheepy's cards
+  and Agent settings; `menu` (/help) is the menu itself; `terminal` isn't
+  offered, and typed says it works only in the agent's terminal and how to
+  move there; `off` (a terminal's look) isn't offered. The commands the
+  agent's helper lists (Claude Code's skills) are offered too, under "More".
+- The menu (`components/SlashMenu.tsx`) is a `Menu` floating above the
+  message box in a `BadgePopover`; the box keeps the focus and its keys
+  (`useMenuNav`): ↑ and ↓, Enter runs (fills in one that needs more), Tab
+  fills in, Esc hides it.
+
+Test a registry's shape in `test/agent-contract.test.js` and `test/slash.test.js`,
+the menu in `ui-test/slash.test.tsx`, and each kind in the chat in
+`ui-test/slash-chat.test.tsx`.
+
 ## Models: one source for every list
 
 Every list of models in the window (the picker `/model` opens, the model's

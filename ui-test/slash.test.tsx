@@ -14,40 +14,95 @@ import codexPermissions from "../test/fixtures/codex-permissions.txt?raw";
 const FIXTURES: Record<string, string> = { "claude-effort": claudeEffort, "claude-model": claudeModel, "codex-permissions": codexPermissions };
 const fixture = (name: string) => FIXTURES[name];
 
-describe("suggesting slash commands", () => {
-  it("lists the agent's commands as / is typed, and runs the picked one", async () => {
-    const onSent = vi.fn();
-    render(<Composer agent="claude" address="t1" working={false} onSent={onSent} />);
-    const box = screen.getByPlaceholderText("Message Claude");
-    fireEvent.change(box, { target: { value: "/ef" } });
-    const list = screen.getByRole("listbox", { name: "Slash commands" });
-    expect(within(list).getByText("/effort")).toBeTruthy();
-    fireEvent.keyDown(box, { key: "Enter" });
-    await waitFor(() => expect(callsOf("send")).toEqual([{ address: "t1", text: "/effort", force: false }]));
-    expect(onSent).toHaveBeenCalledWith("/effort", false);
+describe("the slash menu", () => {
+  const typeIn = (agent: "claude" | "codex" = "claude", name = "Claude") => {
+    const r = render(<Composer agent={agent} agentName={name} address="t1" working={false} />);
+    return { ...r, box: screen.getByPlaceholderText(`Message ${name}`) as HTMLTextAreaElement };
+  };
+  const menu = () => screen.getByRole("listbox", { name: "Slash commands" });
+  const names = () => [...menu().querySelectorAll(".menu-label")].map((n) => n.textContent);
+  const box = () => screen.getByRole("textbox") as HTMLTextAreaElement;
+  const picked = () => document.getElementById(box().getAttribute("aria-activedescendant") ?? "")?.querySelector(".menu-label")?.textContent;
+
+  it("lists the agent's commands as / is typed, under their groups, each with what it does and what it takes", () => {
+    const { box } = typeIn();
+    fireEvent.change(box, { target: { value: "/" } });
+    expect([...menu().querySelectorAll(".menu-section-title")].map((g) => g.textContent)).toEqual(["Session", "Context", "Project"]);
+    const model = screen.getByRole("option", { name: "/model, Choose the model" });
+    expect(model.querySelector(".menu-hint")?.textContent).toBe("[model]");
+    expect(box.getAttribute("aria-activedescendant")).toBe(screen.getAllByRole("option")[0].id);
+    expect(box.getAttribute("aria-controls")).toBe(menu().id);
   });
 
-  it("moves with the arrows, fills in with Tab, and fills in one that needs more", () => {
-    render(<Composer agent="claude" address="t1" working={false} />);
-    const box = screen.getByPlaceholderText("Message Claude") as HTMLTextAreaElement;
+  it("narrows as a name is typed, best match first, without headings; and runs the picked one with Enter", async () => {
+    const onSent = vi.fn();
+    render(<Composer agent="claude" address="t1" working={false} onSent={onSent} />);
+    fireEvent.change(box(), { target: { value: "/cost" } });
+    expect(menu().querySelectorAll(".menu-section-title").length).toBe(0);
+    expect(names()).toEqual(["/usage"]);
+    fireEvent.keyDown(box(), { key: "Enter" });
+    await waitFor(() => expect(callsOf("send")).toEqual([{ address: "t1", text: "/usage", force: false }]));
+    expect(onSent).toHaveBeenCalledWith("/usage", false);
+  });
+
+  it("moves with the arrows round the list, fills in with Tab, and fills in one that needs more; Home and End stay the box's", () => {
+    const { box } = typeIn();
+    fireEvent.change(box, { target: { value: "/st" } });
+    expect(picked()).toBe("/status");
+    fireEvent.keyDown(box, { key: "ArrowUp" });
+    expect(picked()).toBe(names().slice(-1)[0]);
+    fireEvent.keyDown(box, { key: "ArrowDown" });
+    fireEvent.keyDown(box, { key: "ArrowDown" });
+    expect(picked()).toBe("/usage");
+    expect(fireEvent.keyDown(box, { key: "Home" }), "the caret's").toBe(true);
+    expect(picked()).toBe("/usage");
+    fireEvent.change(box, { target: { value: "/c" } });
+    expect(names().length).toBeGreaterThan(2);
+    expect(picked(), "typing starts again at the best match").toBe(names()[0]);
     fireEvent.change(box, { target: { value: "/st" } });
     fireEvent.keyDown(box, { key: "ArrowDown" });
+    expect(picked()).toBe("/usage");
     fireEvent.keyDown(box, { key: "Tab" });
-    expect(box.value).toBe("/cost ");
+    expect(box.value).toBe("/usage ");
     fireEvent.change(box, { target: { value: "/ren" } });
+    expect(picked(), "a new name starts at the best match").toBe("/rename");
     fireEvent.keyDown(box, { key: "Enter" });
     expect(box.value).toBe("/rename ");
     expect(callsOf("send")).toEqual([]);
   });
 
-  it("offers Codex's own commands, hides with Esc, and sends anything else as typed", async () => {
-    render(<Composer agent="codex" agentName="Codex" address="t2" working={false} />);
-    const box = screen.getByPlaceholderText("Message Codex");
+  it("the pointer picks what it's over, and a click runs it, the box keeping the focus", async () => {
+    const { box } = typeIn();
+    box.focus();
+    fireEvent.change(box, { target: { value: "/co" } });
+    const context = screen.getByRole("option", { name: /^\/context,/ });
+    fireEvent.mouseMove(context);
+    expect(box.getAttribute("aria-activedescendant")).toBe(context.id);
+    expect(fireEvent.mouseDown(context)).toBe(false);
+    fireEvent.click(context);
+    expect(document.activeElement).toBe(box);
+    await waitFor(() => expect(callsOf("send")).toEqual([{ address: "t1", text: "/context", force: false }]));
+  });
+
+  it("floats above the box in a popover, out of the dock (it never moves the box), as tall as a popover at most; Esc hides it", () => {
+    const { box, container } = typeIn();
     fireEvent.change(box, { target: { value: "/" } });
-    expect(screen.getByText("/permissions")).toBeTruthy();
-    expect(screen.queryByText("/effort")).toBeNull();
+    const pop = menu().closest(".badge-popover") as HTMLElement;
+    expect(pop).toBeTruthy();
+    expect(container.contains(pop)).toBe(false);
+    expect(pop.querySelector(":scope > .menu.slash-menu")).toBeTruthy();
+    expect(pop.style.maxHeight).toMatch(/^\d+px$/);
     fireEvent.keyDown(box, { key: "Escape" });
     expect(screen.queryByRole("listbox")).toBeNull();
+    fireEvent.change(box, { target: { value: "/m" } });
+    expect(menu(), "typing shows it again").toBeTruthy();
+  });
+
+  it("offers Codex's own commands in its terminal, and sends anything else as typed", async () => {
+    const { box } = typeIn("codex", "Codex");
+    fireEvent.change(box, { target: { value: "/" } });
+    expect(names()).toContain("/permissions");
+    expect(names()).not.toContain("/effort");
     fireEvent.change(box, { target: { value: "/my-skill do it" } });
     expect(screen.queryByRole("listbox")).toBeNull();
     fireEvent.keyDown(box, { key: "Enter" });
