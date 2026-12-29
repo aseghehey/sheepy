@@ -1,20 +1,52 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import "@xterm/xterm/css/xterm.css";
+import { info } from "@tauri-apps/plugin-log";
 import { core } from "../lib/core";
+import { afterEnd } from "../lib/attach.js";
+
+/** How a screen's program ended, as pty.rs says (absent when it couldn't start). */
+export type Ended = { code?: number | null; signal?: string | null; said?: string; closed?: boolean };
 
 // A session's own terminal screen: the agent's UI as it draws it, attached
 // over herdr-core (src-tauri/src/pty.rs). Typing goes to it; it fits the
 // pane; closing it only detaches. Its colours follow the window's theme.
+// An attach that ends by itself while herdr-core says the terminal still
+// runs is attached again, a few times a minute at most (src/lib/attach.js);
+// the view says the terminal ended only once herdr-core says so.
 // `onTyped`: each key typed into it, as xterm sends it; `onStarted`: once
 // it has drawn.
 export function TerminalView({ address, onTyped, onStarted }: { address: string; onTyped?: (data: string) => void; onStarted?: () => void }) {
-  const [ended, setEnded] = useState(false);
+  const [ended, setEnded] = useState<{ text: string; retry: boolean } | null>(null);
+  const [again, setAgain] = useState(0);
+  const tries = useRef<number[]>([]);
+  const onEnded = useCallback((isEnded: boolean, how?: Ended) => {
+    if (!isEnded) { setEnded(null); return; }
+    setEnded({ text: "Its view was cut off: asking herdr-core about the terminal…", retry: false });
+    core.terminal(address).then((terminal) => ({ terminal }), (e) => ({ error: String(e) })).then((look) => {
+      const now = Date.now();
+      const next = afterEnd(look, how, tries.current, now);
+      if (next.again) {
+        tries.current = [...tries.current, now];
+        info(`view of ${address}: its attach ended (${how?.said || "nothing said"}); the terminal still runs, so it's attached again`).catch(() => {});
+        setAgain((n) => n + 1);
+      } else {
+        info(`view of ${address}: its attach ended (${how?.said || "nothing said"}): ${next.text}`).catch(() => {});
+        setEnded({ text: next.text, retry: next.retry });
+      }
+    });
+  }, [address]);
+  const attachAgain = () => { tries.current = []; setAgain((n) => n + 1); };
   return (
     <div className="terminal-view">
-      <Screen name={`pty:${address}`} start={(id, cols, rows) => core.terminalOpen(id, address, cols, rows)} onEnded={setEnded} onTyped={onTyped} onStarted={onStarted} />
-      {ended && <div className="terminal-ended">The terminal ended or was detached.</div>}
+      <Screen name={`pty:${address}`} again={again} start={(id, cols, rows) => core.terminalOpen(id, address, cols, rows)} onEnded={onEnded} onTyped={onTyped} onStarted={onStarted} />
+      {ended && (
+        <div className="terminal-ended" role="status">
+          {ended.text}
+          {ended.retry && <> <button className="link" onClick={attachAgain}>Attach again</button></>}
+        </div>
+      )}
     </div>
   );
 }
@@ -31,7 +63,7 @@ export function Screen({ name, start, shown = true, again = 0, onEnded, onTyped,
   start: (id: string, cols: number, rows: number) => Promise<void>;
   shown?: boolean;
   again?: number;
-  onEnded?: (ended: boolean) => void;
+  onEnded?: (ended: boolean, how?: Ended) => void;
   onTyped?: (data: string) => void;
   onStarted?: () => void;
 }) {
@@ -76,7 +108,7 @@ export function Screen({ name, start, shown = true, again = 0, onEnded, onTyped,
         term.write(bytes);
         if (!drawn) { drawn = true; startedRef.current?.(); }
       }
-      if (e.exit) endedRef.current?.(true);
+      if (e.exit) endedRef.current?.(true, { code: e.code, signal: e.signal, said: e.said, closed: e.closed });
     });
     startRef.current(id, term.cols, term.rows).catch((err) => { term.write(`\r\n${String(err)}\r\n`); endedRef.current?.(true); });
     const typed = term.onData((d) => { typedRef.current?.(d); core.terminalInput(id, d).catch(() => {}); });
