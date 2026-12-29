@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { core, machineOf } from "../lib/core";
-import type { AgentModel } from "../lib/core";
-import { DEFAULT_AGENT, agentNamed, can } from "../lib/agents.js";
+import { can } from "../lib/agents.js";
 import type { AgentId } from "../lib/agents.js";
 import { agentOf } from "../lib/sessions.js";
-import { hasModelMenu, knownModels, shownModel } from "../lib/models.js";
+import { shownModel } from "../lib/models.js";
+import { effortsFor, withCurrent } from "../lib/modelSource.js";
+import { lastModels, modelsFor } from "../lib/offers";
 
 export type ModelLog = { model: string | null; effort: string | null; at: string | null };
 export type ModelChange = { model?: string; effort?: string; at: number };
@@ -54,96 +55,32 @@ export function useModels(terminals: any[]) {
   return { shown, changed, read };
 }
 
-// The chat header's model and effort: two dropdowns, showing what the session
-// runs with. Claude Code: a choice goes in as /model or /effort, as if typed
-// (/model is then also the default for new sessions). Codex: a model goes in
-// as /model (this session only); its effort changes only when it starts, so
-// that restarts the session on the same conversation, after asking.
-// `apply`: a session Sheepy's helper runs changes its model and effort
-// through the agent's protocol (both live, Codex's effort too).
-export function ModelMenu({ address, machine = null, agent = DEFAULT_AGENT, status, shown, onChanged, onRestart, apply }: {
-  address: string; machine?: string | null; agent?: AgentId; status: string; shown: Shown;
-  onChanged: (c: { model?: string; effort?: string }) => void;
-  onRestart?: (effort: string) => void;
-  apply?: (c: { model?: string; effort?: string }) => Promise<void>;
-}) {
-  const [error, setError] = useState<string | null>(null);
-  const { models, effortsOf } = useOffers(agent, machine);
-  const ready = status === "idle" || status === "done" || status === "error";
-  const send = async (command: string, change: { model?: string; effort?: string }) => {
-    setError(null);
-    try {
-      if (apply) await apply(change); else await core.send(address, command);
-      onChanged(change);
-    } catch (e) { setError(String(e).replace(/^blocked: /, "")); }
-  };
-  const busyNote = ready ? undefined : `${agentNamed(agent).short} is ${status === "blocked" ? "waiting on a question" : "working"}: change these once it's ready`;
-
-  const current = models.find((m) => m.id === shown.id) ? shown.id! : "";
-  const efforts = effortsOf(shown.id ?? null);
-  // An effort set only as the agent starts: the session is restarted for it.
-  const restarts = can(agent, "restartsForEffort") && !apply;
-  // An agent with no models known has no menu.
-  if (!hasModelMenu(agent)) return null;
-  return (
-    <div className={`model-picker ${shown.pending ? "pending" : ""}`} title={busyNote}>
-      <select aria-label="Model" value={current} disabled={!ready}
-        onChange={(e) => { const id = e.target.value; if (id) send(`/model ${id}`, { model: id }); }}>
-        {!current && <option value="">{shown.model ?? "Model"}</option>}
-        {models.map((m) => <option key={m.id} value={m.id}>{m.label}</option>)}
-      </select>
-      <select aria-label="Effort" value={shown.effort && efforts.includes(shown.effort) ? shown.effort : ""} disabled={!ready || (restarts && !onRestart)}
-        onChange={(e) => {
-          const x = e.target.value;
-          if (!x) return;
-          if (restarts) onRestart?.(x);
-          else send(`/effort ${x}`, { effort: x });
-        }}>
-        {!(shown.effort && efforts.includes(shown.effort)) && <option value="">{shown.effort ?? "Effort"}</option>}
-        {efforts.map((x) => <option key={x} value={x}>{x}</option>)}
-      </select>
-      {error && <span className="banner">{error}</span>}
-    </div>
-  );
-}
-
 /**
- * The models and efforts to offer for an agent on a machine: what its
- * program offers there, or what Sheepy knows of it (`knownModels`: Claude
- * Code's aliases, none for an agent with neither). `effortsOf(model)`: the
- * efforts a model takes (every one there is, for a model that isn't listed).
- * `asking`: its program hasn't answered yet.
+ * The models and efforts to offer for an agent on a machine, as its program
+ * lists them there (lib/offers.ts modelsFor: the last list at once, then the
+ * current one), with the session's own model (`current`) among them.
+ * `effortsOf(model)`: the efforts a model takes (every one there is, for a
+ * model the list doesn't say). `asking`: nothing's known yet and its program
+ * hasn't answered. `error`: why its program couldn't be asked just now (the
+ * list is then the last one it gave). `standard`: what a session gets
+ * without choosing.
  */
-export function useOffers(agent: AgentId, machine: string | null) {
-  const asks = can(agent, "asksForModels");
-  const [offered, setOffered] = useState<AgentModel[] | null>(null);
+export function useOffers(agent: AgentId, machine: string | null, current: string | null = null) {
+  const [offer, setOffer] = useState(() => lastModels(agent, machine));
+  const [asking, setAsking] = useState(true);
   useEffect(() => {
-    setOffered(null);
-    if (!asks) return;
     let alive = true;
-    modelsOf(agent, machine).then((m) => { if (alive) setOffered(m); }).catch(() => { if (alive) setOffered([]); });
+    setOffer(lastModels(agent, machine));
+    setAsking(true);
+    modelsFor(agent, machine).then((o) => { if (alive) { setOffer(o); setAsking(false); } });
     return () => { alive = false; };
-  }, [agent, asks, machine]);
-  if (!asks) {
-    const known = knownModels(agent);
-    return { models: known.models, effortsOf: () => known.efforts, asking: false };
-  }
-  const list = offered ?? [];
+  }, [agent, machine]);
+  const models = withCurrent(offer.models, current);
   return {
-    models: list.map((m) => ({ id: m.slug, label: m.name })),
-    effortsOf: (model: string | null) => list.find((m) => m.slug === model)?.efforts ?? [...new Set(list.flatMap((m) => m.efforts))],
-    asking: offered === null,
+    models,
+    effortsOf: (model: string | null) => effortsFor(models, model),
+    asking: asking && !offer.models.length && can(agent, "asksForModels"),
+    error: offer.error,
+    standard: offer.standard,
   };
-}
-
-/** An agent's models on a machine, asked once while Sheepy runs. */
-const asked = new Map<string, Promise<AgentModel[]>>();
-function modelsOf(agent: AgentId, machine: string | null) {
-  const key = `${agent}:${machine ?? ""}`;
-  const known = asked.get(key);
-  if (known) return known;
-  const p = core.agentModels(machine, agent).then((r) => (Array.isArray(r?.models) ? r.models : []));
-  p.catch(() => asked.delete(key));
-  asked.set(key, p);
-  return p;
 }

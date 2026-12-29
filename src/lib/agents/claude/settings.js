@@ -1,12 +1,12 @@
 // Claude Code's common settings, in its settings.json (lib/agentSettings.js).
 
-import { MODEL_CHOICES, OUTPUT_STYLES } from "../../models.js";
+import { OUTPUT_STYLES } from "../../models.js";
 
 export const format = "json";
 
 export const fields = [
-  { key: "model", label: "Default model", help: "What new sessions start with",
-    options: MODEL_CHOICES.filter((m) => m.id !== "default").map((m) => ({ value: m.id, label: m.label })) },
+  // Its choices are the ones Claude Code lists (lib/offers.ts modelsFor).
+  { key: "model", label: "Default model", help: "What new sessions start with", options: [] },
   { key: "permissions.defaultMode", label: "Permission mode", help: "What Claude may do without asking",
     options: [
       { value: "default", label: "Ask first" },

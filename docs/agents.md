@@ -54,7 +54,7 @@ log, never the agent's screen.
 
 1. Describe it in `src/lib/agents.json`, with every feature false. It then
    has no model or effort menu: an agent gets one by listing its models
-   (`asksForModels`); `modelAliases` is Claude Code's own list. How the
+   (`asksForModels`, its finder's `models`: CONTRIBUTING.md, *Models*). How the
    chat reads it while it works is said there too, never by its name: it
    says a step still runs every 30 s (`beatsDuringSteps`), it compacts near
    its window without saying where (`compactsNearWindow`), it takes a
