@@ -205,3 +205,15 @@ test("the message box is a card floating over the text: rounded, the theme's car
   // Nothing on the dock or the box moves: no animation for reduced motion to stop.
   for (const name of [".dock", ".composer", ".composer-wrap"]) assert.doesNotMatch(bodyOf(name), /(transition|animation):/, name);
 });
+
+test("one line of the message box is as tall as its send button, with equal padding above and below, so its text is on the button's centre line", () => {
+  // The height is whole lines plus this padding (useAutoGrow), never a pixel or two more below the text.
+  const area = all.filter((r) => r.full === ".composer textarea").map((r) => r.body).join(";");
+  assert.match(area, /line-height:\s*var\(--lh\)/);
+  assert.match(area, /padding:\s*max\(0px,\s*calc\(\(var\(--send-h\) - var\(--lh\) \* 1em\) \/ 2\)\) 0/);
+  const send = all.filter((r) => r.full === ".send").map((r) => r.body).join(";");
+  assert.match(send, /height:\s*var\(--send-h\)/);
+  assert.match(bodyOf(".composer"), /--send-h:\s*\d+px/);
+  // The button stays by the last line as the text grows.
+  assert.match(bodyOf(".composer"), /align-items:\s*flex-end/);
+});

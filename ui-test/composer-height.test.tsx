@@ -21,12 +21,15 @@ const css = readFileSync(join(here, "../src/styles.css"), "utf8");
 const permission = readFileSync(join(here, "../test/fixtures/permission-unsure.txt"), "utf8");
 
 const LINE = 20;
-// A text area's scrollHeight: its lines, each LINE tall, and with a scroll
-// bar showing, `bars.get(el)` more (the text is narrower and wraps more).
-// Its scrollTop is kept between 0 and as far as its height lets it go.
+// A text area's scrollHeight, rounded to a pixel as a browser's is: its
+// lines, each its line-height (LINE unless it sets one), its padding, and
+// with a scroll bar showing, `bars.get(el)` more (the text is narrower and
+// wraps more). Its scrollTop is kept between 0 and as far as its height lets it go.
 const bars = new WeakMap<HTMLTextAreaElement, number>();
 const tops = new WeakMap<HTMLTextAreaElement, number>();
-const textHeight = (el: HTMLTextAreaElement) => el.value.split("\n").length * LINE + (el.style.overflowY === "auto" ? bars.get(el) ?? 0 : 0);
+const lineOf = (el: HTMLTextAreaElement) => parseFloat(el.style.lineHeight) || LINE;
+const padOf = (el: HTMLTextAreaElement) => (parseFloat(el.style.paddingTop) || 0) + (parseFloat(el.style.paddingBottom) || 0);
+const textHeight = (el: HTMLTextAreaElement) => Math.round(el.value.split("\n").length * lineOf(el) + padOf(el) + (el.style.overflowY === "auto" ? bars.get(el) ?? 0 : 0));
 const clampTop = (el: HTMLTextAreaElement, v: number) => Math.max(0, Math.min(v, textHeight(el) - (parseFloat(el.style.height) || 0)));
 const area = HTMLTextAreaElement.prototype;
 const lines = (n: number) => Array.from({ length: n }, (_, i) => `line ${i + 1}`).join("\n");
@@ -56,7 +59,8 @@ afterEach(() => { delete (area as any).scrollHeight; delete (area as any).scroll
 /** The message box in a chat `chatHeight` tall, in a window 1000 tall. */
 function boxInChat(props: Partial<Parameters<typeof Composer>[0]> = {}) {
   const r = render(<div className="chat"><Composer address="t1" working={false} {...props} /></div>);
-  const el = screen.getByPlaceholderText(/Message Claude/) as HTMLTextAreaElement;
+  const el = screen.getByRole("textbox", { name: "Message Claude" }) as HTMLTextAreaElement;
+  el.style.lineHeight = `${LINE}px`;
   return { el, chat: r.container.querySelector(".chat")! };
 }
 // Typed (the caret ends at the end, as typing on does).
@@ -70,7 +74,6 @@ const typeAt = (el: HTMLTextAreaElement, from: number, to: number, insert: strin
 describe("the message box's height", () => {
   it("is capped by its chat's height, not the window's, and follows the chat as it changes", () => {
     const { el, chat } = boxInChat();
-    el.style.lineHeight = "20px";
     type(el, lines(30));
     // A quarter of the 400px chat (the window would allow 333px, its third).
     expect(px(el)).toBe(100);
@@ -87,11 +90,33 @@ describe("the message box's height", () => {
     expect(textCap(40, 20, 14)).toBe(34);
   });
 
+  it("one line sits on the box's centre line: as much room above it as below, to the pixel", () => {
+    const { el } = boxInChat();
+    // As the stylesheet had it: a 20.3px line and 7px of padding, 34.3px, which scrollHeight rounds to 34.
+    Object.assign(el.style, { lineHeight: "20.3px", paddingTop: "7px", paddingBottom: "7px" });
+    const insets = () => {
+      const above = parseFloat(el.style.paddingTop);
+      const lineCount = el.value.split("\n").length;
+      return [above, px(el) - above - lineCount * 20.3];
+    };
+    for (const text of ["Retry the payment with backoff", lines(3), ""]) {
+      type(el, text);
+      const [above, below] = insets();
+      expect(Math.abs(above - below), JSON.stringify({ text: text.slice(0, 12), above, below })).toBeLessThan(1);
+    }
+    // As it has it now: padding that makes one line the send button's 32px.
+    Object.assign(el.style, { paddingTop: "5.85px", paddingBottom: "5.85px" });
+    type(el, "one line");
+    expect(px(el)).toBeCloseTo(32, 5);
+    const [above, below] = insets();
+    expect(above).toBeCloseTo(below, 5);
+  });
+
   it("shows a scroll bar only once its text is taller than the cap", () => {
     const { el } = boxInChat();
     type(el, lines(3));
     expect(el.style.overflowY).toBe("hidden");
-    expect(px(el)).toBe(62);
+    expect(px(el)).toBe(60);
     type(el, lines(5));
     expect(el.style.overflowY).toBe("hidden");
     expect(px(el)).toBe(100);
@@ -110,9 +135,9 @@ describe("the message box's height", () => {
     expect(px(el)).toBe(100);
     type(el, lines(4));
     expect(el.style.overflowY).toBe("hidden");
-    expect(px(el)).toBe(82);
+    expect(px(el)).toBe(80);
     type(el, lines(4) + "!");
-    expect(px(el)).toBe(82);
+    expect(px(el)).toBe(80);
   });
 
   it("keeps the caret in view: the end shown as it's typed at, where it was when typing mid-text", () => {
@@ -137,7 +162,7 @@ describe("the message box's height", () => {
     fireEvent.keyDown(el, { key: "Enter" });
     await waitFor(() => expect(sendVia).toHaveBeenCalled());
     await waitFor(() => expect(el.value).toBe(""));
-    expect(px(el)).toBe(22);
+    expect(px(el)).toBe(20);
     expect(el.style.overflowY).toBe("hidden");
     expect(el.scrollTop).toBe(0);
   });
@@ -307,5 +332,38 @@ describe("the dock floats over the conversation", () => {
     // Nothing inside a part turns clicks back off for the space around it.
     const box = dock.querySelector(".composer")!;
     expect(styleOf(box)["pointer-events"]).toBeUndefined();
+  });
+});
+
+describe("the message box never scrolls sideways", () => {
+  it("while the agent works it says only …, and screen readers (and a hover) are told what a message does then", () => {
+    const { rerender } = render(<div className="chat"><Composer address="t1" agentName="Codex" working /></div>);
+    const el = screen.getByPlaceholderText("…") as HTMLTextAreaElement;
+    expect(el.getAttribute("aria-label")).toBe("Message Codex");
+    const note = document.getElementById(el.getAttribute("aria-describedby") ?? "");
+    expect(note?.textContent).toBe("Codex is working: a message waits until it's ready.");
+    expect(el.title).toBe(note?.textContent);
+    // Read, not drawn.
+    expect(styleOf(note!).position).toBe("absolute");
+    expect(styleOf(note!).clip).toMatch(/rect\(0/);
+    // Ready: whom it's to, and nothing more to say.
+    rerender(<div className="chat"><Composer address="t1" agentName="Codex" working={false} /></div>);
+    expect(el.placeholder).toBe("Message Codex");
+    expect(el.getAttribute("aria-describedby")).toBeNull();
+    expect(el.title).toBe("");
+  });
+
+  it("its text area shrinks to its row, wraps anywhere and hides what's past its sides, with a placeholder or an unbroken address", () => {
+    // jsdom lays nothing out, so this reads the rules the box gets; headless Chrome measured scrollWidth = clientWidth (PR #136).
+    const { el } = boxInChat({ working: true });
+    const s = styleOf(el);
+    expect(s["min-width"]).toBe("0");
+    expect(s["overflow-x"]).toBe("hidden");
+    expect(s["overflow-wrap"]).toBe("anywhere");
+    type(el, `https://example.com/${"a".repeat(400)}`);
+    type(el, lines(40));
+    // The script sets only the up-and-down scroll; sideways stays hidden.
+    expect(el.style.overflowX).toBe("");
+    expect(el.style.overflowY).toBe("auto");
   });
 });

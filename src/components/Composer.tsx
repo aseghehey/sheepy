@@ -1,7 +1,7 @@
 import { DEFAULT_AGENT, agentNamed } from "../lib/agents.js";
 import type { AgentId } from "../lib/agents.js";
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { placeholder } from "../lib/placeholder.js";
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { placeholder, waitingNote } from "../lib/placeholder.js";
 import { core, machineOf } from "../lib/core";
 import { annotationMessage } from "../lib/anno.js";
 import { parsePrompt, freeTextOption, toFreeText } from "../lib/prompt.js";
@@ -40,11 +40,11 @@ export type PastedImage = { ext: string; data: string };
 // (lib/slash.js commandsFor; a terminal's, when not given). `local`: in
 // Sheepy's chat, the commands Sheepy runs itself (/model, /status and the
 // like): true when it took the text, or what to say when it can't be done.
-export function Composer({ agent = DEFAULT_AGENT, agentName = agentNamed(agent).short, address, working, blocked = false, annos = [], onSentAnnos, onSent, sendVia, stopVia, commands = null, local, narrow = false, note, onDismissNote }: {
+export function Composer({ agent = DEFAULT_AGENT, agentName = agentNamed(agent).short, address, working, blocked = false, annos = [], onSentAnnos, onSent, sendVia, stopVia, commands = null, local, note, onDismissNote }: {
   agent?: AgentId; agentName?: string; address: string; working: boolean; blocked?: boolean; annos?: Anno[];
   onSentAnnos?: () => void; onSent?: (text: string, working: boolean) => void;
   sendVia?: (text: string, images: PastedImage[]) => Promise<void>; stopVia?: () => Promise<void>; commands?: SlashCommand[] | null;
-  local?: (text: string) => boolean | string; narrow?: boolean;
+  local?: (text: string) => boolean | string;
   /** A note shown over the box (draftMirror.ts: a draft unsent in the terminal), with a button to close it. */
   note?: string | null; onDismissNote?: () => void;
 }) {
@@ -53,6 +53,9 @@ export function Composer({ agent = DEFAULT_AGENT, agentName = agentNamed(agent).
   const [error, setError] = useState<string | null>(null);
   const [sending, setSending] = useState(false);
   const box = useRef<HTMLTextAreaElement>(null);
+  // While the agent works the box says only "…"; this says what a message does then.
+  const waits = working && !blocked;
+  const waitsId = useId();
   const [hidden, setHidden] = useState(false);
   // The box the slash menu floats above.
   const [shell, setShell] = useState<HTMLDivElement | null>(null);
@@ -211,11 +214,15 @@ export function Composer({ agent = DEFAULT_AGENT, agentName = agentNamed(agent).
         </div>
       )}
       <div className="composer" ref={setShell}>
+        {waits && <span id={waitsId} className="sr-only">{waitingNote(agentName)}</span>}
         <textarea
           ref={box}
           value={text}
           rows={1}
-          placeholder={placeholder({ agentName, working, blocked, narrow })}
+          placeholder={placeholder({ agentName, working, blocked })}
+          aria-label={`Message ${agentName}`}
+          aria-describedby={waits ? waitsId : undefined}
+          title={waits ? waitingNote(agentName) : undefined}
           {...(suggestions.length ? nav.ownerProps : {})}
           spellCheck
           onChange={(e) => setText(e.target.value)}

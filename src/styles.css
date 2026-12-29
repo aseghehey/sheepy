@@ -223,7 +223,12 @@ button.badge:focus-visible { outline: 2px solid var(--accent); outline-offset: 1
 /* Message box */
 .composer-wrap { max-width: 820px; width: 100%; margin: 0 auto; padding: 8px 20px 18px; }
 .composer { display: flex; align-items: flex-end; gap: 8px; background: var(--card); border: 1px solid var(--border); border-radius: 18px; padding: 8px 8px 8px 16px; box-shadow: var(--shadow); }
-.composer textarea { flex: 1; border: 0; outline: 0; resize: none; background: none; color: var(--fg); font: inherit; font-size: 14px; line-height: 1.45; padding: 6px 0; overflow-y: hidden; }
+/* The text area never scrolls sideways: it may shrink to its row (min-width: 0), long words and
+   addresses wrap anywhere, and a placeholder too long for it is cut with an ellipsis, not scrolled to
+   (WebKit counted a nowrap placeholder in its width, and showed a sideways scroll bar). */
+.composer textarea { flex: 1; min-width: 0; border: 0; outline: 0; resize: none; background: none; color: var(--fg); font: inherit; font-size: 14px; line-height: 1.45; padding: 6px 0; overflow-x: hidden; overflow-y: hidden; overflow-wrap: anywhere; }
+/* Read by screen readers, not drawn. */
+.sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
 /* Images to send: a row and a half of thumbnails at most (the cut row says there are more), then they
    scroll: a 64px row, the 8px gap and half the next row, 32px, and 6px of padding at the top, which
    is room for each one's × at its corner. */
@@ -955,10 +960,11 @@ html, body, .app { background: var(--sidebar); }
    itself, and never below 6rem, which still shows a card's heading and the
    first two lines of what it asks, and a quote whole. In a chat too short
    for even that, the dock grows up, not down: the message box stays put.
-   The scrim is 84% of the background: text under it is plainly behind,
-   yet still shows it's there, in light and dark alike. */
-.dock { position: absolute; left: 0; right: 0; bottom: 0; z-index: 3; display: flex; flex-direction: column; justify-content: flex-end; max-height: 60%; padding-top: 28px; pointer-events: none;
-  background: linear-gradient(to bottom, color-mix(in srgb, var(--bg) 0%, transparent), color-mix(in srgb, var(--bg) 84%, transparent) 28px); }
+   The scrim fades in over the dock's top padding (--scrim) and is the
+   solid background from there down, behind the badges and the box: a
+   badge's tint is see-through, so text passing behind it would wash it out. */
+.dock { position: absolute; left: 0; right: 0; bottom: 0; z-index: 3; display: flex; flex-direction: column; justify-content: flex-end; max-height: 60%; --scrim: 28px; padding-top: var(--scrim); pointer-events: none;
+  background: linear-gradient(to bottom, color-mix(in srgb, var(--bg) 0%, transparent), var(--bg) var(--scrim)); }
 .dock > * { pointer-events: auto; flex: none; }
 .dock > .question { flex: 0 1 auto; min-height: 6rem; }
 .dock > .tray { display: flex; flex-direction: column; }
@@ -974,11 +980,15 @@ html, body, .app { background: var(--sidebar); }
 /* The message box is a card floating over the text: the theme's own edge and shadow (--shadow is set
    for light, dark and every palette), a firmer edge while it has the focus, and a plain one with
    the system's increased contrast. */
-.composer { border-radius: 22px; border: 0; box-shadow: 0 0 0 1px var(--line), var(--shadow); padding: 7px 7px 7px 18px; background: var(--card); }
+.composer { --send-h: 32px; border-radius: 22px; border: 0; box-shadow: 0 0 0 1px var(--line), var(--shadow); padding: 7px 7px 7px 18px; background: var(--card); }
 .composer:focus-within { box-shadow: 0 0 0 1px color-mix(in srgb, var(--fg) 22%, transparent), var(--shadow); }
 @media (prefers-contrast: more) { .composer, .composer:focus-within { border: 1px solid var(--fg); } }
-.composer textarea { padding: 7px 0; }
-.send { width: 32px; height: 32px; background: var(--fg); color: var(--bg); }
+/* One line of text is exactly as tall as the send button, its padding the same above and below
+   (half of what the button has over the line), so the text and the placeholder sit on the button's
+   centre line; longer text keeps that padding at its first and last lines, and the button stays by
+   the last (align-items: flex-end). useAutoGrow sets the height to whole lines plus this padding. */
+.composer textarea { --lh: 1.45; line-height: var(--lh); padding: max(0px, calc((var(--send-h) - var(--lh) * 1em) / 2)) 0; }
+.send { width: var(--send-h); height: var(--send-h); background: var(--fg); color: var(--bg); }
 .send.stop { background: var(--fg); color: var(--bg); }
 .question { margin: 0 auto 10px; border: 0; border-radius: 16px; box-shadow: var(--float); }
 .question, .question.status-card, .question.pick-card { border-left: 0; }

@@ -5,8 +5,8 @@ import { useLayoutEffect, useState, type RefObject } from "react";
  * `lines` lines of text, and never more than `share` of the chat's height,
  * whichever is less.
  *
- * Measured in the demo window (a line is 14px × 1.45 ≈ 20px, plus 14px of
- * padding): 10 lines is 217px. That is the cap in a 13" window (chat about
+ * Measured in the demo window (a line is 14px × 1.45 ≈ 20.3px, plus 11.7px
+ * of padding): 10 lines is 215px. That is the cap in a 13" window (chat about
  * 900px tall, a quarter is 226px), a full screen (1380px) and a window split
  * in half (same height, narrower). With the terminal panel open (chat about
  * 620px) a quarter, 156px or 7 lines, is the smaller, so the conversation
@@ -18,11 +18,11 @@ export const TEXT_ROOM = { lines: 10, share: 0.25 } as const;
 /**
  * The most the box may be tall, in its own CSS pixels: `TEXT_ROOM` of a
  * chat `chat` pixels tall, for lines `line` pixels tall and `padding` pixels
- * of padding (top and bottom). Never less than one line; whole pixels.
+ * of padding (top and bottom): whole lines, or the chat's share in whole
+ * pixels, and never less than one line.
  */
 export function textCap(chat: number, line: number, padding = 0): number {
-  const most = Math.min(TEXT_ROOM.lines * line + padding, chat * TEXT_ROOM.share);
-  return Math.floor(Math.max(line + padding, most));
+  return Math.max(line + padding, Math.min(TEXT_ROOM.lines * line + padding, Math.floor(chat * TEXT_ROOM.share)));
 }
 
 /** A computed style's line height in pixels (`normal` and unitless ones from its font size). */
@@ -70,11 +70,14 @@ function useChatSize(ref: RefObject<HTMLElement | null>): { width: number; heigh
  * Measured again whenever the text or the chat's size changes, since a
  * narrower chat wraps more.
  *
+ * - Its height is whole lines plus its padding, exactly: scrollHeight is
+ *   rounded to a pixel (34 for one 20.3px line and 11.7px of padding), so
+ *   the lines are counted from it and the height worked out again. Adding a
+ *   pixel or two instead put them all below the text, off the button's
+ *   centre line.
  * - No scroll bar until the text is taller than the cap. It's measured with
  *   none (one would narrow the text and wrap it more, so the height would
- *   depend on whether one showed), and two pixels are added below the cap,
- *   since the chat's zoom makes the measured height a pixel off, which alone
- *   would show one.
+ *   depend on whether one showed).
  * - Where the text was scrolled to is kept across the measure, so the height
  *   never jumps and the caret stays where the editor put it; with the caret
  *   at the end (typing on, or a paste), the end is shown.
@@ -85,13 +88,15 @@ export function useAutoGrow(ref: RefObject<HTMLTextAreaElement | null>, text: st
     const el = ref.current;
     if (!el) return;
     const s = getComputedStyle(el);
-    const max = textCap(chat.height / zoomOf(el), lineHeight(s), (parseFloat(s.paddingTop) || 0) + (parseFloat(s.paddingBottom) || 0));
+    const line = lineHeight(s);
+    const padding = (parseFloat(s.paddingTop) || 0) + (parseFloat(s.paddingBottom) || 0);
+    const max = textCap(chat.height / zoomOf(el), line, padding);
     const top = el.scrollTop;
     el.style.overflowY = "hidden";
     el.style.height = "auto";
-    const needed = el.scrollHeight;
+    const needed = Math.max(1, Math.round((el.scrollHeight - padding) / line)) * line + padding;
     const scrolls = needed > max;
-    el.style.height = `${Math.min(needed + 2, max)}px`;
+    el.style.height = `${Math.min(needed, max)}px`;
     el.style.overflowY = scrolls ? "auto" : "hidden";
     el.scrollTop = scrolls && el.selectionEnd === el.value.length ? el.scrollHeight : top;
   }, [ref, text, chat]);

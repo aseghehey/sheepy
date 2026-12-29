@@ -237,7 +237,7 @@ describe("a Codex session in the chat", () => {
     await openIt();
     said("continue");
     expect(await screen.findByText("continue", { selector: ".bubble *" })).toBeTruthy();
-    const box = await screen.findByPlaceholderText("Message Codex (it's queued until Codex is ready)");
+    const box = await screen.findByPlaceholderText("…");
     fireEvent.change(box, { target: { value: "continue" } });
     fireEvent.keyDown(box, { key: "Enter" });
     await waitFor(() => expect(callsOf("agent_command").slice(-1)[0]!.command).toEqual({ c: "send", text: "continue" }));
