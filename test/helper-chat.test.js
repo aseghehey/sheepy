@@ -229,9 +229,15 @@ test("Claude Code: a title being made when the helper fails ends with it too", a
   await s.command({ c: "send", text: FIRST });
   const pid = Number(await until("the title run's pid", () => existsSync(s.program + ".title-pid") && readFileSync(s.program + ".title-pid", "utf8")));
   t.after(() => { try { process.kill(pid, "SIGKILL"); } catch { /* ended, as it should be */ } });
-  // An image without its data: the helper itself fails, out of its loop.
-  const exit = within(s.exited, EXIT_LIMIT, "the helper's exit after it failed");
+  // A command that fails (an image without its data) is said, and doesn't end it.
   await s.command({ c: "send", text: "Look", images: [{ ext: "png" }] });
+  await s.event("the failed command, said", (e) => e.t === "error" && /^couldn't do send: KeyError\('data'\)/.test(e.text));
+  assert.equal(s.state().state === "exited", false, "still running");
+  // Its inbox gone (a file where the folder was): the helper itself fails,
+  // out of its loop.
+  const exit = within(s.exited, EXIT_LIMIT, "the helper's exit after it failed");
+  rmSync(join(s.folder, "inbox"), { recursive: true, force: true });
+  writeFileSync(join(s.folder, "inbox"), "");
   assert.equal(await exit, 1);
   assert.match(s.state().error, /^the helper stopped: /);
   assert.throws(() => process.kill(pid, 0), { code: "ESRCH" }, "the title run was ended and waited for before the helper exited");

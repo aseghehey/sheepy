@@ -9,7 +9,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdirSync, writeFileSync, readFileSync, readdirSync, renameSync, statSync, chmodSync, existsSync, openSync, closeSync } from "node:fs";
+import { mkdirSync, writeFileSync, readFileSync, readdirSync, renameSync, rmSync, statSync, chmodSync, existsSync, openSync, closeSync } from "node:fs";
 import { join } from "node:path";
 import { scratch } from "./scratch.js";
 import { HELPER, HELPER_PARTS } from "./python.js";
@@ -682,9 +682,17 @@ async function run(agent, scripts, commands, { gap = 300, settle = 600, gates = 
     await until(() => states.at(-1)?.state === "idle");
     let n = 0;
     const inbox = join(home, "inbox");
-    const taken = () => readdirSync(inbox).filter((f) => f.endsWith(".json")).length === 0;
+    // A broken inbox (`fail` below) holds nothing to take.
+    const taken = () => { try { return readdirSync(inbox).filter((f) => f.endsWith(".json")).length === 0; } catch { return true; } };
     for (const c of commands) {
       if (c.when) await until(() => c.when.length > 1 ? c.when(states.at(-1) ?? {}, logged()) : states.some(c.when));
+      // The helper failing itself, out of its loop: its inbox can't be read
+      // any more (a file where the folder was). A command that fails doesn't.
+      if (c.fail) {
+        rmSync(inbox, { recursive: true, force: true });
+        writeFileSync(inbox, "");
+        continue;
+      }
       // Whole before it's named .json, as Sheepy writes it (agentd.rs SEND): the helper never reads half a command.
       const file = join(inbox, `${String(++n).padStart(4, "0")}.json`);
       writeFileSync(`${file}.part`, JSON.stringify(c));
@@ -1268,10 +1276,10 @@ test("Codex: once it has quit or been stopped, its state has no questions, sub-a
 });
 
 test("the helper failing itself leaves no questions or background work in its state", async () => {
-  const { states, events } = await run("claude", [[state("running"), tasks("local_bash"), bash("r1", "make deploy")]],
-    [send(), { c: "send", text: "look", images: [{}], when: (s) => s.state === "waiting" && s.background.length === 1 }]);
+  const { states, events, dir } = await run("claude", [[state("running"), tasks("local_bash"), bash("r1", "make deploy")]],
+    [send(), { fail: true, when: (s) => s.state === "waiting" && s.background.length === 1 }]);
   assert.deepEqual(settled(states.at(-1)), gone);
-  assert.deepEqual(trail(events).slice(-2), ["error the helper stopped: 'data'", "status exited"]);
+  assert.deepEqual(trail(events).slice(-2), [`error the helper stopped: [Errno 20] Not a directory: '${join(dir, "agent", "inbox")}'`, "status exited"]);
 });
 
 test("Codex: a message queued before the person stopped the turn is new work when it starts", async () => {
