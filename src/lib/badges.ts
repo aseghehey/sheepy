@@ -20,18 +20,27 @@ export type ChatView = {
   state: string;
   /** What it's doing, in words, when known (herdr-core's status message). */
   activity?: string | null;
-  /** How much of its context window it has used, when known. */
-  usage?: { used: number; window: number | null } | null;
+  /**
+   * How much of its context window it has used, when known: `used` tokens,
+   * of `max` (or `window`), compacting at `threshold` (null: it doesn't on
+   * its own; absent: not said). See lib/doing.js contextLevel.
+   */
+  usage?: { used: number; window?: number | null; max?: number | null; threshold?: number | null } | null;
   /** Now, in ms since the epoch: for anything that counts time. */
   now?: number;
+  /** The agent's name in words ("Claude", "Codex"). */
+  agentName?: string;
+  /** What it's doing, as its helper says (lib/doing.js readDoing): its steps, background tasks, when it last said anything. */
+  doing?: { steps: any[]; tasks: any[]; heard: number | null } | null;
 };
 
 /**
  * One badge. `tone` names its colours: Badge reads `--badge-<tone>-fg`,
  * `-bg` and `-border` (neutral's when a tone has none); `icon` is the name
  * of an icon in components/icons.tsx ("TerminalIcon"); `action` makes it a
- * button, whose press BadgeRow hands to the chat with that name; `order`
- * places it in the row (smallest first; see ORDER).
+ * button, whose press BadgeRow hands to the chat by that name (Chat.tsx
+ * badgeActions: "tasks", "stop"; one it has none for does nothing);
+ * `order` places it in the row (smallest first; see ORDER).
  */
 export type BadgeSpec = {
   id: string;
