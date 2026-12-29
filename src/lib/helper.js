@@ -9,7 +9,7 @@ import { agentId } from "./agents.js";
 const KEY = "sheepy.helper";
 
 /** The helper this Sheepy comes with (sheepy_agent.py VERSION): older ones are restarted on it. */
-export const HELPER_VERSION = 13;
+export const HELPER_VERSION = 14;
 const AGENT = "sheepy.agent";
 
 /** A helper's terminal: { key, agent }, or null for any other. */
