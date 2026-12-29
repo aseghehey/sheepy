@@ -30,15 +30,15 @@ describe("the model picker's choices", () => {
     for (const current of ["claude-fable-5", "fable"]) {
       const { unmount } = pick(current);
       const card = screen.getByRole("dialog", { name: "Choose the model" });
-      const fable = (await within(card).findByText("Fable")).closest("button")!;
-      expect(fable.className, current).toContain("on");
-      expect(card.querySelectorAll(".choice.on").length, current).toBe(1);
-      expect(within(card).getAllByRole("button").filter((b) => b.classList.contains("choice")).length, current).toBe(4);
+      const fable = await within(card).findByRole("option", { name: "Fable" });
+      expect(fable.getAttribute("aria-selected"), current).toBe("true");
+      expect(within(card).getAllByRole("option").filter((o) => o.getAttribute("aria-selected") === "true").length, current).toBe(1);
+      expect(within(card).getAllByRole("option").length, current).toBe(4);
       unmount();
     }
     pick("claude-opus-5-6");
     const card = screen.getByRole("dialog", { name: "Choose the model" });
-    expect((await within(card).findByText("Default")).closest("button")!.className, "what the default stands for, with no other named").toContain("on");
+    expect((await within(card).findByRole("option", { name: "Default" })).getAttribute("aria-selected"), "what the default stands for, with no other named").toBe("true");
   });
 
   it("fail open: the last list Claude Code gave, with the session's own model, and how to type another", async () => {

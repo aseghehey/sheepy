@@ -3,8 +3,8 @@
 // the agent of its own it runs as. Not which agent runs it: the sidebar's
 // icon after its title says that (lib/rowBadges/agent.ts), and the box's
 // "Message Kiro". In a chat Sheepy's helper runs, for each agent, light and
-// dark, wide and narrow. And each agent's tone, which the sidebar's icon is
-// drawn in.
+// dark, wide and narrow. Each agent's tone, which the sidebar's icon is
+// drawn in, is ui-test/agent-tones.test.tsx's.
 import { afterEach, describe, expect, it } from "vitest";
 import { act, render, screen, fireEvent, waitFor, within, cleanup } from "@testing-library/react";
 import App from "../src/App";
@@ -15,9 +15,8 @@ import modelBadge from "../src/lib/badges/model";
 import runsAsBadge from "../src/lib/badges/runs-as";
 import { AGENTS, AGENT_IDS } from "../src/lib/agents.js";
 import { NO_EFFORT, defaultModelLabel } from "../src/lib/models.js";
+import { effortShort, modelRow } from "../src/components/PickCard";
 import * as Icons from "../src/components/icons";
-import { agentToneCss, logoInColour } from "../src/lib/agentTones.js";
-import { PALETTES, paletteVars } from "../src/lib/themes.js";
 // @ts-expect-error type error without @types/node package (as in vite.config.ts)
 import { readFileSync } from "node:fs";
 // @ts-expect-error the same
@@ -33,6 +32,15 @@ const LOGS: Record<string, string> = {
 };
 
 /** A chat Sheepy's helper runs for `agent`, its state `state` as the helper writes it. */
+// Claude Code's models, as its initialize lists them (lib/modelSource.js):
+// its aliases, each with the model it stands for now.
+const ALL_EFFORTS = ["low", "medium", "high", "xhigh", "max"];
+const CLAUDE_MODELS = { default: "opus", models: [
+  { slug: "opus", name: "Opus", resolved: "claude-opus-5-5" }, { slug: "opus[1m]", name: "Opus (1M context)", resolved: "claude-opus-5-5" },
+  { slug: "fable", name: "Fable", resolved: "claude-fable-5" }, { slug: "sonnet", name: "Sonnet", resolved: "claude-sonnet-4-6" },
+  { slug: "sonnet[1m]", name: "Sonnet (1M context)", resolved: "claude-sonnet-4-6" }, { slug: "haiku", name: "Haiku", resolved: "claude-haiku-4-5" },
+].map((m) => ({ ...m, efforts: ALL_EFFORTS })) };
+
 function serve(agent: string, state: Record<string, unknown>) {
   const term = { address: "vps/t7", state: "live", agent: null, title: "", status: null,
     labels: { "sheepy.helper": KEY, "sheepy.agent": agent, "sheepy.title": "Fix checkout" },
@@ -42,7 +50,8 @@ function serve(agent: string, state: Record<string, unknown>) {
   handlers.ssh_hosts = () => [];
   handlers.models = () => [];
   handlers.discover = () => ({ sessions: [] });
-  handlers.agent_models = () => ({ models: [{ slug: "fast-model", name: "fast-model", efforts: ["low", "high"], effort: null }, { slug: "deep-model", name: "deep-model", efforts: ["low", "high"], effort: null }], default: null });
+  handlers.agent_models = ({ agent: a }: any) => (a === "claude" ? CLAUDE_MODELS
+    : { models: [{ slug: "fast-model", name: "fast-model", efforts: ["low", "high"], effort: null }, { slug: "deep-model", name: "deep-model", efforts: ["low", "high"], effort: null }], default: null });
   handlers.agent_states = () => [{ key: KEY, state: "idle", session: "s1", log: LOGS[agent], version: HELPER_VERSION, ...state }];
   handlers.agent_events = () => `/h/.sheepy/agents/${KEY}/events.jsonl`;
   handlers.agent_command = () => null;
@@ -271,7 +280,7 @@ describe("a badge's card", () => {
     const was = HTMLElement.prototype.getBoundingClientRect;
     HTMLElement.prototype.getBoundingClientRect = function (this: HTMLElement) {
       if (!this.classList.contains("badge-popover")) return was.call(this);
-      const height = 40 + 50 * this.querySelectorAll(".pick-row").length;
+      const height = 40 + 50 * this.querySelectorAll(".menu-item").length;
       return ({ left: 0, top: 0, right: 280, bottom: height, width: 280, height, x: 0, y: 0, toJSON() {} }) as DOMRect;
     };
     try {
@@ -291,7 +300,7 @@ describe("a badge's card", () => {
       expect(screen.queryByRole("dialog", { name: "Choose the model" }), "not yet: its size isn't known").toBeNull();
       answer(null);
       const card = await screen.findByRole("dialog", { name: "Choose the model" });
-      expect(card.querySelectorAll(".pick-row").length).toBe(2);
+      expect(card.querySelectorAll(".menu-item").length).toBe(2);
       expect(card.style.top).toBe(`${500 - 6 - 140}px`);
     } finally { unmeasure(was); }
   });
@@ -312,70 +321,86 @@ describe("a badge's card", () => {
     expect(screen.queryByRole("dialog", { name: "Choose the model" })).toBeNull();
   });
 
-  it("the model's: compact rows, the current one checked and in focus; the keys move along them, Enter picks one and closes it", async () => {
+  it("the model's: a Menu, the current one checked and active; the keys move along it, Enter picks one and closes it", async () => {
     serve("claude", { model: "sonnet", effort: "high" });
     const row = await open();
     fireEvent.click(within(row).getByRole("button", { name: /^Sonnet/ }));
     const card = await screen.findByRole("dialog", { name: "Choose the model" });
-    const options = within(card).getAllByRole("option");
-    expect(options.map((o) => [o.querySelector(".pick-name")!.textContent, o.querySelector(".pick-more")?.textContent ?? null]))
+    const list = within(card).getByRole("listbox", { name: "Models" });
+    expect(list.classList.contains("menu-list")).toBe(true);
+    const options = within(list).getAllByRole("option");
+    // Each model Claude Code lists a row: its name, a 1M one's detail beside it.
+    expect(options.map((o) => [o.querySelector(".menu-label")!.textContent, o.querySelector(".menu-detail")?.textContent ?? null]))
       .toEqual([["Opus", null], ["Opus", "1M context"], ["Fable", null], ["Sonnet", null], ["Sonnet", "1M context"], ["Haiku", null]]);
     const sonnet = within(card).getByRole("option", { name: "Sonnet" });
     expect(sonnet.getAttribute("aria-selected")).toBe("true");
-    expect(sonnet.querySelector(".pick-check svg"), "a check on the current one").toBeTruthy();
-    expect(options.filter((o) => o.querySelector(".pick-check svg"))).toHaveLength(1);
-    await waitFor(() => expect(document.activeElement).toBe(sonnet));
-    // No heading of its own beyond a small one, no Close, no Effort… button.
-    expect(card.querySelector(".pick-head")!.textContent).toBe("Model");
+    expect(sonnet.querySelector(".menu-check"), "a check on the current one").toBeTruthy();
+    expect(options.filter((o) => o.querySelector(".menu-check"))).toHaveLength(1);
+    // The list holds the focus, the current row active.
+    const active = () => list.querySelector(".menu-item[data-active]");
+    await waitFor(() => expect(document.activeElement).toBe(list));
+    expect(active()).toBe(sonnet);
+    expect(list.getAttribute("aria-activedescendant")).toBe(sonnet.id);
+    // A small heading, no Close, no Effort… button.
+    expect(card.querySelector(".menu-header")!.textContent).toBe("Model");
     expect(within(card).queryByRole("button", { name: /^(Close|Effort…)$/ })).toBeNull();
-    fireEvent.keyDown(document.activeElement!, { key: "ArrowDown" });
-    expect(document.activeElement).toBe(options[4]);
-    fireEvent.keyDown(document.activeElement!, { key: "End" });
-    expect(document.activeElement).toBe(options[5]);
-    fireEvent.keyDown(document.activeElement!, { key: "ArrowDown" });
-    expect(document.activeElement, "the last stays").toBe(options[5]);
-    fireEvent.keyDown(document.activeElement!, { key: "Home" });
-    expect(document.activeElement).toBe(options[0]);
-    fireEvent.keyDown(document.activeElement!, { key: "ArrowUp" });
-    expect(document.activeElement, "the first stays").toBe(options[0]);
-    // The pointer moves the highlight with it.
-    fireEvent.mouseEnter(options[2]);
-    expect(document.activeElement).toBe(options[2]);
-    // The efforts the current model takes, under the list, the current one checked; along them with ← →.
+    fireEvent.keyDown(list, { key: "ArrowDown" });
+    expect(active()).toBe(options[4]);
+    fireEvent.keyDown(list, { key: "End" });
+    expect(active()).toBe(options[5]);
+    fireEvent.keyDown(list, { key: "ArrowDown" });
+    expect(active(), "round to the first").toBe(options[0]);
+    fireEvent.keyDown(list, { key: "ArrowUp" });
+    expect(active(), "round to the last").toBe(options[5]);
+    fireEvent.keyDown(list, { key: "Home" });
+    expect(active()).toBe(options[0]);
+    fireEvent.keyDown(list, { key: "f" });
+    expect(active(), "typed, to the row it starts").toBe(options[2]);
+    // The pointer moves the same highlight.
+    fireEvent.mouseMove(options[3]);
+    expect(active()).toBe(options[3]);
+    // The efforts the current model takes, in the menu's footer, the current one checked; along them with ← →.
     const efforts = within(card).getByRole("radiogroup", { name: "Effort" });
+    expect(efforts.closest(".menu-footer")).toBeTruthy();
     expect(within(efforts).getAllByRole("radio").map((r) => [r.textContent, r.getAttribute("aria-checked")]))
       .toEqual([["low", "false"], ["med", "false"], ["high", "true"], ["xhigh", "false"], ["max", "false"]]);
     within(efforts).getByRole("radio", { name: "high" }).focus();
     fireEvent.keyDown(document.activeElement!, { key: "ArrowRight" });
     expect(document.activeElement).toBe(within(efforts).getByRole("radio", { name: "xhigh" }));
-    // Enter on a row picks it, through the helper, and closes the card.
-    options[2].focus();
-    fireEvent.keyDown(options[2], { key: "Enter" });
+    // Enter picks the active row, through the helper, and closes the card.
+    fireEvent.mouseMove(options[2]);
+    list.focus();
+    fireEvent.keyDown(list, { key: "Enter" });
     await waitFor(() => expect(callsOf("agent_command").map((c) => c.command)).toContainEqual({ c: "model", model: "fable" }));
     await waitFor(() => expect(screen.queryByRole("dialog", { name: "Choose the model" })).toBeNull());
     expect(callsOf("agent_command").filter((c) => c.command?.c === "model")).toHaveLength(1);
   });
 
-  it("the model's: a full model id, as Claude Code says it, checks the alias it's under, and only that one", async () => {
+  it("the model's: a full model id, as Claude Code's log says it, checks the alias it's under, and only that one", async () => {
+    // By what an alias stands for (modelIn), else by the alias the id is under (modelAlias): a 1M id, an older one.
     for (const [model, want] of [["claude-opus-5-5[1m]", "Opus, 1M context"], ["claude-opus-5-5", "Opus"], ["claude-sonnet-4-6[1m]", "Sonnet, 1M context"], ["claude-3-5-haiku-20241022", "Haiku"]] as const) {
       serve("claude", { model, effort: "high" });
       const row = await open();
       fireEvent.click(within(row).getByRole("button", { name: /· high$/ }));
       const card = await screen.findByRole("dialog", { name: "Choose the model" });
-      const checked = within(card).getAllByRole("option").filter((o) => o.getAttribute("aria-selected") === "true");
+      const options = within(card).getAllByRole("option");
+      expect(options, `${model}: no row added`).toHaveLength(6);
+      const checked = options.filter((o) => o.getAttribute("aria-selected") === "true");
       expect(checked.map((o) => o.getAttribute("aria-label")), model).toEqual([want]);
-      expect(checked[0].querySelector(".pick-check svg"), model).toBeTruthy();
-      await waitFor(() => expect(document.activeElement, model).toBe(checked[0]));
+      expect(checked[0].querySelector(".menu-check"), model).toBeTruthy();
+      expect(card.querySelector(".menu-item[data-active]"), model).toBe(checked[0]);
       cleanup();
     }
   });
 
-  it("the model's: one of no family with an alias checks none", async () => {
+  it("the model's: one Claude Code doesn't list, of no family with an alias, is a row of its own, the one checked", async () => {
     serve("claude", { model: "fast-model", effort: "high" });
     const row = await open();
     fireEvent.click(within(row).getByRole("button", { name: /^fast-model/ }));
     const card = await screen.findByRole("dialog", { name: "Choose the model" });
-    expect(within(card).getAllByRole("option").filter((o) => o.getAttribute("aria-selected") === "true")).toHaveLength(0);
+    const options = within(card).getAllByRole("option");
+    expect(options).toHaveLength(7);
+    expect(options.filter((o) => o.getAttribute("aria-selected") === "true").map((o) => o.getAttribute("aria-label"))).toEqual(["fast-model"]);
   });
 
   it("the model's: an effort picked changes it in place, the card staying open, the new one checked", async () => {
@@ -387,6 +412,41 @@ describe("a badge's card", () => {
     await waitFor(() => expect(callsOf("agent_command").map((c) => c.command)).toContainEqual({ c: "send", text: "/effort low" }));
     await waitFor(() => expect(within(card).getByRole("radio", { name: "low" }).getAttribute("aria-checked")).toBe("true"));
     expect(screen.getByRole("dialog", { name: "Choose the model" })).toBe(card);
+  });
+
+  it("/effort typed: the efforts its model takes as the menu's rows, the current one checked; one picked is sent and closes it", async () => {
+    serve("claude", { model: "sonnet", effort: "high" });
+    await open();
+    const box = screen.getByPlaceholderText(/^Message /) as HTMLTextAreaElement;
+    fireEvent.change(box, { target: { value: "/effort" } });
+    fireEvent.keyDown(box, { key: "Escape" });
+    fireEvent.keyDown(box, { key: "Enter" });
+    const card = await screen.findByRole("dialog", { name: "Choose the effort" });
+    const list = within(card).getByRole("listbox", { name: "Efforts" });
+    expect(within(list).getAllByRole("option").map((o) => [o.getAttribute("aria-label"), o.getAttribute("aria-selected")]))
+      .toEqual([["low", "false"], ["medium", "false"], ["high", "true"], ["xhigh", "false"], ["max", "false"]]);
+    expect(card.querySelector(".menu-header")!.textContent).toBe("Effort");
+    expect(within(card).queryByRole("radiogroup"), "no segments beside its rows").toBeNull();
+    await waitFor(() => expect(document.activeElement).toBe(list));
+    fireEvent.keyDown(list, { key: "Home" });
+    fireEvent.keyDown(list, { key: "Enter" });
+    await waitFor(() => expect(callsOf("agent_command").map((c) => c.command)).toContainEqual({ c: "send", text: "/effort low" }));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Choose the effort" })).toBeNull());
+  });
+
+  it("a model's row: the name its agent gives it, else its id as people say it; a bracket or a 1M id its detail", () => {
+    expect(modelRow({ id: "claude-sonnet-5-5", label: "Sonnet 5.5" })).toEqual({ name: "Sonnet 5.5", more: null });
+    expect(modelRow({ id: "sonnet[1m]", label: "Sonnet (1M context)" })).toEqual({ name: "Sonnet", more: "1M context" });
+    expect(modelRow({ id: "default", label: "Default" })).toEqual({ name: "Default", more: null });
+    expect(modelRow({ id: "gpt-6-sol", label: "GPT-6 Sol" })).toEqual({ name: "GPT-6 Sol", more: null });
+    // Kiro's: its name is its id.
+    expect(modelRow({ id: "claude-opus-5.5", label: "claude-opus-5.5" })).toEqual({ name: "Opus 5.5", more: null });
+    expect(modelRow({ id: "fast-model", label: "fast-model" })).toEqual({ name: "fast-model", more: null });
+    // The session's own, added by its id.
+    expect(modelRow({ id: "claude-opus-4-1[1m]", label: "Opus 4.1 (1M)" })).toEqual({ name: "Opus 4.1", more: "1M context" });
+    expect(modelRow({ id: "claude-opus-4-1[1m]", label: "claude-opus-4-1[1m]" })).toEqual({ name: "Opus 4.1", more: "1M context" });
+    expect(effortShort("medium")).toBe("med");
+    expect(effortShort("xhigh")).toBe("xhigh");
   });
 
   it("the agent's it runs as: Switch to…, in a card above the badge, placed again as its list grows; Escape back to it", async () => {
@@ -457,26 +517,23 @@ describe("a badge's card", () => {
       at(model, 300, 360);
       fireEvent.click(model);
       const card = await screen.findByRole("dialog", { name: "Choose the model" });
-      await waitFor(() => expect(card.querySelectorAll(".pick-row").length).toBe(40));
+      await waitFor(() => expect(card.querySelectorAll(".menu-item").length).toBe(40));
       // 40% of the window it's in (no chat laid out here: the window's 400 px).
       expect(card.style.maxHeight).toBe("160px");
-      const scrolls = partsOf(card).filter((p) => p.classList.contains("popover-scroll"));
+      // A Menu, the popover's content: its list the one part that scrolls, its heading and efforts (its footer) around it.
+      const menu = card.querySelector(":scope > .menu") as HTMLElement;
+      expect(menu).toBeTruthy();
+      const scrolls = card.querySelectorAll(".popover-scroll");
       expect(scrolls).toHaveLength(1);
-      const [list] = scrolls;
-      expect(list.classList.contains("pick-list")).toBe(true);
-      expect(list.querySelectorAll(".pick-row").length).toBe(40);
-      const head = card.querySelector(".pick-head") as HTMLElement, efforts = within(card).getByRole("radiogroup", { name: "Effort" });
-      expect(head.parentElement, "its heading, outside the list").toBe(card);
-      expect(efforts.parentElement, "its efforts, outside the list").toBe(card);
-      expect(partsOf(card).indexOf(head)).toBeLessThan(partsOf(card).indexOf(list));
-      expect(partsOf(card).indexOf(list)).toBeLessThan(partsOf(card).indexOf(efforts));
-      // Compact: 4 px around and between, 25 px rows of 12.5 px, the list never past 270 px.
-      expect(rule(".badge-popover.pick-pop")).toMatch(/padding:\s*4px;\s*gap:\s*4px;\s*border-radius:\s*10px/);
-      expect(rule(".badge-popover.pick-pop")).toMatch(/min-width:\s*200px;\s*max-width:\s*min\(280px/);
-      expect(rule(".pick-row")).toMatch(/min-height:\s*25px;\s*padding:\s*0 7px;.*font-size:\s*12\.5px/);
-      expect(rule(".pick-list")).toMatch(/max-height:\s*270px/);
-      // No scroll of its own beside the popover's.
-      expect(rule(".badge-popover.pick-pop")).not.toMatch(/overflow|max-height/);
+      const list = scrolls[0] as HTMLElement;
+      expect(list.classList.contains("menu-list")).toBe(true);
+      expect(list.querySelectorAll(".menu-item").length).toBe(40);
+      const head = menu.querySelector(".menu-header") as HTMLElement, footer = within(card).getByRole("radiogroup", { name: "Effort" }).closest(".menu-footer") as HTMLElement;
+      expect([head.parentElement, list.parentElement, footer.parentElement]).toEqual([menu, menu, menu]);
+      expect([...menu.children]).toEqual([head, list, footer]);
+      // The menus' size (styles/menu.css), not one of its own: no padding, gap, width or height of PickCard's.
+      expect(styles).not.toMatch(/\n\.badge-popover\.pick-pop \{/);
+      expect(styles).not.toMatch(/\.pick-(row|list|head|name|more|check|hint)\b/);
     } finally { restore(); }
   });
 
@@ -584,167 +641,5 @@ describe("a long model's name", () => {
     expect(model.querySelector(".badge-label")!.textContent).toMatch(/^Opus 5\.5.* · high$/);
     expect(model.title).toContain("Model: claude-opus-5-5[1m]");
     expect(model.querySelector(".badge-icon svg")!.innerHTML).toBe(iconHtml("ModelIcon"));
-  });
-});
-
-// Each agent's tone as the window gets it (lib/agentTones.js, put in beside
-// the themes by main.tsx) over styles.css's theme colours, worked out as a
-// browser would for Sheepy's light and dark and every colour theme: its name
-// 4.5:1 and its icon (drawn in the same colour) 3:1 on its tint over the
-// window.
-describe("each agent's tone", () => {
-  const styles: string = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "../src/styles.css"), "utf8");
-  const tones = agentToneCss();
-  const block = (css: string, selector: string) => {
-    const at = css.indexOf(`${selector} {`);
-    return at < 0 ? "" : css.slice(at, css.indexOf("}", at));
-  };
-  const varsOf = (text: string) => Object.fromEntries([...text.matchAll(/(--[\w-]+):\s*([^;]+);/g)].map((m) => [m[1], m[2].trim()]));
-  const light = { ...varsOf(block(styles, ':root, [data-theme-preview="light"], [data-theme-preview="dark"]')), ...varsOf(block(tones, ':root, [data-theme-preview="light"], [data-theme-preview="dark"]')) };
-  const dark = { ...light, ...varsOf(block(styles, ':root[data-theme="dark"], [data-theme-preview="dark"]')), ...varsOf(block(tones, ':root[data-theme="dark"], [data-theme-preview="dark"]')) };
-  const all = varsOf(block(tones, ":root, [data-theme-preview]"));
-  type Rgba = [number, number, number, number];
-  const hex = (h: string): Rgba => [parseInt(h.slice(1, 3), 16), parseInt(h.slice(3, 5), 16), parseInt(h.slice(5, 7), 16), 1];
-  const colour = (v: string, theme: Record<string, string>): Rgba => {
-    v = v.trim();
-    if (v === "transparent") return [0, 0, 0, 0];
-    if (/^#[0-9a-f]{6}$/i.test(v)) return hex(v);
-    const rgba = /^rgba\((\d+), (\d+), (\d+), ([\d.]+)\)$/.exec(v);
-    if (rgba) return rgba.slice(1).map(Number) as Rgba;
-    const ref = /^var\((--[\w-]+)\)$/.exec(v);
-    if (ref) return colour(theme[ref[1]] ?? all[ref[1]], theme);
-    const mix = /^color-mix\(in srgb, (.+) ([\d.]+)%, (.+)\)$/.exec(v);
-    if (!mix) throw new Error(`can't read ${v}`);
-    const [a, b, p] = [colour(mix[1], theme), colour(mix[3], theme), Number(mix[2]) / 100];
-    const alpha = a[3] * p + b[3] * (1 - p);
-    const ch = (i: number) => (alpha ? (a[i] * a[3] * p + b[i] * b[3] * (1 - p)) / alpha : 0);
-    return [ch(0), ch(1), ch(2), alpha];
-  };
-  const over = (top: Rgba, under: Rgba): Rgba => [0, 1, 2].map((i) => top[i] * top[3] + under[i] * (1 - top[3])).concat(1) as Rgba;
-  const lum = ([r, g, b]: Rgba) => [r, g, b].map((v) => { const x = v / 255; return x <= 0.03928 ? x / 12.92 : ((x + 0.055) / 1.055) ** 2.4; })
-    .reduce((n, c, i) => n + c * [0.2126, 0.7152, 0.0722][i], 0);
-  const contrast = (x: Rgba, y: Rgba) => { const [a, b] = [lum(x), lum(y)].sort((m, n) => n - m); return (a + 0.05) / (b + 0.05); };
-  const themes: [string, Record<string, string>][] = [["light", light], ["dark", dark],
-    ...PALETTES.map((p) => [p.id, { ...(p.dark ? dark : light), ...paletteVars(p), ...varsOf(block(tones, `:root[data-theme="${p.id}"], [data-theme-preview="${p.id}"]`)) }] as [string, Record<string, string>])];
-
-  it("is three colours for every agent, made from its hue and the theme's", () => {
-    for (const id of AGENT_IDS) for (const part of ["fg", "bg", "border"]) expect(all[`--badge-agent-${id}-${part}`], `${id} ${part}`).toMatch(new RegExp(`var\\(--agent-${id}-hue\\)`));
-  });
-
-  it("reads in light, dark and every colour theme: the agent's name 4.5:1, its icon 3:1", () => {
-    expect(themes.length).toBe(PALETTES.length + 2);
-    for (const [name, theme] of themes) {
-      const page = colour(theme["--bg"], theme);
-      for (const id of AGENT_IDS) {
-        const fg = colour(all[`--badge-agent-${id}-fg`], theme);
-        const bg = over(colour(all[`--badge-agent-${id}-bg`], theme), page);
-        const ratio = contrast(over(fg, bg), bg);
-        expect(ratio, `${id}'s name in ${name}`).toBeGreaterThanOrEqual(4.5);
-        expect(ratio, `${id}'s icon in ${name}`).toBeGreaterThanOrEqual(3);
-      }
-    }
-  });
-
-  // A row's badges (components/RowBadges.tsx): the agent's in its tone, the
-  // fork's and the shell's neutral, each icon on its tone's tint, over the
-  // sidebar, a row under the pointer, a chosen row, and Archived's card and
-  // its row under the pointer.
-  it("draws a row's badges' icons 3:1 on every row they're on, in every theme", () => {
-    // The look's :root (styles.css), where --hov and --sel are; the shared tones'.
-    const sel = styles.indexOf("--sel:");
-    const look = { ...varsOf(styles.slice(styles.lastIndexOf(":root {", sel), styles.indexOf("}", sel))), ...varsOf(block(styles, ":root, [data-theme-preview]")) };
-    expect(look["--badge-neutral-fg"]).toBeTruthy();
-    expect(look["--sel"]).toBe("color-mix(in srgb, var(--fg) 9%, transparent)");
-    for (const [name, theme] of themes) {
-      const t = { ...look, ...theme };
-      const sidebar = colour(t["--sidebar"], t), card = colour(t["--card"], t);
-      const unders: [string, Rgba][] = [["the sidebar", sidebar], ["a row under the pointer", over(colour(t["--hov"], t), sidebar)],
-        ["a chosen row", over(colour(t["--sel"], t), sidebar)], ["Archived", card], ["Archived under the pointer", over(colour(t["--hover"], t), card)]];
-      for (const tone of [...AGENT_IDS.map((id) => `agent-${id}`), "neutral"]) {
-        for (const [where, under] of unders) {
-          const tint = over(colour(t[`--badge-${tone}-bg`] ?? all[`--badge-${tone}-bg`], t), under);
-          const fg = over(colour(t[`--badge-${tone}-fg`] ?? all[`--badge-${tone}-fg`], t), tint);
-          expect(contrast(fg, tint), `${tone}'s icon on ${where} in ${name}`).toBeGreaterThanOrEqual(3);
-        }
-      }
-    }
-  });
-
-  // An agent's logo (components/icons.tsx): in its own colours in the
-  // themes agents.json names (`badge.logo.colourOn`), each one where its
-  // colours that meet the badge's tint (`outer`) read 3:1 on it over every
-  // row it's on, and every such theme named; in the others in its tone, as
-  // the test above checks. A logo that is a tile of its own (`tile`) is
-  // never in its colours: on the row's tile it would be a square in a square.
-  it("shows an agent's logo in its own colours just where they read 3:1, in its tone elsewhere", () => {
-    const sel = styles.indexOf("--sel:");
-    const look = { ...varsOf(styles.slice(styles.lastIndexOf(":root {", sel), styles.indexOf("}", sel))), ...varsOf(block(styles, ":root, [data-theme-preview]")) };
-    const shown = new Set<string>();
-    for (const [name, theme] of themes) {
-      const t = { ...look, ...theme };
-      const sidebar = colour(t["--sidebar"], t), card = colour(t["--card"], t);
-      const unders: Rgba[] = [sidebar, over(colour(t["--hov"], t), sidebar), over(colour(t["--sel"], t), sidebar), card, over(colour(t["--hover"], t), card)];
-      for (const id of AGENT_IDS) {
-        const inColour = logoInColour(id, name);
-        // The window's CSS for that theme shows that one of its two.
-        expect(theme[`--agent-${id}-logo-colour`], `${id} in ${name}`).toBe(inColour ? "inline" : "none");
-        expect(theme[`--agent-${id}-logo-mono`], `${id} in ${name}`).toBe(inColour ? "none" : "inline");
-        const least = Math.min(...unders.flatMap((under) => {
-          const tint = over(colour(t[`--badge-agent-${id}-bg`] ?? all[`--badge-agent-${id}-bg`], t), under);
-          return (AGENTS as any)[id].badge.logo.outer.map((outer: string) => contrast(hex(outer), tint));
-        }));
-        const { tile } = (AGENTS as any)[id].badge.logo;
-        if (inColour) {
-          shown.add(id);
-          expect(tile, `${id}'s logo is a tile of its own: never in its colours on the row's tile`).toBe(false);
-          expect(least, `${id}'s logo in ${name}`).toBeGreaterThanOrEqual(3);
-        } else if (!tile) expect(least, `${id}'s logo reads in ${name}: name it in colourOn`).toBeLessThan(3);
-      }
-    }
-    // Every agent's whose logo isn't a tile of its own shows in its own colours in some theme.
-    expect([...shown].sort()).toEqual(AGENT_IDS.filter((id) => !(AGENTS as any)[id].badge.logo.tile).sort());
-    // Kiro's and Codex's are tiles (a purple, a white one): their glyphs alone, in the tone, so no square sits in a square.
-    expect(AGENT_IDS.filter((id) => (AGENTS as any)[id].badge.logo.tile).sort()).toEqual(["codex", "kiro"]);
-    expect(tones).toContain('.agent-logo[data-logo="kiro"] > .logo-colour { display: var(--agent-kiro-logo-colour, none); }');
-  });
-
-  // Each row badge is a small rounded tile (styles.css .row-badge > .badge):
-  // one size (16 px wide, and as tall: its least height over its 12 px icon), its icon centred; the tile itself seen on the sidebar and on a
-  // chosen row by its edge (a share of its text colour), 1.5:1 in every theme.
-  it("draws a row's badges as tiles, one size, each seen on the sidebar and on a chosen row", () => {
-    const rule = (selector: string) => { const at = styles.indexOf(`\n${selector} {`); expect(at, selector).toBeGreaterThan(-1); return styles.slice(at, styles.indexOf("}", at)); };
-    const tile = rule(".row-badge > .badge");
-    for (const want of [/width:\s*16px/, /min-height:\s*16px/, /padding:\s*0/, /border-radius:\s*4px/, /justify-content:\s*center/]) expect(tile).toMatch(want);
-    const share = Number(/border-color:\s*color-mix\(in srgb, var\(--b-fg\) (\d+)%, transparent\)/.exec(tile)![1]) / 100;
-    const sel = styles.indexOf("--sel:");
-    const look = { ...varsOf(styles.slice(styles.lastIndexOf(":root {", sel), styles.indexOf("}", sel))), ...varsOf(block(styles, ":root, [data-theme-preview]")) };
-    let least = 99;
-    for (const [name, theme] of themes) {
-      const t = { ...look, ...theme };
-      const sidebar = colour(t["--sidebar"], t);
-      for (const [where, under] of [["the sidebar", sidebar], ["a chosen row", over(colour(t["--sel"], t), sidebar)]] as [string, Rgba][]) {
-        for (const tone of [...AGENT_IDS.map((id) => `agent-${id}`), "neutral"]) {
-          const tint = over(colour(t[`--badge-${tone}-bg`] ?? all[`--badge-${tone}-bg`], t), under);
-          const fg = colour(t[`--badge-${tone}-fg`] ?? all[`--badge-${tone}-fg`], t);
-          const edge = over([fg[0], fg[1], fg[2], fg[3] * share] as Rgba, under);
-          const r = contrast(edge, under);
-          least = Math.min(least, r);
-          expect(r, `${tone}'s tile on ${where} in ${name}`).toBeGreaterThanOrEqual(1.5);
-          expect(lum(tint), `${tone}'s tint on ${where} in ${name}`).not.toBe(lum(under));
-        }
-      }
-    }
-    expect(least).toBeGreaterThanOrEqual(1.5);
-  });
-
-  it("is quiet: a soft tint, its text near the theme's own", () => {
-    for (const [name, theme] of themes) {
-      for (const id of AGENT_IDS) {
-        expect(colour(all[`--badge-agent-${id}-bg`], theme)[3], `${id} in ${name}`).toBeLessThanOrEqual(0.15);
-      }
-    }
-    // Codex: the theme's own text colour, near-black in light, near-white in dark.
-    expect(lum(colour(all["--badge-agent-codex-fg"], light))).toBeLessThan(0.05);
-    expect(lum(colour(all["--badge-agent-codex-fg"], dark))).toBeGreaterThan(0.8);
   });
 });

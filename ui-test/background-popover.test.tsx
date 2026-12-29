@@ -227,17 +227,22 @@ describe("the model picker", () => {
       await waitFor(() => expect(within(card).getAllByRole("option").length).toBe(40));
       // 40% of the chat's 700 px, under 24rem.
       expect(card.style.maxHeight).toBe("280px");
-      const list = card.querySelector(".popover-scroll") as HTMLElement;
-      expect(list.classList.contains("pick-list")).toBe(true);
+      // A Menu (components/Menu.tsx): its list the one part that scrolls.
+      const menu = card.querySelector(":scope > .menu") as HTMLElement;
+      const scrolls = card.querySelectorAll(".popover-scroll");
+      expect(scrolls.length).toBe(1);
+      const list = scrolls[0] as HTMLElement;
+      expect(list.classList.contains("menu-list")).toBe(true);
+      expect(list.parentElement).toBe(menu);
       expect(within(list).getAllByRole("option").length).toBe(40);
-      const head = card.querySelector(".pick-head") as HTMLElement;
+      const head = menu.querySelector(".menu-header") as HTMLElement;
       const efforts = within(card).getByRole("radiogroup", { name: "Effort" });
-      // The heading and the efforts are the card's own parts, around the list, not in it; no Close.
+      // The heading and the efforts (in the menu's footer) are around the list, not in it; no Close.
       for (const kept of [head, efforts]) expect(list.contains(kept)).toBe(false);
-      expect(head.parentElement).toBe(card);
-      expect(efforts.parentElement).toBe(card);
-      expect([...card.children].indexOf(head)).toBeLessThan([...card.children].indexOf(list));
-      expect([...card.children].indexOf(efforts)).toBeGreaterThan([...card.children].indexOf(list));
+      expect(head.parentElement).toBe(menu);
+      expect(efforts.closest(".menu-footer")?.parentElement).toBe(menu);
+      expect([...menu.children].indexOf(head)).toBeLessThan([...menu.children].indexOf(list));
+      expect([...menu.children].indexOf(efforts.closest(".menu-footer")!)).toBeGreaterThan([...menu.children].indexOf(list));
       expect(within(card).queryByRole("button", { name: "Close" })).toBeNull();
     } finally { host.remove(); }
   });
