@@ -92,7 +92,7 @@ const pick = (state, keys) => Object.fromEntries(keys.map((k) => [k, state?.[k]]
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const readLines = (file) => (existsSync(file) ? jsonLines(readFileSync(file, "utf8")) : []);
 
-const SESSION = "0412402d-2239-43de-b2a4-2e360538da88";
+const SESSION = "00000000-0000-4000-8000-000000000019";
 const HOLD = ["--hold", "1"];
 
 /**

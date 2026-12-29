@@ -15,8 +15,8 @@ import { readEvents } from "../src/lib/helper.js";
 
 const test = (name, fn) => nodeTest(name, { timeout: 5 * PATIENT }, fn);
 
-const SESSION = "sess_0412402d-2239-43de-b2a4-2e360538da88";
-const FORK = "sess_7777402d-2239-43de-b2a4-2e360538da88";
+const SESSION = "sess_00000000-0000-4000-8000-000000000019";
+const FORK = "sess_00000000-0000-4000-8000-000000000027";
 
 // `kiro-cli acp`: JSON-RPC, one message a line. It keeps every line it's
 // sent, and answers each request from `answers` (method -> { result } or

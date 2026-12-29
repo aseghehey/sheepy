@@ -18,16 +18,16 @@ function store(records: any[] = []) {
   return kept;
 }
 const rec = (session: string, extra: Record<string, any> = {}) => ({
-  session, machine: "devdesk", agent: "claude", address: `devdesk/${session}`, cwd: "/srv/shop", title: "Fix checkout", group: "Shop",
+  session, machine: "devhost", agent: "claude", address: `devhost/${session}`, cwd: "/srv/shop", title: "Fix checkout", group: "Shop",
   state: "open", why: "started", holder: "H0", seen: Date.now(), changed: Date.now(), ...extra,
 });
 function base(terminals: any[] = [], holder: string | ((a: any) => string) = "H1") {
   handlers.terminals = () => ({ terminals });
-  handlers.machines = () => ({ machines: [{ name: "devdesk", state: "connected" }] });
+  handlers.machines = () => ({ machines: [{ name: "devhost", state: "connected" }] });
   handlers.ssh_hosts = () => [];
   handlers.models = () => [];
   handlers.discover = () => ({ sessions: [] });
-  handlers.resume = ({ session }: any) => `devdesk/n-${session}`;
+  handlers.resume = ({ session }: any) => `devhost/n-${session}`;
   handlers.set_group = () => null;
   handlers.herdr_holder = typeof holder === "function" ? holder : () => holder;
 }
@@ -46,22 +46,22 @@ describe("sessions lost to a restart", () => {
     render(<App />);
     await pastGrace();
     await waitFor(() => expect(callsOf("resume").length).toBe(2));
-    expect(callsOf("resume")).toContainEqual({ machine: "devdesk", project: "/srv/shop", session: "s1", title: "Fix checkout", agent: "claude" });
-    await waitFor(() => expect(callsOf("set_group")).toEqual([{ address: "devdesk/n-s1", group: "Shop" }]));
-    expect(await screen.findByText("Reopened 2 sessions on devdesk.")).toBeTruthy();
+    expect(callsOf("resume")).toContainEqual({ machine: "devhost", project: "/srv/shop", session: "s1", title: "Fix checkout", agent: "claude" });
+    await waitFor(() => expect(callsOf("set_group")).toEqual([{ address: "devhost/n-s1", group: "Shop" }]));
+    expect(await screen.findByText("Reopened 2 sessions on devhost.")).toBeTruthy();
     expect(kept.s1.state).toBe("lost");
     expect(kept.s1.why).toMatch(/restarted/);
   });
 
   it("aren't reopened when still open in Sheepy or running somewhere else", async () => {
-    base([helperTerm("devdesk/t9", "6b133875abcd")], "H1");
+    base([helperTerm("devhost/t9", "6b133875abcd")], "H1");
     handlers.agent_states = () => [{ key: "6b133875abcd", state: "idle", session: "s1" }];
     handlers.discover = () => ({ sessions: [{ agent: "claude", pid: 900, ancestors: [1], session: "s2", cwd: "/srv/api", log: "/l", app: "iTerm" }] });
-    const kept = store([rec("s1", { address: "devdesk/t2" }), rec("s2")]);
+    const kept = store([rec("s1", { address: "devhost/t2" }), rec("s2")]);
     render(<App />);
     await pastGrace();
     expect(callsOf("resume")).toEqual([]);
-    expect(kept.s1).toMatchObject({ state: "open", address: "devdesk/t9", holder: "H1" });
+    expect(kept.s1).toMatchObject({ state: "open", address: "devhost/t9", holder: "H1" });
     expect(kept.s2.state).toBe("open");
   });
 
@@ -106,7 +106,7 @@ describe("sessions lost to a restart", () => {
     base([], "H1");
     const kept = store([]);
     localStorage.setItem("open.sessions", JSON.stringify({
-      s1: { session: "s1", machine: "devdesk", agent: "claude", address: "devdesk/t2", cwd: "/srv/shop", title: "Fix checkout", group: "Shop", seen: Date.now() },
+      s1: { session: "s1", machine: "devhost", agent: "claude", address: "devhost/t2", cwd: "/srv/shop", title: "Fix checkout", group: "Shop", seen: Date.now() },
     }));
     render(<App />);
     await waitFor(() => expect(localStorage.getItem("open.sessions")).toBeNull());
@@ -117,21 +117,21 @@ describe("sessions lost to a restart", () => {
 });
 
 describe("sessions that couldn't come back after a restart", () => {
-  const CANT_TELL = "Sheepy can't tell whether it's open on devdesk already (lsof didn't answer in 5 s), so nothing was started: try again in a moment.";
+  const CANT_TELL = "Sheepy can't tell whether it's open on devhost already (lsof didn't answer in 5 s), so nothing was started: try again in a moment.";
   const UNSEEN = JSON.stringify({ error: {
-    message: "It's open in Sheepy already, but in nothing Sheepy shows: chat helper abcd1234abcd on devdesk has it, running for 2 days, with no terminal of its own. End that helper to go on with it here",
-    holder: { machine: "devdesk", key: "abcd1234abcd", since: 1700000000000, sure: true } } });
+    message: "It's open in Sheepy already, but in nothing Sheepy shows: chat helper abcd1234abcd on devhost has it, running for 2 days, with no terminal of its own. End that helper to go on with it here",
+    holder: { machine: "devhost", key: "abcd1234abcd", since: 1700000000000, sure: true } } });
   const later = async (ms: number) => { for (let i = 0; i < Math.ceil(ms / 2500); i++) await act(async () => { await vi.advanceTimersByTimeAsync(2500); }); };
 
   it("are tried again when what failed can clear, and listed with why meanwhile, until they're back", async () => {
     base([], "H1");
     let failing = true;
-    handlers.resume = ({ session }: any) => { if (failing) throw CANT_TELL; return `devdesk/n-${session}`; };
+    handlers.resume = ({ session }: any) => { if (failing) throw CANT_TELL; return `devhost/n-${session}`; };
     store([rec("s1")]);
     render(<App />);
     await pastGrace();
-    expect(await screen.findByText(/A session on devdesk couldn't come back after the restart yet/)).toBeTruthy();
-    expect(screen.getByText(/“Fix checkout”: Sheepy can't tell whether it's open on devdesk already/)).toBeTruthy();
+    expect(await screen.findByText(/A session on devhost couldn't come back after the restart yet/)).toBeTruthy();
+    expect(screen.getByText(/“Fix checkout”: Sheepy can't tell whether it's open on devhost already/)).toBeTruthy();
     expect(screen.getByText(/Sheepy tries again at/)).toBeTruthy();
     const tried = callsOf("resume").length;
     expect(tried).toBeGreaterThanOrEqual(1);
@@ -139,13 +139,13 @@ describe("sessions that couldn't come back after a restart", () => {
     await later(31000);
     await waitFor(() => expect(callsOf("resume").length).toBe(tried + 1));
     await waitFor(() => expect(screen.queryByText(/couldn't come back after the restart yet/)).toBeNull());
-    await waitFor(() => expect(callsOf("set_group")).toEqual([{ address: "devdesk/n-s1", group: "Shop" }]));
+    await waitFor(() => expect(callsOf("set_group")).toEqual([{ address: "devhost/n-s1", group: "Shop" }]));
   });
 
   it("stop being tried after 10 minutes, and wait for the person, whose Resume brings them back", async () => {
     base([], "H1");
     let failing = true;
-    handlers.resume = ({ session }: any) => { if (failing) throw CANT_TELL; return `devdesk/n-${session}`; };
+    handlers.resume = ({ session }: any) => { if (failing) throw CANT_TELL; return `devhost/n-${session}`; };
     store([rec("s1")]);
     render(<App />);
     await pastGrace();
@@ -160,22 +160,22 @@ describe("sessions that couldn't come back after a restart", () => {
     failing = false;
     fireEvent.click(screen.getByText("Resume"));
     await waitFor(() => expect(callsOf("resume").length).toBe(tries + 1));
-    expect(callsOf("resume")[tries]).toEqual({ machine: "devdesk", project: "/srv/shop", session: "s1", title: "Fix checkout", agent: "claude" });
-    await waitFor(() => expect(callsOf("set_group")).toEqual([{ address: "devdesk/n-s1", group: "Shop" }]));
+    expect(callsOf("resume")[tries]).toEqual({ machine: "devhost", project: "/srv/shop", session: "s1", title: "Fix checkout", agent: "claude" });
+    await waitFor(() => expect(callsOf("set_group")).toEqual([{ address: "devhost/n-s1", group: "Shop" }]));
     await waitFor(() => expect(screen.queryByText(/couldn't come back after the restart yet/)).toBeNull());
   });
 
   it("held by a helper nothing shows: said exactly, with a way through that ends that helper and resumes", async () => {
     base([], "H1");
-    handlers.resume = ({ session, clear }: any) => { if (clear !== "abcd1234abcd") throw UNSEEN; return `devdesk/n-${session}`; };
+    handlers.resume = ({ session, clear }: any) => { if (clear !== "abcd1234abcd") throw UNSEEN; return `devhost/n-${session}`; };
     store([rec("s1")]);
     render(<App />);
     await pastGrace();
-    expect(await screen.findByText(/but in nothing Sheepy shows: chat helper abcd1234abcd on devdesk has it, running for 2 days/)).toBeTruthy();
+    expect(await screen.findByText(/but in nothing Sheepy shows: chat helper abcd1234abcd on devhost has it, running for 2 days/)).toBeTruthy();
     expect(screen.getByText(/“Fix checkout”: a chat helper nothing shows holds it \(said below\)/)).toBeTruthy();
     expect(screen.queryByText(/"error"/)).toBeNull();
     fireEvent.click(screen.getByText("End that helper and resume"));
-    await waitFor(() => expect(callsOf("resume").slice(-1)[0]).toEqual({ machine: "devdesk", project: "/srv/shop", session: "s1", title: "Fix checkout", agent: "claude", clear: "abcd1234abcd" }));
+    await waitFor(() => expect(callsOf("resume").slice(-1)[0]).toEqual({ machine: "devhost", project: "/srv/shop", session: "s1", title: "Fix checkout", agent: "claude", clear: "abcd1234abcd" }));
     await waitFor(() => expect(screen.queryByText("End that helper and resume")).toBeNull());
     await waitFor(() => expect(screen.queryByText(/couldn't come back after the restart yet/)).toBeNull());
   });
@@ -183,9 +183,9 @@ describe("sessions that couldn't come back after a restart", () => {
   it("held by a helper that's working: the way through asks first, as ending it ends that turn", async () => {
     base([], "H1");
     const BUSY = JSON.stringify({ error: {
-      message: "It's open in Sheepy already, but in nothing Sheepy shows: chat helper abcd1234abcd on devdesk has it, running for 1 hour, with no terminal of its own. It's working on a turn now: ending it ends that turn. End that helper to go on with it here",
-      holder: { machine: "devdesk", key: "abcd1234abcd", since: 1700000000000, sure: true, busy: "working" } } });
-    handlers.resume = ({ session, clear }: any) => { if (clear !== "abcd1234abcd") throw BUSY; return `devdesk/n-${session}`; };
+      message: "It's open in Sheepy already, but in nothing Sheepy shows: chat helper abcd1234abcd on devhost has it, running for 1 hour, with no terminal of its own. It's working on a turn now: ending it ends that turn. End that helper to go on with it here",
+      holder: { machine: "devhost", key: "abcd1234abcd", since: 1700000000000, sure: true, busy: "working" } } });
+    handlers.resume = ({ session, clear }: any) => { if (clear !== "abcd1234abcd") throw BUSY; return `devhost/n-${session}`; };
     store([rec("s1")]);
     render(<App />);
     await pastGrace();
@@ -221,7 +221,7 @@ describe("sessions that couldn't come back after a restart", () => {
     store([rec("s1")]);
     render(<App />);
     await pastGrace();
-    expect(await screen.findByText(/A session on devdesk couldn't come back after the restart yet/)).toBeTruthy();
+    expect(await screen.findByText(/A session on devhost couldn't come back after the restart yet/)).toBeTruthy();
     fireEvent.click(screen.getByLabelText("Dismiss Fix checkout"));
     await waitFor(() => expect(screen.queryByText(/couldn't come back after the restart yet/)).toBeNull());
     const tried = callsOf("resume").length;
@@ -253,7 +253,7 @@ describe("sessions that couldn't come back after a restart", () => {
     await pastGrace();
     expect(await screen.findByText(/but in nothing Sheepy shows: chat helper abcd1234abcd/)).toBeTruthy();
     handlers.agent_states = () => [{ key: "abcd1234abcd", state: "idle", session: "s1", title: "Fix checkout" }];
-    emit("terminals", { terminals: [helperTerm("devdesk/n-s1", "abcd1234abcd")] });
+    emit("terminals", { terminals: [helperTerm("devhost/n-s1", "abcd1234abcd")] });
     await waitFor(() => expect(screen.queryByText(/but in nothing Sheepy shows/)).toBeNull());
   });
 
@@ -266,7 +266,7 @@ describe("sessions that couldn't come back after a restart", () => {
     await waitFor(() => expect(callsOf("resume").length).toBe(1));
     // Back in its chat there.
     handlers.agent_states = () => [{ key: "aaaaaaaaaaaa", state: "idle", session: "s1", title: "Fix checkout" }];
-    emit("terminals", { terminals: [helperTerm("devdesk/n-s1", "aaaaaaaaaaaa")] });
+    emit("terminals", { terminals: [helperTerm("devhost/n-s1", "aaaaaaaaaaaa")] });
     await waitFor(() => expect(kept.s1.state).toBe("open"));
     // A second restart there, while Sheepy is open.
     handlers.herdr_holder = () => "H2";

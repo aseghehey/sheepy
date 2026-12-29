@@ -153,3 +153,67 @@ test("a badge's popover and the model picker are columns whose one marked list s
   // The "+N" list stays a row of badges in its column card.
   assert.match(bodyOf(".badge-more-list"), /flex-direction:\s*row/);
 });
+
+test("the message box's height is the script's (a share of the chat), never a share of the window", () => {
+  // useAutoGrow holds it to TEXT_ROOM of the chat; a vh cap would be the window's, and with the
+  // terminal panel open a third of the window was half the chat.
+  const box = all.filter((r) => /(^|,)\s*\.composer textarea\s*(,|$)/.test(r.full)).map((r) => r.body).join(";");
+  assert.ok(box, "styled");
+  assert.doesNotMatch(box, /max-height:\s*[\d.]+vh/);
+});
+
+test("the dock floats over the conversation's bottom, never covers more than 60% of the chat, and grows up from the message box", () => {
+  const dock = bodyOf(".dock");
+  assert.match(dock, /position:\s*absolute/);
+  assert.match(dock, /bottom:\s*0/);
+  assert.match(dock, /max-height:\s*60%/, "the conversation keeps at least 40% of the chat");
+  assert.match(dock, /flex-direction:\s*column/);
+  assert.match(dock, /justify-content:\s*flex-end/, "filled past its cap, it spills upwards, the message box staying at the bottom");
+  // A scrim fades the text passing behind it, from the theme's own background.
+  assert.match(dock, /background:\s*linear-gradient\([^;]*var\(--bg\)/);
+  // It takes no clicks itself: only its parts do.
+  assert.match(dock, /pointer-events:\s*none/);
+  const parts = all.filter((r) => r.full === ".dock > *").map((r) => r.body).join(";");
+  assert.match(parts, /pointer-events:\s*auto/);
+  assert.match(parts, /flex:\s*none/, "its parts keep their size unless named below");
+  // A card and the quotes give way (the quotes first), each to a floor, and scroll inside themselves.
+  const card = all.filter((r) => r.full === ".dock > .question").map((r) => r.body).join(";");
+  assert.match(card, /flex:\s*0 1 auto/);
+  assert.match(card, /min-height:\s*[1-9][\d.]*rem/);
+  assert.match(bodyOf(".question"), /overflow-y:\s*auto/);
+  const tray = all.filter((r) => r.full === ".dock > .tray:has(> .tray-list)").map((r) => r.body).join(";");
+  assert.match(tray, /flex:\s*0 [2-9] auto/);
+  assert.match(tray, /min-height:\s*[1-9][\d.]*rem/);
+  assert.match(all.filter((r) => r.full === ".dock > .tray > .tray-list").map((r) => r.body).join(";"), /min-height:\s*0/);
+  assert.match(bodyOf(".tray-list"), /overflow-y:\s*auto/);
+  // Images to send: a row and a half at most, then they scroll.
+  const images = bodyOf(".composer-images");
+  assert.match(images, /max-height:\s*\d+px/);
+  assert.match(images, /overflow-y:\s*auto/);
+});
+
+test("the message box is a card floating over the text: rounded, the theme's card colour and shadow, and a plain edge with increased contrast", () => {
+  const card = bodyOf(".composer");
+  assert.match(card, /border-radius:\s*\d+px/);
+  assert.match(card, /background:\s*var\(--card\)/);
+  assert.match(card, /box-shadow:[^;]*var\(--shadow\)/, "--shadow is set for light, dark and every palette (themes.js)");
+  const focused = all.filter((r) => r.full === ".composer:focus-within").map((r) => r.body).join(";");
+  assert.match(focused, /box-shadow:[^;]*var\(--shadow\)/);
+  const contrast = [...css.matchAll(/@media \(prefers-contrast: more\) \{((?:[^{}]*\{[^}]*\}\s*)+)\}/g)].map((m) => m[1]).join("\n");
+  const plain = [...contrast.matchAll(/([^{}]+)\{([^}]*)\}/g)].filter((m) => m[1].split(",").some((s) => s.trim() === ".composer")).map((m) => m[2]).join(";");
+  assert.match(plain, /border:\s*1px solid var\(--fg\)/);
+  // Nothing on the dock or the box moves: no animation for reduced motion to stop.
+  for (const name of [".dock", ".composer", ".composer-wrap"]) assert.doesNotMatch(bodyOf(name), /(transition|animation):/, name);
+});
+
+test("one line of the message box is as tall as its send button, with equal padding above and below, so its text is on the button's centre line", () => {
+  // The height is whole lines plus this padding (useAutoGrow), never a pixel or two more below the text.
+  const area = all.filter((r) => r.full === ".composer textarea").map((r) => r.body).join(";");
+  assert.match(area, /line-height:\s*var\(--lh\)/);
+  assert.match(area, /padding:\s*max\(0px,\s*calc\(\(var\(--send-h\) - var\(--lh\) \* 1em\) \/ 2\)\) 0/);
+  const send = all.filter((r) => r.full === ".send").map((r) => r.body).join(";");
+  assert.match(send, /height:\s*var\(--send-h\)/);
+  assert.match(bodyOf(".composer"), /--send-h:\s*\d+px/);
+  // The button stays by the last line as the text grows.
+  assert.match(bodyOf(".composer"), /align-items:\s*flex-end/);
+});

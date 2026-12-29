@@ -1,38 +1,72 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { ChevronIcon } from "./icons";
 import { createPortal } from "react-dom";
+import { parseAnnos } from "../lib/anno.js";
+import { pointAt } from "./annoHighlights";
+import { anchorIn } from "./AnnoMarks";
 
-export interface Anno { id: string; quote: string; comment: string }
+/** Where a queued annotation's quote is in the conversation (lib/anno.js anchorOf): its entry, and the quote as drawn there with the text around it. */
+export interface Anchor { entry: string; quote: string; prefix: string; suffix: string }
+export interface Anno { id: string; quote: string; comment: string; anchor?: Anchor | null }
 
-/** A session's queued annotations, kept across restarts. */
+/**
+ * A session's queued annotations, kept across restarts, and what the dock,
+ * its badge and the conversation share about them: the one pointed at
+ * (`hot`: its marker, or its row in the badge's menu, by the pointer, the
+ * keys or the focus), whether the badge's menu is open and at which row
+ * (`menu`; `n` counts the times it's asked for, so asking again opens it
+ * again), and the one open in the dock for editing (`editing`, `opened`
+ * counting the times it's asked for, so asking again takes the focus
+ * again). That one is still being written: it's left out of the badge and
+ * its menu (`finished`) until it's done.
+ */
 export function useAnnotations(address: string) {
   const key = `annos:${address}`;
-  const [annos, setAnnos] = useState<Anno[]>(() => {
-    try {
-      const v = JSON.parse(localStorage.getItem(key) ?? "[]");
-      return Array.isArray(v) ? v.filter((a) => a && typeof a.quote === "string" && a.quote.trim()) : [];
-    } catch { return []; }
-  });
+  const [annos, setAnnos] = useState<Anno[]>(() => parseAnnos(localStorage.getItem(key)) as Anno[]);
   useEffect(() => {
     if (annos.length) localStorage.setItem(key, JSON.stringify(annos));
     else localStorage.removeItem(key);
   }, [key, annos]);
-  const add = (quote: string, comment = "") => setAnnos((l) => [...l, { id: `${Date.now()}-${l.length}`, quote: quote.trim(), comment }]);
+  const [hot, setHot] = useState<string | null>(null);
+  useEffect(() => pointAt(hot), [hot]);
+  useEffect(() => () => pointAt(null), []);
+  const [menu, setMenu] = useState<{ id: string | null; n: number } | null>(null);
+  const [open, setOpen] = useState<{ id: string; n: number } | null>(null);
+  const editing = open?.id ?? null;
+  const forget = (id: string | null) => {
+    setHot((h) => (id == null || h === id ? null : h));
+    setOpen((o) => (id == null || o?.id === id ? null : o));
+  };
+  const add = (quote: string, comment = "", anchor: Anchor | null = null) =>
+    setAnnos((l) => [...l, { id: `${Date.now()}-${l.length}`, quote: quote.trim(), comment, anchor }]);
   const update = (id: string, comment: string) => setAnnos((l) => l.map((a) => (a.id === id ? { ...a, comment } : a)));
-  const remove = (id: string) => setAnnos((l) => l.filter((a) => a.id !== id));
-  const clear = () => setAnnos([]);
-  return { annos, add, update, remove, clear };
+  const remove = (id: string) => { setAnnos((l) => l.filter((a) => a.id !== id)); forget(id); };
+  const clear = () => { setAnnos([]); forget(null); setMenu(null); };
+  /** `id` pointed at (`on`), or no longer. */
+  const point = (id: string, on: boolean) => setHot((h) => (on ? id : h === id ? null : h));
+  /** The badge's menu, open at `id`'s row (null: the first). */
+  const showMenu = (id: string | null = null) => setMenu((m) => ({ id, n: (m?.n ?? 0) + 1 }));
+  const closeMenu = () => setMenu(null);
+  /** `id` opened in the dock to edit, the menu closed; `finish` folds it back into the badge. */
+  const edit = (id: string) => { setMenu(null); setOpen((o) => ({ id, n: (o?.n ?? 0) + 1 })); };
+  const finish = () => setOpen(null);
+  /** The finished ones, each with its number (its place in the queue, as its marker says): what the badge counts and its menu lists. */
+  const finished = annos.map((a, i) => ({ a, n: i + 1 })).filter(({ a }) => a.id !== editing);
+  return { annos, finished, add, update, remove, clear, hot, point, menu, showMenu, closeMenu, editing, opened: open?.n ?? 0, edit, finish };
 }
 
-interface Picked { text: string; x: number; y: number }
+/** A session's annotations and what's done with them (useAnnotations). */
+export type Notes = ReturnType<typeof useAnnotations>;
+
+interface Picked { text: string; x: number; y: number; anchor: Anchor | null }
 
 /**
  * The “” button at a highlight inside `root`'s replies, and the comment box
  * it opens there. Enter puts the quote and comment in the queue; Escape
  * cancels. The highlight is read when the mouse is let go, so the button
- * always quotes exactly what's highlighted.
+ * always quotes exactly what's highlighted; where it is goes with it
+ * (AnnoMarks.tsx anchorIn), for its marker to find it again.
  */
-export function QuoteLayer({ root, onAdd }: { root: React.RefObject<HTMLElement | null>; onAdd: (quote: string, comment: string) => void }) {
+export function QuoteLayer({ root, onAdd }: { root: React.RefObject<HTMLElement | null>; onAdd: (quote: string, comment: string, anchor: Anchor | null) => void }) {
   const [picked, setPicked] = useState<Picked | null>(null);
   const [composing, setComposing] = useState<Picked | null>(null);
   const [comment, setComment] = useState("");
@@ -77,7 +111,7 @@ export function QuoteLayer({ root, onAdd }: { root: React.RefObject<HTMLElement 
       if (!el || !root.current?.contains(el) || !el.closest(".msg-row")) return setPicked(null);
       const rects = range.getClientRects();
       const last = rects[rects.length - 1] ?? range.getBoundingClientRect();
-      setPicked({ text, x: last.right, y: last.bottom });
+      setPicked({ text, x: last.right, y: last.bottom, anchor: anchorIn(range) });
     };
     const up = () => setTimeout(read, 0);
     const keyup = (e: KeyboardEvent) => { if (e.shiftKey || e.key === "a") read(); };
@@ -99,7 +133,7 @@ export function QuoteLayer({ root, onAdd }: { root: React.RefObject<HTMLElement 
   useEffect(() => { if (composing) box.current?.focus(); }, [composing]);
 
   const commit = () => {
-    if (composing) onAdd(composing.text, comment.trim());
+    if (composing) onAdd(composing.text, comment.trim(), composing.anchor);
     setComposing(null);
     setComment("");
   };
@@ -139,30 +173,5 @@ export function QuoteLayer({ root, onAdd }: { root: React.RefObject<HTMLElement 
       )}
     </>,
     document.body,
-  );
-}
-
-/** The queue above the message box: each quote with its comment, editable. */
-export function AnnotationTray({ annos, update, remove, clear }: { annos: Anno[]; update: (id: string, c: string) => void; remove: (id: string) => void; clear: () => void }) {
-  const [open, setOpen] = useState(true);
-  if (!annos.length) return null;
-  return (
-    <div className="tray">
-      <div className="tray-head">
-        <button onClick={() => setOpen(!open)}><span className={`chev ${open ? "open" : ""}`}><ChevronIcon /></span> “” {annos.length} quote{annos.length === 1 ? "" : "s"} go with your next message</button>
-        <button className="link" onClick={clear}>Clear</button>
-      </div>
-      {open && (
-        <div className="tray-list">
-          {annos.map((a) => (
-            <div key={a.id} className="tray-item">
-              <div className="quote-text">{a.quote}</div>
-              <input value={a.comment} placeholder="Comment" spellCheck onChange={(e) => update(a.id, e.target.value)} />
-              <button className="x" title="Remove" onClick={() => remove(a.id)}>×</button>
-            </div>
-          ))}
-        </div>
-      )}
-    </div>
   );
 }

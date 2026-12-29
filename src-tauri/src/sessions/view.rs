@@ -181,7 +181,7 @@ fn merge(t: &mut Map<String, Value>, data: &Value) {
     }
 }
 
-/// The machine of an address (`devdesk/t3`: devdesk; `t3`: `""`).
+/// The machine of an address (`devhost/t3`: devhost; `t3`: `""`).
 pub fn machine_of(address: &str) -> &str {
     address.rsplit_once('/').map_or("", |(m, _)| m)
 }
@@ -780,8 +780,8 @@ pub(crate) mod tests {
         };
         p.apply(&ev(
             "created",
-            "devdesk/t2",
-            terminal("devdesk/t2", json!({}), "live"),
+            "devhost/t2",
+            terminal("devhost/t2", json!({}), "live"),
         ));
         p.apply(&ev(
             "labels",
@@ -789,14 +789,14 @@ pub(crate) mod tests {
             json!({"labels": {"sheepy.title": "A"}}),
         ));
         p.apply(&ev("status", "t1", json!({"status": {"state": "working"}})));
-        p.apply(&ev("lost", "devdesk/t2", json!({"reason": "holder_lost"})));
+        p.apply(&ev("lost", "devhost/t2", json!({"reason": "holder_lost"})));
         assert_eq!(p.terminals["t1"]["labels"]["sheepy.title"], "A");
         assert_eq!(p.terminals["t1"]["status"]["state"], "working");
         assert_eq!(
-            p.terminals["devdesk/t2"]["state"], "live",
+            p.terminals["devhost/t2"]["state"], "live",
             "lost isn't finished"
         );
-        assert_eq!(p.terminals["devdesk/t2"]["pid"], Value::Null);
+        assert_eq!(p.terminals["devhost/t2"]["pid"], Value::Null);
         p.apply(&ev(
             "finished",
             "t1",
@@ -811,21 +811,21 @@ pub(crate) mod tests {
         );
         // A change older than what's applied (a snapshot taken since had it).
         assert_eq!(
-            p.apply(&ev("removed", "devdesk/t2", json!({}))),
+            p.apply(&ev("removed", "devhost/t2", json!({}))),
             Change::Nothing,
             "seq 8, after 30"
         );
-        assert!(p.terminals.contains_key("devdesk/t2"));
+        assert!(p.terminals.contains_key("devhost/t2"));
         p.apply(&json!({"seq": 50, "terminals": [terminal("t7", json!({}), "live")]}));
         let old = json!({"jsonrpc": "2.0", "method": "event", "params": {"type": "removed", "terminal": "t7", "seq": 50, "data": {}}});
         assert_eq!(p.apply(&old), Change::Nothing);
         assert!(p.terminals.contains_key("t7"));
-        p.apply(&json!({"seq": 9, "terminals": [terminal("devdesk/t1", json!({}), "live")]}));
+        p.apply(&json!({"seq": 9, "terminals": [terminal("devhost/t1", json!({}), "live")]}));
         assert_eq!(
             p.apply(&json!({"jsonrpc": "2.0", "method": "heartbeat"})),
             Change::Nothing
         );
-        assert_eq!(p.on("devdesk").count(), 1);
+        assert_eq!(p.on("devhost").count(), 1);
         assert_eq!(p.on("").count(), 0);
         // A subscriber that fell behind gets everything again.
         p.apply(
@@ -885,9 +885,9 @@ pub(crate) mod tests {
 
     #[test]
     fn a_helpers_terminal_is_its_session_its_conversation_from_the_helper() {
-        let p = picture(vec![terminal("devdesk/t3", helper_labels("k1"), "live")]);
+        let p = picture(vec![terminal("devhost/t3", helper_labels("k1"), "live")]);
         let h = helpers(
-            "devdesk",
+            "devhost",
             "k1",
             json!({"agent": "claude", "session": "c-1", "state": "idle", "version": 8}),
         );
@@ -896,7 +896,7 @@ pub(crate) mod tests {
         assert_eq!(s.labelled, None, "not labelled yet");
         assert_eq!(
             (s.machine.as_str(), s.helper_version, s.keep),
-            ("devdesk", Some(8), true)
+            ("devhost", Some(8), true)
         );
         assert_eq!(
             s.now,
@@ -1085,14 +1085,14 @@ pub(crate) mod tests {
             .iter()
             .map(|s| (s.address.as_deref(), s.machine.as_str(), s.live()))
             .collect();
-        // This computer's c-1 is its live terminal; devdesk's c-1 and c-9
+        // This computer's c-1 is its live terminal; devhost's c-1 and c-9
         // are archived (a conversation is its machine's).
         assert_eq!(
             got,
             [
                 (Some("t5"), "", true),
-                (None, "devdesk", false),
-                (None, "devdesk", false)
+                (None, "devhost", false),
+                (None, "devhost", false)
             ]
         );
         // Only the finished one: it's the session, not the archive row.
@@ -1169,7 +1169,7 @@ pub(crate) mod tests {
         b["address"] = json!("t2");
         b["created_ms"] = json!(50);
         let other = terminal(
-            "devdesk/t1",
+            "devhost/t1",
             json!({"sheepy.agent_session_id": "c-1", "sheepy.agent": "claude"}),
             "live",
         );

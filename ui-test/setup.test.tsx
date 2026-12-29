@@ -7,7 +7,7 @@ import { handlers, callsOf } from "./tauri";
 const ready = { herdr_core: { installed: true, version: "hc 0.1.21" }, encontra: { installed: true, path: "/h/.local/bin/encontra" }, agents: { claude: "/h/bin/claude", codex: null, kiro: null }, arch: "aarch64" };
 function base() {
   handlers.terminals = () => ({ terminals: [] });
-  handlers.machines = () => ({ machines: [{ name: "devdesk", state: "connected" }] });
+  handlers.machines = () => ({ machines: [{ name: "devhost", state: "connected" }] });
   handlers.ssh_hosts = () => [];
   handlers.models = () => [];
   handlers.discover = () => ({ sessions: [] });
@@ -45,11 +45,11 @@ describe("setting Sheepy up", () => {
   it("stays out of the way on a Mac that's ready, and installs encontra on machines missing it", async () => {
     base();
     handlers.setup_status = () => ready;
-    handlers.ensure_encontra = ({ machine }: any) => (machine === "devdesk" ? "encontra is installed on devdesk" : null);
+    handlers.ensure_encontra = ({ machine }: any) => (machine === "devhost" ? "encontra is installed on devhost" : null);
     render(<App />);
-    expect(await screen.findByText("encontra is installed on devdesk")).toBeTruthy();
+    expect(await screen.findByText("encontra is installed on devhost")).toBeTruthy();
     expect(screen.queryByRole("dialog", { name: "Set up Sheepy" })).toBeNull();
-    expect(callsOf("ensure_encontra").map((c) => c.machine).sort()).toEqual(["devdesk", null].sort());
+    expect(callsOf("ensure_encontra").map((c) => c.machine).sort()).toEqual(["devhost", null].sort());
   });
 
   it("opens from ⌘K to check again, and closes", async () => {

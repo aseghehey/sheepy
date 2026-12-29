@@ -380,7 +380,7 @@ mod tests {
             .unwrap();
         let hands = Fake::default();
         hands.add(chat("vps/t1", Some("c1"), None));
-        hands.add(chat("devdesk/t2", Some("c2"), None));
+        hands.add(chat("devhost/t2", Some("c2"), None));
         r.action_step(update, &crate::core_update::updating_step("vps", NOW))
             .unwrap();
         let refused = close(&mut r, &hands, "vps/t1", &|| NOW + 1).await;
@@ -402,22 +402,22 @@ mod tests {
             [act::CORE_UPDATE],
             "the close is written down as failed"
         );
-        close(&mut r, &hands, "devdesk/t2", &|| NOW + 1)
+        close(&mut r, &hands, "devhost/t2", &|| NOW + 1)
             .await
             .unwrap();
         // Here: every machine waits.
         r.action_step(update, &crate::core_update::updating_step("", NOW))
             .unwrap();
-        hands.add(chat("devdesk/t3", Some("c3"), None));
+        hands.add(chat("devhost/t3", Some("c3"), None));
         assert!(
-            close(&mut r, &hands, "devdesk/t3", &|| NOW + 1)
+            close(&mut r, &hands, "devhost/t3", &|| NOW + 1)
                 .await
                 .is_err()
         );
         // A step past its limit (a Sheepy that stopped mid-update) holds
         // nothing; nor does one cleared.
         let late = NOW + 3_600_000;
-        close(&mut r, &hands, "devdesk/t3", &move || late)
+        close(&mut r, &hands, "devhost/t3", &move || late)
             .await
             .unwrap();
         r.action_step(update, "").unwrap();

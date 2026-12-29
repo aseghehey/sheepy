@@ -1,0 +1,48 @@
+/* Annotations: queued quotes with comments, which go with the next message.
+   In the conversation (components/AnnoMarks.tsx), each one's text is
+   highlighted in place and a numbered marker sits beside it, in the margin
+   the chat keeps beside its text (28 to 32px), so it covers nothing. Above
+   the message box, they're one badge (lib/badges/annotations.ts) whose menu
+   lists them (components/AnnotationsMenu.tsx), a row each with the same
+   number; the one being edited is open in the dock (AnnotationEditor.tsx).
+   The colours are made from the theme's own: the highlight is a little of
+   the accent behind the text, 12%, and the one pointed at 22%, the most
+   that still reads at 4.5:1 in every theme (one-dark is the closest, at
+   4.66:1); a number is the text colour on the card with a ring of 70% of
+   the accent (1.5:1 or more against any card), lit
+   with 16% of the accent (everforest the closest, 4.73:1), as
+   ui-test/annotations.test.tsx measures.
+   --anno-mark is MARK.size in AnnoMarks.tsx, which places the markers by it. */
+:root, [data-theme-preview] {
+  --anno-mark: 16px;
+  --anno-text: color-mix(in srgb, var(--accent) 12%, transparent);
+  --anno-text-hot: color-mix(in srgb, var(--accent) 22%, transparent);
+  --anno-ring: color-mix(in srgb, var(--accent) 70%, transparent);
+  --anno-num-hot: color-mix(in srgb, var(--accent) 16%, var(--card));
+}
+::highlight(sheepy-anno) { background-color: var(--anno-text); color: inherit; }
+::highlight(sheepy-anno-hot) { background-color: var(--anno-text-hot); color: inherit; }
+
+/* The markers: a layer as wide as the entry and no height, drawn over it. */
+.anno-marks { position: relative; height: 0; -webkit-user-select: none; user-select: none; }
+.anno-mark, .anno-num { width: var(--anno-mark); height: var(--anno-mark); border-radius: 50%; background: var(--card); box-shadow: 0 0 0 1.5px var(--anno-ring);
+  color: var(--fg); font-size: 10px; font-weight: 700; line-height: var(--anno-mark); text-align: center; font-variant-numeric: tabular-nums; }
+.anno-mark { position: absolute; z-index: 1; padding: 0; }
+.anno-mark.hot, .anno-mark:hover, .tray-item.hot .anno-num { background: var(--anno-num-hot); }
+.anno-mark:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+/* Where the window can't highlight text (no CSS Custom Highlights), boxes shade it instead. */
+.anno-shade { position: absolute; pointer-events: none; border-radius: 2px; background: var(--anno-text); }
+.anno-shade.hot { background: var(--anno-text-hot); }
+
+/* The badge's menu: the number in the row's icon place, and × at its end. */
+.annos-pop .menu-icon { width: var(--anno-mark); }
+/* The × is 18px: the menu's 26px row less 4px above and below. */
+.anno-remove { width: 18px; height: 18px; padding: 0; border-radius: 50%; color: var(--menu-quiet); font-size: 14px; line-height: 18px; text-align: center; }
+.anno-remove:hover { background: var(--menu-active-bg); color: var(--fg); }
+/* The one being edited, in the dock. */
+.tray-item .anno-num { grid-column: 1; grid-row: 1 / span 2; margin-top: 1px; }
+.tray-item.hot { box-shadow: 0 0 0 1.5px var(--anno-ring); }
+
+@media (prefers-reduced-motion: no-preference) {
+  .anno-mark, .anno-num, .anno-remove, .tray-item { transition: background-color 0.12s ease, box-shadow 0.12s ease, color 0.12s ease; }
+}

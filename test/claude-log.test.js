@@ -17,7 +17,7 @@ const texts = (t) => t.entries.map((e) => [e.kind, e.text]);
 const PICTURE = { type: "image", source: { type: "base64", media_type: "image/jpeg", data: "aGk=" } };
 
 test("a session is known by its log's name", () => {
-  const id = "0412402d-2239-43de-b2a4-2e360538da88";
+  const id = "00000000-0000-4000-8000-000000000019";
   assert.equal(idOfLog(`/home/me/.claude/projects/-srv-shop/${id}.jsonl`), id);
   assert.equal(idOfLog(`${id}.jsonl`), id);
   for (const file of [`/home/me/${id}.json`, "/srv/notes.jsonl"]) assert.equal(idOfLog(file), null, file);

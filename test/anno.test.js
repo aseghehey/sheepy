@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { selectionReport, pillPosition, composerPosition, quoteBlock, annotationMessage, draftJSON, parseDraft } from "../src/lib/anno.js";
+import { selectionReport, pillPosition, composerPosition, quoteBlock, annotationMessage, draftJSON, parseDraft, entryId, parseAnnos, annotationCount } from "../src/lib/anno.js";
 
 test("a selection report in any shape a Herdr build sends", () => {
   assert.deepEqual(selectionReport("  some words \n"), { text: "some words", inline: false });
@@ -70,4 +70,37 @@ test("a draft is kept only when there's something in it, and always comes back u
   // Unicode survives.
   const u = draftJSON("héllo 😀 世界", [{ quote: "“quoted” — 🙂", comment: "ok" }]);
   assert.deepEqual(parseDraft(u), { text: "héllo 😀 世界", annos: [{ quote: "“quoted” — 🙂", comment: "ok" }] });
+});
+
+test("an entry is known by the log line it starts at and its kind, else by its key", () => {
+  assert.equal(entryId({ kind: "assistant", from: 1200, key: "e4" }), "assistant@1200");
+  assert.equal(entryId({ kind: "tools", from: 1200, key: "e5" }), "tools@1200", "a reply and its tools from one line differ");
+  assert.equal(entryId({ kind: "user", from: 0, key: "e0" }), "user@0", "the log's first line counts");
+  assert.equal(entryId({ kind: "user", from: null, key: "e7" }), "key:e7");
+  assert.equal(entryId(null), "key:");
+});
+
+test("queued annotations come back whatever was kept, with where they are when that's whole", () => {
+  const anchor = { entry: "assistant@100", quote: "cache limit", prefix: "Raise the ", suffix: ", then" };
+  const kept = JSON.stringify([
+    { id: "a1", quote: "cache limit", comment: "how high?", anchor },
+    { id: "a2", quote: "older", comment: "" },
+    { id: "a3", quote: "broken anchor", comment: 5, anchor: { entry: "x", quote: "q" } },
+    { quote: "  " }, null, { comment: "no quote" },
+    { quote: "no id" },
+  ]);
+  assert.deepEqual(parseAnnos(kept), [
+    { id: "a1", quote: "cache limit", comment: "how high?", anchor },
+    { id: "a2", quote: "older", comment: "", anchor: null },
+    { id: "a3", quote: "broken anchor", comment: "", anchor: null },
+    { id: "kept-3", quote: "no id", comment: "", anchor: null },
+  ]);
+  assert.deepEqual(parseAnnos(JSON.stringify([{ quote: "q", anchor: { ...anchor, quote: " " } }]))[0].anchor, null, "an empty quote finds nothing");
+  for (const bad of [null, undefined, "", "{", "{}", "3", "null"]) assert.deepEqual(parseAnnos(bad), [], String(bad));
+});
+
+test("how many annotations, in words", () => {
+  assert.equal(annotationCount(1), "1 annotation");
+  assert.equal(annotationCount(3), "3 annotations");
+  assert.equal(annotationCount(0), "0 annotations");
 });

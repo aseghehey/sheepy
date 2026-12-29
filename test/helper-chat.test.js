@@ -68,7 +68,7 @@ asked = set()
 def out(o): print(json.dumps(o), flush=True)
 def state(s):
     if says_state:
-        out({"type": "system", "subtype": "session_state_changed", "state": s, "sdk_host_only": True, "session_id": "0412402d-2239-43de-b2a4-2e360538da88"})
+        out({"type": "system", "subtype": "session_state_changed", "state": s, "sdk_host_only": True, "session_id": "00000000-0000-4000-8000-000000000019"})
 def say(messages):
     questions = [o for o in messages if o.get("type") == "control_request" and o["request"]["subtype"] == "can_use_tool"]
     for o in messages:
@@ -146,7 +146,7 @@ const chat = chatWith({ claude: CLAUDE, codex: CODEX });
 
 // ---------------------------------------------------------------- Claude Code
 
-const SESSION = "0412402d-2239-43de-b2a4-2e360538da88";
+const SESSION = "00000000-0000-4000-8000-000000000019";
 // The initialize answer and an empty /mcp list, as Claude Code gives them.
 const READY = {
   initialize: [{ response: { commands: [{ name: "review", description: "Review a pull request", argumentHint: "<pr>" }], output_style: "default" } }],
@@ -1013,6 +1013,13 @@ test("herdr-core: a report herdr-core would refuse isn't sent (it would take bac
 // background sub-agent, runs two steps at once and ends while both still run;
 // a 100 s command with its heartbeats; a message sent mid-turn; a Stop.
 const recorded = (name) => JSON.parse(readFileSync(new URL(`./fixtures/stream/claude-${name}.json`, import.meta.url), "utf8"));
+
+test("the recorded streams keep none of their runs' own ids: each one is made up, the session's too", () => {
+  const ids = ["background", "heartbeat", "interrupt", "midturn"]
+    .flatMap((name) => JSON.stringify(recorded(name)).match(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi) ?? []);
+  assert.ok(ids.includes(SESSION));
+  assert.deepEqual(ids.filter((id) => !/^00000000-0000-4000-8000-\d{12}$/.test(id)), []);
+});
 // Claude Code's get_context_usage answers as recorded (2.1.358), the fields the helper reads.
 const CONTEXT = { totalTokens: 19391, maxTokens: 400000, rawMaxTokens: 400000, autoCompactThreshold: 367000, isAutoCompactEnabled: true, percentage: 5, autocompactSource: "experiment", model: "claude-sonnet-5-6" };
 const doings = (s) => s.events("doing");

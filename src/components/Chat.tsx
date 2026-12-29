@@ -23,7 +23,11 @@ import { StatusDot, type Target } from "./Sidebar";
 import { ViewMenu, type View } from "./ViewMenu";
 import { Confirm, type ConfirmRequest } from "./Confirm";
 import { viewStyle } from "../lib/view.js";
-import { QuoteLayer, AnnotationTray, useAnnotations } from "./Annotations";
+import { QuoteLayer, useAnnotations } from "./Annotations";
+import { AnnotationEditor } from "./AnnotationEditor";
+import { AnnotationsMenu } from "./AnnotationsMenu";
+import { AnnoMarks } from "./AnnoMarks";
+import { entryId } from "../lib/anno.js";
 import { findEntries, queryWords, step } from "../lib/findin.js";
 import { markWords, matchRanges } from "../lib/find.js";
 import { queuedView, stillPending } from "../lib/queue.js";
@@ -41,6 +45,7 @@ import { notYet } from "../lib/elsewhere.js";
 import { type ChatView } from "../lib/badges";
 import { ChatBadges, BackgroundTasks, WaitingWhy } from "./Busy";
 import { BadgePopover, badgeAnchor } from "./badges/BadgePopover";
+import { AT_END, keepEnd } from "../lib/keepEnd";
 import type { BadgeSpec } from "../lib/badges";
 
 type Entry = any;
@@ -490,8 +495,9 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
   // helper (lib/doing.js); a terminal's session has its log's context only.
   const doing = helper ? helped.doing : null;
   const usage = doing?.context ?? transcript?.context ?? null;
-  const badgeView: ChatView = useMemo(() => ({ agent, agentName, model: model.model, effort: model.effort, state: status, activity: activityOf(terminal), doing, usage }),
-    [agent, agentName, model.model, model.effort, status, activityOf(terminal), doing, usage?.used, usage?.max, usage?.window, usage?.threshold, usage?.percent]);
+  const notes = useAnnotations(target.address);
+  const badgeView: ChatView = useMemo(() => ({ agent, agentName, model: model.model, effort: model.effort, state: status, activity: activityOf(terminal), doing, usage, annotations: notes.finished.length }),
+    [agent, agentName, model.model, model.effort, status, activityOf(terminal), doing, usage?.used, usage?.max, usage?.window, usage?.threshold, usage?.percent, notes.finished.length]);
   // The background tasks' popover: which badge opened it, and the element
   // it's anchored to (the badge, or the "+N" button it's folded into).
   const [tasksAt, setTasksAt] = useState<{ id: string; el: HTMLElement } | null>(null);
@@ -550,7 +556,6 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
     setHit(next);
     if (next >= 0) list.current?.scrollToIndex({ index: hits[next], align: "center", behavior: "smooth" });
   };
-  const notes = useAnnotations(target.address);
   // Messages sent while Claude works: queued (its own queue, as its log
   // says, and what was sent from here) until they're in the conversation.
   const [pending, setPending] = useState<{ id: string; text: string; at: number; working: boolean }[]>([]);
@@ -729,10 +734,10 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
   // Stop the agent, as the message box's stop button does: from a badge saying it may be stuck.
   const stopAgent = () => { (helper ? tell({ c: "interrupt" }) : core.interrupt(target.address)).catch((e) => setRenameError(plainError(e))); };
   // What a badge's button does, by its `action` (lib/badges.ts BadgeSpec):
-  // the background tasks' list, and Stop for an agent that may be stuck.
+  // the background tasks' list, Stop for an agent that may be stuck, the annotations' menu.
   const badgeActions: Record<string, (spec: BadgeSpec, el: HTMLElement) => void> = {
     tasks: (spec, el) => setTasksAt((was) => (was ? null : { id: spec.id, el })), stop: stopAgent,
-    "pick-model": () => openPicker("model") };
+    "pick-model": () => openPicker("model"), annotations: () => (notes.menu ? notes.closeMenu() : notes.showMenu()) };
   // As the row refits (a badge folds into "+N" or comes back out), the
   // popover follows it to where it is now; it closes once the badge is gone.
   useLayoutEffect(() => {
@@ -792,9 +797,13 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
   }, []);
   const dock = useRef<HTMLDivElement>(null);
   const docked = !isSub && Boolean(terminal) && !showTerminal;
+  // A conversation at its end stays there as the dock grows (a longer
+  // message, a card): its last message stays clear above the dock.
+  const scrollerNow = useRef<HTMLElement | null>(null);
+  scrollerNow.current = scroller;
   useLayoutEffect(() => {
     const el = dock.current;
-    const set = (h: number) => chatEl.current?.style.setProperty("--dock-h", `${h}px`);
+    const set = (h: number) => keepEnd(scrollerNow.current, () => chatEl.current?.style.setProperty("--dock-h", `${h}px`));
     if (!el) { set(0); return; }
     set(el.offsetHeight);
     const ro = new ResizeObserver(() => set(el.offsetHeight));
@@ -1019,7 +1028,7 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
           followOutput={(bottom) => (bottom ? "smooth" : false)}
           atBottomStateChange={setAtBottom}
           scrollerRef={scrollerRef}
-          atBottomThreshold={80}
+          atBottomThreshold={AT_END}
           // Drawn well ahead, above most: a fast scroll up (WebKit scrolls
           // ahead of what's drawn) doesn't come to blank space.
           increaseViewportBy={{ top: 3000, bottom: 800 }}
@@ -1061,7 +1070,8 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
             ),
           }}
           itemContent={(i, e) => (
-            <div className={`entry ${hit >= 0 && hits[hit] === i ? "found" : ""} ${landed === i ? "landed" : ""}`} data-index={i}>
+            <div className={`entry ${hit >= 0 && hits[hit] === i ? "found" : ""} ${landed === i ? "landed" : ""}`} data-index={i} data-entry={entryId(e)}>
+              <AnnoMarks entry={entryId(e)} notes={notes} />
               {forkedAt != null && forkedAt > 0 && forkedAt === i && forkedFrom}
               <EntryView e={e} machine={machine} subagents={subagents} onOpenSubagent={openSub} words={!highlighting && hits.includes(i) ? words : undefined} onFork={forkFrom(i)} />
             </div>
@@ -1099,8 +1109,9 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
             onRefresh={askMcp}
             onReconnect={(name) => tell({ c: "mcp_reconnect", name }).catch((e) => setRenameError(plainError(e)))}
             onClose={() => setMcpOpen(false)} />}
-          <AnnotationTray {...notes} />
-          <Composer agent={agent} agentName={agentName} address={target.address} narrow={narrow} note={mirror.note} onDismissNote={mirror.dismiss}
+          <AnnotationsMenu notes={notes} within={dock.current} />
+          <AnnotationEditor notes={notes} />
+          <Composer agent={agent} agentName={agentName} address={target.address} note={mirror.note} onDismissNote={mirror.dismiss}
             sendVia={helper ? (text, images) => tell(images.length ? { c: "send", text, images } : { c: "send", text }) : undefined}
             stopVia={helper ? () => tell({ c: "interrupt" }) : undefined}
             commands={slashCommands}

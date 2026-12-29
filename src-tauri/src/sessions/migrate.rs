@@ -551,7 +551,7 @@ mod tests {
             RELEASE,
             &[
                 ("a1", "", "open", 100),
-                ("b2", "devdesk", "quit", 300),
+                ("b2", "devhost", "quit", 300),
                 ("c3", "", "lost", 50),
                 ("d4", "", "closed", 400),
             ],
@@ -564,7 +564,7 @@ mod tests {
             DEV,
             &[
                 ("a1", "", "closed", 200),
-                ("b2", "devdesk", "open", 250),
+                ("b2", "devhost", "open", 250),
                 ("d4", "", "open", 500),
                 ("e5", "vps", "open", 600),
             ],
@@ -591,7 +591,7 @@ mod tests {
         assert!(!b2.closed);
         assert_eq!(
             (b2.machine.as_str(), b2.why.as_str()),
-            ("devdesk", "its agent quit")
+            ("devhost", "its agent quit")
         );
         assert!(!row(&a, "c3").closed);
         assert!(
