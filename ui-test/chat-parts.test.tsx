@@ -195,7 +195,7 @@ describe("the model and effort dropdowns", () => {
   });
 
   it("offer Codex's own models; a model goes in live, an effort restarts after asking", async () => {
-    handlers.codex_models = () => ({ models: [
+    handlers.agent_models = () => ({ models: [
       { slug: "openai.gpt-5.6-sol", name: "GPT-5.6 Sol", efforts: ["low", "medium", "high"], effort: "low" },
       { slug: "openai.gpt-5.5", name: "GPT-5.5", efforts: ["low", "medium"], effort: "medium" },
     ] });

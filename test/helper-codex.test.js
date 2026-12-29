@@ -8,8 +8,8 @@ import { writeFileSync, readFileSync, chmodSync } from "node:fs";
 import { join } from "node:path";
 import { PATIENCE_ENV, PATIENT } from "./patience.js";
 import { scratch } from "./scratch.js";
+import { HELPER } from "./python.js";
 
-const HELPER = new URL("../src-tauri/src/sheepy_agent.py", import.meta.url).pathname;
 
 // Keeps every request it's sent; answers initialize and the thread requests.
 // After each answer it asks the helper something it refuses (a DRAINED

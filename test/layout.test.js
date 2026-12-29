@@ -77,3 +77,29 @@ test("a notice at the top right is a solid card: what's under it never shows thr
   assert.match(notice, /border-left:\s*3px solid var\(--blocked\)/);
   assert.match(info, /border-left-color:\s*var\(--mine\)/);
 });
+
+test("the badges above the message box never clip their letters, at any zoom or font", () => {
+  // The row is fitted to its room (components/badges/BadgeRow.tsx), so nothing in it hides overflow:
+  // a clip there cut descenders and accents off with a badge's fixed height.
+  for (const name of [".badge-row", ".badge-fit"]) assert.doesNotMatch(bodyOf(name), /overflow(-[xy])?:\s*(hidden|clip)/, `${name} doesn't clip`);
+  for (const name of [".badge", ".badge.sm", ".badge.compact", ".badge.sm.compact"]) {
+    assert.ok(bodyOf(name), `${name} is styled`);
+    const body = bodyOf(name);
+    assert.doesNotMatch(body, /(^|[;\s])(height|max-height):/, `${name}: a least height only, it grows with its text`);
+    const lh = body.match(/line-height:\s*([\d.]+)(px)?/);
+    if (lh) assert.ok(!lh[2] && Number(lh[1]) >= 1.3, `${name}: a line tall enough for its letters, as a multiple of its font (${lh[0]})`);
+  }
+  assert.match(bodyOf(".badge"), /min-height:\s*\d+px/);
+  assert.match(bodyOf(".badge"), /line-height:\s*1\.[3-9]/);
+  // The label hides what's past its ellipsis, so it keeps room above and below its line.
+  const label = bodyOf(".badge-label");
+  assert.match(label, /text-overflow:\s*ellipsis/);
+  assert.match(label, /padding-block:\s*[1-9]/);
+  assert.doesNotMatch(label, /line-height:\s*(1(;|\s|$)|0|[\d.]+px)/);
+});
+
+test("a small badge is only smaller: the same tones, so the same contrast", () => {
+  const sm = all.filter((r) => /(^|,)\s*\.badge\.sm\b/.test(r.full)).map((r) => r.body).join(";");
+  assert.match(sm, /font-size:\s*\d/);
+  assert.doesNotMatch(sm, /(^|[;\s])(color|background|border(-color)?|--b-[a-z]+):/);
+});

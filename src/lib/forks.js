@@ -7,7 +7,7 @@
 // (`helper.fork`: the parent; `helper.forkAt`: the point), its own id
 // coming once it has one (Claude Code: with its first message). Tested in
 // test/forks.test.js.
-import { sessionOfLog } from "./sessions.js";
+import { sessionOfLog } from "./logs.js";
 
 const machineOf = (address) => (address?.includes("/") ? address.split("/")[0] : null);
 /** Whether `x` is an id: a string with something in it. */

@@ -5,6 +5,10 @@ import { Reconnect } from "./Reconnect";
 import { core, type Terminal } from "../lib/core";
 import { mergeResults, sessionLabel, snippetParts, archivedMatching, ago, terminalOfLive, searchNotes } from "../lib/palette.js";
 import type { Target } from "./Sidebar";
+import { AGENT_IDS, agentNamed, can } from "../lib/agents.js";
+
+// The agents that keep a list of their conversations themselves.
+const KEEP_A_LIST = AGENT_IDS.filter((id) => can(id, "keepsSavedList"));
 
 type Tab = "search" | "archived";
 
@@ -46,19 +50,19 @@ export function Palette({ open, tab: initialTab = "search", onClose, machines, k
   });
 
   // Every machine's sessions, for names and Archived (once per opening):
-  // Claude Code's from encontra, Codex's from its own list of tasks (by
-  // Codex's names). A machine without Codex just has none.
+  // Claude Code's from encontra, the others' from the list each agent keeps
+  // (by its own names). A machine without one just has none of its.
   useEffect(() => {
     if (!open) return;
     Promise.all(machines.map(async (m) => {
-      const codex = core.codexTasks(m).then((a) => a?.sessions ?? []).catch(() => []);
+      const kept = Promise.all(KEEP_A_LIST.map((agent) => core.savedSessions(m, agent).then((a) => a?.sessions ?? []).catch(() => []))).then((l) => l.flat());
       try {
         const answer = await core.search(m, ["sessions", "--update", "--limit", "500"]);
         ok(m);
-        return { machine: m, answer: { ...answer, sessions: [...(answer?.sessions ?? []), ...(await codex)] } };
+        return { machine: m, answer: { ...answer, sessions: [...(answer?.sessions ?? []), ...(await kept)] } };
       } catch (e) {
         fail(m, e);
-        const tasks = await codex;
+        const tasks = await kept;
         return { machine: m, answer: tasks.length ? { sessions: tasks } : null };
       }
     })).then(setLists);
@@ -102,7 +106,7 @@ export function Palette({ open, tab: initialTab = "search", onClose, machines, k
     }
     try {
       setBusy(true);
-      const address = await core.resume(machine, full.project ?? "", full.session, sessionLabel(full), full.agent === "codex" ? "codex" : undefined);
+      const address = await core.resume(machine, full.project ?? "", full.session, sessionLabel(full), full.agent ?? undefined);
       onOpen({ kind: "session", address, title: sessionLabel(full), jump });
       onClose();
     } catch (e) { setError(String(e)); } finally { setBusy(false); }
@@ -157,7 +161,7 @@ export function Palette({ open, tab: initialTab = "search", onClose, machines, k
                 </div>
                 {(s.hits ?? []).map((h: any, i: number) => (
                   <div key={i} className="snippet" {...pressable(() => openSession(s.machine, s, h))}>
-                    <span className="role">{h.role === "user" ? "You" : "Claude"}</span>
+                    <span className="role">{h.role === "user" ? "You" : agentNamed(s.agent).short}</span>
                     {snippetParts(h.snippet, h.highlights).map((p, j) => (p.hit ? <mark key={j}>{p.text}</mark> : <span key={j}>{p.text}</span>))}
                   </div>
                 ))}
@@ -178,7 +182,7 @@ export function Palette({ open, tab: initialTab = "search", onClose, machines, k
                       onBlur={() => setRenaming(null)} />
                   ) : <span className="label">{s.label}</span>}
                   <span className="meta">{[s.machine, (s.project ?? "").split("/").filter(Boolean).pop(), ago(s.last_ts)].filter(Boolean).join(" · ")}</span>
-                  {s.agent === "codex" ? <span className="chip">Codex</span> : <button className="link" onClick={() => setRenaming({ key, name: s.label })}>Rename</button>}
+                  {can(s.agent, "keepsSavedList") ? <span className="chip">{agentNamed(s.agent).short}</span> : <button className="link" onClick={() => setRenaming({ key, name: s.label })}>Rename</button>}
                   <button className="link" disabled={busy} onClick={() => openSession(s.machine, s, s.hit)}>Resume</button>
                 </div>
                 {s.hit && (

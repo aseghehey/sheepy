@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { forkBoundary, parentLog, asEarlier } from "../src/lib/forkjoin.js";
-import { Transcript } from "../src/lib/parse.js";
+import { logReader } from "../src/lib/logs.js";
 
 const L = (d) => ({ line: typeof d === "string" ? d : JSON.stringify(d) });
 const B = "7f9ef299-73c1-4fbf-9953-a99535349db0";
@@ -36,7 +36,7 @@ test("the parent's lines go before the fork's, below 0", () => {
 });
 
 test("the parent's earlier conversation is view only, and isn't the fork's spending", () => {
-  const t = new Transcript("claude");
+  const t = logReader("claude");
   const reply = (uuid, id, text, at) => t.feed(JSON.stringify({ type: "assistant", uuid, message: { id, model: "claude-x", content: [{ type: "text", text }], usage: { input_tokens: 10, output_tokens: 5 } } }), at);
   const say = (uuid, text, at) => t.feed(JSON.stringify({ type: "user", uuid, message: { role: "user", content: text } }), at);
   say("p1", "Parent's question", -500);
@@ -55,5 +55,5 @@ test("the parent's earlier conversation is view only, and isn't the fork's spend
   assert.equal(t.ends.p2, undefined);
   assert.equal(t.ownFrom(), 3, "the compaction note starts the fork's own");
   assert.deepEqual(Object.values(t.tokens).map((m) => m.output), [5], "only the fork's reply counted");
-  assert.equal(new Transcript("claude").ownFrom(), 0);
+  assert.equal(logReader("claude").ownFrom(), 0);
 });

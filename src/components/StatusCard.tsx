@@ -16,8 +16,9 @@ export function StatusCard({ rows, onClose }: { rows: [string, string | null | u
   );
 }
 
-/** "12.3k of 200k (6%)": how full a context is. */
-export function contextText(c: { used?: number | null; window?: number | null } | null | undefined) {
+/** "12.3k of 200k (6%)", or "6%": how full a context is. */
+export function contextText(c: { used?: number | null; window?: number | null; percent?: number } | null | undefined) {
+  if (c?.percent != null) return `${Math.round(c.percent)}%`;
   if (!c || !Number.isFinite(c.used)) return null;
   const k = (n: number) => (n >= 1000 ? `${(n / 1000).toFixed(n >= 100000 ? 0 : 1)}k` : String(n));
   return c.window ? `${k(c.used!)} of ${k(c.window)} (${Math.round((100 * c.used!) / c.window)}%)` : k(c.used!);
