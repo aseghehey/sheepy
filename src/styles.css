@@ -467,6 +467,11 @@ button.badge:focus-visible { outline: 2px solid var(--accent); outline-offset: 1
 .tasks-pop { width: min(360px, calc(100vw - 16px)); padding: 0 6px 6px; }
 .tasks-pop .tasks-head { padding: 8px 6px 6px; color: var(--badge-accent-fg); font-size: 12px; font-weight: 600; }
 .tasks-pop .status-rows { margin: 0; }
+/* Its dividers, between rows and round the list, from the text colour, as
+   on a selected sidebar row: the theme's --border is the card's own colour
+   in dark and several colour themes, where they'd vanish. Quiet in every
+   theme, as ui-test/badges.test.tsx measures. */
+.tasks-pop .status-rows, .tasks-pop .status-row { border-color: color-mix(in srgb, var(--fg) 12%, transparent); }
 .tasks-pop .hint { padding: 2px 6px 4px; color: color-mix(in srgb, var(--muted) 75%, var(--fg)); }
 .tasks-pop .status-row dt { width: auto; flex: 1; min-width: 0; color: var(--fg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .tasks-pop .status-row dd { flex: none; color: color-mix(in srgb, var(--muted) 75%, var(--fg)); }
