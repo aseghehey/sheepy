@@ -26,6 +26,14 @@ checkout, so uncommitted work can't end up in it. That's HEAD by default,
 or a tag, branch or commit: `npm run app:stable -- <ref>`. Use it day to day,
 and update it once a change is committed and works in Sheepy Dev.
 
+It builds with Cargo's `local` profile: the release build compiled in
+parallel parts and incrementally, without whole-program optimisation. A
+rebuild after a small change takes about 15–25 s, against 2.5–3 minutes with
+`release`, which puts its last step on one core. It reuses one checkout in
+`src-tauri/target/stable/checkout` so Cargo can reuse its last build.
+Published releases still use `release`; `SHEEPY_PROFILE=release npm run
+app:stable` builds that way here.
+
 ## Tests
 
 ```sh
