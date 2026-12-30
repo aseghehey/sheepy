@@ -15,7 +15,7 @@ function serve(listed: any = CLAUDE) {
   handlers.ssh_hosts = () => [];
   handlers.models = () => [];
   handlers.discover = () => ({ sessions: [] });
-  handlers.locate = () => "/h/.claude/projects/-srv-api/0412402d-2239-43de-b2a4-2e360538da88.jsonl";
+  handlers.locate = () => "/h/.claude/projects/-srv-api/00000000-0000-4000-8000-000000000019.jsonl";
 }
 const side = () => within(document.querySelector("aside.sidebar") as HTMLElement);
 
@@ -133,7 +133,7 @@ describe("a draft typed in the terminal, shown in the chat as a note", () => {
   };
   const toChat = async () => {
     fireEvent.click(screen.getByText("Chat"));
-    return (await screen.findByPlaceholderText(/^(Message Claude|Answer the question above)/)) as HTMLTextAreaElement;
+    return (await screen.findByPlaceholderText(/^(Message Claude|Answer above)/)) as HTMLTextAreaElement;
   };
   // Typed in the terminal: the screen shows `shown`, the keys went as `keys`.
   const typeThere = (term: any, input: { text: string | null }, shown: string, ...keys: string[]) => {
@@ -344,7 +344,7 @@ describe("a draft typed in the terminal, shown in the chat as a note", () => {
     await screen.findByPlaceholderText(/Message Claude/);
     await noted("fix the cache");
     // The chat sends "please"; herdr-core adds it to the draft; Claude Code writes its log's first line.
-    file = "/h/.claude/projects/-srv-api/0412402d-2239-43de-b2a4-2e360538da88.jsonl";
+    file = "/h/.claude/projects/-srv-api/00000000-0000-4000-8000-000000000019.jsonl";
     await waitFor(() => expect(callsOf("follow").some((c: any) => c.id === "session:t1" && c.file === file)).toBe(true), { timeout: 4000 });
     emit("log", { id: "session:t1", first: true, from: 0, to: 100, lines: [{ at: 0, line: said("fix the cache please") }] });
     await waitFor(() => expect(note()).toBeNull());

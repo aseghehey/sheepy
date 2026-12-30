@@ -14,12 +14,12 @@ test("a helper's terminal is known by its labels; others aren't", () => {
 
 test("a helper's state becomes its terminal's status, title and details", () => {
   const ts = [
-    term("devdesk/t2", { "sheepy.helper": "aaaa1111", "sheepy.agent": "claude", "sheepy.title": "Fix checkout" }, { turn: 0 }),
+    term("devhost/t2", { "sheepy.helper": "aaaa1111", "sheepy.agent": "claude", "sheepy.title": "Fix checkout" }, { turn: 0 }),
     term("t3", { "sheepy.helper": "bbbb2222", "sheepy.agent": "codex" }),
     term("t4", {}, { agent: "claude", title: "plain" }),
   ];
   const got = withHelperStates(ts, {
-    devdesk: [{ key: "aaaa1111", state: "waiting", session: "s1", log: "/l/s1.jsonl", model: "opus", turns: 3, updated: 99 }],
+    devhost: [{ key: "aaaa1111", state: "waiting", session: "s1", log: "/l/s1.jsonl", model: "opus", turns: 3, updated: 99 }],
     "": [{ key: "bbbb2222", state: "working", title: "Run tests" }],
   });
   assert.deepEqual(got[0].status, { app: "claude", state: "blocked" });
@@ -29,23 +29,23 @@ test("a helper's state becomes its terminal's status, title and details", () => 
   assert.equal(got[0].agent, "claude");
   assert.deepEqual(got[0].helper, { key: "aaaa1111", agent: "claude", session: "s1", fork: null, forkAt: null, log: "/l/s1.jsonl", model: "opus", effort: null, state: "waiting", version: 1, turns: 3,
     stateAt: null, asks: [], background: [], queued: 0, inputAt: null, stopped: false, named: false, reply: undefined, failed: undefined }, "an older helper says nothing for notifications");
-  assert.equal(withHelperStates([ts[0]], { devdesk: [{ key: "aaaa1111", title: "Checkout fix", named: true }] })[0].helper.named, true, "a name the person gave");
-  assert.equal(withHelperStates([ts[0]], { devdesk: [{ key: "aaaa1111", title: "Checkout fix", named: "yes" }] })[0].helper.named, false, "only true says so");
-  const told = withHelperStates([ts[0]], { devdesk: [{ key: "aaaa1111", reply: "All tests pass.", failed: { at: 9, text: "usage limit" } }] })[0].helper;
+  assert.equal(withHelperStates([ts[0]], { devhost: [{ key: "aaaa1111", title: "Checkout fix", named: true }] })[0].helper.named, true, "a name the person gave");
+  assert.equal(withHelperStates([ts[0]], { devhost: [{ key: "aaaa1111", title: "Checkout fix", named: "yes" }] })[0].helper.named, false, "only true says so");
+  const told = withHelperStates([ts[0]], { devhost: [{ key: "aaaa1111", reply: "All tests pass.", failed: { at: 9, text: "usage limit" } }] })[0].helper;
   assert.deepEqual([told.reply, told.failed], ["All tests pass.", { at: 9, text: "usage limit" }]);
-  const none = withHelperStates([ts[0]], { devdesk: [{ key: "aaaa1111", reply: null, failed: null }] })[0].helper;
+  const none = withHelperStates([ts[0]], { devhost: [{ key: "aaaa1111", reply: null, failed: null }] })[0].helper;
   assert.deepEqual([none.reply, none.failed], [null, null], "this helper says so: no answer yet, and no failure");
-  const bad = withHelperStates([ts[0]], { devdesk: [{ key: "aaaa1111", reply: 4, failed: { text: "no time" } }] })[0].helper;
+  const bad = withHelperStates([ts[0]], { devhost: [{ key: "aaaa1111", reply: 4, failed: { text: "no time" } }] })[0].helper;
   assert.deepEqual([bad.reply, bad.failed], [null, null], "a failure without its time isn't one");
   // Version 7 from before this Sheepy writes neither key: not known, not "none".
-  const v7 = withHelperStates([ts[0]], { devdesk: [{ key: "aaaa1111", version: 7, state: "idle" }] })[0].helper;
+  const v7 = withHelperStates([ts[0]], { devhost: [{ key: "aaaa1111", version: 7, state: "idle" }] })[0].helper;
   assert.deepEqual([v7.reply, v7.failed], [undefined, undefined]);
-  const now = withHelperStates([ts[0]], { devdesk: [{ key: "aaaa1111", state: "waiting", version: 7, state_at: 7, asks: [{ id: "r1", text: "Tea or coffee?" }],
+  const now = withHelperStates([ts[0]], { devhost: [{ key: "aaaa1111", state: "waiting", version: 7, state_at: 7, asks: [{ id: "r1", text: "Tea or coffee?" }],
     background: [{ kind: "agent", since: 5 }], queued: 2, input_at: 3, stopped: true }] })[0].helper;
   assert.deepEqual([now.stateAt, now.asks, now.background, now.queued, now.inputAt, now.stopped], [7, [{ id: "r1", text: "Tea or coffee?" }], [{ kind: "agent", since: 5 }], 2, 3, true]);
-  const unsent = withHelperStates([ts[0]], { devdesk: [{ key: "aaaa1111", state: "idle", version: 7, input_at: 0 }] })[0].helper;
+  const unsent = withHelperStates([ts[0]], { devhost: [{ key: "aaaa1111", state: "idle", version: 7, input_at: 0 }] })[0].helper;
   assert.equal(unsent.inputAt, null, "input_at 0: nothing sent yet, so no Done for it");
-  const odd = withHelperStates([ts[0]], { devdesk: [{ key: "aaaa1111", asks: "x", background: {} }] })[0].helper;
+  const odd = withHelperStates([ts[0]], { devhost: [{ key: "aaaa1111", asks: "x", background: {} }] })[0].helper;
   assert.deepEqual([odd.asks, odd.background], [[], []], "anything else there is nothing");
   const fork = withHelperStates([ts[1]], { "": [{ key: "bbbb2222", fork: "p1", fork_at: "T1" }] })[0].helper;
   assert.equal(fork.fork, "p1", "a fork names the session it came from");
@@ -55,9 +55,9 @@ test("a helper's state becomes its terminal's status, title and details", () => 
   assert.equal(got[2], ts[2], "other terminals as they were");
   assert.equal(withHelperStates([ts[1]], {})[0].status.state, "idle", "no state yet: idle");
   assert.equal(withHelperStates([ts[1]], {})[0].title, "New session");
-  assert.equal(withHelperStates([ts[0]], { devdesk: [{ key: "aaaa1111", title: "Checkout timeout with large carts" }] })[0].title,
+  assert.equal(withHelperStates([ts[0]], { devhost: [{ key: "aaaa1111", title: "Checkout timeout with large carts" }] })[0].title,
     "Checkout timeout with large carts", "the helper's name wins");
-  assert.deepEqual(helperMachines(ts), ["devdesk", ""]);
+  assert.deepEqual(helperMachines(ts), ["devhost", ""]);
 });
 
 test("events: questions waiting until answered, commands, the queue, the latest error, the session", () => {

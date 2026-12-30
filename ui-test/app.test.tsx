@@ -12,8 +12,8 @@ const claude = (address: string, extra: any = {}) => ({
 
 function serve(terminals: any[]) {
   handlers.terminals = () => ({ terminals });
-  handlers.machines = () => ({ machines: [{ name: "devdesk", state: "connected" }] });
-  handlers.ssh_hosts = () => ["devdesk"];
+  handlers.machines = () => ({ machines: [{ name: "devhost", state: "connected" }] });
+  handlers.ssh_hosts = () => ["devhost"];
   handlers.machine_stats = () => { throw "no stats in tests"; };
   handlers.newer_installed = () => false;
   handlers.models = ({ pids }: any) => pids.map((pid: number) => ({ pid, model: "global.anthropic.claude-opus-5-5", effort: "high", at: "2026-11-25T10:00:00Z" }));
@@ -23,13 +23,13 @@ describe("the window", () => {
   it("lists sessions under their host and group, with model and effort", async () => {
     serve([
       claude("t1", { title: "Fix checkout", labels: { "sheepy.group": "Shop" } }),
-      claude("devdesk/t2", { title: "Router work", foreground: { name: "claude", pid: 7, cwd: "/srv/api" } }),
+      claude("devhost/t2", { title: "Router work", foreground: { name: "claude", pid: 7, cwd: "/srv/api" } }),
     ]);
     render(<App />);
     expect(await screen.findByText("Fix checkout")).toBeTruthy();
     expect(screen.getByText("Router work")).toBeTruthy();
     expect(screen.getByText("Shop")).toBeTruthy();
-    expect(screen.getByText("devdesk")).toBeTruthy();
+    expect(screen.getByText("devhost")).toBeTruthy();
     // Model and effort are in neither the sidebar nor the header: /model, /effort and /status have them.
     await waitFor(() => expect(callsOf("models").length).toBeGreaterThan(0));
     expect(screen.queryByText("Opus 5.5 · high")).toBeNull();
@@ -42,7 +42,7 @@ describe("the window", () => {
   it("still draws when a session has only just started (no status yet)", async () => {
     // A terminal herdr-core has just started reports status: null; this once
     // blanked the whole window.
-    serve([claude("devdesk/t20", { title: "New one", status: null }), claude("t1", { title: "Other" })]);
+    serve([claude("devhost/t20", { title: "New one", status: null }), claude("t1", { title: "Other" })]);
     render(<App />);
     expect(await screen.findByText("New one")).toBeTruthy();
     expect(screen.getByText("Other")).toBeTruthy();

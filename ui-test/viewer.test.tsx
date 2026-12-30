@@ -21,7 +21,7 @@ const PLAN = [
 function serve(address = "t1", files: Record<string, string> = { "/srv/shop/PLAN.md": PLAN }) {
   handlers.terminals = () => ({ terminals: [{ address, state: "live", agent: "claude", title: "Fix checkout", labels: {},
     foreground: { name: "claude", pid: 7, cwd: "/srv/shop" }, status: { state: "idle" } }] });
-  handlers.machines = () => ({ machines: address.includes("/") ? [{ name: "devdesk", state: "connected" }] : [] });
+  handlers.machines = () => ({ machines: address.includes("/") ? [{ name: "devhost", state: "connected" }] : [] });
   handlers.ssh_hosts = () => [];
   handlers.models = () => [];
   handlers.discover = () => ({ sessions: [] });
@@ -87,13 +87,13 @@ describe("paths in an agent's message", () => {
   });
 
   it("on another machine are read there, and the header says which", async () => {
-    serve("devdesk/t1");
-    await conversation([["assistant", "Wrote ~/notes/todo.txt and /srv/shop/PLAN.md"]], "devdesk/t1");
+    serve("devhost/t1");
+    await conversation([["assistant", "Wrote ~/notes/todo.txt and /srv/shop/PLAN.md"]], "devhost/t1");
     await openLink(screen.getByText("/srv/shop/PLAN.md"));
     await viewer().findByRole("heading", { name: "Shop plan" });
-    expect(reads()[0]).toMatchObject({ machine: "devdesk", path: "/srv/shop/PLAN.md" });
-    expect(viewer().getByText("devdesk")).toBeTruthy();
-    expect(document.querySelector(".viewer-title")!.getAttribute("title")).toBe("/srv/shop/PLAN.md on devdesk");
+    expect(reads()[0]).toMatchObject({ machine: "devhost", path: "/srv/shop/PLAN.md" });
+    expect(viewer().getByText("devhost")).toBeTruthy();
+    expect(document.querySelector(".viewer-title")!.getAttribute("title")).toBe("/srv/shop/PLAN.md on devhost");
   });
 
   it("aren't links in the person's own messages, or in code blocks", async () => {
@@ -436,22 +436,22 @@ describe("the viewer", () => {
   });
 
   it("a link clicked before it's looked up waits for the answer: a missing file is drawn missing, and the viewer says so", async () => {
-    serve("devdesk/t1", {});
+    serve("devhost/t1", {});
     let answer: (v: any) => void = () => {};
     handlers.locate_files = ({ places, paths }: any) => (places.length ? { [paths[0]]: [] } : new Promise((r) => { answer = r; }));
-    await conversation([["assistant", "See `docs/gone.md`."]], "devdesk/t1");
+    await conversation([["assistant", "See `docs/gone.md`."]], "devhost/t1");
     fireEvent.click(talk().getByText("docs/gone.md"));
     await waitFor(() => expect(callsOf("locate_files").length).toBe(1));
     await waitFor(() => expect(talk().getByText("docs/gone.md").closest("a")!.className).toContain("looking"));
-    expect(callsOf("locate_files")[0].machine).toBe("devdesk");
+    expect(callsOf("locate_files")[0].machine).toBe("devhost");
     answer({ "/srv/shop/docs/gone.md": [] });
     await waitFor(() => expect(missing()).toEqual(["docs/gone.md"]));
-    expect(talk().getByText("docs/gone.md").closest("a")!.getAttribute("title")).toBe("Sheepy didn't find docs/gone.md on devdesk. Click to look again.");
+    expect(talk().getByText("docs/gone.md").closest("a")!.getAttribute("title")).toBe("Sheepy didn't find docs/gone.md on devhost. Click to look again.");
     // Opened as written, as a click on main does: the viewer says it isn't
     // there.
     const alert = await waitFor(() => viewer().getByRole("alert"));
     expect(alert.textContent).toContain("There's no file at /srv/shop/docs/gone.md");
-    expect(reads().map((r: any) => [r.machine, r.path])).toEqual([["devdesk", "/srv/shop/docs/gone.md"]]);
+    expect(reads().map((r: any) => [r.machine, r.path])).toEqual([["devhost", "/srv/shop/docs/gone.md"]]);
   });
 
   it("a focused link keeps its focus when it's found missing", async () => {

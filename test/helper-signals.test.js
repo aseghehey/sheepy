@@ -613,7 +613,7 @@ const askOf = (id, tool_name, input, more = {}) => ({ type: "control_request", r
 const note = (method, params) => ({ jsonrpc: "2.0", method, params });
 // Claude Code's session in every run: its log is in the run's own home, so the
 // helper finds it at once when Claude Code says `init`, as it does at each turn's start.
-const SESSION = "0412402d-2239-43de-b2a4-2e360538da88";
+const SESSION = "00000000-0000-4000-8000-000000000019";
 const init = sys("init", { session_id: SESSION, model: "claude-test", permissionMode: "default" });
 
 // The control requests a test looks at: not the helper's asks for how full the

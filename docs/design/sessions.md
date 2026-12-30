@@ -14,7 +14,7 @@ hand is `../testing-sessions.md`.
   it through its command line (src-tauri/src/hc.rs `bin`: `SHEEPY_HC`,
   else `~/.local/bin/herdr-core`, else the one on the PATH).
 - **Machine**: a computer herdr-core reaches over ssh, by its name (`vps`,
-  `devdesk`). This computer is `""` in the code and "this computer" on
+  `devhost`). This computer is `""` in the code and "this computer" on
   screen (decide.rs `place`).
 - **Terminal**: one of herdr-core's. It has an address (`t3` here, `vps/t3`
   on vps), a start time (`created_ms`), a state (`live` or `finished`),

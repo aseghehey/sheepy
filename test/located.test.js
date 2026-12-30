@@ -19,8 +19,8 @@ test("a link asks about the file a click opens", () => {
   const places = ["/srv/review/a", "/srv/review/b"];
   // Relative: resolved from the session's folder, as a click opens it, and
   // looked for as written in the agent's folders, the latest first.
-  assert.deepEqual(questionOf({ machine: "devdesk", folder: "/srv/shop/app", places, path: "../README.md" }),
-    { machine: "devdesk", full: "/srv/shop/README.md", written: "../README.md", places: ["/srv/review/b", "/srv/review/a", "/srv/shop/app"] });
+  assert.deepEqual(questionOf({ machine: "devhost", folder: "/srv/shop/app", places, path: "../README.md" }),
+    { machine: "devhost", full: "/srv/shop/README.md", written: "../README.md", places: ["/srv/review/b", "/srv/review/a", "/srv/shop/app"] });
   assert.deepEqual(questionOf({ machine: null, folder: "/srv/shop", places, path: "./docs/plan.md" }),
     { machine: null, full: "/srv/shop/docs/plan.md", written: "./docs/plan.md", places: ["/srv/review/b", "/srv/review/a", "/srv/shop"] });
   // Full: where it says, nowhere else.
@@ -38,9 +38,9 @@ test("a link asks about the file a click opens", () => {
   assert.deepEqual(questionOf({ machine: null, folder: "/srv/shop", places: ["~/../../../NET/host", "/srv/review/a"], path: "docs/plan.md" }).places,
     ["/srv/review/a", "/srv/shop"]);
   // The file, whatever folders it's looked for in.
-  const q = questionOf({ machine: "devdesk", folder: "/srv/shop", places, path: "docs/plan.md" });
+  const q = questionOf({ machine: "devhost", folder: "/srv/shop", places, path: "docs/plan.md" });
   assert.equal(fileOf(q), fileOf({ ...q, places: ["/elsewhere"] }));
-  assert.notEqual(fileOf(q), fileOf(questionOf({ machine: "devdesk", folder: "/srv/other", places, path: "docs/plan.md" })));
+  assert.notEqual(fileOf(q), fileOf(questionOf({ machine: "devhost", folder: "/srv/other", places, path: "docs/plan.md" })));
   assert.notEqual(fileOf(q), fileOf({ ...q, machine: null }));
 });
 
@@ -90,16 +90,16 @@ test("the links drawn together are asked about together, each answered", async (
   const r = rig((m, where, paths) => (where.length
     ? { "util.rs": ["/srv/review/a/util.rs", "/srv/review/b/util.rs"], "gone.md": [] }
     : Object.fromEntries(paths.filter((p) => p !== "/srv/shop/odd.md").map((p) => [p, p === "/srv/shop/NOTES.md" ? [p] : []]))));
-  const a = r.l.locate(rel("/srv/shop/NOTES.md", "NOTES.md", places, "devdesk"));
-  const b = r.l.locate(rel("/srv/shop/util.rs", "util.rs", places, "devdesk"));
-  const c = r.l.locate(rel("/srv/shop/gone.md", "gone.md", places, "devdesk"));
-  const d = r.l.locate({ ...here("/srv/shop/PLAN.md"), machine: "devdesk" });
-  const e = r.l.locate({ ...here("/srv/shop/odd.md"), machine: "devdesk" });
+  const a = r.l.locate(rel("/srv/shop/NOTES.md", "NOTES.md", places, "devhost"));
+  const b = r.l.locate(rel("/srv/shop/util.rs", "util.rs", places, "devhost"));
+  const c = r.l.locate(rel("/srv/shop/gone.md", "gone.md", places, "devhost"));
+  const d = r.l.locate({ ...here("/srv/shop/PLAN.md"), machine: "devhost" });
+  const e = r.l.locate({ ...here("/srv/shop/odd.md"), machine: "devhost" });
   await r.gather();
   // Where each says first, then the relative ones that aren't there.
   assert.deepEqual(r.calls, [
-    ["devdesk", [], ["/srv/shop/NOTES.md", "/srv/shop/util.rs", "/srv/shop/gone.md", "/srv/shop/PLAN.md", "/srv/shop/odd.md"]],
-    ["devdesk", places, ["util.rs", "gone.md"]],
+    ["devhost", [], ["/srv/shop/NOTES.md", "/srv/shop/util.rs", "/srv/shop/gone.md", "/srv/shop/PLAN.md", "/srv/shop/odd.md"]],
+    ["devhost", places, ["util.rs", "gone.md"]],
   ]);
   assert.deepEqual(await a, { at: "/srv/shop/NOTES.md" });
   assert.deepEqual(await b, { choices: ["/srv/review/a/util.rs", "/srv/review/b/util.rs"] });
@@ -141,7 +141,7 @@ test("a machine is asked one call at a time; what comes meanwhile goes in the ne
   await r.gather();
   assert.deepEqual(r.calls.map((c) => c[2]), [["/srv/a.md"], ["/srv/b.md", "/srv/c.md", "/srv/d.md", "/srv/e.md", "/srv/f.md"]]);
   // Another machine has its own.
-  r.l.locate({ ...here("/srv/a.md"), machine: "devdesk" });
+  r.l.locate({ ...here("/srv/a.md"), machine: "devhost" });
   await r.gather();
   assert.equal(r.calls.length, 3);
   replies.shift()();
@@ -218,10 +218,10 @@ test("asked afresh, a current answer is checked again", async () => {
 test("a machine that doesn't answer leaves the links as they are; asked again soon, a failed search later", async () => {
   let fail = true;
   const r = rig((m, where, paths) => {
-    if (fail) throw new Error("devdesk isn't connected");
+    if (fail) throw new Error("devhost isn't connected");
     return where.length ? null : { [paths[0]]: [] };
   });
-  const q = rel("/srv/shop/a.md", "a.md", ["/srv/shop"], "devdesk");
+  const q = rel("/srv/shop/a.md", "a.md", ["/srv/shop"], "devhost");
   assert.deepEqual(await (async () => { const p = r.l.locate(q); await r.gather(); return p; })(), { unknown: true });
   fail = false;
   r.tick(FAILED_MS);
@@ -244,10 +244,10 @@ test("a machine that doesn't answer leaves the links as they are; asked again so
 test("a machine that keeps failing is asked less and less often, up to 5 minutes, and soon again once it has answered", async () => {
   let fail = true;
   const r = rig((m, w, paths) => {
-    if (fail) throw new Error("devdesk isn't connected");
+    if (fail) throw new Error("devhost isn't connected");
     return { [paths[0]]: [paths[0]] };
   });
-  const q = { ...here("/srv/a.md"), machine: "devdesk" };
+  const q = { ...here("/srv/a.md"), machine: "devhost" };
   // The link is drawn again every second; the waits between the calls made.
   const waits = [];
   const drawnFor = async (seconds) => {
@@ -590,13 +590,13 @@ test("a machine has at most so many paths waiting for a search; the rest aren't 
     : Object.fromEntries(paths.map((p) => [p, []]))));
   const places = ["/srv/shop"];
   const answers = Array.from({ length: 2000 }, (_, i) => r.l.locate(rel(`/srv/shop/f${i}.rs`, `f${i}.rs`, places)));
-  const other = r.l.locate(rel("/srv/shop/g.rs", "g.rs", places, "devdesk"));
+  const other = r.l.locate(rel("/srv/shop/g.rs", "g.rs", places, "devhost"));
   await r.pass(ASK_LIMIT_MS / 2);
   // Where each says is answered before the first search starts: 400 wait
   // for it (200 being asked, then 200), the rest are unchecked. Another
   // machine has its own.
   const searches = () => r.calls.filter((c) => c[1].length);
-  assert.deepEqual(searches().map((c) => [c[0], c[2].length]), [[null, MOST_PATHS], ["devdesk", 1]]);
+  assert.deepEqual(searches().map((c) => [c[0], c[2].length]), [[null, MOST_PATHS], ["devhost", 1]]);
   assert.equal(MOST_SEARCHES_WAITING, 2 * MOST_PATHS);
   for (;;) {
     const go = held.shift();
@@ -604,7 +604,7 @@ test("a machine has at most so many paths waiting for a search; the rest aren't 
     go();
     await r.pass(GATHER_MS);
   }
-  assert.deepEqual(searches().map((c) => [c[0], c[2].length]), [[null, MOST_PATHS], ["devdesk", 1], [null, MOST_PATHS]]);
+  assert.deepEqual(searches().map((c) => [c[0], c[2].length]), [[null, MOST_PATHS], ["devhost", 1], [null, MOST_PATHS]]);
   const said = await Promise.all(answers);
   assert.equal(said.filter((w) => w.missing).length, MOST_SEARCHES_WAITING);
   assert.equal(said.filter((w) => w.unknown).length, 2000 - MOST_SEARCHES_WAITING);

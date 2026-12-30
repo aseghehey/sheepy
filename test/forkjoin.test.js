@@ -20,14 +20,14 @@ test("a fork's log begins with its parent's compaction: that record's id", () =>
 });
 
 test("the parent's log is beside the fork's", () => {
-  assert.equal(parentLog("/h/.claude/projects/-srv-shop/1512402d-2239.jsonl", "0412402d-2239-43de-b2a4-2e360538da88"), "/h/.claude/projects/-srv-shop/0412402d-2239-43de-b2a4-2e360538da88.jsonl");
-  assert.equal(parentLog("/h/p/1512402d-2239.jsonl", "../../etc/passwd"), null);
-  assert.equal(parentLog("/h/p/1512402d-2239.jsonl", "a/b"), null);
-  assert.equal(parentLog("/h/p/1512402d-2239.jsonl", "1512402d-2239"), null, "not itself");
-  assert.equal(parentLog("/h/p/x.txt", "0412402d-2239"), null);
-  assert.equal(parentLog("nofolder.jsonl", "0412402d-2239"), null);
-  assert.equal(parentLog(null, "0412402d-2239"), null);
-  assert.equal(parentLog("/h/p/1512402d-2239.jsonl", null), null);
+  assert.equal(parentLog("/h/.claude/projects/-srv-shop/00000000-0021.jsonl", "00000000-0000-4000-8000-000000000019"), "/h/.claude/projects/-srv-shop/00000000-0000-4000-8000-000000000019.jsonl");
+  assert.equal(parentLog("/h/p/00000000-0021.jsonl", "../../etc/passwd"), null);
+  assert.equal(parentLog("/h/p/00000000-0021.jsonl", "a/b"), null);
+  assert.equal(parentLog("/h/p/00000000-0021.jsonl", "00000000-0021"), null, "not itself");
+  assert.equal(parentLog("/h/p/x.txt", "00000000-0019"), null);
+  assert.equal(parentLog("nofolder.jsonl", "00000000-0019"), null);
+  assert.equal(parentLog(null, "00000000-0019"), null);
+  assert.equal(parentLog("/h/p/00000000-0021.jsonl", null), null);
 });
 
 test("the parent's lines go before the fork's, below 0", () => {
