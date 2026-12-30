@@ -27,7 +27,11 @@ case $profile in local|release) ;; *) echo "SHEEPY_PROFILE is local or release, 
 # path, so a new folder each time would build everything again.
 target="$repo/src-tauri/target/stable"
 work="$target/checkout"
-if git -C "$work" rev-parse --git-dir >/dev/null 2>&1; then
+# Only a checkout of its own: in a `checkout` folder with no .git of its
+# own (a delete left half done), git would find this repo above it, and
+# checking out there would throw away uncommitted work.
+own_checkout() { [ -d "$work" ] && [ "$(git -C "$work" rev-parse --show-toplevel 2>/dev/null)" = "$(cd "$work" && pwd -P)" ]; }
+if own_checkout; then
   git -C "$work" checkout --detach -q -f "$rev"
   git -C "$work" clean -fdxq -e node_modules
 else

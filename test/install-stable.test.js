@@ -23,7 +23,11 @@ function setUp() {
   copyFileSync(script, join(repo, "scripts", "install-stable.sh"));
   writeFileSync(join(repo, "package-lock.json"), "{}\n");
   writeFileSync(join(repo, ".gitignore"), "node_modules/\nsrc-tauri/target/\n");
-  const git = (...args) => execFileSync("git", ["-C", repo, ...args], { stdio: "ignore" });
+  // A home of its own: not the person's git config (signing, hooks, a default branch).
+  const home = join(root, "home");
+  mkdirSync(home);
+  const isolated = { ...process.env, HOME: home, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" };
+  const git = (...args) => execFileSync("git", ["-C", repo, ...args], { stdio: "ignore", env: isolated });
   git("init", "-q");
   git("add", ".");
   git("-c", "user.email=t@example.com", "-c", "user.name=t", "commit", "-q", "-m", "x");
@@ -43,10 +47,10 @@ mkdir -p node_modules
   const app = join(root, "Sheepy.app");
   const run = (env = {}) => spawnSync("sh", [join(repo, "scripts", "install-stable.sh")], {
     encoding: "utf8",
-    env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, SHEEPY_APP: app, ...env },
+    env: { ...isolated, PATH: `${bin}:${process.env.PATH}`, SHEEPY_APP: app, ...env },
   });
   const calls = () => (existsSync(log) ? readFileSync(log, "utf8").trim().split("\n") : []);
-  return { root, repo, app, run, calls, done: () => rmSync(root, { recursive: true, force: true }) };
+  return { root, repo, app, run, calls, git, isolated, done: () => rmSync(root, { recursive: true, force: true }) };
 }
 
 test("it builds with the local profile by default and installs that build", () => {
@@ -103,4 +107,21 @@ test("the local profile is the release build without its one-core steps", () => 
   assert.match(local, /lto = false/);
   assert.match(local, /codegen-units = 16/);
   assert.match(local, /incremental = true/);
+});
+
+test("a checkout folder without a .git of its own is replaced, and the repo's own work is left alone", () => {
+  const t = setUp();
+  try {
+    // A half-finished delete: the folder is there, its .git isn't.
+    mkdirSync(join(t.repo, "src-tauri", "target", "stable", "checkout"), { recursive: true });
+    writeFileSync(join(t.repo, "work.txt"), "not committed\n");
+    const branch = () => execFileSync("git", ["-C", t.repo, "symbolic-ref", "-q", "--short", "HEAD"], { encoding: "utf8", env: t.isolated }).trim();
+    const was = branch();
+    const r = t.run();
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(readFileSync(join(t.repo, "work.txt"), "utf8"), "not committed\n", "uncommitted work kept");
+    assert.equal(branch(), was, "the repo stays on its branch");
+    const build = t.calls().find((c) => c.startsWith("npx tauri build"));
+    assert.equal(build.split(" | ")[1], join(t.repo, "src-tauri", "target", "stable", "checkout"));
+  } finally { t.done(); }
 });
