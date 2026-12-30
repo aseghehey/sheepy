@@ -80,3 +80,38 @@ export function parseDraft(stored) {
     : [];
   return { text, annos };
 }
+
+// Which entry of the conversation an annotation's quote is in, as kept with
+// it: the log line the entry starts at, and its kind (a reply and its tool
+// calls can start on the same line). Entries' own keys are counted from the
+// first one read, so they change when earlier messages are loaded; where a
+// log line is unknown, the key is all there is.
+export function entryId(e) {
+  return e?.from != null ? `${e.kind}@${e.from}` : `key:${e?.key ?? ""}`;
+}
+
+// Where a queued annotation's quote is in the conversation: its entry, and
+// the quote as drawn there with the text around it (lib/anchor.js finds it
+// again by them). null when it isn't known: a quote across several
+// messages, or one kept by an older Sheepy.
+function anchorOf(a) {
+  const ok = a && typeof a === "object" && ["entry", "quote", "prefix", "suffix"].every((k) => typeof a[k] === "string") && a.quote.trim();
+  return ok ? { entry: a.entry, quote: a.quote, prefix: a.prefix, suffix: a.suffix } : null;
+}
+
+// A session's queued annotations back from where they're kept, whatever was
+// stored (an older shape, a broken string, nothing): each with an id, its
+// quote, its comment and where it is (anchorOf).
+export function parseAnnos(stored) {
+  let list = null;
+  try { list = JSON.parse(stored ?? "[]"); } catch (_) { list = null; }
+  if (!Array.isArray(list)) return [];
+  return list
+    .filter((a) => a && typeof a.quote === "string" && a.quote.trim())
+    .map((a, i) => ({ id: typeof a.id === "string" ? a.id : `kept-${i}`, quote: a.quote, comment: typeof a.comment === "string" ? a.comment : "", anchor: anchorOf(a.anchor) }));
+}
+
+// How many annotations wait, in words: "1 annotation", "3 annotations".
+export function annotationCount(n) {
+  return `${n} annotation${n === 1 ? "" : "s"}`;
+}

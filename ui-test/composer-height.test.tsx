@@ -228,6 +228,9 @@ describe("the dock, with a card, quotes, images and a long message at once", () 
     const images = dock.querySelector(".composer-images")!;
     expect(styleOf(images)["max-height"]).toMatch(/^\d+px$/);
     expect(styleOf(images)["overflow-y"]).toBe("auto");
+    // An annotation open to edit (the rest wait in their badge's menu: ui-test/annotations.test.tsx).
+    fireEvent.click(dock.querySelector('[data-badge-id="annotations"]')!);
+    fireEvent.click((await screen.findAllByRole("option"))[0]);
     const tray = dock.querySelector(".tray")!;
     expect(tray.parentElement).toBe(dock);
     expect(styleOf(tray).flex).toMatch(/^0 [1-9]\d* auto$/);
