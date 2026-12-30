@@ -69,10 +69,11 @@ test("Codex: its own questions are a card; the answer goes into the turn that ru
   ] });
   await s.event("ready", (e) => e.t === "ready");
   await s.command({ c: "send", text: "Tidy the router" });
-  await until("its questions' card", () => s.state()?.asks.length === 1);
-  assert.deepEqual(pick(s.state(), ["state", "asks"]), { state: "waiting", asks: [{ id: "request_user_input_async:call_1", text: "Which way?", kind: "question" }] });
+  await until("its questions' card", () => s.events("ask").length === 1);
+  assert.deepEqual(pick(s.state(), ["state", "asks"]), { state: "working", asks: [] },
+    "Codex works on past its own questions: still working, so the person can stop it");
   const card = s.events("ask")[0];
-  assert.deepEqual(card, { t: "ask", id: "request_user_input_async:call_1", tool: "AskUserQuestion", kind: "request_user_input_async", reason: null, blocking: true,
+  assert.deepEqual(card, { t: "ask", id: "request_user_input_async:call_1", tool: "AskUserQuestion", kind: "request_user_input_async", reason: null, blocking: false,
     input: { questions: [
       { id: idOf("call_1", 0), header: "", question: "Which way?", options: [{ label: "Left", description: "" }, { label: "Right", description: "" }] },
       { id: idOf("call_1", 1), header: "", question: "Why @that $one?", options: null },
@@ -81,7 +82,7 @@ test("Codex: its own questions are a card; the answer goes into the turn that ru
   await s.command({ c: "answer", id: card.id, behavior: "allow", result: { answers: { [idOf("call_1", 0)]: { answers: ["Left"] }, [idOf("call_1", 1)]: { answers: ["It's \"faster\"\nby far"] } } } });
   await until("the next question, after the turn's end", () => s.state()?.turns === 1 && s.state()?.asks.length === 1);
   assert.deepEqual(pick(s.state(), ["state", "asks"]), { state: "waiting", asks: [{ id: "request_user_input_async:call_2", text: "Keep the cache?", kind: "question" }] },
-    "still open once its turn has ended");
+    "still open once its turn has ended, and waiting on the person now that nothing runs");
   // Answered with no turn running: the next turn's message.
   await s.command({ c: "answer", id: "request_user_input_async:call_2", behavior: "allow", result: { answers: { [idOf("call_2", 0)]: { answers: ["No"] } } } });
   await until("the third question", () => s.state()?.turns === 2 && s.state()?.asks.length === 1);

@@ -557,13 +557,24 @@ class CodexRunner(RpcRunner):
 
     def ask_own(self, item_id, questions):
         """Codex asked questions of its own (ASYNC_ASK) in message `item_id`:
-        a question card, until the person answers or goes on (drop_own)."""
+        a question card, until the person answers or goes on (drop_own).
+        Codex works on past them, so during its turn the session is still
+        working (and can be stopped); they wait on the person once no turn
+        runs (wait_on_own)."""
         rid = "%s:%s" % (ASYNC_ASK, item_id)
         with self.asks_lock:
             if rid in self.asks:
                 return
+        with self.queue_lock:
+            in_turn = bool(self.running)
         inp = {"questions": questions}
-        self.ask(rid, "AskUserQuestion", inp, None, True, CodexAsk(ASYNC_ASK, None, inp), kind=ASYNC_ASK)
+        self.ask(rid, "AskUserQuestion", inp, None, not in_turn, CodexAsk(ASYNC_ASK, None, inp), kind=ASYNC_ASK)
+
+    def wait_on_own(self):
+        """The turn ended: Codex's own questions still open wait on the person now. Under asks_lock."""
+        for rid, ask in list(self.asks.items()):
+            if ask.about.method == ASYNC_ASK and not ask.shown:
+                self.asks[rid] = Ask(ask.about, self.listing("AskUserQuestion", ask.about.params))
 
     def drop_own(self):
         """The person wrote in their own words: Codex's own questions they
@@ -843,6 +854,7 @@ class CodexRunner(RpcRunner):
             # The questions this turn asked go with it; a sub-agent's
             # still waits, and so does one with no turn.
             self.withdraw_turn(t.get("id"))
+            self.wait_on_own()
             self.asking(turns=self.h.state.get("turns", 0) + 1, reply=first_line(self.said_last))
         for rid in over:
             self.named(None, rid)

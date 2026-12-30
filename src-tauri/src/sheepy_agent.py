@@ -998,16 +998,21 @@ class Runner(abc.ABC):
         when it waits for the answer (`blocking`). `plain`: `tool` is only
         a name to show (an ACP tool call's title), not one a card knows; the
         window then shows it with its whole input."""
+        shown = self.listing(tool, inp, reason, plain) if blocking else None
         if plain:
-            shown = {"text": clip(reason or "Wants to use %s" % tool), "at": now_ms(), "kind": "permission"} if blocking else None
             event["plain"] = True
-        else:
-            shown = {"text": ask_text(tool, inp, reason), "at": now_ms(), "kind": ask_kind(tool)} if blocking else None
         with self.asks_lock:
             self.asks[rid] = Ask(about, shown)
             self.h.emit("ask", id=rid, tool=tool, input=inp, reason=reason, blocking=blocking, **event)
             if blocking:
                 self.asking()
+
+    @staticmethod
+    def listing(tool, inp, reason=None, plain=False):
+        """A question that waits on the person, as the state lists it."""
+        if plain:
+            return {"text": clip(reason or "Wants to use %s" % tool), "at": now_ms(), "kind": "permission"}
+        return {"text": ask_text(tool, inp, reason), "at": now_ms(), "kind": ask_kind(tool)}
 
     def waiting(self):
         """Whether it's waiting on an answer. Under asks_lock."""
