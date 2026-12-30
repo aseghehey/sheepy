@@ -185,9 +185,9 @@ they wait until something happens (`test/patience.js`).
 - **`src/lib/`** is pure functions over plain data, `.js` with JSDoc where
   `test/` tests it (`node --test` runs it without a build), `.ts` where only
   the window and `ui-test/` use it (`badges.ts`). No React in `src/lib/`.
-- **Rust is called only from `src/lib/core.ts`**, typed there. (The
-  `invoke` calls left in `Notifications.tsx` and `main.tsx` are moving
-  there.)
+- **Rust is called only from `src/lib/core.ts`**, typed there.
+  `test/core-door.test.js` fails on any other window file that imports
+  `@tauri-apps/api/core`.
 - `npm run typecheck` is strict. `any` only where JSON arrives, narrowed
   right after.
 
