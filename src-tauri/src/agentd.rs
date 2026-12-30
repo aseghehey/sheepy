@@ -17,6 +17,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 pub const HELPER: &str = concat!(
     include_str!("sheepy_agent.py"),
     include_str!("agents/claude/run.py"),
+    include_str!("agents/codex/questions.py"),
     include_str!("agents/codex/run.py"),
     include_str!("agents/acp/run.py"),
     include_str!("agents/kiro/run.py"),

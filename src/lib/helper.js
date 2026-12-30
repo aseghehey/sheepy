@@ -5,11 +5,12 @@
 import { readDoing, NO_DOING } from "./doing.js";
 
 import { agentId } from "./agents.js";
+import { ASYNC_ASK, formContent } from "./agents/codex/questions.js";
 
 const KEY = "sheepy.helper";
 
 /** The helper this Sheepy comes with (sheepy_agent.py VERSION): older ones are restarted on it. */
-export const HELPER_VERSION = 13;
+export const HELPER_VERSION = 14;
 const AGENT = "sheepy.agent";
 
 /** A helper's terminal: { key, agent }, or null for any other. */
@@ -90,7 +91,7 @@ export function readEvents(prev, events) {
     doing: prev?.doing ?? NO_DOING, notice: prev?.notice ?? null };
   for (const e of events ?? []) {
     if (!e || typeof e !== "object") continue;
-    if (e.t === "ask") { if (!s.asks.some((a) => a.id === e.id)) s.asks.push({ id: e.id, tool: e.tool, kind: e.kind ?? null, input: e.input ?? {}, suggestions: e.suggestions ?? [], reason: e.reason ?? null, plain: e.plain === true }); }
+    if (e.t === "ask") { if (!s.asks.some((a) => a.id === e.id)) s.asks.push({ id: e.id, tool: e.tool, kind: e.kind ?? null, input: e.input ?? {}, suggestions: e.suggestions ?? [], reason: e.reason ?? null, plain: e.plain === true, unknown: e.unknown === true }); }
     else if (e.t === "asked") s.asks = s.asks.filter((a) => a.id !== e.id);
     else if (e.t === "commands") s.commands = (e.commands ?? []).filter((c) => c?.name).map((c) => ({ name: c.name, help: c.help ?? "", args: c.args || undefined }));
     else if (e.t === "queue") { s.queue = e.texts ?? []; if (!s.queue.length) s.notice = null; }
@@ -114,30 +115,33 @@ export const NO_EVENTS = { asks: [], commands: null, queue: [], error: null, ses
 /**
  * The answer to a question, as the helper passes it on. `choice`: "allow",
  * "always" (allow, and the rules the agent suggested, so it doesn't ask
- * again), or "deny"; `answers` for Claude Code's questions (AskUserQuestion:
- * { [question]: label }).
+ * again), or "deny"; `answers` for questions, by each question's id (its
+ * words for Claude Code's, which have none), the labels picked or the words
+ * typed: Claude Code's (AskUserQuestion), Codex's, and an MCP server's form's
+ * fields.
  * @param {{ id: string | number, kind?: string | null, input?: any, suggestions?: any[] }} ask
  * @param {"allow" | "always" | "deny"} choice
- * @param {Record<string, string> | null} [answers]
+ * @param {Record<string, string[]> | null} [answers]
  */
 export function answerFor(ask, choice, answers = null) {
   const allow = choice === "allow" || choice === "always";
-  // Codex's questions: answers by each question's id.
-  if (ask.kind === "item/tool/requestUserInput") {
+  // Codex's questions, and its own (the helper words them the same way): answers by each question's id.
+  if (ask.kind === "item/tool/requestUserInput" || ask.kind === ASYNC_ASK) {
     const byId = {};
-    if (allow) for (const q of ask.input?.questions ?? []) if (answers?.[q.question] != null) byId[q.id] = { answers: [answers[q.question]] };
+    if (allow) for (const q of ask.input?.questions ?? []) if (answers?.[q.id]?.length) byId[q.id] = { answers: answers[q.id] };
     return { id: ask.id, behavior: allow ? "allow" : "deny", result: { answers: byId } };
   }
-  // An MCP server's request for input: accepted, or declined.
+  // An MCP server's request for input: accepted with its form's fields, or declined.
   if (ask.kind === "mcpServer/elicitation/request") {
-    return { id: ask.id, behavior: allow ? "allow" : "deny", result: allow ? { action: "accept", content: {} } : { action: "decline" } };
+    return { id: ask.id, behavior: allow ? "allow" : "deny", result: allow ? { action: "accept", content: formContent(ask.input?.requestedSchema, answers) } : { action: "decline" } };
   }
   if (ask.kind) {
     // Codex: its own decisions.
     return { id: ask.id, behavior: allow ? "allow" : "deny", decision: choice === "always" ? "acceptForSession" : allow ? "accept" : "decline" };
   }
   const out = { id: ask.id, behavior: allow ? "allow" : "deny" };
-  if (allow && answers) out.updatedInput = { ...ask.input, answers };
+  // Claude Code's answers: by question, several picked as one, comma-separated.
+  if (allow && answers) out.updatedInput = { ...ask.input, answers: Object.fromEntries(Object.entries(answers).map(([q, a]) => [q, a.join(", ")])) };
   if (choice === "always" && ask.suggestions?.length) out.updatedPermissions = ask.suggestions;
   return out;
 }

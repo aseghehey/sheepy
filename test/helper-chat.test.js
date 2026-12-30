@@ -13,7 +13,7 @@ import { createHash } from "node:crypto";
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, chmodSync, existsSync, readdirSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { EXIT_LIMIT, IN_HERDR, asked, chatWith, pick, running, within, without } from "./chat.js";
+import { CODEX, EXIT_LIMIT, IN_HERDR, asked, chatWith, pick, running, within, without } from "./chat.js";
 import { AGENT_IDS } from "../src/lib/agents.js";
 import { HELPER, HELPER_SOURCE, helperArgs } from "./python.js";
 import { PATIENCE_ENV, PATIENT, until } from "./patience.js";
@@ -97,49 +97,6 @@ for line in sys.stdin:
             out({"type": "control_response", "response": {"subtype": "success", "request_id": m["request_id"], "response": reply.get("response", {})}})
     if reactions and all(at(m, k) == v for k, v in reactions[0]["on"].items()):
         say(reactions.pop(0)["say"])
-`;
-
-// Codex's app-server (\`codex app-server\`): JSON-RPC, one message a line,
-// shaped as its protocol says (\`codex app-server generate-json-schema\`,
-// Codex 0.178; fields Sheepy doesn't read are left out, and like Codex it
-// sends no "jsonrpc" field). It keeps every
-// line it's sent and answers each request: from `answers` (method -> list of
-// { result } or { error }, the last one repeated), else a thread for
-// thread/start, the next turn for turn/start, and {} for the rest. Then, as
-// Claude Code's stand-in, the first of `reactions` a line matches says its
-// notifications and requests.
-const CODEX = `#!/usr/bin/env python3
-import json, sys
-base = sys.argv[0]
-plan = json.load(open(base + ".plan"))
-answers, reactions = plan.get("answers", {}), plan.get("reactions", [])
-seen = open(base + ".requests", "a")
-turns = [0]
-def out(o): print(json.dumps(o), flush=True)
-def at(m, path):
-    for key in path.split("."):
-        m = m.get(key) if isinstance(m, dict) else None
-    return m
-def default(method):
-    if method == "thread/start":
-        return {"result": {"thread": {"id": "thread-1", "path": "/srv/codex/rollout-thread-1.jsonl", "name": None, "cwd": "/srv/shop"},
-                           "model": "gpt-5.5", "reasoningEffort": "medium", "approvalPolicy": "on-request", "cwd": "/srv/shop"}}
-    if method == "turn/start":
-        turns[0] += 1
-        return {"result": {"turn": {"id": "T%d" % turns[0], "items": [], "status": "inProgress"}}}
-    if method == "mcpServerStatus/list":
-        return {"result": {"data": [], "nextCursor": None}}
-    return {"result": {}}
-for line in sys.stdin:
-    seen.write(line); seen.flush()
-    m = json.loads(line)
-    if "id" in m and "method" in m:
-        queue = answers.get(m["method"])
-        reply = (queue.pop(0) if len(queue) > 1 else queue[0]) if queue else default(m["method"])
-        out(dict(reply, id=m["id"]))
-    if reactions and all(at(m, k) == v for k, v in reactions[0]["on"].items()):
-        for o in reactions.pop(0)["say"]:
-            out(o)
 `;
 
 const chat = chatWith({ claude: CLAUDE, codex: CODEX });

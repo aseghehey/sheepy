@@ -13,9 +13,10 @@ import { HELPER } from "./python.js";
 
 // Keeps every request it's sent; answers initialize and the thread requests.
 // After each answer it asks the helper something it refuses (a DRAINED
-// request): the helper reads Codex's lines in order, so once the refusal for
-// its latest answer comes back, the helper has acted on every answer, and
-// has sent anything those made it ask. It then writes the methods it has
+// request: a call of a tool Sheepy never offers, NOT_OFFERED in
+// agents/codex/run.py): the helper reads Codex's lines in order, so once the
+// refusal for its latest answer comes back, the helper has acted on every
+// answer, and has sent anything those made it ask. It then writes the methods it has
 // answered to <program>.drained. The refusals aren't kept with the requests.
 const DRAINED = "drained";
 const FAKE = `#!/usr/bin/env python3
@@ -49,7 +50,7 @@ for line in sys.stdin:
         result = {}
     print(json.dumps({"jsonrpc": "2.0", "id": m["id"], "result": result}), flush=True)
     answered.append(m["method"])
-    print(json.dumps({"jsonrpc": "2.0", "id": drained_id(), "method": "${DRAINED}"}), flush=True)
+    print(json.dumps({"jsonrpc": "2.0", "id": drained_id(), "method": "item/tool/call", "params": {"tool": "${DRAINED}"}}), flush=True)
 `;
 const THREAD = ["thread/fork", "thread/resume", "thread/start"];
 

@@ -65,7 +65,7 @@ POLL = 0.15
 TAKEN = 1000
 # This helper's version, in its state: Sheepy restarts an idle session's
 # helper on its own when it's older (src/lib/helper.js HELPER_VERSION).
-VERSION = 13
+VERSION = 14
 # When this helper started: how long its agent took to take messages is
 # kept in its state (ready_ms), for Sheepy's timings.
 STARTED = time.time()
@@ -998,16 +998,21 @@ class Runner(abc.ABC):
         when it waits for the answer (`blocking`). `plain`: `tool` is only
         a name to show (an ACP tool call's title), not one a card knows; the
         window then shows it with its whole input."""
+        shown = self.listing(tool, inp, reason, plain) if blocking else None
         if plain:
-            shown = {"text": clip(reason or "Wants to use %s" % tool), "at": now_ms(), "kind": "permission"} if blocking else None
             event["plain"] = True
-        else:
-            shown = {"text": ask_text(tool, inp, reason), "at": now_ms(), "kind": ask_kind(tool)} if blocking else None
         with self.asks_lock:
             self.asks[rid] = Ask(about, shown)
             self.h.emit("ask", id=rid, tool=tool, input=inp, reason=reason, blocking=blocking, **event)
             if blocking:
                 self.asking()
+
+    @staticmethod
+    def listing(tool, inp, reason=None, plain=False):
+        """A question that waits on the person, as the state lists it."""
+        if plain:
+            return {"text": clip(reason or "Wants to use %s" % tool), "at": now_ms(), "kind": "permission"}
+        return {"text": ask_text(tool, inp, reason), "at": now_ms(), "kind": ask_kind(tool)}
 
     def waiting(self):
         """Whether it's waiting on an answer. Under asks_lock."""
@@ -1079,6 +1084,9 @@ class RpcRunner(Runner):
     def respond(self, rid, result):
         self.write({"jsonrpc": "2.0", "id": rid, "result": result})
 
+    def refuse(self, rid, message):
+        self.write({"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": message}})
+
     def heard(self, message):
         method = message.get("method")
         if "id" not in message:
@@ -1086,7 +1094,7 @@ class RpcRunner(Runner):
         elif not method:
             self.answered(self.pending.pop(message["id"], None), message)
         elif not self.asked_to(method, message["id"], message.get("params") or {}):
-            self.write({"jsonrpc": "2.0", "id": message["id"], "error": {"code": -32601, "message": "not supported by Sheepy"}})
+            self.refuse(message["id"], "not supported by Sheepy")
 
     @abc.abstractmethod
     def told(self, method, params):

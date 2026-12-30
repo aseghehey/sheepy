@@ -108,8 +108,9 @@ test("answers as the helper passes them on: Claude Code's and Codex's", () => {
   assert.deepEqual(answerFor(bash, "allow"), { id: "r1", behavior: "allow" });
   assert.deepEqual(answerFor(bash, "always"), { id: "r1", behavior: "allow", updatedPermissions: bash.suggestions });
   assert.deepEqual(answerFor(bash, "deny"), { id: "r1", behavior: "deny" });
-  const q = { id: "r2", tool: "AskUserQuestion", kind: null, input: { questions: [{ question: "Which?" }] }, suggestions: [] };
-  assert.deepEqual(answerFor(q, "allow", { "Which?": "S" }), { id: "r2", behavior: "allow", updatedInput: { questions: [{ question: "Which?" }], answers: { "Which?": "S" } } });
+  const q = { id: "r2", tool: "AskUserQuestion", kind: null, input: { questions: [{ question: "Which?" }, { question: "And?", multiSelect: true }] }, suggestions: [] };
+  assert.deepEqual(answerFor(q, "allow", { "Which?": ["S"], "And?": ["A", "B"] }),
+    { id: "r2", behavior: "allow", updatedInput: { ...q.input, answers: { "Which?": "S", "And?": "A, B" } } }, "by its words, several picked as one, as Claude Code reads them");
   const codex = { id: 7, tool: "Bash", kind: "item/commandExecution/requestApproval", input: {}, suggestions: [] };
   assert.deepEqual(answerFor(codex, "allow"), { id: 7, behavior: "allow", decision: "accept" });
   assert.deepEqual(answerFor(codex, "always"), { id: 7, behavior: "allow", decision: "acceptForSession" });
@@ -134,26 +135,29 @@ test("a session on an older helper is moved to this one only when a restart woul
     t("old, unused", { version: 6, turns: 0 }), t("old, used", { version: 6 }), t("unversioned", { version: null, turns: 0 }),
   ];
   assert.deepEqual(outdatedHelpers(next, 8).map((x) => x.address), ["idle", "old, unused"]);
-  // This version (13: records its machine's boot and its own start, and
+  // This version (14: Codex's own questions, its permissions and MCP forms
+  // answered as it reads them, and a request it doesn't know shown, not
+  // refused; 13: records its machine's boot and its own start, and
   // writes its state whole, through a full disk; 12: a Codex chat's state
   // says the model its turns run on, and a resumed thread keeps its name as
   // the person's; 11: each agent's part of the helper is its own, Kiro is
   // one of them; 10: says what the agent is doing, its background tasks and
   // how full its context is, and steers Codex; 9: commands taken are
-  // remembered across a restart, its folder is the person's alone): 12's,
-  // 11's, 10's, 9's, 8's and 7's sessions, as they are when this Sheepy is
+  // remembered across a restart, its folder is the person's alone): 13's
+  // (main's before it), 12's, 11's, 10's, 9's, 8's and 7's sessions, as they are when this Sheepy is
   // installed, moved once each is idle with nothing running, and 6's only
   // before their first turn.
-  assert.equal(HELPER_VERSION, 13);
-  assert.deepEqual(outdatedHelpers([t("12, idle", { version: 12 }), t("12, working", { version: 12, state: "working" }), t("11, idle", { version: 11 }), t("11, working", { version: 11, state: "working" }), t("10, idle", { version: 10 }), t("10, working", { version: 10, state: "working" }), t("9, idle", { version: 9 }), t("9, working", { version: 9, state: "working" }), t("8, idle", { version: 8 }), t("8, working", { version: 8, state: "working" }), t("7, idle"), t("7, working", { state: "working" }), t("old, unused", { version: 6, turns: 0 }), t("old, used", { version: 6 }), t("this", { version: 13 })]).map((x) => x.address),
-    ["12, idle", "11, idle", "10, idle", "9, idle", "8, idle", "7, idle", "old, unused"]);
+  assert.equal(HELPER_VERSION, 14);
+  assert.deepEqual(outdatedHelpers([t("13, idle", { version: 13 }), t("13, working", { version: 13, state: "working" }), t("12, idle", { version: 12 }), t("12, working", { version: 12, state: "working" }), t("11, idle", { version: 11 }), t("11, working", { version: 11, state: "working" }), t("10, idle", { version: 10 }), t("10, working", { version: 10, state: "working" }), t("9, idle", { version: 9 }), t("9, working", { version: 9, state: "working" }), t("8, idle", { version: 8 }), t("8, working", { version: 8, state: "working" }), t("7, idle"), t("7, working", { state: "working" }), t("old, unused", { version: 6, turns: 0 }), t("old, used", { version: 6 }), t("this", { version: 14 })]).map((x) => x.address),
+    ["13, idle", "12, idle", "11, idle", "10, idle", "9, idle", "8, idle", "7, idle", "old, unused"]);
 });
 
-test("Codex's questions are answered by each question's id; an MCP server's request accepted or declined", () => {
+test("Codex's questions are answered by each question's id, with every label picked; an MCP server's request accepted or declined", () => {
   const q = { id: 9, tool: "AskUserQuestion", kind: "item/tool/requestUserInput", suggestions: [],
-    input: { questions: [{ id: "size", question: "Which size?", options: [{ label: "S" }] }, { id: "why", question: "Why?" }] } };
-  assert.deepEqual(answerFor(q, "allow", { "Which size?": "S", "Why?": "smaller is faster" }),
-    { id: 9, behavior: "allow", result: { answers: { size: { answers: ["S"] }, why: { answers: ["smaller is faster"] } } } });
+    input: { questions: [{ id: "size", question: "Which?", options: [{ label: "S, small" }, { label: "M" }] }, { id: "why", question: "Which?" }] } };
+  assert.deepEqual(answerFor(q, "allow", { size: ["S, small", "M"], why: ["smaller is faster"] }),
+    { id: 9, behavior: "allow", result: { answers: { size: { answers: ["S, small", "M"] }, why: { answers: ["smaller is faster"] } } } },
+    "two questions with the same words keep their own answers, and a label with a comma stays one");
   assert.deepEqual(answerFor(q, "deny"), { id: 9, behavior: "deny", result: { answers: {} } });
   const mcp = { id: 3, tool: "Question", kind: "mcpServer/elicitation/request", input: {}, suggestions: [] };
   assert.deepEqual(answerFor(mcp, "allow"), { id: 3, behavior: "allow", result: { action: "accept", content: {} } });

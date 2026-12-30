@@ -96,6 +96,29 @@ And an agent whose own processes include a script a JavaScript runtime runs
 (Kiro's engine) names it (`own_scripts`): ending it, Sheepy waits for those
 as for the agent, and never ends them outright.
 
+## Codex
+
+- Its chat runs `codex app-server` (JSON-RPC). Each request it makes of the
+  person is a card: a command, a change to files, more permissions (granted
+  as asked, for the turn or the session), its questions, and an MCP server's
+  form, a field a question, or its page to open. A request the helper doesn't
+  know still reaches the person, in its raw words, to decline or to take to
+  a terminal; so does one a card can't answer, such as a device's proof.
+  Only what Codex asks of a client that offered it something Sheepy never
+  offers (tools of its own, ChatGPT tokens, attestation) is refused at once,
+  with why.
+- Its own questions (its `request_user_input_async` tool, Codex 0.180 on)
+  aren't a request: they're a message of its turn with `questions`, which it
+  works on past, and its terminal folds them away until Shift+Left. Sheepy
+  shows them as a card in the chat (the helper's), and in a session that
+  runs in a terminal (read from its log), and answers as Codex's own
+  clients do: a message of the person's in Codex's reply envelope, into the
+  turn that runs, else as the next turn (`agents/codex/questions.py` for the
+  helper, `src/lib/agents/codex/questions.js` for the window). One stays open until it's answered
+  or the person writes in their own words, so one asked just before a move
+  between the chat and a terminal is asked again on the other side, and
+  one answered on either side isn't.
+
 ## Kiro
 
 - Only sessions of its v3 engine (`~/.kiro/sessions`) are read.

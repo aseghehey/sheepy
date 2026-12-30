@@ -1,4 +1,5 @@
-# Codex's requests for a decision, and what each is about.
+# Codex's requests for a decision, and what each is about. Any other request
+# still reaches the person, as a card with its raw words (asked_to).
 CODEX_ASKS = {
     "item/commandExecution/requestApproval": "Bash",
     "execCommandApproval": "Bash",
@@ -7,6 +8,18 @@ CODEX_ASKS = {
     "item/permissions/requestApproval": "Permissions",
     "item/tool/requestUserInput": "AskUserQuestion",
     "mcpServer/elicitation/request": "Question",
+}
+
+# Requests Codex makes only of a client that offered it something Sheepy
+# never offers (ServerRequest.json at 0.180): tools of the client's own
+# (thread/start's dynamicTools), ChatGPT tokens the client keeps
+# (account/login/start's chatgptAuthTokens), attestation (initialize's
+# opt-in). Nothing the person could answer: refused at once, with why, so the
+# turn goes on.
+NOT_OFFERED = {
+    "item/tool/call": "Sheepy gives Codex no tools of its own",
+    "account/chatgptAuthTokens/refresh": "Sheepy keeps no ChatGPT tokens for Codex",
+    "attestation/generate": "Sheepy doesn't attest",
 }
 
 # The one Codex slash command Sheepy's chat runs: its own request
@@ -66,9 +79,11 @@ NO_TURN_TO_INTERRUPT = "no active turn to interrupt"
 # turn_processor.rs:1029-1037 at 0.130, :1755-1760 at 0.178).
 STOP_ELSEWHERE = re.compile(r"expected active turn id `?([^`\s]+)`? but found `?([^`\s]+)`?")
 
-# What a question of Codex's is about: the request it came as, and the turn
-# that asks (None when Codex doesn't say).
-CodexAsk = collections.namedtuple("CodexAsk", "method turn")
+# What a question of Codex's is about: the request it came as (ASYNC_ASK for
+# its own questions), the turn that asks (None when Codex doesn't say, or
+# for its own questions, which outlive their turn: see own_questions_open),
+# and what it asked (the request's params; its own questions' input).
+CodexAsk = collections.namedtuple("CodexAsk", "method turn params")
 
 
 def mcp_codex(data):
@@ -364,17 +379,35 @@ class CodexRunner(RpcRunner):
         (steered). None when no turn runs that a message can go into: the
         queue then waits for the turn's end, as before. Takes queue_lock."""
         with self.queue_lock:
-            turn_id = self.running[-1] if self.running and not self.starts and not self.unstarted else None
+            turn_id = self.steerable()
             if turn_id is None:
                 return None
             going = [q for q in self.queue if q[0] != COMPACT]
             self.queue[:] = [q for q in self.queue if q[0] == COMPACT]
         self.queued()
         for text, images in going:
-            inputs = [{"type": "text", "text": text}] if text else []
-            self.request("turn/steer", {"threadId": self.thread, "expectedTurnId": turn_id,
-                                        "input": inputs + [{"type": "localImage", "path": i} for i in images]}, ("steer", (text, images)))
+            self.steer_into(turn_id, text, images)
         return len(going)
+
+    def steerable(self):
+        """The turn that runs that a message can go into, else None. Under queue_lock."""
+        return self.running[-1] if self.running and not self.starts and not self.unstarted else None
+
+    def steer_into(self, turn_id, text, images=()):
+        """`text` (and `images`) into the turn `turn_id` (turn/steer); one
+        Codex refuses waits for its turn (steered)."""
+        inputs = [{"type": "text", "text": text}] if text else []
+        self.request("turn/steer", {"threadId": self.thread, "expectedTurnId": turn_id,
+                                    "input": inputs + [{"type": "localImage", "path": i} for i in images]}, ("steer", (text, list(images))))
+
+    def into_turn(self, text):
+        """`text` into the turn that runs, else as the next turn's message. Takes queue_lock."""
+        with self.queue_lock:
+            turn_id = self.steerable()
+        if turn_id is None:
+            self.submit(text, [])
+        else:
+            self.steer_into(turn_id, text)
 
     def steered(self, sent, message):
         """Codex's answer to a steer: taken, or refused (the turn ended, or
@@ -503,16 +536,67 @@ class CodexRunner(RpcRunner):
     # ---- what Codex says
 
     def asked_to(self, method, rid, params):
-        if method not in CODEX_ASKS:
-            return False
         params = dict(params)
+        about = CodexAsk(method, params.get("turnId"), params)
+        if method in NOT_OFFERED:
+            self.refuse(rid, NOT_OFFERED[method])
+            return True
+        if method not in CODEX_ASKS:
+            # One this helper doesn't know yet still reaches the person, in
+            # its raw words, to decline or to take to a terminal.
+            self.ask(rid, method, params, params.get("reason") or params.get("message"), True, about, plain=True,
+                     kind=method, unknown=True)
+            return True
         # A change to files: which ones, from the item that proposed it.
         if CODEX_ASKS[method] == "Edit" and params.get("itemId") in self.changes:
             params["files"] = self.changes[params["itemId"]]
         # A question it goes on without an answer to isn't blocking.
         blocking = not (method == "item/tool/requestUserInput" and params.get("isBlocking") is False)
-        self.ask(rid, CODEX_ASKS[method], params, params.get("reason"), blocking, CodexAsk(method, params.get("turnId")), kind=method)
+        self.ask(rid, CODEX_ASKS[method], params, params.get("reason"), blocking, about, kind=method)
         return True
+
+    def ask_own(self, item_id, questions):
+        """Codex asked questions of its own (ASYNC_ASK) in message `item_id`:
+        a question card, until the person answers or goes on (drop_own).
+        Codex works on past them, so during its turn the session is still
+        working (and can be stopped); they wait on the person once no turn
+        runs (wait_on_own)."""
+        rid = "%s:%s" % (ASYNC_ASK, item_id)
+        with self.asks_lock:
+            if rid in self.asks:
+                return
+        with self.queue_lock:
+            in_turn = bool(self.running)
+        inp = {"questions": questions}
+        self.ask(rid, "AskUserQuestion", inp, None, not in_turn, CodexAsk(ASYNC_ASK, None, inp), kind=ASYNC_ASK)
+
+    def wait_on_own(self):
+        """The turn ended: Codex's own questions still open wait on the person now. Under asks_lock."""
+        for rid, ask in list(self.asks.items()):
+            if ask.about.method == ASYNC_ASK and not ask.shown:
+                self.asks[rid] = Ask(ask.about, self.listing("AskUserQuestion", ask.about.params))
+
+    def drop_own(self):
+        """The person wrote in their own words: Codex's own questions they
+        left unanswered go (as own_questions_open reads a thread). Takes asks_lock."""
+        with self.asks_lock:
+            gone = [rid for rid, ask in self.asks.items() if ask.about.method == ASYNC_ASK]
+            for rid in gone:
+                del self.asks[rid]
+                self.h.emit("asked", id=rid, cancelled=True)
+            if gone:
+                self.asking()
+
+    def answer_own(self, ask, cmd):
+        """The person's answers to Codex's own questions: one message, into
+        the turn that runs as Codex's terminal sends it, else the next turn.
+        Skipped, nothing is sent, as in Codex's terminal."""
+        given = ((cmd.get("result") or {}).get("answers") or {}) if cmd.get("behavior") == "allow" else {}
+        answers = [(q, ", ".join(str(a) for a in (given.get(q["id"]) or {}).get("answers") or []))
+                   for q in ask.about.params["questions"]]
+        answers = [(q, a) for q, a in answers if a.strip()]
+        if answers:
+            self.into_turn(codex_reply(answers))
 
     def answered(self, what, message):
         if isinstance(what, tuple) and what[0] == "steer":
@@ -592,6 +676,10 @@ class CodexRunner(RpcRunner):
             if plan.name and (not plan.resume or plan.fork) and t.get("id") and (plan.fork or not t.get("name")):
                 self.h.set(title=plan.name, named=True)
                 self.request("thread/name/set", {"threadId": t["id"], "name": plan.name}, "name")
+            # Questions of its own still open from before (asked in a terminal, say).
+            if plan.resume and not plan.fork:
+                for item_id, questions in own_questions_open(t.get("turns")).items():
+                    self.ask_own(item_id, questions)
             # Its MCP servers asked for on their own, so /mcp shows them at once.
             self.ask_mcp()
             self.next_turn()
@@ -606,6 +694,10 @@ class CodexRunner(RpcRunner):
         if method == "item/completed" and (params.get("item") or {}).get("type") == "agentMessage" \
                 and params.get("threadId") in (None, self.thread):
             self.said_last = (params.get("item") or {}).get("text") or self.said_last
+            # Only this thread's: Codex gives its sub-agents no such tool (root capabilities only).
+            questions = codex_questions(params["item"])
+            if questions:
+                self.ask_own(params["item"].get("id"), questions)
         if method == "item/started" and ((params.get("item") or {}).get("type") == "fileChange"):
             it = params["item"]
             self.changes[it.get("id")] = [c.get("path") for c in it.get("changes") or [] if c.get("path")]
@@ -762,6 +854,7 @@ class CodexRunner(RpcRunner):
             # The questions this turn asked go with it; a sub-agent's
             # still waits, and so does one with no turn.
             self.withdraw_turn(t.get("id"))
+            self.wait_on_own()
             self.asking(turns=self.h.state.get("turns", 0) + 1, reply=first_line(self.said_last))
         for rid in over:
             self.named(None, rid)
@@ -786,6 +879,11 @@ class CodexRunner(RpcRunner):
             images = save_images(self.h.dir, cmd.get("images"))
             self.doing.forget_finished()
             self.sent(text)
+            self.drop_own()
+        self.submit(text, images)
+
+    def submit(self, text, images):
+        """A turn for `text` now, if nothing holds the queue, else queued. Takes queue_lock."""
         with self.queue_lock:
             start_now = self.thread is not None and not self.queue and not self.own_turn()
             if start_now:
@@ -845,10 +943,22 @@ class CodexRunner(RpcRunner):
         self.request("mcpServerStatus/list", self.mcp_params(), "mcp")
 
     def reply(self, rid, ask, cmd):
-        if cmd.get("result") is not None:
+        method = ask.about.method
+        allow = cmd.get("behavior") == "allow"
+        if method == ASYNC_ASK:
+            self.answer_own(ask, cmd)
+            return
+        if method not in CODEX_ASKS:
+            self.refuse(rid, "The person declined it in Sheepy's chat")
+            return
+        if method == "item/permissions/requestApproval":
+            # What it asked for, granted for the turn or the session; nothing when denied.
+            result = {"permissions": (ask.about.params.get("permissions") or {}) if allow else {},
+                      "scope": "session" if allow and cmd.get("decision") == "acceptForSession" else "turn"}
+        elif cmd.get("result") is not None:
             result = cmd["result"]
-        elif ask.about.method in ("execCommandApproval", "applyPatchApproval"):
-            result = {"decision": "approved" if cmd.get("behavior") == "allow" else "denied"}
+        elif method in ("execCommandApproval", "applyPatchApproval"):
+            result = {"decision": "approved" if allow else "denied"}
         else:
-            result = {"decision": cmd.get("decision") or ("accept" if cmd.get("behavior") == "allow" else "decline")}
+            result = {"decision": cmd.get("decision") or ("accept" if allow else "decline")}
         self.respond(rid, result)

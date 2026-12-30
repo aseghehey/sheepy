@@ -339,7 +339,7 @@ The plans:
   the link is written.
 - **Tidy**: a conversation that runs again loses its ended archive row
   ("it runs again"), and its old finished terminals are removed.
-- **MoveHelper**: a session on an older helper (its `VERSION`, now 13)
+- **MoveHelper**: a session on an older helper (its `VERSION`, now 14)
   moves to the current one while idle: idle in the helper's state, and
   idle or no status in herdr-core's. It goes on with the model and effort
   its turns ran on ("Restart in the chat" below).
