@@ -15,7 +15,10 @@ export function OwnQuestions({ address, transcript, agentName }: { address: stri
   const ask = { id: first.id, tool: "AskUserQuestion", kind: ASYNC_ASK, input: { questions: first.questions }, suggestions: [], reason: null };
   const onAnswer = async (a: { behavior: string; result?: any }) => {
     const given = a.result?.answers ?? {};
-    const answers = first.questions.flatMap((q: any) => (given[q.id]?.answers?.[0]?.trim() ? [[q, given[q.id].answers[0]]] : []));
+    const answers = first.questions.flatMap((q: any) => {
+      const words = (given[q.id]?.answers ?? []).join(", ");
+      return words.trim() ? [[q, words]] : [];
+    });
     if (a.behavior === "allow" && answers.length) await core.send(address, replyText(answers));
     setDone((d) => new Set(d).add(first.id));
   };

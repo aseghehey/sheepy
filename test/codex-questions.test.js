@@ -4,7 +4,7 @@
 // Sheepy's chat or a terminal the session ran in.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { elicitationWay, formContent, formQuestions, ownQuestions, repliesOf, replyQuestion, replyShown, replyText } from "../src/lib/agents/codex/questions.js";
+import { answerProblem, elicitationWay, formContent, formQuestions, ownQuestions, repliesOf, replyQuestion, replyShown, replyText } from "../src/lib/agents/codex/questions.js";
 import { logReader } from "../src/lib/logs.js";
 
 const idOf = (item, place) => JSON.stringify(["request_user_input_async", item, place]);
@@ -57,9 +57,26 @@ test("an MCP server's form: a question a field, its choices or the person's word
     ["tags", "Tags", ["Alpha", "Beta"], true, true],
     ["note", "Note", null, false, true],
   ]);
-  const answers = { "Team\n\nWho owns it": "Shipping", size: "Large", "How many": "3", Urgent: "No", Tags: "Alpha, Beta", Note: " " };
+  assert.deepEqual(qs.map((q) => q.needs ?? null), [null, null, "integer", null, null, null], "how many needs a whole number");
+  const answers = { team: ["Shipping"], size: ["Large"], count: ["3"], urgent: ["No"], tags: ["Alpha", "Beta"], note: [" "] };
   assert.deepEqual(formContent(schema, answers), { team: "ship", size: "l", count: 3, urgent: false, tags: ["a", "b"] }, "a field left empty isn't sent");
   assert.deepEqual(formContent(undefined, null), {});
+});
+
+test("an MCP server's form: each field answered by its name, a picked label with a comma stays one, and a number field takes only a number", () => {
+  const schema = { type: "object", properties: {
+    from: { type: "string", title: "Name" }, to: { type: "string", title: "Name" },
+    cities: { type: "array", items: { enum: ["Paris, France", "Rome"] } }, price: { type: "number" },
+  } };
+  assert.deepEqual(formContent(schema, { from: ["Ada"], to: ["Bo"], cities: ["Paris, France"], price: ["2.5"] }),
+    { from: "Ada", to: "Bo", cities: ["Paris, France"], price: 2.5 });
+  const [, , , price] = formQuestions(schema);
+  assert.equal(answerProblem(price, "abc"), "This needs a number.");
+  assert.equal(answerProblem({ needs: "integer" }, "2.5"), "This needs a whole number.");
+  assert.equal(answerProblem({ needs: "integer" }, " 3 "), null);
+  assert.equal(answerProblem(price, "-1e3"), null);
+  assert.equal(answerProblem(price, " "), null, "nothing typed: not a wrong number (left out, or still to answer)");
+  assert.equal(answerProblem({ question: "Why?" }, "abc"), null, "words where words are asked for");
 });
 
 test("how an MCP server's request is answered: a page, a form, a confirmation, or elsewhere", () => {

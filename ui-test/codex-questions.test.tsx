@@ -82,6 +82,29 @@ describe("Codex's questions in Sheepy's chat", () => {
     await waitFor(() => expect(lastAnswer()).toEqual({ c: "answer", id: 92, behavior: "allow", result: { action: "accept", content: { team: "ship", count: 3 } } }));
   });
 
+  it("an MCP server's form: a label with a comma stays one, fields with the same title keep their own answers, a number field waits for a number", async () => {
+    await openChat();
+    events({ t: "ask", id: 93, tool: "Question", kind: "mcpServer/elicitation/request", input: { serverName: "trips", mode: "form", message: "Where to?",
+      requestedSchema: { type: "object", required: ["count"], properties: {
+        cities: { type: "array", items: { enum: ["paris", "rome"] }, enumNames: ["Paris, France", "Rome"] },
+        from: { type: "string", title: "Name" }, to: { type: "string", title: "Name" }, count: { type: "integer", title: "How many" } } } } });
+    expect(await screen.findByText("trips is asking: Where to?")).toBeTruthy();
+    fireEvent.click(screen.getByText("Paris, France"));
+    const [from, to, count] = screen.getAllByPlaceholderText("Your answer");
+    fireEvent.change(from, { target: { value: "Ada" } });
+    fireEvent.change(to, { target: { value: "Bo" } });
+    fireEvent.change(count, { target: { value: "abc" } });
+    expect(screen.getByRole("alert").textContent).toBe("This needs a whole number.");
+    expect((screen.getByText("Send the answers") as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.keyDown(count, { key: "Enter" });
+    expect(callsOf("agent_command")).toEqual([]);
+    fireEvent.change(count, { target: { value: "2" } });
+    expect(screen.queryByRole("alert")).toBeNull();
+    fireEvent.click(screen.getByText("Send the answers"));
+    await waitFor(() => expect(lastAnswer()).toEqual({ c: "answer", id: 93, behavior: "allow",
+      result: { action: "accept", content: { cities: ["paris"], from: "Ada", to: "Bo", count: 2 } } }));
+  });
+
   it("an MCP server's request a card can't answer (a device's proof): declined, or taken to a terminal", async () => {
     await openChat();
     events({ t: "ask", id: 93, tool: "Question", kind: "mcpServer/elicitation/request", input: { serverName: "vault", mode: "openai/userVerification", title: "Verify", description: "Touch your key", challenge: "c" } });

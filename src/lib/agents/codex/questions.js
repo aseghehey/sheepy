@@ -113,26 +113,42 @@ function choicesOf(f) {
 
 const questionOf = (name, f) => String(f.title ?? name) + (f.description ? `\n\n${f.description}` : "");
 
-/** An MCP server's form as questions, a field each: its choices, or the person's words; those not required may be left. */
+const isNumber = (f) => f.type === "number" || f.type === "integer";
+
+/**
+ * An MCP server's form as questions, a field each, with the field's name as
+ * its id: its choices, or the person's words (`needs`: a number, or a whole
+ * one); those not required may be left.
+ */
 export function formQuestions(schema) {
   const required = new Set(Array.isArray(schema?.required) ? schema.required : []);
   return fieldsOf(schema).map(([name, f]) => ({
     id: name, question: questionOf(name, f), multiSelect: f.type === "array",
     options: choicesOf(f)?.map(([label]) => ({ label })) ?? null, optional: !required.has(name),
+    ...(isNumber(f) ? { needs: f.type } : {}),
   }));
 }
 
-/** The form's content from the answers ({ [question]: answer }), each in its field's type; a field left empty isn't in it. */
+/** What's wrong with the words typed for question `q`, in plain words, else null: one that needs a number and isn't one. */
+export function answerProblem(q, words) {
+  const typed = String(words ?? "").trim();
+  if (!q?.needs || !typed) return null;
+  const n = Number(typed);
+  if (q.needs === "integer") return Number.isInteger(n) ? null : "This needs a whole number.";
+  return Number.isFinite(n) ? null : "This needs a number.";
+}
+
+/** The form's content from the answers ({ [field's name]: [the labels picked, or the words typed] }), each in its field's type; a field left empty isn't in it. */
 export function formContent(schema, answers) {
   const content = {};
   for (const [name, f] of fieldsOf(schema)) {
-    const answer = String(answers?.[questionOf(name, f)] ?? "").trim();
-    if (!answer) continue;
+    const given = (answers?.[name] ?? []).map((a) => String(a).trim()).filter(Boolean);
+    if (!given.length) continue;
     const choices = choicesOf(f);
     const valueOf = (label) => choices?.find(([l]) => l === label)?.[1] ?? label;
-    if (f.type === "array") content[name] = answer.split(", ").map(valueOf);
-    else if (f.type === "number" || f.type === "integer") content[name] = Number(answer);
-    else content[name] = valueOf(answer);
+    if (f.type === "array") content[name] = given.map(valueOf);
+    else if (isNumber(f)) content[name] = Number(given[0]);
+    else content[name] = valueOf(given[0]);
   }
   return content;
 }

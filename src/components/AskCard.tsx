@@ -4,7 +4,7 @@ import { answerFor } from "../lib/helper.js";
 import { Markdown } from "./Markdown";
 import { plainError } from "../lib/errors.js";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { elicitationWay, formQuestions } from "../lib/agents/codex/questions.js";
+import { answerProblem, elicitationWay, formQuestions } from "../lib/agents/codex/questions.js";
 
 // `plain`: `tool` is only a name to show (an ACP tool call's title), never a card's.
 // `unknown`: a request the helper doesn't know (`tool` is its name), shown as it is.
@@ -24,7 +24,7 @@ type Answer = ReturnType<typeof answerFor>;
 export function AskCard({ ask, agentName, onAnswer, onElsewhere }: { ask: Ask; agentName: string; onAnswer: (a: Answer) => Promise<void>; onElsewhere?: () => void }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const answer = async (choice: "allow" | "always" | "deny", answers: Record<string, string> | null = null) => {
+  const answer = async (choice: "allow" | "always" | "deny", answers: Record<string, string[]> | null = null) => {
     setBusy(true);
     setError(null);
     try { await onAnswer(answerFor(ask, choice, answers)); } catch (e) { setError(plainError(e)); setBusy(false); }
@@ -142,46 +142,54 @@ function Elsewhere({ ask, head, busy, error, onDecline, onElsewhere }: {
 }
 
 // Claude Code's AskUserQuestion; Codex's questions have an id, and may be
-// secret; an MCP server's form's fields may be left out (`optional`).
-type Question = { question: string; header?: string; multiSelect?: boolean; isSecret?: boolean; optional?: boolean; options?: { label: string; description?: string }[] | null };
+// secret; an MCP server's form's fields (their names their ids) may be left
+// out (`optional`), or need a number (`needs`).
+type Question = { id?: string; question: string; header?: string; multiSelect?: boolean; isSecret?: boolean; optional?: boolean; needs?: string; options?: { label: string; description?: string }[] | null };
 
-// Questions: each answered in turn, then sent at once. `intro`: what they're for.
+// A question's answer is kept by its id: two may have the same words. Claude Code's have none.
+const keyOf = (q: Question) => q.id ?? q.question;
+
+// Questions: each answered in turn, then sent at once, each as the labels
+// picked or the words typed. `intro`: what they're for.
 function Questions({ questions, head, intro, busy, error, onDone, onSkip }: {
   questions: Question[]; head: React.ReactNode; intro?: string; busy: boolean; error: string | null;
-  onDone: (answers: Record<string, string>) => void; onSkip: () => void;
+  onDone: (answers: Record<string, string[]>) => void; onSkip: () => void;
 }) {
   const [picked, setPicked] = useState<Record<string, string[]>>({});
   const [own, setOwn] = useState<Record<string, string>>({});
   const toggle = (q: Question, label: string) => setPicked((p) => {
-    const now = p[q.question] ?? [];
-    return { ...p, [q.question]: q.multiSelect ? (now.includes(label) ? now.filter((x) => x !== label) : [...now, label]) : [label] };
+    const now = p[keyOf(q)] ?? [];
+    return { ...p, [keyOf(q)]: q.multiSelect ? (now.includes(label) ? now.filter((x) => x !== label) : [...now, label]) : [label] };
   });
-  const answerOf = (q: Question) => (own[q.question]?.trim() ? own[q.question].trim() : (picked[q.question] ?? []).join(", "));
-  const complete = questions.every((q) => q.optional || answerOf(q));
-  const submit = () => onDone(Object.fromEntries(questions.map((q) => [q.question, answerOf(q)])));
+  const answerOf = (q: Question) => (own[keyOf(q)]?.trim() ? [own[keyOf(q)].trim()] : picked[keyOf(q)] ?? []);
+  const problemOf = (q: Question) => answerProblem(q, own[keyOf(q)]);
+  const complete = questions.every((q) => (q.optional || answerOf(q).length > 0) && !problemOf(q));
+  const submit = () => onDone(Object.fromEntries(questions.map((q) => [keyOf(q), answerOf(q)])));
   return (
     <div className="question">
       {head}
       {intro && <div className="ask-title">{intro}</div>}
       {questions.map((q) => (
-        <div key={q.question} className="ask-question">
+        <div key={keyOf(q)} className="ask-question">
           {q.header && <div className="chip">{q.header}</div>}
           <Markdown text={q.question} />
           <div className="choices">
             {(q.options ?? []).map((o, n) => {
-              const on = (picked[q.question] ?? []).includes(o.label) && !own[q.question]?.trim();
+              const on = (picked[keyOf(q)] ?? []).includes(o.label) && !own[keyOf(q)]?.trim();
               return (
                 <button key={o.label} className={`choice ${on ? "on" : ""}`} disabled={busy} aria-pressed={on}
-                  onClick={() => { setOwn((x) => ({ ...x, [q.question]: "" })); toggle(q, o.label); if (questions.length === 1 && !q.multiSelect) onDone({ [q.question]: o.label }); }}>
+                  onClick={() => { setOwn((x) => ({ ...x, [keyOf(q)]: "" })); toggle(q, o.label); if (questions.length === 1 && !q.multiSelect) onDone({ [keyOf(q)]: [o.label] }); }}>
                   <span className="choice-n">{n + 1}</span>
                   <span className="choice-body"><span className="choice-label">{o.label}</span>{o.description && <span className="choice-desc">{o.description}</span>}</span>
                 </button>
               );
             })}
-            <input className="choice-own" type={q.isSecret ? "password" : "text"} placeholder={q.options?.length ? "Or your own answer" : "Your answer"} value={own[q.question] ?? ""} disabled={busy}
-              onChange={(e) => setOwn((x) => ({ ...x, [q.question]: e.target.value }))}
+            <input className="choice-own" type={q.isSecret ? "password" : "text"} placeholder={q.options?.length ? "Or your own answer" : "Your answer"} value={own[keyOf(q)] ?? ""} disabled={busy}
+              aria-invalid={problemOf(q) ? true : undefined}
+              onChange={(e) => setOwn((x) => ({ ...x, [keyOf(q)]: e.target.value }))}
               onKeyDown={(e) => { if (e.key === "Enter" && complete) { e.preventDefault(); submit(); } }} />
           </div>
+          {problemOf(q) && <p className="ask-line" role="alert">{problemOf(q)}</p>}
         </div>
       ))}
       <div className="question-keys">
