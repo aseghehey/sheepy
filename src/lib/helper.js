@@ -9,7 +9,7 @@ import { agentId } from "./agents.js";
 const KEY = "sheepy.helper";
 
 /** The helper this Sheepy comes with (sheepy_agent.py VERSION): older ones are restarted on it. */
-export const HELPER_VERSION = 13;
+export const HELPER_VERSION = 14;
 const AGENT = "sheepy.agent";
 
 /** A helper's terminal: { key, agent }, or null for any other. */
@@ -51,6 +51,10 @@ export function withHelperStates(terminals, states) {
       // `fork`: the session it was forked from; `forkAt`: where in it, when
       // from a point in the conversation.
       helper: { ...h, session: s?.session ?? null, fork: s?.fork ?? null, forkAt: s?.fork_at ?? null, log: s?.log ?? null, model: s?.model ?? null, effort: s?.effort ?? null, state: s?.state ?? null, version: s ? (s.version ?? 1) : null,
+        // The efforts its model takes now, as its agent says: [] for a model
+        // with no effort setting; null where it doesn't say (and which the
+        // agent's list of models says, ModelMenu useOffers).
+        efforts: Array.isArray(s?.efforts) ? s.efforts.filter((x) => typeof x === "string") : null,
         turns: Number.isFinite(s?.turns) ? s.turns : null,
         // For notifications (helper 7 on; older ones say none of it): when its
         // state last changed, the questions it's waiting on, work still running,

@@ -1926,3 +1926,116 @@ test("discover: a Kiro session kept in two folders is read where its log is, tho
   m.write(".kiro/sessions/ffff/sess_a/session.json", "{}");
   assert.deepEqual(running(m).map((s) => s.log), [log]);
 });
+
+// ---- Kiro's v2 engine ----
+
+// Kiro's v2 engine as kiro-cli 2.36 starts it: the person's kiro-cli, its screen (bun), then its
+// engine, kiro-cli again (`acp`), with no terminal. `pid` is the first, the engine the last.
+const kiro2Under = (shell, pid, args = "", more = {}) => [
+  { pid: shell, ppid: 1, tty: "ttys003", comm: "-zsh" },
+  { pid, ppid: shell, tty: "ttys003", comm: "kiro-cli", args: `kiro-cli ${args}`.trim(), ...more },
+  { pid: pid + 1, ppid: pid, tty: "ttys003", comm: "bun", args: `/home/me/.kiro-runtime/bun tui.js ${args}`.trim() },
+  { pid: pid + 2, ppid: pid + 1, tty: "??", comm: "kiro-cli", args: "/home/me/.local/bin/kiro-cli acp --agent-engine=v2", etime: "00:30" },
+];
+const V2A = "0b0e7a52-3f0c-4d0e-9f5e-2f6f0a4f6f10";
+const V2B = "11111111-2222-4333-8444-555555555555";
+// A message of the person's and its answer, as the v2 engine writes them.
+const V2_LINES = [
+  { version: "v1", kind: "Prompt", data: { message_id: "m1", content: [{ kind: "text", data: "Fix the cart" }], meta: { timestamp: 1798387200 } } },
+  { version: "v1", kind: "AssistantMessage", data: { message_id: "m2", content: [{ kind: "text", data: "Fixed." }] } },
+];
+// A v2 session as Kiro keeps it: its own file (as kiro-cli 2.36 writes one, pretty-printed), its
+// log (empty with no `lines`), and the lock its engine holds (`lock`: the engine's pid; `locked`,
+// when it was written, in seconds since 1970).
+const kiro2Session = (m, id, { about = {}, lines = V2_LINES, lock, locked } = {}) => {
+  m.write(`.kiro/sessions/cli/${id}.json`, JSON.stringify({
+    session_id: id, cwd: "/srv/shop", created_at: "2026-12-16T09:00:00.000000Z", updated_at: "2026-12-17T10:00:00.000000Z", title: `About ${id}`,
+    session_created_reason: "subagent",
+    session_state: { version: "v1", conversation_metadata: { user_turn_metadatas: [], last_context_usage: null, user_turn_start_request: null, last_request: null },
+      rts_model_state: { conversation_id: id, model_info: { model_name: "Model 2", model_id: "m-2", context_window_tokens: 200000 }, context_usage_percentage: null,
+        additional_fields: { overrides: { output_config: { effort: "xhigh" } } } },
+      permissions: {}, agent_name: "kiro_default", goal: null },
+    ...about,
+  }, null, 2));
+  if (lock) m.write(`.kiro/sessions/cli/${id}.lock`, JSON.stringify({ pid: lock, started_at: "2026-12-17T10:00:00.000000Z" }), locked);
+  return m.write(`.kiro/sessions/cli/${id}.jsonl`, lines.map((l) => JSON.stringify(l) + "\n").join(""));
+};
+const now = () => Math.floor(Date.now() / 1000);
+
+for (const system of ["Linux", "macOS"]) {
+  test(`discover (${system}): a v2 Kiro in a terminal is one session, the kiro-cli the person started, by the lock its engine holds`, (t) => {
+    const m = machine(t, kiro2Under(5000100, 5000101, "chat -a"));
+    if (system === "macOS") m.noProc();
+    const log = kiro2Session(m, V2A, { lock: 5000103, locked: now() - 10 });
+    assert.deepEqual(running(m), [{ agent: "kiro", pid: 5000101, ancestors: [5000100, 1], cwd: "/srv/shop", session: V2A, log, title: `About ${V2A}`, status: null, app: null }]);
+    assert.deepEqual(m.run("locate", "5000100"), { code: 0, out: `${log}\n` });
+    assert.equal(m.run("models", "5000100").out, "5000100\tm-2\txhigh\t2026-12-17T10:00:00.000000Z\n");
+  });
+}
+
+test("discover: a v2 Kiro has its session from when it opens it, but no log before its first message; an untitled one has no title", (t) => {
+  const m = machine(t, [...kiro2Under(5000100, 5000101), ...kiro2Under(5000200, 5000201, `chat --v2 --resume-id ${V2B}`)]);
+  kiro2Session(m, V2A, { lines: [], lock: 5000103, locked: now() - 10, about: { title: null } });
+  assert.deepEqual(running(m).map((s) => [s.pid, s.session, s.log, s.title]), [[5000101, V2A, null, null], [5000201, null, null, null]]);
+  const log = kiro2Session(m, V2B);
+  assert.deepEqual(running(m).map((s) => [s.pid, s.session, s.log]), [[5000101, V2A, null], [5000201, V2B, log]], "the one it resumes, before its lock");
+  assert.equal(m.run("locate", "5000100").code, 1);
+});
+
+test("discover: a v2 lock left behind is nobody's: its engine gone, its number another program's, or a Kiro's that started after it", (t) => {
+  const m = machine(t, [...kiro2Under(5000100, 5000101), { pid: 5000900, ppid: 1, comm: "vim", args: "vim notes" }]);
+  const ids = ["aaaaaaaa-0000-4000-8000-000000000001", "aaaaaaaa-0000-4000-8000-000000000002", "aaaaaaaa-0000-4000-8000-000000000003", "aaaaaaaa-0000-4000-8000-000000000004"];
+  kiro2Session(m, ids[0], { lock: 5000777, locked: now() - 10 });
+  kiro2Session(m, ids[1], { lock: 5000900, locked: now() - 10 });
+  kiro2Session(m, ids[2], { lock: 5000103, locked: now() - 3600 }); // its engine has run 30 s
+  kiro2Session(m, ids[3], { lock: "5000103", locked: now() - 10 });
+  m.write(`.kiro/sessions/cli/${V2B}.lock`, '{"pid": 50001');
+  m.write(".kiro/sessions/cli/history.lock", JSON.stringify({ pid: 5000103 }));
+  assert.deepEqual(running(m).map((s) => [s.pid, s.session]), [[5000101, null]]);
+  kiro2Session(m, V2A, { lock: 5000103, locked: now() - 10 });
+  assert.deepEqual(running(m).map((s) => [s.pid, s.session]), [[5000101, V2A]]);
+});
+
+test("discover: a v2 Kiro started by another's engine is on its own session, whichever engines they are", (t) => {
+  const inner = (procs, under) => procs.slice(1).map((p, i) => (i === 0 ? { ...p, ppid: under } : p));
+  const m = machine(t, [...kiro2Under(5000100, 5000101), ...inner(kiro2Under(5000200, 5000201), 5000103)]);
+  kiro2Session(m, V2A, { lock: 5000103, locked: now() - 10 });
+  const log = kiro2Session(m, V2B, { lock: 5000203, locked: now() - 10 });
+  assert.deepEqual(running(m).map((s) => [s.pid, s.session]), [[5000101, V2A]], "the inner one runs under an agent");
+  assert.deepEqual(m.run("locate", "5000201"), { code: 0, out: `${log}\n` });
+  // A v3 Kiro under a v2 one's engine, and a v2 one under a v3 one's.
+  const mixed = machine(t, [...kiro2Under(5000100, 5000101), ...inner(kiroUnder(5000200, 5000201), 5000103), ...kiroUnder(5000300, 5000301), ...inner(kiro2Under(5000400, 5000401), 5000305)]);
+  kiro2Session(mixed, V2A, { lock: 5000103, locked: now() - 10 });
+  const v3 = kiroSession(mixed, "sess_inner", { lease: leaseOf(5000201) });
+  kiroSession(mixed, "sess_outer", { lease: leaseOf(5000301) });
+  const v2 = kiro2Session(mixed, V2B, { lock: 5000403, locked: now() - 10 });
+  assert.deepEqual(running(mixed).map((s) => [s.pid, s.session]), [[5000101, V2A], [5000301, "sess_outer"]]);
+  assert.deepEqual(mixed.run("locate", "5000201"), { code: 0, out: `${v3}\n` });
+  assert.deepEqual(mixed.run("locate", "5000401"), { code: 0, out: `${v2}\n` });
+});
+
+test("discover: a v2 engine another program runs is no terminal's session", (t) => {
+  const m = machine(t, [{ pid: 5000100, ppid: 1, tty: "ttys003", comm: "editor", args: "/opt/editor/editor" },
+    { pid: 5000101, ppid: 5000100, tty: "ttys003", comm: "kiro-cli", args: "/home/me/.local/bin/kiro-cli acp --agent-engine v2" }]);
+  kiro2Session(m, V2A, { lock: 5000101, locked: now() - 10 });
+  assert.deepEqual(running(m), []);
+});
+
+test("saved kiro: both engines' sessions with a message, newest first, a running one live; not a v2 one with nothing in it", (t) => {
+  const m = machine(t, kiro2Under(5000100, 5000101));
+  const v3 = kiroSession(m, "sess_old", { about: { lastModifiedAt: "2026-12-16T10:00:00.000Z" } });
+  const v2 = kiro2Session(m, V2A, { lock: 5000103, locked: now() - 10 });
+  const bare = kiro2Session(m, V2B, { about: { title: null, cwd: undefined, updated_at: "2026-12-15T10:00:00Z", session_state: {} } });
+  kiro2Session(m, "cccccccc-0000-4000-8000-000000000001", { lines: [] });
+  m.write(".kiro/sessions/cli/dddddddd-0000-4000-8000-000000000001.json", "{");
+  m.write(".kiro/sessions/cli/dddddddd-0000-4000-8000-000000000001.jsonl", "{}\n");
+  m.write(".kiro/sessions/cli/notes.json", "{}");
+  m.write(".kiro/sessions/cli/notes.jsonl", "{}\n");
+  const saved = JSON.parse(m.run("saved", "kiro").out).sessions;
+  assert.deepEqual(saved.map((s) => s.session), [V2A, "sess_old", V2B, "dddddddd-0000-4000-8000-000000000001"]);
+  assert.deepEqual(saved[0], { agent: "kiro", session: V2A, name: `About ${V2A}`, first: null, project: "/srv/shop", last_ts: Date.parse("2026-12-17T10:00:00Z"), file: v2,
+    model: "m-2", effort: "xhigh", live: { pid: 5000101, ancestors: [5000100, 1] } });
+  assert.equal(saved[1].file, v3);
+  assert.deepEqual(saved[2], { agent: "kiro", session: V2B, name: null, first: "Untitled session", project: null, last_ts: Date.parse("2026-12-15T10:00:00Z"), file: bare,
+    model: null, effort: null, live: null });
+});

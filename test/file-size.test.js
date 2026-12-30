@@ -46,7 +46,6 @@ const OVER_BUDGET = [
   "src/styles.css", // 1341
   "test/agents.test.js", // 1833
   "test/helper-chat.test.js", // 1258
-  "test/helper-kiro.test.js", // 810 (on b7b31af; split once composer-badges, which grows it, lands)
   "test/helper-signals.test.js", // 2321
 ];
 

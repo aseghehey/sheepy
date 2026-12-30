@@ -1184,6 +1184,9 @@ async fn fork_timed(
     at: Option<String>,
 ) -> Result<String, String> {
     let (agent, session) = Agent::of_log(&log).ok_or("couldn't tell which conversation this is")?;
+    if let Some(why) = agent.cant_fork(&session) {
+        return Err(why.into());
+    }
     let at = at.filter(|a| !a.is_empty());
     if at.as_deref().is_some_and(|a| !valid_point(a)) {
         return Err("not a point in the conversation".into());
@@ -3468,7 +3471,7 @@ macro_rules! proc_root {
 /// Only those are read: on macOS with one lsof for them all
 /// (pr-79-round10.md, defect 3). `K <pid> <id>` for each Kiro process and
 /// the session it runs, `E <pid> <id>` for an engine of Kiro's another
-/// program runs, by Kiro's leases (Linux: `kiro_leases`; macOS: in the same
+/// program runs, by Kiro's leases and v2 locks (Linux: `kiro_leases`; macOS: in the same
 /// awk that reads the listing, `kiro_chains`, and builtins, `kiro_chain`);
 /// the Kiro processes of this conversation are among those with `A` lines.
 /// Exit 3: its processes couldn't be read; 4: xargs, which reads them on
@@ -3584,6 +3587,25 @@ Linux)
   still_under() {
     while read -r id pid parent; do [ "$(parent_of "$pid")" = "$parent" ] && echo "$id $pid $parent"; done
   }
+  # Process $1's age in whole seconds, by its start (stat field 22, in
+  # clock ticks since boot) and the time since boot; nothing when either
+  # can't be read.
+  age() {
+    { read -r s < "$proc/$1/stat" && read -r up _ < "$proc/uptime"; } 2>/dev/null || return 0
+    set -- ${s##*) }
+    hz=$(getconf CLK_TCK 2>/dev/null) || hz=100
+    awk -v up="$up" -v t="${20-}" -v hz="${hz:-100}" 'BEGIN { if (t ~ /^[0-9]+$/ && hz > 0) printf "%d\n", up - t / hz }'
+  }
+  # Whether process $1 started after file $2 was last written (GNU's or
+  # BusyBox's stat, else BSD's), beyond the 2 s a clock in whole seconds can
+  # be off by; false when either can't be told. (macOS: `kiro_chains`.)
+  younger() {
+    up=$(age "$1") now=$(date +%s)
+    at=$(stat -c %Y "$2" 2>/dev/null || stat -f %m "$2" 2>/dev/null)
+    case $up in ''|*[!0-9]*) return 1 ;; esac
+    case $at in ''|*[!0-9]*) return 1 ;; esac
+    [ $((now - up)) -gt $((at + 2)) ]
+  }
   leases=$(kiro_leases)
   [ -z "$leases" ] || printf '%s\n' "$leases"
   hits=$(each cmdline grep -lF -e "$sid" -e app-server)
@@ -3621,14 +3643,20 @@ Linux)
   # on macOS), so no longer start is. A line `<pid> <uid> <how>`, `<uid>`
   # `-` for a process not listed; how to find its program: `=` its first
   # word (`=<word>`); `?<start>` the start of its line to look in, where
-  # it's a path. Then the chains of Kiro's leases (`kiro_chains`), read by
-  # this awk too, from $LEASES: the lease files there are, found by the
-  # shell's own glob.
+  # it's a path. Then the chains of Kiro's leases and v2 locks
+  # (`kiro_chains`), read by this awk too, from $LEASES, the lease files
+  # there are, found by the shell's own glob, and $LOCKS, the lock files
+  # with when each was last written, by one stat for them all (BSD's, else
+  # GNU's), where there are any.
   leased=
   for f in "$HOME"/.kiro/session-leases/*.lease; do [ -f "$f" ] && leased="$leased$f
 "; done
-  picked=$(printf '%s\n' "$all" | LEASES="$leased" LC_ALL=C awk -v sid="$sid" -v named="$recs $named" \
-    -v self="$$" -v runtime_takes="$runtime_takes" '
+  set --
+  for f in "$HOME"/.kiro/sessions/cli/*.lock; do [ -f "$f" ] && set -- "$@" "$f"; done
+  locked=
+  [ $# -eq 0 ] || locked=$(stat -f '%m %N' "$@" 2>/dev/null || stat -c '%Y %n' "$@" 2>/dev/null)
+  picked=$(printf '%s\n' "$all" | LEASES="$leased" LOCKS="$locked" LC_ALL=C awk -v sid="$sid" \
+    -v named="$recs $named" -v self="$$" -v runtime_takes="$runtime_takes" -v now="$now" '
     function name(w) { sub(/.*\//, "", w); w = tolower(w); sub(/\.(js|mjs|cjs)$/, "", w); return w }
     function next_word(i) { for (i++; i <= N && T[i] == ""; i++) ; return i }
     # Each start of the line that may be its program, at most 4096 bytes:
@@ -3698,8 +3726,8 @@ Linux)
     r#"') || exit 3
   # Each one's program, as `argv` finds it (a file's test is the shell's
   # own): `<pid> <uid>`, then ` <program>` where it isn't the first word.
-  # And Kiro's: of the chains of its leases (`kiro_chain`), the K and E
-  # lines, and those of this conversation to be read as well.
+  # And Kiro's: of the chains of its leases and locks (`kiro_chain`), the K
+  # and E lines, and those of this conversation to be read as well.
   progs= listed= ours= leases=
   # The program of a line, as `how` says to find it: $prog.
   prog_of() {
@@ -3731,7 +3759,7 @@ Linux)
 '
   for l in $picked; do
     case $l in
-    [ka]' '*) kiro_chain "$l" && pick "$kp" "$ku" "$prog"; continue ;;
+    [kav]' '*) kiro_chain "$l" && pick "$kp" "$ku" "$prog"; continue ;;
     esac
     p=${l%% *}; l=${l#* }; u=${l%% *}; how=${l#* }
     case $how in

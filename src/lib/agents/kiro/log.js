@@ -1,10 +1,17 @@
-// Kiro's log: ~/.kiro/sessions/<workspace>/<session id>/messages.jsonl, a
-// line for each message: { id, timestamp, payload: { type, … } }.
+// Kiro's log, either of its engines' (engine.js). Its v3 engine's:
+// ~/.kiro/sessions/<workspace>/<session id>/messages.jsonl, a line for each
+// message: { id, timestamp, payload: { type, … } }. Its v2 engine's:
+// ~/.kiro/sessions/cli/<session id>.jsonl, a line for each message: { version,
+// kind: "Prompt" | "AssistantMessage" | "ToolResults" | "Compaction", data:
+// { message_id, content: [{ kind, data }], … } }.
 
-import { Transcript, extOf } from "../../parse.js";
+import { Transcript, extOf, toText } from "../../parse.js";
+import { v2SessionOf } from "./engine.js";
 
-/** The session a log file is, by its folder; null for a file that isn't one. */
-export const idOfLog = (file) => /\/(sess_[0-9a-z-]+)\/messages\.jsonl$/i.exec(file)?.[1] ?? null;
+export { whyNot } from "./engine.js";
+
+/** The session a log file is, by its folder or its name; null for a file that isn't one. */
+export const idOfLog = (file) => /\/(sess_[0-9a-z-]+)\/messages\.jsonl$/i.exec(file)?.[1] ?? v2SessionOf(file);
 
 // Kiro's tools, by the names the other agents' have.
 const TOOLS = {
@@ -32,6 +39,54 @@ export function toolOf(toolName, args) {
   return { name, input: { file_path: path, ...rest } };
 }
 
+// The v2 engine's tools, by the names the other agents' have. Its MCP
+// servers' tools go by their own names, the server told with their results.
+const V2_TOOLS = {
+  shell: "Bash", execute_bash: "Bash", read: "Read", fs_read: "Read", write: "Write", fs_write: "Write", glob: "Glob", grep: "Grep",
+  web_fetch: "WebFetch", web_search: "WebSearch", use_subagent: "Agent", subagent: "Agent", delegate: "Agent",
+};
+
+/** A v2 tool call as { name, input }, its input as the other agents' cards read it. */
+export function toolOfV2(toolName, args) {
+  const input = args && typeof args === "object" ? args : {};
+  const { __tool_use_purpose: purpose, ...rest } = input;
+  const name = V2_TOOLS[toolName] ?? String(toolName ?? "tool");
+  switch (name) {
+    case "Bash": return { name, input: purpose ? { ...rest, description: purpose } : rest };
+    case "Read": {
+      // What it reads: files, a folder's list, or a search in them.
+      const [op] = Array.isArray(rest.operations) ? rest.operations : [rest];
+      if (op?.mode === "Directory") return { name: "LS", input: { path: op.path } };
+      if (op?.mode === "Search") return { name: "Grep", input: { pattern: op.pattern, path: op.path } };
+      return { name, input: typeof op?.path === "string" ? { file_path: op.path } : {} };
+    }
+    case "Write": {
+      const { path, command, content, oldStr, newStr, ...more } = rest;
+      const file = typeof path === "string" ? { file_path: path } : {};
+      if (command !== "strReplace" && command !== "insert" && command !== "append" && oldStr == null) return { name, input: { ...file, content } };
+      return { name: "Edit", input: { ...file, old_string: oldStr, new_string: newStr ?? content, ...more } };
+    }
+    default: return { name, input: rest };
+  }
+}
+
+/** A v2 tool's result as text: what it said, a command's output and errors. */
+function resultOfV2(content) {
+  return (Array.isArray(content) ? content : []).map((c) => {
+    const d = c?.data;
+    if (typeof d === "string") return d;
+    if (d && typeof d === "object" && ("stdout" in d || "stderr" in d)) return [d.stdout, d.stderr].filter(Boolean).join("\n");
+    return toText(d) || (d == null ? "" : JSON.stringify(d));
+  }).filter(Boolean).join("\n");
+}
+
+// What the v2 engine puts around a message of the person's for the agent:
+// its context files, each <context_entry>, then <user_message>.
+const withoutContextV2 = (text) => {
+  const m = /<user_message>([\s\S]*)<\/user_message>/.exec(text);
+  return (m ? m[1] : text).replace(/<context_entry>[\s\S]*?<\/context_entry>/g, "").trim();
+};
+
 // A message Kiro put in the conversation itself: what the person sent while
 // it worked, told to the agent again (their own message is logged too), or
 // news of a job in the background.
@@ -55,6 +110,7 @@ export class KiroLog extends Transcript {
 
   /** @param {any} d */
   read(d) {
+    if (d.version && d.kind && !d.payload) return this.readV2(d);
     const p = d.payload ?? {};
     const line = this.lines.at(-1);
     if (line) line.id = d.id ?? null;
@@ -83,6 +139,46 @@ export class KiroLog extends Transcript {
       // The rest is Kiro's own: its instructions, credits, hooks, approvals.
       default:
     }
+  }
+
+  // A line of the v2 engine's log. It has messages only: no turns, so
+  // nothing to fork from (engine.js).
+  readV2({ kind, data }) {
+    const parts = Array.isArray(data?.content) ? data.content.filter((c) => c && typeof c === "object") : [];
+    switch (kind) {
+      case "Prompt":
+        // The results of calls a stopped turn left, sent with the next message.
+        for (const c of parts) if (c.kind === "toolResult") this.resultV2(c.data);
+        return this.user(withoutContextV2(parts.filter((c) => c.kind === "text").map((c) => String(c.data ?? "")).join("\n")));
+      case "AssistantMessage":
+        // Its thinking isn't shown, as for the other agents.
+        for (const c of parts) {
+          if (c.kind === "text") this.assistant(String(c.data ?? ""));
+          else if (c.kind === "toolUse" && c.data) {
+            const { name, input } = toolOfV2(c.data.name, c.data.input);
+            this.toolUse(c.data.toolUseId, name, input);
+          }
+        }
+        return;
+      case "ToolResults": {
+        for (const c of parts) if (c.kind === "toolResult") this.resultV2(c.data);
+        // Which server an MCP tool is, said only with its result.
+        for (const [id, r] of Object.entries(data?.results ?? {})) {
+          const mcp = r?.tool?.kind?.Mcp;
+          const item = this.tools.get(id);
+          if (item && mcp?.serverName && mcp?.toolName) item.name = `mcp__${mcp.serverName}__${mcp.toolName}`;
+        }
+        return;
+      }
+      case "Compaction":
+        this.compacted();
+        return this.summarized(String(data?.summary ?? "").trim());
+      default:
+    }
+  }
+
+  resultV2(r) {
+    if (r?.toolUseId) this.toolResult(r.toolUseId, resultOfV2(r.content), r.status === "error");
   }
 
   // What it says, thinks (not shown, as for the other agents), or the summary

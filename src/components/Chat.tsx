@@ -7,7 +7,7 @@ import { Virtuoso, type VirtuosoHandle } from "react-virtuoso";
 import { Outline } from "./Outline";
 import { outlineOf, readingOf, jumpKind } from "../lib/outline.js";
 import { core, machineOf, type Terminal, type SubAgent } from "../lib/core";
-import { logReader, sessionOfLog } from "../lib/logs.js";
+import { logReader, sessionOfLog, whyNot } from "../lib/logs.js";
 import { DEFAULT_AGENT, agentId, agentNamed, can } from "../lib/agents.js";
 import type { AgentId } from "../lib/agents.js";
 import { hasModelMenu, validModel } from "../lib/models.js";
@@ -357,7 +357,7 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
 
   // A session Sheepy's helper runs (lib/helper.js): its agent through its own
   // protocol. Its log and what it asks come from the helper.
-  const helper: { key: string; agent: AgentId; session: string | null; log: string | null; model: string | null; effort: string | null } | null =
+  const helper: { key: string; agent: AgentId; session: string | null; log: string | null; model: string | null; effort: string | null; efforts?: string[] | null } | null =
     !isSub && !ext ? (terminal as any)?.helper ?? null : null;
   const helped = useHelperEvents(machine, helper?.key ?? null);
   const helperLog = helper ? helper.log ?? helped.log : null;
@@ -399,7 +399,10 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
   const agent: AgentId = agentId(ext ? ext.agent : agentOf(terminal));
   const { short: agentName, label: agentLabel } = agentNamed(agent);
   // Named from its header: with the agent's /rename, or (in Sheepy's chat) through its protocol.
-  const renamable = !isSub && !ext && (can(agent, "renameByCommand") || (Boolean(helper) && can(agent, "renamesInChat")));
+  // Not a session its agent can't rename, though it renames others (Kiro's
+  // v2 engine's): its title says why.
+  const cantRename = isSub || ext ? null : whyNot(agent, file, "rename");
+  const renamable = !isSub && !ext && !cantRename && (can(agent, "renameByCommand") || (Boolean(helper) && can(agent, "renamesInChat")));
   const { transcript, version, loading, error, truncated, from: loadedFrom, earlier, loadEarlier } = useTranscript(followId, machine, file, isSub, agent, forkOf?.parent ?? null);
   const entries: Entry[] = useMemo(() => (transcript?.entries ?? []).slice(), [transcript, version]);
 
@@ -604,10 +607,12 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
   const [forking, setForking] = useState(false);
   const forkable = !isSub && !ext && Boolean(terminal);
   const begun = Boolean(file) && (loading || entries.length > 0);
-  const canFork = forkable && begun;
-  // Why Fork is dimmed: no first message yet, or its log couldn't be read
-  // (then there may be one: it's not known).
-  const forkNot = !file || entries.length > 0 || loading || !error ? FORK_FIRST : `Its conversation couldn't be read, so it can't be forked: ${error}`;
+  // A session its agent can't fork, though it forks others (Kiro's v2 engine's).
+  const cantFork = forkable ? whyNot(agent, file, "fork") : null;
+  const canFork = forkable && begun && !cantFork;
+  // Why Fork is dimmed: its agent can't fork it, no first message yet, or its
+  // log couldn't be read (then there may be one: it's not known).
+  const forkNot = cantFork ?? (!file || entries.length > 0 || loading || !error ? FORK_FIRST : `Its conversation couldn't be read, so it can't be forked: ${error}`);
   const doFork = async (from: { at: string | null; draft: string | null } | null = null) => {
     if (!canFork || !file || forking) {
       if (!canFork) setRenameError(isSub ? "Fork the session itself, not one of its sub-agents." : forkable ? forkNot : "Only a running session in Sheepy can be forked.");
@@ -833,7 +838,14 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
     else await tell({ c: "effort", effort: c.effort });
     onModelChanged(c);
   };
-  const shownNow = helper && !model.model ? { model: helper.model, effort: helper.effort } : { model: model.id ?? model.model, effort: model.effort };
+  // A helper older than 14 says nothing of its model's efforts, and answers
+  // an effort for a model without one with this error: that's no error, but
+  // the same as its session saying the model has none.
+  const oldNoEffort = /doesn't let its effort be changed here/.test(helped.error ?? "");
+  // Its model has no effort setting, as its session says: none is shown or offered.
+  const noEffort = (Array.isArray(helper?.efforts) && helper!.efforts!.length === 0) || oldNoEffort;
+  const shown = helper && !model.model ? { model: helper.model, effort: helper.effort } : { model: model.id ?? model.model, effort: model.effort };
+  const shownNow = noEffort ? { ...shown, effort: null } : shown;
   // The model and effort picker: /model and /effort without a value, and the model's badge (pick-model).
   const openPicker = (what: "model" | "effort") => { setStatusOpen(false); setPicking(what); };
   // The slash commands this session offers (lib/slash.js): in Sheepy's chat,
@@ -845,7 +857,8 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
   const runs: Record<string, (arg: string, name: string, pick?: "model" | "effort") => boolean | string> = {
     pick: (arg, _name, what = "model") => {
       if (!hasModelMenu(agent)) return false;
-      if (!arg) { openPicker(what); return true; }
+      // An effort for a model without one: the picker, which says why there's none.
+      if (!arg || (what === "effort" && noEffort)) { openPicker(what); return true; }
       if (what === "model" && !validModel(arg)) return `“${arg}” isn't a model's id.`;
       applyModel(what === "model" ? { model: arg } : { effort: arg }).catch((e) => setRenameError(plainError(e)));
       return true;
@@ -919,7 +932,7 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
             onBlur={() => setRenaming(false)}
             onKeyDown={(e) => { if (e.key === "Enter") rename(); else if (e.key === "Escape") setRenaming(false); }} />
         ) : (
-          <div className={`chat-title ${renamable ? "editable" : ""}`} title={renamable ? "Double-click to rename the session" : undefined}
+          <div className={`chat-title ${renamable ? "editable" : ""}`} title={renamable ? "Double-click to rename the session" : cantRename ?? undefined}
             onDoubleClick={() => { if (renamable) { setNewName(title); setRenaming(true); } }}>{title}</div>
         )}
         {/* Where it runs, briefly: the machine and the folder's name; the full path on hover. */}
@@ -1097,11 +1110,11 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
             : (status === "blocked" || menuOpen) && <QuestionCard address={target.address} transcript={transcript} version={version}
             machine={machine} session={can(agent, "filesAsks") ? thisSession : null}
             watch={status !== "blocked"} onGone={() => setMenuOpen(false)} />}
-          {helper && helped.error && <div className="banner" role="alert">{helped.error}</div>}
-          {helper && picking && <PickCard what={picking} agent={agent} machine={machine} current={shownNow}
-            onPick={applyModel} onClose={() => setPicking(null)} />}
+          {helper && helped.error && !oldNoEffort && <div className="banner" role="alert">{helped.error}</div>}
+          {helper && picking && <PickCard what={picking} agent={agent} machine={machine} current={shownNow} efforts={noEffort ? [] : helper?.efforts ?? null}
+            onPick={applyModel} onEffort={() => setPicking("effort")} onClose={() => setPicking(null)} />}
           {helper && statusOpen && <StatusCard onClose={() => setStatusOpen(false)} rows={[
-            ["Session", title], ["Session ID", helper.session ?? helped.session], ["Model", model.model ?? helper.model], ["Effort", model.effort ?? helper.effort],
+            ["Session", title], ["Session ID", helper.session ?? helped.session], ["Model", model.model ?? helper.model], ["Effort", noEffort ? null : model.effort ?? helper.effort],
             ["Permissions", transcript?.mode ?? null], ["Folder", cwdHere], ["Machine", machine ?? "This computer"],
             ["Context", contextText(usage && { used: usage.used, window: (usage as any).max ?? (usage as any).window, percent: (usage as any).percent })], ["Agent", agentLabel],
           ]} />}

@@ -98,12 +98,42 @@ as for the agent, and never ends them outright.
 
 ## Kiro
 
-- Only sessions of its v3 engine (`~/.kiro/sessions`) are read.
-- A running session is found by its **lease**
+- Sessions of both of Kiro's engines are read:
+  - **v3** (`kiro-cli chat --v3`, the default from kiro-cli 3) keeps a
+    session in `~/.kiro/sessions/<workspace>/sess_<id>/`.
+  - **v2** (`kiro-cli chat --v2`, the default before kiro-cli 3) keeps one
+    as `~/.kiro/sessions/cli/<id>.json`, plus `<id>.jsonl`, its log. Its id
+    is a bare UUID. A session with an empty log has had no message yet, so
+    it isn't listed.
+- A running v3 session is found by its **lease**
   (`~/.kiro/session-leases/<id>.lease`), which names the engine that holds
   it. A lease outlives a crash, so it counts only while that engine runs
   under the parent it names. Sheepy lists the ones Kiro's own terminal
   screen holds; sessions other programs run through Kiro are left to them.
+- A running v2 session is found by its **lock**
+  (`~/.kiro/sessions/cli/<id>.lock`, `{"pid": …}`). The pid is the engine,
+  `kiro-cli acp --agent-engine=v2`, which runs under Kiro's terminal screen
+  (`kiro-cli chat`, through a `bun` process). A lock left behind by a crash
+  counts only while its pid is a Kiro started before the lock was written,
+  so a reused pid isn't taken for it. As with a lease, Sheepy lists the
+  ones Kiro's own screen holds.
+- A session goes on with the engine that keeps it. A v2 session resumes
+  with `kiro-cli chat --v2 --resume-id <id>`, and Sheepy's chat runs it with
+  `kiro-cli acp --agent-engine v2`. New sessions in the chat, and forks,
+  are v3's. A new session in a terminal is whatever `kiro-cli chat` starts.
+- What a v2 session can't do, and Sheepy says so rather than trying:
+  - **Fork.** Its engine has no fork, so Fork is dimmed with the reason,
+    and the app and the helper refuse one too.
+  - **Rename.** Its engine names a session itself and has no way to rename
+    one, so the chat's title isn't editable and says why.
+  - **Waiting.** Its log doesn't show that a turn is stopped at a question,
+    so a session waiting on one shows as working.
+  - **Other programs' sessions.** Its saved files don't say which program
+    opened them, so its saved list has every v2 session with a message,
+    including ones an editor opened.
+- In Sheepy's chat, a v2 session's model is set with `session/set_model` and
+  its effort with its `/effort` command. Its MCP servers come from its
+  `/mcp` command each time one starts or fails.
 - Its models, and the one it starts with, are what
   `kiro-cli chat --list-models` says.
 - Kiro takes one message at a time over ACP: what's sent meanwhile waits in

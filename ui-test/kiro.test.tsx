@@ -8,6 +8,7 @@ import { NewSessionPalette } from "../src/components/NewSessionPalette";
 import { Palette } from "../src/components/Palette";
 import { PickCard } from "../src/components/PickCard";
 import { HELPER_VERSION } from "../src/lib/helper.js";
+import { NO_EFFORT } from "../src/lib/models.js";
 import { handlers, emit, callsOf } from "./tauri";
 
 const ID = "sess_00000000-0000-4000-8000-000000000019";
@@ -26,28 +27,28 @@ const lines = [
 ].map((l, i) => ({ at: i * 100, line: JSON.stringify(l) }));
 const MODELS = { models: [{ slug: "auto", name: "Auto", efforts: [], effort: null }, { slug: "sonnet-x", name: "Sonnet X", efforts: ["low", "high"], effort: "high" }], default: "auto" };
 
-function serve(terminal: any) {
+function serve(terminal: any, log = LOG) {
   handlers.terminals = () => ({ terminals: [terminal] });
   handlers.machines = () => ({ machines: [] });
   handlers.ssh_hosts = () => [];
   handlers.models = () => [];
   handlers.discover = () => ({ sessions: [] });
-  handlers.locate = () => LOG;
+  handlers.locate = () => log;
   handlers.agent_models = () => MODELS;
 }
 const side = () => within(document.querySelector("aside.sidebar") as HTMLElement);
-async function open(terminal: any, name: string) {
-  serve(terminal);
+async function open(terminal: any, name: string, log = LOG, logLines = lines) {
+  serve(terminal, log);
   render(<App />);
   fireEvent.click(await side().findByText(name, { selector: ".row .label" }));
-  await waitFor(() => expect(callsOf("follow").some((f) => f.file === LOG)).toBe(true));
-  emit("log", { id: `session:${terminal.address}`, first: true, lines, from: 0, to: 600 });
+  await waitFor(() => expect(callsOf("follow").some((f) => f.file === log)).toBe(true));
+  emit("log", { id: `session:${terminal.address}`, first: true, lines: logLines, from: 0, to: 600 });
   expect(await screen.findByText("Added /health to the router.")).toBeTruthy();
 }
-async function openInChat() {
-  handlers.agent_states = () => [{ key: KEY, state: "idle", session: ID, log: LOG, title: "Brie Otter", model: "auto", version: HELPER_VERSION }];
+async function openInChat(id = ID, log = LOG, logLines = lines) {
+  handlers.agent_states = () => [{ key: KEY, state: "idle", session: id, log, title: "Brie Otter", model: "auto", version: HELPER_VERSION }];
   handlers.agent_events = () => `/home/me/.sheepy/agents/${KEY}/events.jsonl`;
-  await open(helperTerm, "Brie Otter");
+  await open(helperTerm, "Brie Otter", log, logLines);
 }
 async function run(command: string) {
   const box = screen.getByPlaceholderText("Message Kiro");
@@ -107,6 +108,126 @@ describe("Kiro sessions", () => {
   });
 });
 
+// A session of Kiro's v2 engine (kiro-cli 2's default): its log is
+// ~/.kiro/sessions/cli/<id>.jsonl, a line for each message.
+const V2 = "0b0e7a52-3f0c-4d0e-9f5e-2f6f0a4f6f10";
+const V2_LOG = `/home/me/.kiro/sessions/cli/${V2}.jsonl`;
+const v2Lines = [
+  { version: "v1", kind: "Prompt", data: { message_id: "m1", content: [{ kind: "text", data: "Add a health check" }], meta: { timestamp: 1798000000 } } },
+  { version: "v1", kind: "AssistantMessage", data: { message_id: "m2", content: [{ kind: "thinking", data: { text: "Where are the routes?" } }, { kind: "text", data: "Added /health to the router." }] } },
+].map((l, i) => ({ at: i * 100, line: JSON.stringify(l) }));
+const V2_FORKS = "Kiro's v2 engine can't fork a session: only a session of its v3 engine (kiro-cli chat --v3) can be forked.";
+const V2_RENAMES = "Kiro's v2 engine can't rename a session: it names one itself.";
+
+describe("Kiro sessions of its v2 engine", () => {
+  it("open as a chat read from its log, and move to Sheepy's chat", async () => {
+    await open(kiroTerm, "api", V2_LOG, v2Lines);
+    expect(screen.getByText("Add a health check")).toBeTruthy();
+    expect(screen.queryByText("Where are the routes?")).toBeNull();
+    handlers.agent_from_terminal = () => "t7";
+    fireEvent(window, new Event("sheepy:move-to-chat"));
+    await waitFor(() => expect(callsOf("agent_from_terminal")[0]).toMatchObject({ address: "t2", pid: 71, agent: "kiro", session: V2 }));
+  });
+
+  it("can't be forked, and Fork says why rather than starting one", async () => {
+    await open(kiroTerm, "api", V2_LOG, v2Lines);
+    handlers.fork_session = () => "t9";
+    const fork = screen.getByLabelText("Fork this session");
+    expect(fork.getAttribute("aria-disabled")).toBe("true");
+    expect(fork.title).toBe(V2_FORKS);
+    fireEvent.click(fork);
+    expect(await screen.findByText(V2_FORKS)).toBeTruthy();
+    expect(screen.queryByLabelText("Fork")).toBeNull();
+    expect(callsOf("fork_session")).toEqual([]);
+  });
+
+  it("in Sheepy's chat can't be renamed, its title saying why, but take a model and an effort", async () => {
+    await openInChat(V2, V2_LOG, v2Lines);
+    const title = document.querySelector(".chat-title") as HTMLElement;
+    expect(title.classList.contains("editable")).toBe(false);
+    expect(title.title).toBe(V2_RENAMES);
+    fireEvent.doubleClick(title);
+    expect(document.querySelector("input.rename")).toBeNull();
+    await run("/effort high");
+    await waitFor(() => expect(told().slice(-1)).toEqual([{ c: "effort", effort: "high" }]));
+    await run("/model sonnet-x");
+    await waitFor(() => expect(told().slice(-1)).toEqual([{ c: "model", model: "sonnet-x" }]));
+  });
+});
+
+describe("a Kiro model without an effort setting", () => {
+  // Its helper says which efforts its model takes now: [] for none.
+  async function openWith(efforts: string[] | undefined) {
+    handlers.agent_states = () => [{ key: KEY, state: "idle", session: ID, log: LOG, title: "Brie Otter", model: "auto", effort: null, efforts, version: HELPER_VERSION }];
+    handlers.agent_events = () => `/home/me/.sheepy/agents/${KEY}/events.jsonl`;
+    await open(helperTerm, "Brie Otter");
+  }
+
+  it("an effort typed for it opens the card, which says there's none, and nothing is sent", async () => {
+    await openWith([]);
+    await run("/effort high");
+    const card = await screen.findByRole("dialog", { name: "Choose the effort" });
+    expect(within(card).getByText(NO_EFFORT)).toBeTruthy();
+    expect(within(card).queryAllByRole("button").map((b) => b.textContent)).toEqual(["Close"]);
+    expect(told().filter((c: any) => c.c === "effort")).toEqual([]);
+  });
+
+  it("the model card's way to the effort is off, saying why", async () => {
+    await openWith([]);
+    await run("/model");
+    const card = await screen.findByRole("dialog", { name: "Choose the model" });
+    const effort = within(card).getByRole("button", { name: "Effort…" }) as HTMLButtonElement;
+    expect(effort.disabled).toBe(true);
+    expect(effort.title).toBe(NO_EFFORT);
+  });
+
+  it("a model with one: the efforts its session says are offered, and one picked is sent", async () => {
+    await openWith(["low", "xhigh"]);
+    await run("/model");
+    const card = await screen.findByRole("dialog", { name: "Choose the model" });
+    const effort = within(card).getByRole("button", { name: "Effort…" }) as HTMLButtonElement;
+    expect(effort.disabled).toBe(false);
+    fireEvent.click(effort);
+    const efforts = await screen.findByRole("dialog", { name: "Choose the effort" });
+    expect(within(efforts).getAllByRole("button").map((b) => b.querySelector(".choice-label")?.textContent ?? b.textContent)).toEqual(["low", "xhigh", "Close"]);
+    fireEvent.click(within(efforts).getByText("xhigh"));
+    await waitFor(() => expect(told().slice(-1)).toEqual([{ c: "effort", effort: "xhigh" }]));
+  });
+
+  it("an error from before the chat opened is told as it opens: a turn that failed, a chat that couldn't start", async () => {
+    await openWith([]);
+    const id = `agent::${KEY}`;
+    await waitFor(() => expect(callsOf("follow").some((f) => f.id === id)).toBe(true));
+    emit("log", { id, first: true, from: 0, to: 4, lines: [{ t: "ready" }, { t: "status", state: "working" }, { t: "error", text: "usage limit reached" }, { t: "status", state: "idle" }]
+      .map((e, i) => ({ at: i, line: JSON.stringify(e) })) });
+    expect((await screen.findByRole("alert")).textContent).toBe("usage limit reached");
+    // Read again from the start (the chat opened anew): a chat that couldn't start says why.
+    emit("log", { id, first: true, from: 0, to: 2, lines: [{ t: "error", text: "Kiro couldn't start: kiro-cli isn't installed there" }, { t: "exit", code: 1 }]
+      .map((e, i) => ({ at: i, line: JSON.stringify(e) })) });
+    await waitFor(() => expect(screen.getByRole("alert").textContent).toBe("Kiro couldn't start: kiro-cli isn't installed there"));
+  });
+
+
+  it("an older helper, which says nothing of efforts: its no-effort error isn't one, and no effort is offered after it", async () => {
+    await openWith(undefined);
+    const id = `agent::${KEY}`;
+    await waitFor(() => expect(callsOf("follow").some((f) => f.id === id)).toBe(true));
+    await run("/effort high");
+    await waitFor(() => expect(told().slice(-1)).toEqual([{ c: "effort", effort: "high" }]));
+    emit("log", { id, first: false, from: 0, to: 1, lines: [{ at: 0, line: JSON.stringify({ t: "error", text: "Kiro doesn't let its effort be changed here" }) }] });
+    await run("/effort");
+    const card = await screen.findByRole("dialog", { name: "Choose the effort" });
+    expect(within(card).getByText(NO_EFFORT)).toBeTruthy();
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("a helper that doesn't say: the efforts Kiro lists for the model, as before", async () => {
+    await openWith(undefined);
+    await run("/effort high");
+    await waitFor(() => expect(told().slice(-1)).toEqual([{ c: "effort", effort: "high" }]));
+  });
+});
+
 describe("starting a Kiro session", () => {
   const palette = (onStarted = vi.fn()) => {
     handlers.list_dirs = () => ({ state: "dir", path: "/home/me", dirs: [] });
@@ -151,7 +272,7 @@ describe("Kiro's choices and lists", () => {
     const props = { agent: "kiro" as const, onPick: async () => {}, onClose: () => {} };
     const { rerender } = render(<PickCard {...props} what="effort" machine="vps" current={{ model: "auto", effort: null }} />);
     expect(screen.getByText("Reading the models…")).toBeTruthy();
-    expect(await screen.findByText("This model has no efforts to choose from.")).toBeTruthy();
+    expect(await screen.findByText(NO_EFFORT)).toBeTruthy();
     handlers.agent_models = () => { throw "kiro-cli isn't installed there"; };
     rerender(<PickCard {...props} what="model" machine="devhost" current={{ model: null, effort: null }} />);
     expect(await screen.findByText(/^Its models couldn't be read\. Type \/model and a model's id/)).toBeTruthy();
