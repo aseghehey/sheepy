@@ -127,8 +127,12 @@ must stay beside `generate_handler!`.
      path part, none lost;
   3. the Rust share of lines run (`scripts/rust-coverage.mjs`) no lower on
      the branch;
-  4. for a move, `scripts/moved-only.mjs` (step 0) passes: every line the
-     diff adds is one it removes, apart from `mod`, `use` and visibility;
+  4. for a move, `npm run moved-only -- origin/main`
+     (`scripts/moved-only.mjs`, step 0) passes: every line the diff adds is
+     one it removes, and every line it removes is added back, apart from
+     `mod`, `use` and visibility. Code wrapped again at its new depth counts
+     as moved, and is listed; so are new `use` lines and the `//!` lines at
+     the top of a new file. Its output goes in the pull request;
   5. for a function split, the function's tests are unchanged and green on
      both, and `cargo mutants` on it leaves no surviving mutant the base
      didn't have;
