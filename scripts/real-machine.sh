@@ -8,10 +8,12 @@
 # Sheepy's own code: open on vps, not open, and (with B's herdr-core
 # stopped) a machine that doesn't answer; the sessions' view
 # (src/sessions/view.rs) finds the agent there; and a chat Sheepy starts
-# on vps (its helper, on a stand-in Claude Code that speaks its protocol)
-# comes back on its conversation when vps's holder is killed, herdr-core
-# starting it again as the helper said (OSC 7577), with nothing for Sheepy
-# to do meanwhile. A Claude Code started on vps outside herdr-core (as
+# on vps (its helper, on a stand-in Claude Code that speaks its protocol,
+# run as an agent) comes back on its conversation and as that agent when
+# vps's holder is killed, herdr-core starting it again as the helper said
+# (OSC 7577), with nothing for Sheepy to do meanwhile; one switched to
+# another agent is a fresh conversation as it, given the old one so far.
+# A Claude Code started on vps outside herdr-core (as
 # over plain ssh, in a test folder) is found there and moved to Sheepy's
 # chat on its conversation (Move to chat), left running at each failure
 # before its end; and one that, asked to quit, waits for a tool of its own
@@ -141,6 +143,11 @@ EOF
 chmod +x "$top/hc-vps"
 SHEEPY_REAL_MACHINE_HC="$top/hc-vps" SHEEPY_REAL_MACHINE_HOME="$b" SHEEPY_REAL_WORK="$b/work" \
   cargo test --locked real_helper_lost_with_its_holder -- --ignored --test-threads=1 --nocapture
+# A chat switched to another agent: a fresh Claude Code as it, given the
+# conversation so far; the old one gone, its log kept; and, its holder
+# lost, the new one started again on its own conversation, as that agent.
+SHEEPY_REAL_MACHINE_HC="$top/hc-vps" SHEEPY_REAL_MACHINE_HOME="$b" SHEEPY_REAL_WORK="$b/work" \
+  cargo test --locked real_switch_to_another_agent -- --ignored --test-threads=1 --nocapture
 # Move to chat (decision 7): a Claude Code started on vps outside
 # herdr-core, as over plain ssh, in a test folder, with its own record of
 # what it runs (~/.claude/sessions/<pid>.json, idle) and its conversation's

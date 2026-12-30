@@ -71,6 +71,9 @@ export class Transcript {
   /** Nothing read yet. */
   reset() {
     this.entries = [];
+    // The handoff it began with (lib/handoff.js), once read: a session
+    // switched to another agent.
+    this.handoff = null;
     this.tools = new Map();
     this.next = 0;
     this.title = null;

@@ -27,10 +27,15 @@ test("a helper's state becomes its terminal's status, title and details", () => 
   assert.equal(got[0].turn, 3, "finished turns, for unread");
   assert.equal(got[0].status_ms, 99);
   assert.equal(got[0].agent, "claude");
-  assert.deepEqual(got[0].helper, { key: "aaaa1111", agent: "claude", session: "s1", fork: null, forkAt: null, log: "/l/s1.jsonl", model: "opus", effort: null, state: "waiting", version: 1, turns: 3,
+  assert.deepEqual(got[0].helper, { key: "aaaa1111", agent: "claude", session: "s1", fork: null, forkAt: null, log: "/l/s1.jsonl", model: "opus", effort: null, state: "waiting", version: 1, agentName: null, turns: 3,
     stateAt: null, asks: [], background: [], queued: 0, inputAt: null, stopped: false, named: false, reply: undefined, failed: undefined }, "an older helper says nothing for notifications");
   assert.equal(withHelperStates([ts[0]], { devhost: [{ key: "aaaa1111", title: "Checkout fix", named: true }] })[0].helper.named, true, "a name the person gave");
   assert.equal(withHelperStates([ts[0]], { devhost: [{ key: "aaaa1111", title: "Checkout fix", named: "yes" }] })[0].helper.named, false, "only true says so");
+  // The Claude Code agent it runs as: a name, else none (an older helper says nothing).
+  const as = (agent_name) => withHelperStates([ts[0]], { devhost: [{ key: "aaaa1111", agent_name }] })[0].helper.agentName;
+  assert.equal(as("oncall"), "oncall");
+  assert.equal(as("demo:reviewer"), "demo:reviewer");
+  for (const none of [null, undefined, "", 3, ["oncall"]]) assert.equal(as(none), null, String(none));
   const told = withHelperStates([ts[0]], { devhost: [{ key: "aaaa1111", reply: "All tests pass.", failed: { at: 9, text: "usage limit" } }] })[0].helper;
   assert.deepEqual([told.reply, told.failed], ["All tests pass.", { at: 9, text: "usage limit" }]);
   const none = withHelperStates([ts[0]], { devhost: [{ key: "aaaa1111", reply: null, failed: null }] })[0].helper;
@@ -117,6 +122,7 @@ test("answers as the helper passes them on: Claude Code's and Codex's", () => {
 });
 
 import { readFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
 import { HELPER_VERSION, outdatedHelpers } from "../src/lib/helper.js";
 test("the helper's version is the one Sheepy expects", () => {
   const py = readFileSync(new URL("../src-tauri/src/sheepy_agent.py", import.meta.url), "utf8");
@@ -134,19 +140,38 @@ test("a session on an older helper is moved to this one only when a restart woul
     t("old, unused", { version: 6, turns: 0 }), t("old, used", { version: 6 }), t("unversioned", { version: null, turns: 0 }),
   ];
   assert.deepEqual(outdatedHelpers(next, 8).map((x) => x.address), ["idle", "old, unused"]);
-  // This version (13: records its machine's boot and its own start, and
+  // This version (15: it runs a session as one of Claude Code's agents,
+  // --agent, and its state says which, agent_name; 14: it says the efforts
+  // its model takes; 13: records its machine's boot and its own start, and
   // writes its state whole, through a full disk; 12: a Codex chat's state
   // says the model its turns run on, and a resumed thread keeps its name as
   // the person's; 11: each agent's part of the helper is its own, Kiro is
   // one of them; 10: says what the agent is doing, its background tasks and
   // how full its context is, and steers Codex; 9: commands taken are
-  // remembered across a restart, its folder is the person's alone): 12's,
-  // 11's, 10's, 9's, 8's and 7's sessions, as they are when this Sheepy is
-  // installed, moved once each is idle with nothing running, and 6's only
-  // before their first turn.
-  assert.equal(HELPER_VERSION, 13);
-  assert.deepEqual(outdatedHelpers([t("12, idle", { version: 12 }), t("12, working", { version: 12, state: "working" }), t("11, idle", { version: 11 }), t("11, working", { version: 11, state: "working" }), t("10, idle", { version: 10 }), t("10, working", { version: 10, state: "working" }), t("9, idle", { version: 9 }), t("9, working", { version: 9, state: "working" }), t("8, idle", { version: 8 }), t("8, working", { version: 8, state: "working" }), t("7, idle"), t("7, working", { state: "working" }), t("old, unused", { version: 6, turns: 0 }), t("old, used", { version: 6 }), t("this", { version: 13 })]).map((x) => x.address),
-    ["12, idle", "11, idle", "10, idle", "9, idle", "8, idle", "7, idle", "old, unused"]);
+  // remembered across a restart, its folder is the person's alone): 14's,
+  // 13's, 12's, 11's, 10's, 9's, 8's and 7's sessions, as they are when this
+  // Sheepy is installed, moved once each is idle with nothing running, and
+  // 6's only before their first turn.
+  assert.equal(HELPER_VERSION, 15);
+  assert.deepEqual(outdatedHelpers([t("14, idle", { version: 14 }), t("14, working", { version: 14, state: "working" }), t("13, idle", { version: 13 }), t("13, working", { version: 13, state: "working" }), t("12, idle", { version: 12 }), t("12, working", { version: 12, state: "working" }), t("11, idle", { version: 11 }), t("11, working", { version: 11, state: "working" }), t("10, idle", { version: 10 }), t("10, working", { version: 10, state: "working" }), t("9, idle", { version: 9 }), t("9, working", { version: 9, state: "working" }), t("8, idle", { version: 8 }), t("8, working", { version: 8, state: "working" }), t("7, idle"), t("7, working", { state: "working" }), t("old, unused", { version: 6, turns: 0 }), t("old, used", { version: 6 }), t("this", { version: 15 })]).map((x) => x.address),
+    ["14, idle", "13, idle", "12, idle", "11, idle", "10, idle", "9, idle", "8, idle", "7, idle", "old, unused"]);
+});
+
+test("a helper changed since the branch met main is numbered above main's", (t) => {
+  const root = new URL("..", import.meta.url).pathname;
+  const git = (...args) => spawnSync("git", args, { cwd: root, encoding: "utf8" });
+  const base = git("merge-base", "origin/main", "HEAD");
+  const main = git("show", "origin/main:src-tauri/src/sheepy_agent.py");
+  if (base.status !== 0 || main.status !== 0) { t.skip("no origin/main in this clone: compare the helper's VERSION with main's by hand"); return; }
+  const agentd = readFileSync(new URL("../src-tauri/src/agentd.rs", import.meta.url), "utf8");
+  const joined = /const HELPER: &str = concat!\(([^;]*)\);/.exec(agentd);
+  assert.ok(joined, "agentd.rs joins HELPER with concat!");
+  const parts = [...joined[1].matchAll(/include_str!\("([^"]+)"\)/g)].map(([, p]) => `src-tauri/src/${p}`);
+  assert.ok(parts.includes("src-tauri/src/sheepy_agent.py"), parts.join(" "));
+  const changed = git("diff", "--quiet", base.stdout.trim(), "--", ...parts, "src-tauri/src/helper_boot.py", "src-tauri/src/agentd.rs").status !== 0;
+  const mains = Number(/^VERSION = (\d+)$/m.exec(main.stdout)[1]);
+  if (changed) assert.ok(HELPER_VERSION > mains, `the helper changed since this branch met main: its VERSION (${HELPER_VERSION}) must be main's plus one, ${mains + 1}`);
+  else assert.ok(HELPER_VERSION >= mains, `never below main's (${mains}): ${HELPER_VERSION}`);
 });
 
 test("Codex's questions are answered by each question's id; an MCP server's request accepted or declined", () => {

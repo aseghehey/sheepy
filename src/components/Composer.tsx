@@ -2,6 +2,7 @@ import { DEFAULT_AGENT, agentNamed } from "../lib/agents.js";
 import type { AgentId } from "../lib/agents.js";
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { placeholder, waitingNote } from "../lib/placeholder.js";
+import { AgentIcon } from "./icons";
 import { core, machineOf } from "../lib/core";
 import { annotationMessage } from "../lib/anno.js";
 import { parsePrompt, freeTextOption, toFreeText } from "../lib/prompt.js";
@@ -40,8 +41,10 @@ export type PastedImage = { ext: string; data: string };
 // (lib/slash.js commandsFor; a terminal's, when not given). `local`: in
 // Sheepy's chat, the commands Sheepy runs itself (/model, /status and the
 // like): true when it took the text, or what to say when it can't be done.
-export function Composer({ agent = DEFAULT_AGENT, agentName = agentNamed(agent).short, address, working, blocked = false, annos = [], onSentAnnos, onSent, sendVia, stopVia, commands = null, local, note, onDismissNote }: {
-  agent?: AgentId; agentName?: string; address: string; working: boolean; blocked?: boolean; annos?: Anno[];
+export function Composer({ agent = DEFAULT_AGENT, agentName = agentNamed(agent).short, runsAs = null, address, working, blocked = false, annos = [], onSentAnnos, onSent, sendVia, stopVia, commands = null, local, note, onDismissNote }: {
+  agent?: AgentId; agentName?: string;
+  /** The Claude Code agent the session runs as (`claude --agent`), shown on the box; none for Claude Code's default. */
+  runsAs?: string | null; address: string; working: boolean; blocked?: boolean; annos?: Anno[];
   onSentAnnos?: () => void; onSent?: (text: string, working: boolean) => void;
   sendVia?: (text: string, images: PastedImage[]) => Promise<void>; stopVia?: () => Promise<void>; commands?: SlashCommand[] | null;
   local?: (text: string) => boolean | string;
@@ -213,7 +216,12 @@ export function Composer({ agent = DEFAULT_AGENT, agentName = agentNamed(agent).
           ))}
         </div>
       )}
-      <div className="composer" ref={setShell}>
+      {runsAs && (
+        <div className="composer-as" title={`Runs as Claude Code's ${runsAs} agent`}>
+          <AgentIcon size={11} /><span className="agent-pill-name">{runsAs}</span>
+        </div>
+      )}
+      <div className={`composer ${runsAs ? "as-agent" : ""}`} ref={setShell}>
         {waits && <span id={waitsId} className="sr-only">{waitingNote(agentName)}</span>}
         <textarea
           ref={box}

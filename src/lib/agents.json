@@ -31,7 +31,8 @@
       "settingsFile": true,
       "reconnectsMcp": true,
       "reloadsMcp": false,
-      "locksConversation": false
+      "locksConversation": false,
+      "hasAgents": true
     }
   },
   "codex": {
@@ -66,7 +67,8 @@
       "settingsFile": true,
       "reconnectsMcp": false,
       "reloadsMcp": true,
-      "locksConversation": true
+      "locksConversation": true,
+      "hasAgents": false
     }
   },
   "kiro": {
@@ -101,7 +103,8 @@
       "settingsFile": false,
       "reconnectsMcp": false,
       "reloadsMcp": false,
-      "locksConversation": false
+      "locksConversation": false,
+      "hasAgents": false
     }
   }
 }

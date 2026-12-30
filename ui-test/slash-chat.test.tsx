@@ -46,6 +46,17 @@ describe("slash commands in Claude Code's chat", () => {
     expect(sent()).toEqual([]);
   });
 
+  it("/agent is Sheepy's in Claude Code's chat: offered with the session's commands, and from the menu, the list to switch to", async () => {
+    handlers.claude_agents = () => ({ agents: [{ name: "reviewer", description: "Reviews a diff", source: "user", plugin: null, path: "/home/me/.claude/agents/reviewer.md" }], skipped: [], partial: false });
+    await openChat("claude");
+    fireEvent.change(box(), { target: { value: "/age" } });
+    const row = await screen.findByRole("option", { name: "/agent, Switch to another of Claude Code's agents" });
+    expect(row).toBeTruthy();
+    fireEvent.keyDown(box(), { key: "Enter" });
+    expect(await screen.findByRole("dialog", { name: "Switch to…" })).toBeTruthy();
+    expect(sent()).toEqual([]);
+  });
+
   it("/model with an id sets it; one that isn't an id says so and keeps what's typed", async () => {
     await openChat("claude");
     fireEvent.change(box(), { target: { value: "/model sonnet" } });

@@ -333,7 +333,9 @@ best first), `commandNamed` (what was typed).
   (the default) goes to the agent; `pick` opens Sheepy's model or effort
   picker when given nothing (the same one the model's badge opens), and
   sets what it's given; `status`, `mcp` and `settings` are Sheepy's cards
-  and Agent settings; `menu` (/help) is the menu itself; `terminal` isn't
+  and Agent settings; `switch` (Claude Code's /agent, Sheepy's own) opens
+  the list to switch to another of its agents, or switches to the one
+  named; `menu` (/help) is the menu itself; `terminal` isn't
   offered, and typed says it works only in the agent's terminal and how to
   move there; `off` (a terminal's look) isn't offered. The commands the
   agent's helper lists (Claude Code's skills) are offered too, under "More".

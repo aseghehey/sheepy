@@ -91,6 +91,7 @@ for (const id of AGENT_IDS) {
       assert.ok(GROUPS.includes(c.group), `${id} /${c.name}'s group`);
       assert.ok(CHAT_RUNS.includes(c.chat ?? "agent"), `${id} /${c.name} says how it runs in the chat`);
       assert.equal(c.chat === "pick", ["model", "effort"].includes(c.pick), `${id} /${c.name}: a picker says which`);
+      if (c.chat === "switch") assert.ok(can(id, "hasAgents") && c.terminal === false, `${id} /${c.name}: a switch to its own agents is Sheepy's, for an agent that has them`);
     }
     assert.equal(new Set(registry.map((c) => c.name)).size, registry.length, `${id}: each command once`);
   });

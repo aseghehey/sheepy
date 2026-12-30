@@ -11,11 +11,12 @@
 #                          status, ask, asked, commands, queue, notice, error, exit;
 #                          doing (what it's doing now: see Doing)
 #   <dir>/state            the latest of it, for the sidebar: agent, state,
-#                          session, log, model, effort, title, turns (finished,
-#                          for unread), pid, updated, started (when its
-#                          process began), boot (its machine's boot, so a
-#                          helper of an earlier boot is known gone); and
-#                          for notifications:
+#                          session, log, model, effort, agent_name (Claude
+#                          Code's agent it runs as, --agent), title, turns
+#                          (finished, for unread), pid, updated, started
+#                          (when its process began), boot (its machine's
+#                          boot, so a helper of an earlier boot is known
+#                          gone); and for notifications:
 #                          state_at (when state last changed), asks (the
 #                          questions it's waiting on: id, text), background
 #                          (work still running: kind agent|command, since),
@@ -33,7 +34,11 @@
 # terminal once this has stopped.
 #
 #   python3 sheepy_agent.py <dir> <agent> <cwd> <program> [--resume <id> [--fork 1 [--fork-at <point>]]]
-#                           [--model <m>] [--effort <e>] [--name <n>] [--trust 1] [--hold 1]
+#                           [--model <m>] [--effort <e>] [--agent <a>] [--name <n>] [--trust 1] [--hold 1]
+#
+# --agent: Claude Code's agent the session runs as (`claude --agent <a>`).
+# A conversation resumed (or forked) without one runs as the agent its log
+# says it ran as, so it keeps it however it's started again.
 #
 # Sheepy starts it in a terminal kept by herdr-core (`--keep`), as
 # `python3 -I -c <helper_boot.py> <n> <this source, in n parts> <dir> …`:
@@ -43,7 +48,7 @@
 #
 #   OSC 7577   how to start it again when herdr-core loses it (its holder
 #              died, the computer restarted): `python3 -I <dir>/helper.py`
-#              on the conversation it has now, with its model and effort,
+#              on the conversation it has now, with its model, effort and agent,
 #              signed with the terminal's OSC7577_TOKEN; again whenever
 #              those change, and every RESUME_EVERY seconds;
 #   OSC 7501   its state as herdr-core's status: idle, working, blocked
@@ -65,7 +70,7 @@ POLL = 0.15
 TAKEN = 1000
 # This helper's version, in its state: Sheepy restarts an idle session's
 # helper on its own when it's older (src/lib/helper.js HELPER_VERSION).
-VERSION = 13
+VERSION = 15
 # When this helper started: how long its agent took to take messages is
 # kept in its state (ready_ms), for Sheepy's timings.
 STARTED = time.time()
@@ -150,7 +155,7 @@ def resume_argv(script, folder, agent, program, start, state):
     """What starts this helper again where it was (OSC 7577): its copy
     (`script`), with the options it started with (`start`), on the
     conversation it has now (`state`'s, no longer a fork once it has its
-    own) with its model and effort now. Until it has a conversation (a new
+    own) with its model and effort now, and the agent it runs as. Until it has a conversation (a new
     session or a fork, before its first message): as it started. A held
     start's --hold stays until it's told to begin (Helper.begin), so one
     started again while held waits again, and never resumes its
@@ -161,8 +166,10 @@ def resume_argv(script, folder, agent, program, start, state):
     for field in ("model", "effort"):
         if state.get(field):
             opts["--" + field] = state[field]
+    if plausible_agent(state.get("agent_name")):
+        opts["--agent"] = state["agent_name"]
     argv = ["python3", "-I", script, folder, agent, ".", program]
-    for flag in ("--resume", "--fork", "--fork-at", "--model", "--effort", "--name", "--trust", "--hold"):
+    for flag in ("--resume", "--fork", "--fork-at", "--model", "--effort", "--agent", "--name", "--trust", "--hold"):
         if opts.get(flag):
             argv += [flag, opts[flag]]
     return argv
@@ -239,7 +246,7 @@ class Helper:
         # Reentrant: a change of state writes its status event while it holds it.
         self.lock = threading.RLock()
         self.state = {"agent": agent, "state": "starting", "session": None, "log": None, "model": None,
-                      "effort": None, "title": None, "turns": 0, "pid": os.getpid(), "updated": 0, "version": VERSION,
+                      "effort": None, "agent_name": None, "title": None, "turns": 0, "pid": os.getpid(), "updated": 0, "version": VERSION,
                       "state_at": None, "asks": [], "background": [], "queued": 0, "input_at": None, "stopped": False,
                       "reply": None, "failed": None, "named": False, "held": False, "trust": False,
                       "boot": BOOT, "started": BORN_MS}
@@ -381,7 +388,7 @@ class Helper:
         # Its status events in the order its state changed, whichever thread changed it.
         with self.lock:
             changed = "state" in fields and fields["state"] != self.state.get("state")
-            moved = any(k in fields and fields[k] != self.state.get(k) for k in ("session", "model", "effort"))
+            moved = any(k in fields and fields[k] != self.state.get(k) for k in ("session", "model", "effort", "agent_name"))
             self.state.update(fields)
             self.state["updated"] = int(time.time() * 1000)
             if changed:
@@ -682,6 +689,16 @@ def say(text):
     to_terminal(text + "\n")
 
 
+# A name passed on to `claude --agent` (lib.rs valid_agent_name, agents.py
+# AGENT_NAME): a plugin's own and its folders, then a name, each letters,
+# digits, ".", "_" or "-", starting with a letter or digit.
+AGENT_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}(?::[A-Za-z0-9][A-Za-z0-9._-]{0,63}){0,3}\Z")
+
+
+def plausible_agent(name):
+    return isinstance(name, str) and bool(AGENT_NAME.match(name))
+
+
 # How often, and how many times, the MCP servers are asked for again on their
 # own while any is still starting.
 MCP_RECHECK_SECS = 3
@@ -812,8 +829,8 @@ def stop(p):
 # go on with, if any (`fork`: as a new one, from `fork_at` when given), and
 # the model, effort and name asked for. `trust`: the person had told it to run
 # any tool without asking, where that's not kept with the conversation.
-Plan = collections.namedtuple("Plan", "cwd program resume model effort name fork fork_at trust")
-Plan.__new__.__defaults__ = (None, None, None, None, False, None, False)
+Plan = collections.namedtuple("Plan", "cwd program resume model effort name fork fork_at trust agent_name")
+Plan.__new__.__defaults__ = (None, None, None, None, False, None, False, None)
 
 # A question the agent asked the person: `about`, what its runner needs to
 # answer it, and `shown`, how the state lists it (None: the agent goes on
@@ -839,6 +856,7 @@ class Runner(abc.ABC):
       reply            the person's answer to one of its questions
       after_ask        its state once its questions have changed
       closing          the last thing before it's ended
+      ending           why it ended, when it never got going
       signed_in        whether the person is signed in to it there
       ask_mcp          its MCP servers, for /mcp
 
@@ -850,6 +868,8 @@ class Runner(abc.ABC):
     # Its name as the person knows it, and what signs them in to it.
     NAME = None
     SIGN_IN = None
+    # Whether it runs as one of its agents by name (--agent: Claude Code's).
+    TAKES_AGENTS = False
 
     def __init__(self, h, plan):
         self.h = h
@@ -926,7 +946,8 @@ class Runner(abc.ABC):
         # The agent and what runs beside it end with the helper, however it ends.
         try:
             h.set(state="starting", session=None if plan.fork else plan.resume, fork=plan.resume if plan.fork else None,
-                  fork_at=plan.fork_at if plan.fork else None, model=plan.model, effort=plan.effort, trust=plan.trust)
+                  fork_at=plan.fork_at if plan.fork else None, model=plan.model, effort=plan.effort, trust=plan.trust,
+                  agent_name=plan.agent_name)
             # An agent already gone takes nothing (to_agent): the loop below
             # sees it ended, and its last words are why.
             self.connect()
@@ -954,7 +975,11 @@ class Runner(abc.ABC):
         # All it said and sent, before saying why it ended.
         hearing.join(2)
         reading.join(2)
-        h.exited(**ended(h, p, self.refused or self.stderr_last))
+        h.exited(**self.ending())
+
+    def ending(self):
+        """What its `exit` says of why it ended (`ended`)."""
+        return ended(self.h, self.process, self.refused or self.stderr_last)
 
     def read(self):
         for line in self.process.stdout:
@@ -1455,15 +1480,20 @@ def hold(h, runner, program, cwd):
 
 def main(argv):
     if len(argv) < 4 or argv[1] not in RUNNERS:
-        sys.stderr.write("usage: sheepy_agent.py <dir> " + "|".join(RUNNERS) + " <cwd> <program> [--resume id [--fork 1 [--fork-at p]]] [--model m] [--effort e] [--name n] [--trust 1] [--hold 1]\n")
+        sys.stderr.write("usage: sheepy_agent.py <dir> " + "|".join(RUNNERS) + " <cwd> <program> [--resume id [--fork 1 [--fork-at p]]] [--model m] [--effort e] [--agent a] [--name n] [--trust 1] [--hold 1]\n")
         return 2
     folder, agent, cwd, program = argv[0], argv[1], argv[2], argv[3]
-    opts = {"--resume": None, "--fork": None, "--fork-at": None, "--model": None, "--effort": None, "--name": None,
+    opts = {"--resume": None, "--fork": None, "--fork-at": None, "--model": None, "--effort": None, "--agent": None, "--name": None,
             "--trust": None, "--hold": None}
     rest = argv[4:]
     for i in range(0, len(rest) - 1, 2):
         if rest[i] in opts:
             opts[rest[i]] = rest[i + 1] or None
+    # An agent only an agent with agents has (Claude Code), by a name that
+    # can't be taken for anything else.
+    if opts["--agent"] and (not RUNNERS[agent].TAKES_AGENTS or not plausible_agent(opts["--agent"])):
+        sys.stderr.write("not an agent Sheepy starts %s with: %r\n" % (agent, opts["--agent"]))
+        return 2
     h = Helper(os.path.expanduser(folder), agent)
     # Started by Sheepy, its source came as arguments (helper_boot.py):
     # kept as helper.py, which herdr-core starts it again from; started
@@ -1477,7 +1507,8 @@ def main(argv):
     runner = RUNNERS[agent]
     fork = bool(opts["--resume"] and opts["--fork"] == "1")
     plan = Plan(os.path.expanduser(cwd), program, resume=opts["--resume"], model=opts["--model"], effort=opts["--effort"],
-                name=opts["--name"], fork=fork, fork_at=opts["--fork-at"] if fork else None, trust=opts["--trust"] == "1")
+                name=opts["--name"], fork=fork, fork_at=opts["--fork-at"] if fork else None, trust=opts["--trust"] == "1",
+                agent_name=opts["--agent"])
     try:
         if opts["--hold"] == "1":
             code = hold(h, runner, program, plan.cwd)

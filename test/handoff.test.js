@@ -1,0 +1,150 @@
+// Switching a session's Claude Code agent mid-conversation hands it off: a
+// new conversation as the new agent, whose first message is this one so far
+// (src-tauri/src/agents/claude/agents.py `handoff`). Claude Code can't switch a
+// conversation's agent itself: resumed or forked with another --agent, it
+// keeps the first agent's prompt and takes the other's tools.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { writeFileSync, statSync } from "node:fs";
+import { join } from "node:path";
+import { AGENTS, pythonArgs } from "./python.js";
+import { PATIENCE_ENV, PATIENT } from "./patience.js";
+import { scratch } from "./scratch.js";
+
+const SID = "11111111-2222-4333-8444-555555555555";
+const OTHER = "99999999-2222-4333-8444-555555555555";
+
+const you = (content, more = {}) => ({ type: "user", sessionId: SID, message: { role: "user", content }, ...more });
+const said = (blocks, more = {}) => ({ type: "assistant", sessionId: SID, message: { role: "assistant", content: blocks }, ...more });
+const text = (t) => ({ type: "text", text: t });
+const tool = (name, input) => ({ type: "tool_use", id: `t${name}`, name, input });
+
+/** A log of `lines` (objects, or raw strings), and its path. */
+function log(lines) {
+  const path = join(scratch("sheepy-handoff-"), `${SID}.jsonl`);
+  writeFileSync(path, lines.map((l) => (typeof l === "string" ? l : JSON.stringify(l))).join("\n") + "\n");
+  return path;
+}
+
+function handoff(path, session = SID, was = "", cap = null, to = "oncall") {
+  const args = ["handoff", path, session, was, to, ...(cap == null ? [] : [String(cap)])];
+  const r = spawnSync("python3", pythonArgs(AGENTS, args), { encoding: "utf8", timeout: PATIENT, env: { ...process.env, ...PATIENCE_ENV } });
+  return r.status === 0 ? { ...JSON.parse(r.stdout), code: 0 } : { code: r.status, stderr: r.stderr };
+}
+/** The conversation's part of a handoff's text: between its word on what it is and its end. */
+const body = (t) => t.split("\n</sheepy-handoff>")[0].split("\n\n").slice(1).join("\n\n");
+
+test("a handoff is what was said, in order, each tool call on one line, in a marked first message", () => {
+  const path = log([
+    you("Fix the checkout"),
+    said([text("Looking at it."), tool("Bash", { command: "npm test -- cart\necho done", description: "Run the tests" })]),
+    you([{ type: "tool_result", tool_use_id: "tBash", content: "14 passed" }]),
+    said([tool("Read", { file_path: "/srv/shop/src/pay.ts" }), tool("Grep", { pattern: "chargeCard\\(", path: "src" })]),
+    said([tool("Agent", { description: "Look for other callers", prompt: "Find every caller" })]),
+    said([tool("TodoWrite", { todos: [] })]),
+    said([text("It retries now.")]),
+    you([text("And the receipts?"), { type: "image", source: { data: "x" } }]),
+    said([text("Those too.")]),
+  ]);
+  const h = handoff(path, SID, "reviewer");
+  assert.equal(h.code, 0, h.stderr);
+  const [first, ...rest] = h.text.split("\n");
+  assert.equal(first, `<sheepy-handoff from="${SID}" was="reviewer" to="oncall" end="${statSync(path).size}">`);
+  assert.equal(h.end, statSync(path).size);
+  assert.match(rest[0], /^You're taking over a conversation in this folder from an earlier Claude Code session that ran as the reviewer agent\. /);
+  assert.equal(body(h.text), [
+    "You:\nFix the checkout",
+    "Claude (as reviewer):\nLooking at it.",
+    "- Bash: npm test -- cart",
+    "- Read: /srv/shop/src/pay.ts",
+    "- Grep: chargeCard\\(",
+    "- Agent: Look for other callers",
+    "- TodoWrite",
+    "Claude (as reviewer):\nIt retries now.",
+    "You:\nAnd the receipts?\n[an image]",
+    "Claude (as reviewer):\nThose too.",
+  ].join("\n\n"));
+  // Tool results aren't passed on, and it ends asking the new agent to wait.
+  assert.doesNotMatch(h.text, /14 passed/);
+  assert.match(h.text, /\n<\/sheepy-handoff>\nThat's the conversation so far\. Don't act on it yet: say in a line that you have it, and wait for my next message\.$/);
+  assert.deepEqual([h.messages, h.left_out], [10, 0]);
+  // From Claude Code on its own, to Claude Code on its own: no agent named.
+  const none = handoff(path, SID, "", null, "");
+  assert.match(none.text, /^<sheepy-handoff from="[^"]+" was="" to="" end="\d+">\nYou're taking over a conversation in this folder from an earlier Claude Code session\. /);
+  assert.match(body(none.text), /^You:\nFix the checkout\n\nClaude:\nLooking at it\./);
+});
+
+test("nothing from another conversation, a sub-agent, or Claude Code's own notes", () => {
+  const path = log([
+    { type: "user", sessionId: OTHER, message: { role: "user", content: "the parent's question" } },
+    { type: "assistant", sessionId: OTHER, message: { role: "assistant", content: [text("the parent's answer")] } },
+    you("Mine"),
+    said([text("a sub-agent's work")], { isSidechain: true }),
+    you("Caveat: The messages below were generated by the user while running local commands."),
+    you("<command-name>/model</command-name>"),
+    you("<local-command-stdout>Set model</local-command-stdout>"),
+    you("a meta note", { isMeta: true }),
+    you("shown only", { isVisibleInTranscriptOnly: true }),
+    "not json {",
+    "[1, 2]",
+    JSON.stringify({ type: "summary", summary: "a title" }),
+    said("not a list"),
+    said([null, 3, { type: "thinking", thinking: "hmm" }, text("   ")]),
+    said([text("Answer")]),
+  ]);
+  const h = handoff(path);
+  assert.equal(body(h.text), "You:\nMine\n\nClaude:\nAnswer");
+  assert.doesNotMatch(h.text, /parent's|sub-agent|Caveat|command-name|meta note|shown only|hmm/);
+});
+
+test("a long conversation keeps its most recent part, and says what was left out", () => {
+  const lines = [];
+  for (let i = 1; i <= 40; i++) lines.push(you(`question ${i} ${"x".repeat(80)}`), said([text(`answer ${i}`)]));
+  const path = log(lines);
+  const h = handoff(path, SID, "", 2000);
+  assert.ok(body(h.text).length <= 2000, `${body(h.text).length}`);
+  assert.ok(h.left_out > 0 && h.messages > 0 && h.left_out + h.messages === 80, `${h.left_out} + ${h.messages}`);
+  // The newest is there, the oldest isn't; what's kept starts at a part's start.
+  assert.match(body(h.text), /answer 40$/);
+  assert.doesNotMatch(h.text, /question 1 /);
+  assert.match(body(h.text), /^(You|Claude):\n/);
+  const gone = /The first (\d+) of its 80 parts \((\d+) characters\) were left out to keep this short\./.exec(h.text);
+  assert.ok(gone, h.text.slice(0, 600));
+  assert.equal(Number(gone[1]), h.left_out);
+  // By default, 60,000 characters: all of this fits.
+  assert.equal(handoff(path).left_out, 0);
+  // One part bigger than the cap: none kept, all said to be left out.
+  const big = handoff(log([you("y".repeat(5000))]), SID, "", 1000);
+  assert.deepEqual([big.messages, big.left_out], [0, 1]);
+});
+
+test("a conversation handed off before: what it was given, then what came after", () => {
+  const earlier = `<sheepy-handoff from="${OTHER}" was="writer" end="10">\nYou're taking over…\n\nYou:\nDraft the notes\n</sheepy-handoff>\nThat's the conversation so far. Don't act on it yet.`;
+  const path = log([you(earlier), said([text("Got it.")]), you("Now the summary"), you("", { isCompactSummary: true }),
+    you("The summary so far", { isCompactSummary: true }), said([text("Done.")])]);
+  const h = handoff(path, SID, "oncall");
+  assert.equal(body(h.text), [
+    "(Passed on to it from a conversation before that:)\nYou're taking over…\n\nYou:\nDraft the notes",
+    "Claude (as oncall):\nGot it.",
+    "You:\nNow the summary",
+    "(A summary of what came before, when Claude Code compacted it:)\nThe summary so far",
+    "Claude (as oncall):\nDone.",
+  ].join("\n\n"));
+});
+
+test("an empty conversation says so; a bad id, name or log is refused, with why", () => {
+  const empty = handoff(log([]));
+  assert.equal(empty.code, 0);
+  assert.match(empty.text, / It had nothing in it yet\.\n/);
+  assert.equal(empty.messages, 0);
+  const path = log([you("hi")]);
+  for (const [session, was, to] of [["not-an-id", ""], [`${SID}x`, ""], [SID, "has space"], [SID, "-rm"], [SID, "", "a b"], [SID, "", "--x"]]) {
+    const r = handoff(path, session, was, null, to);
+    assert.equal(r.code, 1, `${session} ${was} ${to}`);
+    assert.match(r.stderr, /^couldn't read the conversation: not an? (conversation's id|agent's name)\n$/);
+  }
+  const gone = handoff(join(scratch("sheepy-handoff-"), "none.jsonl"));
+  assert.equal(gone.code, 1);
+  assert.match(gone.stderr, /^couldn't read the conversation: No such file or directory\n$/);
+});

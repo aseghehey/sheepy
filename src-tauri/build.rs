@@ -68,6 +68,8 @@ const COMMANDS: &[&str] = &[
     "restart_session",
     "fork_session",
     "agent_models",
+    "claude_agents",
+    "switch_agent",
     "setup_status",
     "setup_install",
     "ensure_encontra",

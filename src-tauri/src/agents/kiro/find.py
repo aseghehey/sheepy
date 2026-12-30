@@ -23,16 +23,6 @@ KIRO_UNTITLED = "New Session"
 KIRO_EFFORTS = ["low", "medium", "high", "xhigh", "max"]
 
 
-def read_json(path):
-    """The JSON object in the file at `path`; {} when it can't be read."""
-    try:
-        with open(path) as f:
-            d = json.load(f)
-    except (OSError, ValueError):
-        return {}
-    return d if isinstance(d, dict) else {}
-
-
 def is_kiro(words):
     return bool(words) and os.path.basename(words[0]) in KIRO_PROGRAMS
 

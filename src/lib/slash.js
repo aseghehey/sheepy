@@ -23,7 +23,7 @@ import * as kiro from "./agents/kiro/slash.js";
 
 /**
  * @typedef {{ name: string, help: string, args?: string, aliases?: string[], group?: string,
- *   chat?: "agent" | "pick" | "status" | "mcp" | "settings" | "menu" | "terminal" | "off", pick?: "model" | "effort", terminal?: boolean }} SlashCommand
+ *   chat?: "agent" | "pick" | "status" | "mcp" | "settings" | "switch" | "menu" | "terminal" | "off", pick?: "model" | "effort", terminal?: boolean }} SlashCommand
  */
 
 const REGISTRIES = /** @type {Record<string, { commands: SlashCommand[] }>} */ ({ claude, codex, kiro });
@@ -41,14 +41,15 @@ export const groupLabel = (group, agent) => ({ session: "Session", context: "Con
  *   status    Sheepy's card of the session's settings
  *   mcp       Sheepy's card of its MCP servers
  *   settings  Agent settings (given more, it goes to the agent)
+ *   switch    Sheepy's switch to another of the agent's own agents (Claude Code's): alone, the list; given one, that one
  *   menu      this menu, every command in it
  *   terminal  only in the agent's terminal: not offered, and typed, Sheepy says how to get there
  *   off       means nothing in Sheepy's chat (a terminal's look): not offered, sent as typed
  */
-export const CHAT_RUNS = ["agent", "pick", "status", "mcp", "settings", "menu", "terminal", "off"];
+export const CHAT_RUNS = ["agent", "pick", "status", "mcp", "settings", "switch", "menu", "terminal", "off"];
 
 /** Runs Sheepy does itself in its chat: offered whatever the agent lists. */
-const SHEEPYS = new Set(["pick", "status", "mcp", "settings", "menu"]);
+const SHEEPYS = new Set(["pick", "status", "mcp", "settings", "switch", "menu"]);
 
 /** An agent's registry (the default agent's, for one Sheepy doesn't know). */
 export const registryOf = (agent) => (REGISTRIES[agent] ?? REGISTRIES[DEFAULT_AGENT]).commands;

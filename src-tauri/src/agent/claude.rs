@@ -45,6 +45,10 @@ impl Behaviour for Claude {
         vec!["--name".into(), name.into()]
     }
 
+    fn as_agent_flags(&self, name: &str) -> Option<Vec<String>> {
+        Some(vec!["--agent".into(), name.into()])
+    }
+
     fn asks_to_trust_folder(&self) -> bool {
         true
     }

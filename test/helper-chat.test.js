@@ -834,7 +834,7 @@ test("the helper's usage, when it's started without what it needs", (t) => {
     { encoding: "utf8", timeout: RUN_LIMIT, env: { ...process.env, HOME: root, SHEEPY_SHELL_ENV: "0" } });
   assert.equal(done.status, 2);
   assert.deepEqual(readdirSync(root), [], "nothing made");
-  assert.equal(done.stderr, `usage: sheepy_agent.py <dir> ${AGENT_IDS.join("|")} <cwd> <program> [--resume id [--fork 1 [--fork-at p]]] [--model m] [--effort e] [--name n] [--trust 1] [--hold 1]\n`);
+  assert.equal(done.stderr, `usage: sheepy_agent.py <dir> ${AGENT_IDS.join("|")} <cwd> <program> [--resume id [--fork 1 [--fork-at p]]] [--model m] [--effort e] [--agent a] [--name n] [--trust 1] [--hold 1]\n`);
 });
 
 test("a session folder that isn't a folder: exited at once, saying why", async (t) => {

@@ -26,6 +26,42 @@ def claude_log(session):
     return hits[0] if hits else None
 
 
+def log_agent(log):
+    """The agent a Claude Code log's conversation runs as: its latest
+    agent-setting record (Claude Code writes one as a session with --agent
+    starts, and again as it ends); None for none."""
+    agent = None
+    try:
+        with open(log) as f:
+            for line in f:
+                if '"agent-setting"' not in line:
+                    continue
+                try:
+                    d = json.loads(line)
+                except ValueError:
+                    continue
+                if d.get("type") == "agent-setting" and isinstance(d.get("agentSetting"), str):
+                    agent = d["agentSetting"].strip() or None
+    except (OSError, TypeError):
+        pass
+    return agent
+
+
+# Why a session doesn't start when Claude Code has no agent of the name it
+# runs as (it would start without one, saying nothing, in stream-json mode).
+AGENT_GONE = "Claude Code has no agent \u2018%s\u2019 here (it was removed or renamed)"
+
+
+def agent_listed(name, listed):
+    """Whether Claude Code's agents (its initialize answer's `agents`) have
+    `name`: as listed, or a plugin's agent by its own name, as `claude
+    --agent` takes it too. True when it doesn't say (an older one)."""
+    if not isinstance(listed, list):
+        return True
+    names = [a.get("name") for a in listed if isinstance(a, dict) and isinstance(a.get("name"), str)]
+    return name in names or any(n.endswith(":" + name) for n in names)
+
+
 def upto(data, at):
     """A log's whole lines, through the one whose record is `at` (its uuid);
     all of them when there's no `at` or it isn't there."""
@@ -151,9 +187,18 @@ class ClaudeRunner(Runner):
 
     NAME = "Claude Code"
     SIGN_IN = "claude auth login"
+    TAKES_AGENTS = True
 
     def __init__(self, h, plan):
-        super().__init__(h, plan)
+        # The agent it runs as: the one asked for, else the one its
+        # conversation (a fork's, the one it's forked from) ran as, so a
+        # session started again any way keeps it.
+        agent_name = plan.agent_name
+        if not agent_name and plan.resume:
+            agent_name = log_agent(claude_log(plan.resume))
+        super().__init__(h, plan._replace(agent_name=agent_name if plausible_agent(agent_name) else None))
+        # Its agent missing: why it stopped (it never took a message).
+        self.agent_gone = None
         self.init = None  # our first request's id
         self.frozen = None  # a fork's conversation as it was when this started
         # Our requests whose answer matters, waiting for it: request id -> (what,
@@ -222,6 +267,8 @@ class ClaudeRunner(Runner):
             argv += ["--model", plan.model]
         if plan.effort:
             argv += ["--effort", plan.effort]
+        if plan.agent_name:
+            argv += ["--agent", plan.agent_name]
         return argv
 
     def env(self):
@@ -446,6 +493,15 @@ class ClaudeRunner(Runner):
         elif what:
             # Reconnected: the list again, with its new state.
             self.do_mcp(None)
+        elif r.get("request_id") == self.init and ok and self.plan.agent_name and \
+                not agent_listed(self.plan.agent_name, (r.get("response") or {}).get("agents")):
+            # Not a default session in its place: it ends, saying why.
+            self.refused = self.agent_gone = AGENT_GONE % self.plan.agent_name
+            h.emit("error", text=self.refused)
+            try:
+                self.process.stdin.close()
+            except Exception:
+                pass
         elif r.get("request_id") == self.init and ok:
             self.ready(r.get("response") or {})
         elif r.get("subtype") == "error":
@@ -471,6 +527,17 @@ class ClaudeRunner(Runner):
         else:
             # Nothing else is asked of a host like this one: say it isn't done.
             self.write({"type": "control_response", "response": {"subtype": "error", "request_id": rid, "error": "not supported by Sheepy"}})
+
+    def ending(self):
+        """Its agent missing says so, by name: a Claude Code that refuses one
+        it doesn't have, as it does outside stream-json mode ("--agent 'x'
+        not found"), too."""
+        name, said = self.plan.agent_name, self.stderr_last or ""
+        if not self.agent_gone and name and self.h.state.get("state") == "starting" and "--agent" in said and "not found" in said:
+            self.agent_gone = AGENT_GONE % name
+        if self.agent_gone:
+            return {"error": self.agent_gone, "agent_missing": name}
+        return super().ending()
 
     # ---- Sheepy's commands
 
