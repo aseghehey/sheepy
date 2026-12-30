@@ -1,7 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { sendNotification, isPermissionGranted, requestPermission, onAction } from "@tauri-apps/plugin-notification";
 import { getCurrentWindow, UserAttentionType } from "@tauri-apps/api/window";
-import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { info as logInfo, warn as logWarn } from "@tauri-apps/plugin-log";
 import { adoptShown, decide, prime, dismissed, parseSettings, waitingCount, muteKey, releaseNote, endedNote, endedId, stillAsks, stillSigningIn, offerOf, WAITS, DEFAULTS } from "../lib/notify.js";
@@ -9,6 +8,7 @@ import { sessionTitle } from "../lib/sessions.js";
 import { useReturnFocus } from "./focus";
 import { BellIcon, BellOffIcon, CloseIcon } from "./icons";
 import { useShortcutHint } from "./Shortcuts";
+import { core } from "../lib/core";
 
 type Note = { kind: string; to: string; address: string | null; title: string; body: string; sound: boolean; id: string; about?: string[]; machine?: string };
 type Settings = ReturnType<typeof parseSettings>;
@@ -23,7 +23,7 @@ const focused = () => (typeof document.hasFocus === "function" ? document.hasFoc
 // otherwise (tauri dev) the plugin does. Machines' health alerts come this way too.
 export async function toMac(n: Note) {
   const note = { id: n.id, title: n.title, body: n.body, sound: n.sound, address: n.address };
-  if (await invoke<boolean>("notify_send", { note }).catch(() => false)) return;
+  if (await core.notifySend(note).catch(() => false)) return;
   if (!(await isPermissionGranted()) && (await requestPermission()) !== "granted") {
     logWarn(`notify: ${n.kind} for ${n.address ?? "several"} not sent: notifications aren't allowed`).catch(() => {});
     return;
@@ -65,7 +65,7 @@ export function useNotify({ terms, open, unread, onOpen, release }: {
   // Settings shows here without a restart.
   const [permission, setPermission] = useState<string | null>(null);
   const [declined, setDeclined] = useState(() => localStorage.getItem("notify.offer") === "declined");
-  const look = () => { invoke<string>("notify_status").then((s) => setPermission(s ?? null)).catch(() => {}); };
+  const look = () => { core.notifyStatus().then((s) => setPermission(s ?? null)).catch(() => {}); };
   useEffect(() => {
     look();
     window.addEventListener("focus", look);
@@ -73,8 +73,8 @@ export function useNotify({ terms, open, unread, onOpen, release }: {
   }, []);
   const offer = offerOf({ status: permission, settings, declined });
   const turnOn = () => {
-    if (permission === "unasked") invoke<string>("notify_request").then((s) => setPermission(s ?? null)).catch(() => {});
-    else invoke("notify_open_settings").catch(() => {});
+    if (permission === "unasked") core.notifyRequest().then((s) => setPermission(s ?? null)).catch(() => {});
+    else core.notifyOpenSettings().catch(() => {});
   };
   const notNow = () => { localStorage.setItem("notify.offer", "declined"); setDeclined(true); };
 
@@ -88,7 +88,7 @@ export function useNotify({ terms, open, unread, onOpen, release }: {
   // below once each one's session is known (lib/notify.js adoptShown).
   const shown = useRef<{ address: string | null; id: string }[]>([]);
   useEffect(() => {
-    invoke<{ address: string | null; id: string }[]>("notify_delivered").then((s) => { shown.current = s ?? []; }).catch(() => {});
+    core.notifyDelivered().then((s) => { shown.current = s ?? []; }).catch(() => {});
   }, []);
   const live = useRef({ unread, onOpen, terms });
   live.current = { unread, onOpen, terms };
@@ -125,7 +125,7 @@ export function useNotify({ terms, open, unread, onOpen, release }: {
       sent.current = sent.current.filter((x) => !stale.includes(x) && x.address !== seen);
       folds.current = folds.current.filter((f) => f.about.length);
       const back = [...before.stale, ...stale.map(({ address, id }) => ({ address, id })), ...over.map(({ id }) => ({ address: null, id }))];
-      invoke("notify_withdraw", { sent: back, session: seen }).catch(() => {});
+      core.notifyWithdraw(back, seen).catch(() => {});
     }
     // In the window: gone once the session is opened, or its question answered.
     setNotices((x) => {
@@ -188,7 +188,7 @@ export function useNotify({ terms, open, unread, onOpen, release }: {
   const endedOver = (c: { machine?: string | null; agent_session_id: string }) => {
     const id = endedId(c);
     if (!endedSent.current.delete(id)) return;
-    invoke("notify_withdraw", { sent: [{ address: null, id }], session: null }).catch(() => {});
+    core.notifyWithdraw([{ address: null, id }], null).catch(() => {});
   };
   const toggleMute = (t: any) => {
     const k = muteKey(t);

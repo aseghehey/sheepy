@@ -178,6 +178,19 @@ export const core = {
   storeFork: (fork: { session: string; machine: string | null; parent: string; at: string | null; agent: string | null; cwd: string | null; title: string | null }) =>
     invoke<void>("store_fork", { fork }),
   logDir: () => invoke<string>("log_dir"),
+  // Notifications through macOS's own notification center (src-tauri/src/notify.rs):
+  // whether one was sent (false where there's no center: the window uses the plugin),
+  // what macOS allows, asking for it, its settings, what it still shows, and taking back.
+  notifySend: (note: { id: string; title: string; body: string; sound: boolean; address: string | null }) =>
+    invoke<boolean>("notify_send", { note }),
+  notifyStatus: () => invoke<string>("notify_status"),
+  notifyRequest: () => invoke<string>("notify_request"),
+  notifyOpenSettings: () => invoke<void>("notify_open_settings"),
+  notifyDelivered: () => invoke<{ address: string | null; id: string }[]>("notify_delivered"),
+  notifyWithdraw: (sent: { address: string | null; id: string }[], session: string | null) =>
+    invoke<void>("notify_withdraw", { sent, session }),
+  // Development only: the window drawn to a PNG, saved where the snapshot was asked for (main.tsx).
+  saveSnapshot: (data: string) => invoke<void>("save_snapshot", { data }),
   // A development build runs under its dev server, which quitting stops: a
   // new copy would have nothing to load. It reloads its window instead.
   restart: () => (import.meta.env.DEV ? Promise.resolve(window.location.reload()) : invoke<void>("restart")),
